@@ -284,17 +284,8 @@ jobs:
         run: |
           python3 -m venv --without-pip "${RUNNER_TEMP}/official-avro-python"
           python3 -I -m pip --python "${RUNNER_TEMP}/official-avro-python/bin/python" install --requirement scripts/ci/official-avro-consumers/requirements.txt
-      - name: Disable APT download retries (CVE-2026-109518)
-        run: echo 'Acquire::Retries "0";' | sudo tee /etc/apt/apt.conf.d/99-no-retries >/dev/null
-      - name: Require fixed APT before setting up PHP
-        uses: durable-workflow/.github/.github/actions/require-fixed-apt@18783be6bef737cc778e4c7282a8797e39daa61a  # fixed-apt
-      - name: Set up the fixed Composer client
-        uses: shivammathur/setup-php@eb7c497e18156a6bbabfef1d3a82760b9eda3962  # v2.40.0
-        with:
-          php-version: '8.3'
-          ini-file: production
-          coverage: none
-          tools: composer:2.10.3,phpunit:11.5.57
+      - name: Prepare the pinned official Avro PHP consumer
+        run: scripts/ci/official-avro-php.sh setup
       - name: Verify actual Composer dependency trust
         uses: durable-workflow/.github/.github/actions/verify-composer-trust@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
