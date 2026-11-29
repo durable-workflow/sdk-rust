@@ -1,14 +1,14 @@
 //! Claim-scoped protected payload handling before application dispatch.
 
 use crate::{
-    argument_vector_contracts, decode_wire_avro_value, encode_typed_envelope,
-    validate_payload_codec, ActivityTask, AvroValue, Boundary, Client, HistoryEvent, QueryTask,
-    Result, Worker, WorkflowTask, DEFAULT_CODEC,
+    decode_wire_avro_value, encode_typed_envelope, validate_payload_codec, ActivityTask, AvroValue,
+    Boundary, Client, HistoryEvent, QueryTask, Result, Worker, WorkflowTask, DEFAULT_CODEC,
 };
 use serde_json::Value;
 
 #[cfg(feature = "payload-protection")]
 use crate::{
+    argument_vector_contracts,
     client_payload::{exact_inline, PROTECTED_VALUE_V1_HEADER},
     payload_protection::{ProtectionContext, ProtectionError},
     Error, BASE64,
