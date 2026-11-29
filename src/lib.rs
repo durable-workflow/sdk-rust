@@ -19,6 +19,8 @@ mod local_activity;
 pub mod metrics;
 mod nexus;
 pub mod pagination;
+mod parallel_policy;
+pub use parallel_policy::ParallelFailurePolicy;
 mod query_authority;
 mod raw_request;
 mod replay_clock;
@@ -91,7 +93,7 @@ use std::{
     panic::Location,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
         Arc, Mutex, OnceLock,
     },
     task::{Context as TaskContext, Poll},
@@ -385,6 +387,8 @@ pub enum Error {
     NexusOperationFailed(Box<NexusOperationFailure>),
     #[error(transparent)]
     ParallelFailed(ParallelFailure),
+    #[error("parallel group policy {} is unavailable for this worker", .0.as_str())]
+    ParallelGroupPolicyUnavailable(ParallelFailurePolicy),
     #[error(transparent)]
     SagaCompensationFailed(SagaCompensationFailure),
     #[error(transparent)]
@@ -4675,6 +4679,7 @@ impl Client {
             capabilities,
             workflow_command_contracts,
             None,
+            parallel_policy::Policies::default(),
         )
         .await
     }
@@ -4691,6 +4696,7 @@ impl Client {
         capabilities: Vec<String>,
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
+        group_policies: parallel_policy::Policies,
     ) -> Result<RegisterWorkerResponse> {
         let target_support = Arc::new(AtomicBool::new(false));
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
@@ -4782,6 +4788,9 @@ impl Client {
         }
         if let Some(fingerprints) = workflow_definition_fingerprints {
             body["workflow_definition_fingerprints"] = json!(fingerprints);
+        }
+        if !group_policies.is_empty() {
+            body["capability_manifest"][parallel_policy::CAPABILITY] = group_policies.descriptor();
         }
 
         let response: Value = self
@@ -4882,6 +4891,36 @@ impl Client {
                 }
                 return Err(error);
             }
+        }
+        if !group_policies.is_empty()
+            && !(response["registered"] == true
+                && response["worker_id"].as_str() == Some(worker_id)
+                && response["namespace"].as_str() == Some(self.namespace.as_str())
+                && response["task_queue"].as_str() == Some(task_queue)
+                && response["capabilities"].as_array().is_some_and(|flags| {
+                    flags.iter().any(|flag| flag == parallel_policy::CAPABILITY)
+                })
+                && parallel_policy::Policies::read_descriptor(
+                    &response["capability_manifest"][parallel_policy::CAPABILITY],
+                )
+                .is_ok_and(|accepted| accepted == group_policies))
+        {
+            let error = Error::WorkerLoop(
+                "Server did not acknowledge the negotiated parallel group policies".into(),
+            );
+            if response["registered"] == true
+                && response["worker_id"].as_str() == Some(worker_id)
+                && response["namespace"].as_str() == Some(self.namespace.as_str())
+                && response["task_queue"].as_str() == Some(task_queue)
+            {
+                if let Err(deregistration) = self.deregister_worker_registration(worker_id).await {
+                    return Err(Error::WorkerShutdown {
+                        primary: Box::new(error),
+                        deregistration: Box::new(deregistration),
+                    });
+                }
+            }
+            return Err(error);
         }
         let target_confirmed = self.worker_protocol_version == WorkerProtocolVersion::V120
             && response["registered"] == true
@@ -8839,6 +8878,8 @@ pub struct Worker {
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
     update_validation_confirmed: Arc<AtomicBool>,
+    requested_parallel_policies: parallel_policy::Policies,
+    confirmed_parallel_policies: Arc<AtomicU8>,
     registration_definitions:
         HashMap<(RegistrationKind, Option<String>, String), HandlerRegistration>,
     registration_error: Option<DuplicateRegistrationError>,
@@ -8896,6 +8937,8 @@ impl Worker {
             updates: HashMap::new(),
             update_validators: HashMap::new(),
             update_validation_confirmed: Arc::new(AtomicBool::new(false)),
+            requested_parallel_policies: parallel_policy::Policies::default(),
+            confirmed_parallel_policies: Arc::new(AtomicU8::new(0)),
             registration_definitions: HashMap::new(),
             registration_error: None,
             max_concurrent_workflow_tasks: 10,
@@ -8950,6 +8993,7 @@ impl Worker {
         self.sticky_registration_confirmed = Arc::new(AtomicBool::new(false));
         self.query_authority_confirmed = Arc::new(AtomicBool::new(false));
         self.update_validation_confirmed = Arc::new(AtomicBool::new(false));
+        self.confirmed_parallel_policies = Arc::new(AtomicU8::new(0));
         self.client.reset_sticky_cache();
         self.sessions = Arc::new(Mutex::new(HashMap::new()));
         self
@@ -9872,8 +9916,50 @@ impl Worker {
         );
     }
 
+    /// Opt this worker into explicit parallel group failure policies.
+    ///
+    /// Each registration intersects the requested policies with the server's
+    /// version 1 offer. Workflow tasks that need an unavailable policy are
+    /// left for a compatible worker to claim.
+    pub fn parallel_group_policies(
+        mut self,
+        policies: impl IntoIterator<Item = ParallelFailurePolicy>,
+    ) -> Self {
+        self.requested_parallel_policies = parallel_policy::Policies::requested(policies);
+        self.confirmed_parallel_policies = Arc::new(AtomicU8::new(0));
+        self
+    }
+
+    async fn discover_parallel_group_policies(&self) -> Result<parallel_policy::Policies> {
+        if self.requested_parallel_policies.is_empty() {
+            return Ok(self.requested_parallel_policies);
+        }
+
+        let discovery: Value = self
+            .client
+            .retry_cluster_info(|| {
+                self.client
+                    .request_json_unresolved_with_timeout::<Value, Value>(
+                        reqwest::Method::GET,
+                        "/cluster/info",
+                        RequestProtocol::DefaultWorker,
+                        None,
+                        Duration::from_secs(5),
+                    )
+            })
+            .await?;
+        let offered = discovery["worker_protocol"]["server_capabilities"]
+            .get(parallel_policy::CAPABILITY)
+            .map(parallel_policy::Policies::read_descriptor)
+            .transpose()?
+            .unwrap_or_default();
+        Ok(self.requested_parallel_policies.intersect(offered))
+    }
+
     pub async fn register(&self) -> Result<RegisterWorkerResponse> {
         self.validate_registration()?;
+        self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
+        let group_policies = self.discover_parallel_group_policies().await?;
         self.nexus_registration_confirmed
             .store(false, Ordering::SeqCst);
         self.query_authority_confirmed
@@ -10042,6 +10128,7 @@ impl Worker {
                     self.has_update_validators()
                         .then(|| UPDATE_VALIDATION_TASKS_CAPABILITY.to_string()),
                     Some(condition_input_order::CAPABILITY.to_string()),
+                    (!group_policies.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
                     worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION)
                         .then(|| MESSAGE_STREAMS_CAPABILITY.to_string()),
                 ]
@@ -10061,8 +10148,13 @@ impl Worker {
                         })
                         .collect(),
                 ),
+                group_policies,
             )
             .await?;
+        if response.registered {
+            self.confirmed_parallel_policies
+                .store(group_policies.0, Ordering::SeqCst);
+        }
         if self.cooperative_cancellation_enabled && response.registered {
             self.cooperative_registration_confirmed
                 .store(true, Ordering::SeqCst);
@@ -10610,6 +10702,10 @@ impl Worker {
                 let promoting = decision.commands.iter().any(|command| {
                     command["type"] == "continue_as_new" && command["target_build"] == "promoted"
                 });
+                let group_policies =
+                    parallel_policy::Policies::requested(decision.commands.iter().filter_map(
+                        |command| ParallelFailurePolicy::parse(&command[parallel_policy::FIELD]),
+                    ));
                 let sticky_claim = self.sticky_claim(snapshot.as_ref(), &decision.commands)?;
                 match self
                     .client
@@ -10624,6 +10720,16 @@ impl Worker {
                     )
                     .await
                 {
+                    Err(error)
+                        if parallel_policy::completion_refused(
+                            &error,
+                            lease_owner,
+                            group_policies,
+                        ) =>
+                    {
+                        self.discard_sticky_snapshot(snapshot.as_ref())?;
+                        return Ok(ManagedPollOutcome::Handled);
+                    }
                     Err(error) if promoting && is_promoted_build_refusal(&error) => {
                         self.discard_sticky_snapshot(snapshot.as_ref())?;
                         self.client
@@ -10658,6 +10764,10 @@ impl Worker {
                 }
             }
             Err(error @ Error::CancellationScopeExecutionUnavailable) => return Err(error),
+            Err(Error::ParallelGroupPolicyUnavailable(_)) => {
+                self.discard_sticky_snapshot(snapshot.as_ref())?;
+                return Ok(ManagedPollOutcome::Handled);
+            }
             Err(error @ Error::ContinueAsNewTargetUnsupported) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
                 return Err(error);
@@ -11577,6 +11687,17 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
+                replayed_state
+                    .authorize_parallel_policies(parallel_policy::Policies(
+                        self.confirmed_parallel_policies.load(Ordering::SeqCst),
+                    ))
+                    .map_err(|error| {
+                        QueryTaskExecutionFailure::new(
+                            "query_workflow_state_unavailable",
+                            error.to_string(),
+                            "QueryWorkflowStateUnavailable",
+                        )
+                    })?;
                 // The rebuilt body reads entry time as the workflow task did.
                 // An unattested entry read fails this query after the body runs.
                 replayed_state.attest_replay_entry(replay_entry);
@@ -11903,6 +12024,9 @@ impl Worker {
                 delivery: self.allow_cancellation_scope_delivery,
             },
         )?;
+        workflow_state.authorize_parallel_policies(parallel_policy::Policies(
+            self.confirmed_parallel_policies.load(Ordering::SeqCst),
+        ))?;
         workflow_state.adopt_replay_entry(self.ordered_condition_claim.replay_entry);
         workflow_state.observation_namespace = Some(self.client.namespace.clone());
         workflow_state.continue_as_new_target_supported =
@@ -13112,6 +13236,26 @@ impl WorkflowContext {
         ParallelCall::new(self.clone(), operations)
     }
 
+    /// Raise the first failure in durable event order while siblings keep running.
+    pub fn parallel_propagate(&self, operations: Vec<ParallelOperation>) -> ParallelCall {
+        self.parallel(operations)
+            .with_policy(ParallelFailurePolicy::Propagate)
+    }
+
+    /// Raise the first recorded failure after Server cancels eligible siblings.
+    pub fn parallel_cancel_remaining(&self, operations: Vec<ParallelOperation>) -> ParallelCall {
+        self.parallel(operations)
+            .with_policy(ParallelFailurePolicy::CancelRemaining)
+    }
+
+    /// Wait for every member to settle and return typed outcomes in declaration order.
+    pub fn parallel_settled(&self, operations: Vec<ParallelOperation>) -> SettledParallelCall {
+        SettledParallelCall(
+            self.parallel(operations)
+                .with_policy(ParallelFailurePolicy::Settle),
+        )
+    }
+
     /// Alias for [`WorkflowContext::parallel`].
     pub fn join(&self, operations: Vec<ParallelOperation>) -> ParallelCall {
         self.parallel(operations)
@@ -14189,6 +14333,9 @@ struct WorkflowState {
     signal_external_workflow_supported: bool,
     condition_input_order_supported: bool,
     condition_wait_input_order_authoring: bool,
+    parallel_policies: parallel_policy::Policies,
+    recorded_parallel_policies: parallel_policy::Recorded,
+    authored_parallel_policies: HashMap<String, ParallelFailurePolicy>,
     condition_wait_pending_input_sequence: condition_input_order::PendingInput,
     condition_input_view: Option<condition_input_order::View>,
 }
@@ -14265,6 +14412,35 @@ impl RecordedContinueAsNew {
 }
 
 impl WorkflowState {
+    fn authorize_parallel_policies(&mut self, policies: parallel_policy::Policies) -> Result<()> {
+        self.recorded_parallel_policies.check_supported(policies)?;
+        self.parallel_policies = policies;
+        Ok(())
+    }
+
+    fn apply_parallel_group_path(
+        &self,
+        command: &mut serde_json::Map<String, Value>,
+        path: &[ParallelGroupMetadata],
+    ) {
+        apply_parallel_group_path(command, path);
+        let Some(policy) = path
+            .first()
+            .and_then(|root| self.authored_parallel_policies.get(&root.parallel_group_id))
+        else {
+            return;
+        };
+        command.insert(parallel_policy::FIELD.to_string(), json!(policy));
+        if let Some(frames) = command
+            .get_mut("parallel_group_path")
+            .and_then(Value::as_array_mut)
+        {
+            for frame in frames {
+                frame[parallel_policy::FIELD] = json!(policy);
+            }
+        }
+    }
+
     #[cfg(test)]
     fn new(
         history: Vec<HistoryEvent>,
@@ -14409,6 +14585,7 @@ impl WorkflowState {
         }
         let recorded_commands = group_condition_reopens_by_member(recorded_commands);
         let selection_markers = recorded_selection_markers(&history)?;
+        let recorded_parallel_policies = parallel_policy::Recorded::read(&history)?;
         let cancelled_selection_members = recorded_selection_cancellations(&history)?;
         let recorded_continue_as_new = history
             .iter()
@@ -14547,6 +14724,9 @@ impl WorkflowState {
             signal_external_workflow_supported: false,
             condition_input_order_supported: false,
             condition_wait_input_order_authoring: false,
+            parallel_policies: parallel_policy::Policies::default(),
+            recorded_parallel_policies,
+            authored_parallel_policies: HashMap::new(),
             condition_wait_pending_input_sequence: None,
             condition_input_view: None,
         })
@@ -15900,6 +16080,7 @@ struct ParallelLeaf {
     member_path: Vec<usize>,
     group_path: Vec<ParallelGroupMetadata>,
     result: Option<ParallelAvroResult>,
+    failure: Option<Error>,
 }
 
 /// Future returned by [`WorkflowContext::parallel`].
@@ -15910,6 +16091,7 @@ pub struct ParallelCall {
     leaves: Vec<ParallelLeaf>,
     pending_scope_delivery: bool,
     worker_session: Option<WorkerSessionOptions>,
+    failure_policy: Option<ParallelFailurePolicy>,
 }
 
 impl ParallelCall {
@@ -15921,7 +16103,13 @@ impl ParallelCall {
             leaves: Vec::new(),
             pending_scope_delivery: false,
             worker_session: None,
+            failure_policy: None,
         }
+    }
+
+    fn with_policy(mut self, policy: ParallelFailurePolicy) -> Self {
+        self.failure_policy = Some(policy);
+        self
     }
 
     fn initialize(&mut self) -> Result<()> {
@@ -15958,12 +16146,30 @@ impl ParallelCall {
         };
 
         let descriptors = parallel_descriptors(operations, base_sequence)?;
-        {
+        let authoring = {
             let mut state = self
                 .ctx
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
+            if let Some(policy) = self.failure_policy {
+                if !state.parallel_policies.contains(policy) {
+                    return Err(Error::ParallelGroupPolicyUnavailable(policy));
+                }
+            }
+            for descriptor in &descriptors {
+                if let Some(policy) = self.failure_policy {
+                    validate_explicit_parallel_member(descriptor, policy)?;
+                }
+                let sequence = base_sequence + descriptor.offset as u64;
+                for frame in &descriptor.group_path {
+                    state.recorded_parallel_policies.match_group(
+                        &frame.parallel_group_id,
+                        sequence,
+                        self.failure_policy,
+                    )?;
+                }
+            }
             let cursor = state.command_cursor;
             self.ctx.validate_scope_membership(&mut state, cursor)?;
             if state.prepare_parallel_scope_cancellation(&descriptors)? {
@@ -15972,6 +16178,19 @@ impl ParallelCall {
             }
             state.expand_cancellation_group(&descriptors)?;
             state.prepare_group_cancellation(&descriptors)?;
+            state.recorded_commands.get(cursor).is_none()
+        };
+        if let Some(policy) = self.failure_policy {
+            if authoring {
+                validate_new_parallel_conditions(&descriptors)?;
+            }
+            let root = &descriptors[0].group_path[0];
+            self.ctx
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?
+                .authored_parallel_policies
+                .insert(root.parallel_group_id.clone(), policy);
         }
         self.leaves = descriptors
             .into_iter()
@@ -15992,32 +16211,28 @@ impl ParallelCall {
                     member_path: descriptor.member_path,
                     group_path: descriptor.group_path,
                     result: None,
+                    failure: None,
                 }
             })
             .collect();
         Ok(())
     }
 
-    fn poll_avro_value(
-        mut self: Pin<&mut Self>,
-        cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<Vec<ParallelAvroResult>>> {
+    fn poll_members(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.operations.is_some() {
-            if let Err(error) = self.initialize() {
-                return Poll::Ready(Err(error));
-            }
+            self.initialize()?;
         }
         if self.pending_scope_delivery {
             return Poll::Pending;
         }
         if self.leaves.is_empty() {
-            return Poll::Ready(Ok(Vec::new()));
+            return Poll::Ready(Ok(()));
         }
 
         let mut failures = Vec::new();
         let mut pending = false;
         for (index, leaf) in self.leaves.iter_mut().enumerate() {
-            if leaf.result.is_some() {
+            if leaf.result.is_some() || leaf.failure.is_some() {
                 continue;
             }
             match leaf.call.poll_avro_value(cx) {
@@ -16027,80 +16242,116 @@ impl ParallelCall {
             }
         }
 
-        if !failures.is_empty() {
-            if let Some(position) = failures
-                .iter()
-                .position(|(_, error)| workflow_task_integrity_error(error))
-            {
-                return Poll::Ready(Err(failures.remove(position).1));
-            }
-            if self
-                .ctx
-                .state
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
-                .cancellation_delivery_intent
-                .is_some()
-            {
-                return Poll::Pending;
-            }
-            if let Some(position) = failures
-                .iter()
-                .position(|(_, error)| matches!(error, Error::CooperativeCancellationRequested(_)))
-            {
-                return Poll::Ready(Err(failures.remove(position).1));
-            }
-            failures.sort_by_key(|(index, _)| *index);
-            let (failed_index, cause) = failures.remove(0);
-            let failed = &self.leaves[failed_index];
-            let completed = self
-                .leaves
-                .iter()
-                .filter_map(|leaf| {
-                    leaf.result
-                        .clone()
-                        .and_then(|result| result.into_json_result().ok())
-                        .map(|result| ParallelCompletion {
-                            member_path: leaf.member_path.clone(),
-                            result,
-                        })
-                })
-                .collect();
-            let group_id = failed
-                .group_path
-                .first()
-                .map(|entry| entry.parallel_group_id.clone())
-                .unwrap_or_default();
-            let sequences = self
-                .leaves
-                .iter()
-                .map(|leaf| leaf.sequence)
-                .collect::<Vec<_>>();
-            self.ctx
-                .state
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
-                .consume_replay_group(&sequences, Some(failed.sequence));
-            return Poll::Ready(Err(Error::ParallelFailed(ParallelFailure {
-                group_id,
-                member_path: failed.member_path.clone(),
-                group_path: failed.group_path.clone(),
-                completed,
-                cause: Box::new(cause),
-            })));
-        }
-        if pending
-            || self
-                .ctx
-                .state
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
-                .cancellation_delivery_intent
-                .is_some()
+        if let Some(position) = failures
+            .iter()
+            .position(|(_, error)| workflow_task_integrity_error(error))
         {
+            return Poll::Ready(Err(failures.remove(position).1));
+        }
+        let ctx = self.ctx.clone();
+        let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        if state.cancellation_delivery_intent.is_some() {
             return Poll::Pending;
         }
+        if let Some(position) = failures.iter().position(|(_, error)| {
+            matches!(error, Error::CooperativeCancellationRequested(_))
+                || self.failure_policy.is_some()
+                    && matches!(error, Error::CancellationScopeRequested(_))
+        }) {
+            return Poll::Ready(Err(failures.remove(position).1));
+        }
+        if let Some(policy) = self.failure_policy {
+            let mut ordered = Vec::new();
+            for (index, error) in failures.drain(..) {
+                let Some(outcome) = state
+                    .recorded_parallel_policies
+                    .failure(self.leaves[index].sequence)
+                else {
+                    return Poll::Ready(Err(error));
+                };
+                if policy == ParallelFailurePolicy::Settle {
+                    self.leaves[index].failure = Some(error);
+                } else if !outcome.sibling_cancellation {
+                    ordered.push((outcome.ordinal, index, error));
+                }
+            }
+            if let Some((ordinal, index, error)) = ordered.into_iter().min_by_key(|entry| entry.0) {
+                return Poll::Ready(Err(self.failed_group(
+                    &mut state,
+                    index,
+                    error,
+                    Some(ordinal),
+                )));
+            }
+        } else if let Some((index, error)) = failures.into_iter().next() {
+            return Poll::Ready(Err(self.failed_group(&mut state, index, error, None)));
+        }
 
+        if pending {
+            return Poll::Pending;
+        }
+        let sequences = self
+            .leaves
+            .iter()
+            .map(|leaf| leaf.sequence)
+            .collect::<Vec<_>>();
+        state.consume_replay_group(&sequences, None);
+        Poll::Ready(Ok(()))
+    }
+
+    fn failed_group(
+        &self,
+        state: &mut WorkflowState,
+        index: usize,
+        cause: Error,
+        ordinal: Option<u64>,
+    ) -> Error {
+        let failed = &self.leaves[index];
+        let completed = self
+            .leaves
+            .iter()
+            .filter(|leaf| {
+                ordinal.is_none_or(|failure| {
+                    state
+                        .recorded_parallel_policies
+                        .completed_before(leaf.sequence, failure)
+                })
+            })
+            .filter_map(|leaf| {
+                leaf.result
+                    .clone()
+                    .and_then(|result| result.into_json_result().ok())
+                    .map(|result| ParallelCompletion {
+                        member_path: leaf.member_path.clone(),
+                        result,
+                    })
+            })
+            .collect();
+        let group_id = failed
+            .group_path
+            .first()
+            .map(|entry| entry.parallel_group_id.clone())
+            .unwrap_or_default();
+        let sequences = self
+            .leaves
+            .iter()
+            .map(|leaf| leaf.sequence)
+            .collect::<Vec<_>>();
+        state.consume_replay_group(&sequences, Some(failed.sequence));
+        Error::ParallelFailed(ParallelFailure {
+            group_id,
+            member_path: failed.member_path.clone(),
+            group_path: failed.group_path.clone(),
+            completed,
+            cause: Box::new(cause),
+        })
+    }
+
+    fn poll_avro_value(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Vec<ParallelAvroResult>>> {
+        std::task::ready!(self.poll_members(cx))?;
         let mut flat_results = self
             .leaves
             .iter_mut()
@@ -16111,16 +16362,6 @@ impl ParallelCall {
             self.shape.as_ref().expect("initialized parallel shape"),
             &mut flat_results,
         );
-        let sequences = self
-            .leaves
-            .iter()
-            .map(|leaf| leaf.sequence)
-            .collect::<Vec<_>>();
-        self.ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .consume_replay_group(&sequences, None);
         Poll::Ready(Ok(match results {
             ParallelAvroResult::Group(results) => results,
             ParallelAvroResult::Activity(_)
@@ -16131,6 +16372,144 @@ impl ParallelCall {
                 unreachable!("root parallel shape is a group")
             }
         }))
+    }
+}
+
+fn validate_explicit_parallel_member(
+    descriptor: &ParallelDescriptor,
+    policy: ParallelFailurePolicy,
+) -> Result<()> {
+    let invalid = |message: &str| {
+        Error::InvalidParallelGroup(ParallelGroupError {
+            reason: "parallel_group_policy_member_unsupported",
+            member_path: descriptor.member_path.clone(),
+            message: message.into(),
+        })
+    };
+    let cancellation_policy = match &descriptor.operation {
+        ParallelOperation::Signal(_) => return Err(invalid(
+            "explicit parallel failure policies require queued activities, children, timers or condition waits",
+        )),
+        ParallelOperation::ChildWorkflow { options, .. } => {
+            if descriptor.group_path.len() != 1 || descriptor.group_path[0].parallel_group_kind != "child" {
+                return Err(invalid("Server requires child workflows to form a single-level child-only group"));
+            }
+            Some(options.cancellation_policy)
+        }
+        ParallelOperation::Activity { options, .. } => options.cancellation_policy,
+        _ => None,
+    };
+    if policy == ParallelFailurePolicy::CancelRemaining
+        && cancellation_policy == Some(CancellationPolicy::WaitCancellationCompleted)
+    {
+        return Err(invalid(
+            "cancel_remaining requires non-blocking member cancellation",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_new_parallel_conditions(descriptors: &[ParallelDescriptor]) -> Result<()> {
+    for descriptor in descriptors {
+        let ParallelOperation::Condition { options, predicate } = &descriptor.operation else {
+            continue;
+        };
+        let _clock = replay_clock::Guard::unavailable();
+        if options.timeout.is_some_and(|timeout| timeout.is_zero()) || predicate()? {
+            return Err(Error::InvalidParallelGroup(ParallelGroupError {
+                reason: "parallel_group_condition_does_not_suspend",
+                member_path: descriptor.member_path.clone(),
+                message: "an explicit group condition must suspend when first evaluated".into(),
+            }));
+        }
+    }
+    Ok(())
+}
+
+/// A durable member outcome in an explicitly settled parallel group.
+#[derive(Debug)]
+pub enum ParallelSettledResult<T = ParallelResult> {
+    Succeeded(T),
+    Failed(Error),
+    Group(Vec<ParallelSettledResult<T>>),
+}
+
+impl ParallelSettledResult<ParallelAvroResult> {
+    fn into_json_result(self) -> Result<ParallelSettledResult> {
+        Ok(match self {
+            Self::Succeeded(result) => ParallelSettledResult::Succeeded(result.into_json_result()?),
+            Self::Failed(error) => ParallelSettledResult::Failed(error),
+            Self::Group(children) => ParallelSettledResult::Group(
+                children
+                    .into_iter()
+                    .map(Self::into_json_result)
+                    .collect::<Result<_>>()?,
+            ),
+        })
+    }
+}
+
+/// Future returned by [`WorkflowContext::parallel_settled`].
+pub struct SettledParallelCall(ParallelCall);
+
+impl SettledParallelCall {
+    /// Await lossless fixed-Avro member results.
+    pub async fn avro_value(mut self) -> Result<Vec<ParallelSettledResult<ParallelAvroResult>>> {
+        std::future::poll_fn(|cx| self.poll_avro_value(cx)).await
+    }
+
+    fn poll_avro_value(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Vec<ParallelSettledResult<ParallelAvroResult>>>> {
+        std::task::ready!(self.0.poll_members(cx))?;
+        let mut leaves = self
+            .0
+            .leaves
+            .iter_mut()
+            .map(|leaf| match leaf.failure.take() {
+                Some(error) => ParallelSettledResult::Failed(error),
+                None => ParallelSettledResult::Succeeded(
+                    leaf.result.take().expect("settled parallel leaf"),
+                ),
+            });
+        let ParallelShape::Group(children) =
+            self.0.shape.as_ref().expect("initialized parallel shape")
+        else {
+            unreachable!("root parallel shape is a group");
+        };
+        Poll::Ready(Ok(children
+            .iter()
+            .map(|shape| settled_results_for_shape(shape, &mut leaves))
+            .collect()))
+    }
+}
+
+fn settled_results_for_shape(
+    shape: &ParallelShape,
+    leaves: &mut impl Iterator<Item = ParallelSettledResult<ParallelAvroResult>>,
+) -> ParallelSettledResult<ParallelAvroResult> {
+    match shape {
+        ParallelShape::Leaf => leaves.next().expect("one outcome per parallel leaf"),
+        ParallelShape::Group(children) => ParallelSettledResult::Group(
+            children
+                .iter()
+                .map(|child| settled_results_for_shape(child, leaves))
+                .collect(),
+        ),
+    }
+}
+
+impl Future for SettledParallelCall {
+    type Output = Result<Vec<ParallelSettledResult>>;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        self.poll_avro_value(cx).map(|outcomes| {
+            outcomes?
+                .into_iter()
+                .map(ParallelSettledResult::into_json_result)
+                .collect()
+        })
     }
 }
 
@@ -17745,7 +18124,7 @@ impl ActivityCall {
             if let Some(session) = current_recorded_options.worker_session {
                 command.insert("worker_session".into(), session);
             }
-            apply_parallel_group_path(&mut command, &self.parallel_group_path);
+            state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
             ctx.apply_scope_membership(&mut command);
             match state.prepare_scalar_cancellation(cursor, call_kind, &self.parallel_group_path) {
                 Ok(true) => {
@@ -17909,7 +18288,7 @@ impl TimerCall {
                 Ok(None) => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
-            apply_parallel_group_path(&mut command, &self.parallel_group_path);
+            state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
             ctx.apply_scope_membership(&mut command);
             match state.prepare_scalar_cancellation(
                 cursor,
@@ -18094,6 +18473,14 @@ impl Future for ConditionWaitCall {
                 ) {
                     Ok(pending) => pending_delivery |= pending,
                     Err(error) => return Poll::Ready(Err(error)),
+                }
+                if state
+                    .recorded_parallel_policies
+                    .failure(sequence)
+                    .is_some_and(|outcome| outcome.sibling_cancellation)
+                {
+                    state.command_cursor = cursor + 1;
+                    return Poll::Pending;
                 }
                 result = recorded_result;
                 ordered_wait = recorded_ordered_wait;
@@ -18315,7 +18702,7 @@ impl ConditionWaitCall {
         options: ValidatedConditionWaitOptions,
         recorded_wait: bool,
     ) -> Poll<Result<ConditionWaitResult>> {
-        {
+        let initial_group_condition = {
             let ctx = self.ctx.clone();
             let mut state = match ctx.state.lock() {
                 Ok(state) => state,
@@ -18334,12 +18721,21 @@ impl ConditionWaitCall {
                 Ok(false) => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
-        }
+            !recorded_wait
+                && self.parallel_group_path.first().is_some_and(|root| {
+                    state
+                        .authored_parallel_policies
+                        .contains_key(&root.parallel_group_id)
+                })
+        };
         let selection_member = self
             .parallel_group_path
             .first()
             .is_some_and(|entry| entry.parallel_group_mode.as_deref() == Some("select"));
-        let predicate_result = {
+        let predicate_result = if initial_group_condition {
+            // The group already evaluated every new condition before emitting commands.
+            Ok(false)
+        } else {
             // This predicate inspects the full signal/update view; the current
             // executor does not retain its exact triggering event prefix.
             let _clock = replay_clock::Guard::unavailable();
@@ -18392,7 +18788,7 @@ impl ConditionWaitCall {
                 );
             }
         }
-        apply_parallel_group_path(&mut command, &self.parallel_group_path);
+        state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
         ctx.apply_scope_membership(&mut command);
         state.commands.push(Value::Object(command));
         drop(state);
@@ -18656,7 +19052,7 @@ impl ChildWorkflowCall {
             if let Some(seconds) = self.options.run_timeout_seconds {
                 object.insert("run_timeout_seconds".to_string(), json!(seconds));
             }
-            apply_parallel_group_path(object, &self.parallel_group_path);
+            state.apply_parallel_group_path(object, &self.parallel_group_path);
             ctx.apply_scope_membership(object);
             match state.prepare_scalar_cancellation(
                 cursor,
@@ -18870,7 +19266,7 @@ impl SignalCall {
                 ("type".to_string(), json!("open_signal_wait")),
                 ("signal_name".to_string(), json!(self.signal_name)),
             ]);
-            apply_parallel_group_path(&mut command, &self.parallel_group_path);
+            state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
             ctx.apply_scope_membership(&mut command);
             state.commands.push(Value::Object(command));
             self.opened_wait = true;
@@ -21421,6 +21817,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::Protocol(_)
             | Error::CancellationScopeExecutionUnavailable
             | Error::ContinueAsNewTargetUnsupported
+            | Error::ParallelGroupPolicyUnavailable(_)
             | Error::SignalExternalWorkflowUnavailable
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
@@ -22301,6 +22698,161 @@ mod tests {
             vec![outer[1].clone(), parallel_path_entry("mixed", 2, 2, 0)],
             vec![outer[2].clone(), parallel_path_entry("mixed", 2, 2, 1)],
         ]
+    }
+
+    fn explicit_parallel_fixture_operations() -> Vec<ParallelOperation> {
+        vec![
+            ParallelOperation::activity("leading", json!([])),
+            ParallelOperation::activity("failing", json!([])),
+            ParallelOperation::timer(Duration::from_secs(5)),
+        ]
+    }
+
+    #[test]
+    fn explicit_parallel_policies_replay_first_failure_and_all_outcomes() {
+        let fixtures = [
+            (
+                ParallelFailurePolicy::CancelRemaining,
+                include_str!(
+                "../tests/fixtures/replay-regressions/parallel-cancel-remaining-cold-replay.json"
+            ),
+            ),
+            (
+                ParallelFailurePolicy::Settle,
+                include_str!(
+                    "../tests/fixtures/replay-regressions/parallel-settle-cold-replay.json"
+                ),
+            ),
+        ];
+        for (policy, text) in fixtures {
+            let fixture: Value = serde_json::from_str(text).expect("replay fixture");
+            let workflow_type = fixture["workflow"]["type"].as_str().expect("workflow type");
+            let history: Vec<HistoryEvent> =
+                serde_json::from_value(fixture["history"].clone()).expect("fixture history");
+            let client = Client::new("http://127.0.0.1:8080").expect("client");
+            let mut worker = Worker::new(client, "rust-workers");
+            worker.register_workflow(workflow_type, move |ctx, _input| async move {
+                let operations = explicit_parallel_fixture_operations();
+                if policy == ParallelFailurePolicy::Settle {
+                    let outcomes = ctx.parallel_settled(operations).await?;
+                    let descriptions = outcomes.iter().map(|outcome| match outcome {
+                        ParallelSettledResult::Succeeded(ParallelResult::Activity(value))
+                            if value.is_null() => "activity:null",
+                        ParallelSettledResult::Failed(Error::ActivityFailed(_)) => "failed",
+                        ParallelSettledResult::Succeeded(ParallelResult::Timer) => "timer",
+                        unexpected => panic!("unexpected settlement: {unexpected:?}"),
+                    }).collect::<Vec<_>>();
+                    return Ok(json!({"results": descriptions}));
+                }
+                let Error::ParallelFailed(failure) = ctx.parallel_cancel_remaining(operations)
+                    .await.expect_err("original failure") else {
+                    panic!("expected a typed failure");
+                };
+                assert!(matches!(*failure.cause, Error::ActivityFailed(_)));
+                Ok(json!({"failed_member": failure.member_path, "completed_before_failure": failure.completed
+                    .iter().map(|completion| &completion.member_path).collect::<Vec<_>>() }))
+            });
+
+            let task = workflow_task(workflow_type, history.clone(), DEFAULT_CODEC);
+            assert!(matches!(
+                worker.execute_workflow_task(task),
+                Err(Error::ParallelGroupPolicyUnavailable(chosen)) if chosen == policy
+            ));
+            worker.confirmed_parallel_policies.store(
+                parallel_policy::Policies::requested([policy]).0,
+                Ordering::SeqCst,
+            );
+
+            if policy == ParallelFailurePolicy::Settle {
+                let waiting = worker
+                    .execute_workflow_task(workflow_task(
+                        workflow_type,
+                        history[..5].to_vec(),
+                        DEFAULT_CODEC,
+                    ))
+                    .expect("two members outstanding");
+                assert!(
+                    waiting.is_empty(),
+                    "settle may neither complete nor reschedule"
+                );
+            }
+            for _ in 0..2 {
+                let commands = worker
+                    .execute_workflow_task(workflow_task(
+                        workflow_type,
+                        history.clone(),
+                        DEFAULT_CODEC,
+                    ))
+                    .expect("cold group replay");
+                assert_eq!(commands.len(), 1, "{commands:?}");
+                assert_eq!(commands[0]["type"], fixture["expected"]["type"]);
+                let result = decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC)
+                    .expect("result data")
+                    .into_json()
+                    .expect("json result");
+                assert_eq!(result, fixture["expected"]["result"]);
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_parallel_authoring_uses_negotiated_policy_in_each_frame() {
+        let ctx = workflow_context(Vec::new());
+        let mut waker = TaskContext::from_waker(noop_waker_ref());
+        let mut unnegotiated =
+            Box::pin(ctx.parallel_cancel_remaining(explicit_parallel_fixture_operations()));
+        assert!(matches!(
+            unnegotiated.as_mut().poll(&mut waker),
+            Poll::Ready(Err(Error::ParallelGroupPolicyUnavailable(
+                ParallelFailurePolicy::CancelRemaining
+            )))
+        ));
+        assert!(ctx.take_commands().expect("commands").is_empty());
+
+        ctx.state
+            .lock()
+            .expect("state")
+            .authorize_parallel_policies(parallel_policy::Policies::requested([
+                ParallelFailurePolicy::CancelRemaining,
+            ]))
+            .expect("test negotiation");
+        let mut call =
+            Box::pin(ctx.parallel_cancel_remaining(explicit_parallel_fixture_operations()));
+        assert!(call.as_mut().poll(&mut waker).is_pending());
+        let commands = ctx.take_commands().expect("commands");
+        assert_eq!(commands.len(), 3);
+        for command in commands {
+            assert_eq!(command[parallel_policy::FIELD], "cancel_remaining");
+            assert_eq!(
+                command["parallel_group_path"][0][parallel_policy::FIELD],
+                "cancel_remaining"
+            );
+        }
+    }
+
+    #[test]
+    fn explicit_parallel_cannot_submit_a_partial_group_for_an_immediate_condition() {
+        let ctx = workflow_context(Vec::new());
+        ctx.state
+            .lock()
+            .unwrap()
+            .authorize_parallel_policies(parallel_policy::Policies::requested([
+                ParallelFailurePolicy::Settle,
+            ]))
+            .unwrap();
+        let operations = vec![
+            ParallelOperation::timer(Duration::from_secs(5)),
+            ParallelOperation::condition(
+                ConditionWaitOptions::new("ready", "condition-v1"),
+                || Ok(true),
+            ),
+        ];
+        let mut call = Box::pin(ctx.parallel_settled(operations));
+        let mut waker = TaskContext::from_waker(noop_waker_ref());
+        assert!(matches!(call.as_mut().poll(&mut waker),
+            Poll::Ready(Err(Error::InvalidParallelGroup(error)))
+                if error.reason == "parallel_group_condition_does_not_suspend" && error.member_path == [1]));
+        assert!(ctx.take_commands().unwrap().is_empty());
     }
 
     #[test]
