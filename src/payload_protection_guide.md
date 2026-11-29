@@ -5,15 +5,15 @@ client with `ClientBuilder::payload_protection`. A worker uses the key ring
 of the client it receives. Use separate clients for protected workloads and
 workloads using ordinary Avro.
 
-Use a Rust SDK release with this feature and a Native Server release that
-advertises `protected_signal_validation_v1` in cluster info. Start a local
-[Native Server](https://github.com/durable-workflow/server#run-server) and
-create an example Cargo binary project.
+Use Rust SDK 4.27.0 or later and Native Server 3.33.0 or later. The example
+uses `protected_signal_validation_v1`, advertised in Native Server's cluster
+info. Start a local [Native Server](https://github.com/durable-workflow/server#run-server)
+and create an example Cargo binary project.
 
 ```sh
 cargo new protected-order
 cd protected-order
-cargo add durable-workflow --features payload-protection
+cargo add durable-workflow@4.27.0 --features payload-protection
 cargo add base64
 cargo add tokio --features macros,rt-multi-thread,signal,time
 ```

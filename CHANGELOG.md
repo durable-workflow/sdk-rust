@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## 4.27.0
+
+### Added
+
+- The `payload-protection` feature enables ProtectedValue v1 Avro payloads
+  with application-held namespace keys. Supported values stay encrypted
+  through Native Server task delivery, durable history and external storage.
+  Rustdoc includes a runnable cold-worker key rotation guide.
+  (durable-workflow/.github#217)
+
 ## 4.26.0
 
 - Durable parallel groups can cancel eligible siblings after a failure or
