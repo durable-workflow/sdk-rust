@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 4.26.0
+
+- Durable parallel groups can cancel eligible siblings after a failure or
+  return every result and failure in declaration order. Workers opt in with
+  `parallel_group_policies`. Use Native Server 3.32.0 or later for
+  `cancel_remaining`. Existing `parallel()` groups keep running their
+  siblings after a failure unless those siblings are cancelled.
+  (durable-workflow/.github#232)
+
 ## 4.25.0
 
 - **Upgrade note: replay clock at workflow entry.** `replay_now()` now
