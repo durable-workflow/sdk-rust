@@ -6,7 +6,7 @@ of the client it receives. Use separate clients for protected workloads and
 workloads using ordinary Avro.
 
 Use a Rust SDK release with this feature and a Native Server release that
-advertises `payload_protection_v1` in cluster info. Start a local
+advertises `protected_signal_validation_v1` in cluster info. Start a local
 [Native Server](https://github.com/durable-workflow/server#run-server) and
 create an example Cargo binary project.
 
