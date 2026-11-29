@@ -31,6 +31,7 @@ mod prepared_payload;
 mod protected_value;
 
 /// Logical payload boundaries and application-held protection keys.
+#[cfg_attr(feature = "payload-protection", doc = include_str!("payload_protection_guide.md"))]
 pub mod payload_protection {
     pub use crate::client_payload::Boundary;
     #[cfg(feature = "payload-protection")]
