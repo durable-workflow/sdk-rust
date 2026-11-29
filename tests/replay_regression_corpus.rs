@@ -26,9 +26,13 @@ use sha2::{Digest, Sha256};
 const FIXTURE_SCHEMA: &str = "durable-workflow.replay-regression/v1";
 const PARALLEL_CANCEL: &str = "corpus.parallel-cancel-remaining-cold-replay";
 const PARALLEL_SETTLE: &str = "corpus.parallel-settle-cold-replay";
+const PARALLEL_FAILURE_CLOCK: &str = "corpus.explicit-parallel-failure-clock";
 
 fn explicit_parallel_workflow(value: Option<&str>) -> bool {
-    matches!(value, Some(PARALLEL_CANCEL | PARALLEL_SETTLE))
+    matches!(
+        value,
+        Some(PARALLEL_CANCEL | PARALLEL_SETTLE | PARALLEL_FAILURE_CLOCK)
+    )
 }
 
 #[path = "replay_regression_corpus/business_clock.rs"]
@@ -227,7 +231,7 @@ fn handle_request(
         "/api/cluster/info" if explicit_parallel_workflow(task["workflow_type"].as_str()) => {
             json!({"worker_protocol": {"server_capabilities": {
                 "parallel_group_policies": {"supported": true, "version": 1,
-                    "policies": ["cancel_remaining", "settle"]},
+                    "policies": ["propagate", "cancel_remaining", "settle"]},
             }}}).to_string()
         }
         "/api/cluster/info" => json!({"limits": {"max_payload_bytes": 2097152}}).to_string(),
@@ -560,6 +564,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.nested-parallel"
             | PARALLEL_CANCEL
             | PARALLEL_SETTLE
+            | PARALLEL_FAILURE_CLOCK
             | "corpus.typed-replayed"
             | "corpus.memo-signed-zero"
             | "corpus.search-attribute-type-mismatch"
@@ -736,6 +741,24 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             .map_err(|error| format!("{fixture_id} sticky cache configuration failed: {error}"))?;
     }
     match workflow_type {
+        PARALLEL_FAILURE_CLOCK => {
+            worker = worker.parallel_group_policies([ParallelFailurePolicy::Propagate]);
+            worker.register_workflow(workflow_type, move |ctx, _input| async move {
+                let operations = vec![
+                    ParallelOperation::activity("clock-a", json!([])),
+                    ParallelOperation::activity("clock-b", json!([])),
+                ];
+                match ctx.parallel_propagate(operations).await {
+                    Err(Error::ParallelFailed(failure)) => Ok(json!({
+                        "failed_member": failure.member_path,
+                        "failure_time": ctx.replay_now().ok()
+                            .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)),
+                    })),
+                    Err(error) => Err(error),
+                    Ok(_) => Ok(json!({"unexpected": "parallel group did not fail"})),
+                }
+            });
+        }
         PARALLEL_CANCEL | PARALLEL_SETTLE => {
             let policy = if workflow_type == PARALLEL_CANCEL {
                 ParallelFailurePolicy::CancelRemaining

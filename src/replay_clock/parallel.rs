@@ -1,5 +1,7 @@
 //! Portable v1 group time. Legacy Carbon observations remain separate evidence.
-use super::{durable_event_sequence, parse, DateTime, HashMap, HistoryEvent, Utc, Value};
+use super::{
+    durable_event_sequence, parse, DateTime, GroupFailure, HashMap, HistoryEvent, Utc, Value,
+};
 use crate::{recorded_parallel_group_path, ParallelGroupMetadata};
 use std::collections::HashSet;
 
@@ -96,7 +98,7 @@ impl Members {
         &self,
         history: &[HistoryEvent],
         sequences: &[u64],
-        failed: Option<u64>,
+        failed: Option<GroupFailure>,
     ) -> Option<DateTime<Utc>> {
         let root = self.0.get(sequences.first()?)?.path.first()?;
         if root.parallel_group_base_sequence != *sequences.first()?
@@ -107,6 +109,10 @@ impl Members {
         let mut identities = HashSet::new();
         let mut success: Option<(i64, DateTime<Utc>)> = None;
         let mut failure: Option<(i64, u64)> = None;
+        let recorded_failure = match failed {
+            Some(GroupFailure::FirstRecorded(sequence)) => Some(sequence),
+            _ => None,
+        };
         for (index, sequence) in sequences.iter().enumerate() {
             let member = self.0.get(sequence)?;
             let mut expected = root.clone();
@@ -120,9 +126,10 @@ impl Members {
             {
                 return None;
             }
-            if member.failed {
+            if member.failed && recorded_failure.is_none_or(|selected| selected == *sequence) {
                 let ms = milliseconds(event_time(history.get(member.terminal?)?)?)?;
-                // Descriptor iteration retains the first member on a tie.
+                // The legacy clock uses timestamp order and retains the first
+                // declared member on a tie.
                 if failure.is_none_or(|(current, _)| ms < current) {
                     failure = Some((ms, *sequence));
                 }
@@ -137,9 +144,8 @@ impl Members {
         match failed {
             Some(selected) => {
                 let (ms, canonical_selected) = failure?;
-                // Keep the legacy exception even when v1 selects a different
-                // failed member. That compatibility gap has no clock authority.
-                (selected == canonical_selected)
+                // Legacy exceptions can predate canonical clock selection.
+                (selected.sequence() == canonical_selected)
                     .then(|| DateTime::from_timestamp_millis(ms))
                     .flatten()
             }
