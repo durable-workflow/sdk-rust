@@ -19,6 +19,20 @@ mod parallel_activity;
 mod parallel_child;
 mod parallel_timer;
 
+#[derive(Clone, Copy)]
+pub(super) enum GroupFailure {
+    Legacy(u64),
+    FirstRecorded(u64),
+}
+
+impl GroupFailure {
+    fn sequence(self) -> u64 {
+        match self {
+            Self::Legacy(sequence) | Self::FirstRecorded(sequence) => sequence,
+        }
+    }
+}
+
 thread_local! {
     static ACTIVE: RefCell<Option<Weak<Mutex<WorkflowState>>>> = const { RefCell::new(None) };
     static QUERY_REPLAY: Cell<bool> = const { Cell::new(false) };
@@ -624,7 +638,7 @@ impl WorkflowState {
         self.unavailable_cancellation_boundary(path);
     }
 
-    pub(super) fn consume_replay_group(&mut self, sequences: &[u64], failed: Option<u64>) {
+    pub(super) fn consume_replay_group(&mut self, sequences: &[u64], failed: Option<GroupFailure>) {
         self.observation_pending = false;
         // Core's query group-send branch supplies no aggregate time. Do not
         // transfer executor authority into reconstructed query execution.
@@ -650,7 +664,7 @@ impl WorkflowState {
                     )
                 })
         };
-        self.advance_cancellation_sequences(sequences, failed);
+        self.advance_cancellation_sequences(sequences, failed.map(GroupFailure::sequence));
     }
 
     pub(super) fn consume_replay_selection(&mut self, group: &str) {

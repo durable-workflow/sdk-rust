@@ -16337,7 +16337,12 @@ impl ParallelCall {
             .iter()
             .map(|leaf| leaf.sequence)
             .collect::<Vec<_>>();
-        state.consume_replay_group(&sequences, Some(failed.sequence));
+        let clock_failure = if ordinal.is_some() {
+            replay_clock::GroupFailure::FirstRecorded(failed.sequence)
+        } else {
+            replay_clock::GroupFailure::Legacy(failed.sequence)
+        };
+        state.consume_replay_group(&sequences, Some(clock_failure));
         Error::ParallelFailed(ParallelFailure {
             group_id,
             member_path: failed.member_path.clone(),
