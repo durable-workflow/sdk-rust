@@ -678,3 +678,21 @@ async fn runtime_external_protocol_paths_resolve_without_rewriting_user_data() {
         assert_eq!(value["output"], envelope());
     }
 }
+
+#[test]
+fn external_signal_alias_is_a_claim_payload_only_on_signal_events() {
+    let mut response = json!({"task":{"history_events":[{
+        "event_type":"SearchAttributesUpserted", "payload":{"value":envelope()},
+    }]}});
+    assert!(!crate::runtime_payloads::has_unresolved_payload(
+        &response,
+        "/worker/workflow-tasks/poll",
+        RequestProtocol::DefaultWorker,
+    ));
+    response["task"]["history_events"][0]["event_type"] = json!("SignalApplied");
+    assert!(crate::runtime_payloads::has_unresolved_payload(
+        &response,
+        "/worker/workflow-tasks/poll",
+        RequestProtocol::DefaultWorker,
+    ));
+}

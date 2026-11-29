@@ -16,7 +16,7 @@ fn envelope(arguments: Value) -> Value {
     .unwrap()
 }
 
-fn capable_info() -> Value {
+pub(super) fn capable_info() -> Value {
     json!({"worker_protocol":{"server_capabilities":{
         "update_validation_tasks":true,
         "synchronous_update_validation":{

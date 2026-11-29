@@ -3,7 +3,9 @@
 //! Recorders must be fast and handle exporter errors locally. Panics are isolated
 //! from SDK operations. Durations use a monotonic clock and seconds; observations
 //! describe this process, not durable execution counts or billing units.
-use crate::{Client, Error, RequestProtocol, Result, WorkerPollOutcome};
+use crate::{
+    Client, Error, JsonPayloads, JsonRequestOptions, RequestProtocol, Result, WorkerPollOutcome,
+};
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
     collections::BTreeMap,
@@ -267,17 +269,18 @@ impl Client {
         protocol: RequestProtocol,
         body: Option<&B>,
         timeout: Duration,
-        resolve: bool,
+        payloads: JsonPayloads,
     ) -> Result<T> {
         let mut observation = ClientObservation::new(self, &method, path, protocol);
+        let options = JsonRequestOptions { timeout, payloads };
         let result = async {
-            if !resolve {
+            if !payloads.resolve {
                 return Box::pin(self.send_json_with_timeout(
                     method,
                     path,
                     protocol,
                     body,
-                    timeout,
+                    options,
                     &observation,
                 ))
                 .await;
@@ -287,7 +290,7 @@ impl Client {
                 path,
                 protocol,
                 body,
-                timeout,
+                options,
                 &observation,
             ))
             .await?;
@@ -314,6 +317,10 @@ impl Client {
         resolve: bool,
     ) -> Result<T> {
         let mut observation = ClientObservation::new(self, &reqwest::Method::POST, path, protocol);
+        let options = JsonRequestOptions {
+            timeout,
+            payloads: JsonPayloads::DEFAULT,
+        };
         // A validator worker's workflow poll also leases update-validation tasks.
         let multiplexed = self.multiplexed_workflow_poll_body(path, body)?;
         let result = async {
@@ -327,7 +334,7 @@ impl Client {
                                 path,
                                 protocol,
                                 Some(multiplexed),
-                                timeout,
+                                options,
                                 &observation,
                             ))
                             .await?
@@ -338,7 +345,7 @@ impl Client {
                                 path,
                                 protocol,
                                 Some(body),
-                                timeout,
+                                options,
                                 &observation,
                             ))
                             .await?
@@ -359,6 +366,7 @@ impl Client {
                     Err(Error::Transport(_)) if retries < max_retries => retries += 1,
                     response => {
                         let mut value = crate::worker_poll_response(response)?;
+                        self.assert_protected_response_namespace(value.pointer("/task/namespace"))?;
                         if value.get("task").is_some_and(|task| !task.is_null()) {
                             if let Some(slot) = &self.worker_task_slot {
                                 slot.claimed();

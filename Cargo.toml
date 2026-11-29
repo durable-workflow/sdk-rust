@@ -119,6 +119,7 @@ default = ["msrv-1-86"]
 msrv-1-86 = ["dep:bon"]
 telemetry = ["dep:opentelemetry", "dep:opentelemetry_sdk"]
 metrics-prometheus = ["dep:prometheus"]
+payload-protection = ["dep:chacha20poly1305", "dep:getrandom", "dep:zeroize"]
 
 [dependencies]
 prometheus = { version = "0.14", optional = true, default-features = false }
@@ -130,8 +131,10 @@ apache-avro = { version = "0.21", default-features = false }
 base64 = "0.22"
 # Keep apache-avro's dependency resolution compatible with the Rust 1.86 MSRV.
 bon = { version = "=3.8.1", default-features = false, optional = true }
+chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"], optional = true }
 chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 futures-util = "0.3"
+getrandom = { version = "0.3", optional = true }
 # Keep reqwest's IDNA dependency resolution compatible with the Rust 1.86 MSRV.
 icu_collections = { version = "=2.2.0", default-features = false }
 icu_locale_core = { version = "=2.2.0", default-features = false }
@@ -156,6 +159,7 @@ thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }
 # uuid 1.27 requires Rust 1.89. Keep fresh consumers compatible with Rust 1.86.
 uuid = { version = "=1.26.1", features = ["serde", "v4"] }
+zeroize = { version = "1.8", optional = true }
 
 [dev-dependencies]
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "testing", "internal-logs"] }
