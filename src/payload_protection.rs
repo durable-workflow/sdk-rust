@@ -142,6 +142,10 @@ impl PayloadProtection {
         self.allow_plaintext
     }
 
+    pub(crate) fn can_write(&self) -> bool {
+        self.active_key_id.is_some()
+    }
+
     /// Protect once at admission. Retain the returned envelope across retries.
     pub fn protect(
         &self,

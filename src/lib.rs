@@ -63,6 +63,7 @@ mod tls;
 mod update_outcome;
 mod update_validation;
 mod worker_capacity;
+mod worker_payload;
 mod worker_session;
 mod workflow_hydration;
 mod workflow_logging;
@@ -5123,7 +5124,8 @@ impl Client {
         codec: &str,
     ) -> Result<Value> {
         let typed_result = AvroValue::from_serialize(&result)?;
-        let result_envelope = encode_typed_envelope(&typed_result, codec)?;
+        let result_envelope =
+            self.seal_worker_payload(&typed_result, codec, Boundary::QueryResult)?;
         self.complete_query_task_with_envelope(
             query_task_id,
             lease_owner,
@@ -5145,7 +5147,7 @@ impl Client {
         let body = json!({
             "lease_owner": lease_owner,
             "query_task_attempt": query_task_attempt,
-            "result": result,
+            "result": self.worker_query_projection(result),
             "result_envelope": result_envelope,
         });
         let path = format!("/worker/query-tasks/{query_task_id}/complete");
@@ -5174,7 +5176,7 @@ impl Client {
             "lease_owner": lease_owner,
             "query_task_attempt": query_task_attempt,
             "failure": {
-                "message": message.into(),
+                "message": if self.protection_enabled() { String::from("Protected query failed.") } else { message.into() },
                 "reason": reason.into(),
                 "type": failure_type.into(),
             }
@@ -5404,7 +5406,7 @@ impl Client {
         task_id: &str,
         lease_owner: &str,
         workflow_task_attempt: u64,
-        commands: Vec<Value>,
+        mut commands: Vec<Value>,
         message_stream_cursors: Vec<Value>,
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
@@ -5426,6 +5428,9 @@ impl Client {
         validate_workflow_task_commands(&commands)?;
         let has_message_stream_metadata =
             !message_stream_cursors.is_empty() || !message_stream_waits.is_empty();
+        if has_message_stream_metadata {
+            self.refuse_unsupported_protected_boundary()?;
+        }
         if has_message_stream_metadata
             && !worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION)
         {
@@ -5450,6 +5455,8 @@ impl Client {
         } else {
             protocol_version
         };
+        // Seal once before the transport's stored request and completion retries.
+        self.seal_workflow_commands(&mut commands)?;
         let mut body = json!({
             "lease_owner": lease_owner,
             "workflow_task_attempt": workflow_task_attempt,
@@ -5538,6 +5545,12 @@ impl Client {
         workflow_task_attempt: u64,
         failure: Value,
     ) -> Result<Value> {
+        if failure
+            .get("details")
+            .is_some_and(|details| !details.is_null())
+        {
+            self.refuse_unsupported_protected_boundary()?;
+        }
         let protocol = if failure["reason"] == PROMOTED_BUILD_UNAVAILABLE
             && self.worker_supports_continue_as_new_target(lease_owner)
         {
@@ -5638,6 +5651,9 @@ impl Client {
                     .authority
                     .refresh_delivery_session(&mut wire["task"])?;
             }
+            if let Some(details) = wire.pointer("/task/last_heartbeat_details") {
+                self.confirm_worker_checkpoint_is_supported(details)?;
+            }
             let heartbeat_resume =
                 activity_checkpoint::HeartbeatResume::from_poll(&wire, &self.namespace)?;
             let mut data: worker_session::SessionPollResponse = serde_json::from_value(wire)?;
@@ -5676,19 +5692,37 @@ impl Client {
         result: T,
         codec: &str,
     ) -> Result<Value> {
-        let result = encode_typed_envelope(&AvroValue::from_serialize(&result)?, codec)?;
-        let body = json!({
-            "activity_attempt_id": activity_attempt_id,
-            "lease_owner": lease_owner,
-            "result": result
-        });
+        let result = self.seal_worker_payload(
+            &AvroValue::from_serialize(&result)?,
+            codec,
+            Boundary::ActivityResult,
+        )?;
+        let body = activity_completion_body(activity_attempt_id, lease_owner, result);
+        self.complete_activity_task_with_body(
+            task_id,
+            activity_attempt_id,
+            &body,
+            JsonPayloads::DEFAULT,
+        )
+        .await
+    }
+
+    async fn complete_activity_task_with_body(
+        &self,
+        task_id: &str,
+        activity_attempt_id: &str,
+        body: &Value,
+        payloads: JsonPayloads,
+    ) -> Result<Value> {
         let path = format!("/worker/activity-tasks/{task_id}/complete");
         activity_task_response(
-            self.request_json(
+            self.metrics_request(
                 reqwest::Method::POST,
                 &path,
                 RequestProtocol::DefaultWorker,
-                Some(&body),
+                Some(body),
+                Duration::from_secs(60),
+                payloads,
             )
             .await,
             "complete",
@@ -5739,6 +5773,12 @@ impl Client {
         lease_owner: &str,
         failure: Value,
     ) -> Result<Value> {
+        if failure
+            .get("details")
+            .is_some_and(|details| !details.is_null())
+        {
+            self.refuse_unsupported_protected_boundary()?;
+        }
         let body = json!({
             "activity_attempt_id":activity_attempt_id,"lease_owner":lease_owner,"failure":failure
         });
@@ -5783,6 +5823,7 @@ impl Client {
         details: T,
     ) -> Result<Value> {
         let details = AvroValue::from_serialize(&details)?.into_json()?;
+        self.confirm_worker_checkpoint_is_supported(&details)?;
         let body = json!({
             "activity_attempt_id": activity_attempt_id,
             "lease_owner": lease_owner,
@@ -5908,9 +5949,6 @@ impl Client {
         observation: &metrics::ClientObservation,
     ) -> Result<T> {
         let JsonRequestOptions { timeout, payloads } = options;
-        if !matches!(protocol, RequestProtocol::ControlPlane) {
-            self.refuse_unsupported_protected_boundary()?;
-        }
         #[cfg(feature = "telemetry")]
         self.begin_observability_discovery(&method, path);
         let continuation_report = matches!(
@@ -5988,7 +6026,7 @@ impl Client {
                 reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
             ) {
                 self.check_activity_lease_request(path, Some(&body))?;
-                if report.is_none() && is_task_report(path) {
+                if payloads.externalize && report.is_none() && is_task_report(path) {
                     unexternalized = Some(body.clone());
                 }
                 if payloads.externalize {
@@ -7337,6 +7375,14 @@ fn after_report_resends(error: Error, first: Option<Error>) -> Error {
 /// An activity report (completion or failure) whose payloads may be encoded
 /// again after a too-large refusal. Workflow-task completions keep their own
 /// typed size refusals unchanged.
+fn activity_completion_body(attempt_id: &str, owner: &str, result: Value) -> Value {
+    json!({
+        "activity_attempt_id": attempt_id,
+        "lease_owner": owner,
+        "result": result,
+    })
+}
+
 fn is_task_report(path: &str) -> bool {
     path.starts_with("/worker/activity-tasks/")
         && (path.ends_with("/complete") || path.ends_with("/fail"))
@@ -7491,9 +7537,9 @@ impl ClientBuilder {
         self
     }
 
-    /// Enable protection for workflow inputs and results, signal inputs, and
-    /// update and query inputs and results on the control plane. Protected
-    /// workers need a compatible SDK with the same namespace and read keys.
+    /// Enable protection at the supported client and worker payload boundaries.
+    /// Use the same namespace and read keys for participating clients and workers.
+    /// Workers also need an active writer key.
     #[cfg(feature = "payload-protection")]
     pub fn payload_protection(
         mut self,
@@ -10065,6 +10111,7 @@ impl Worker {
     }
 
     pub async fn register(&self) -> Result<RegisterWorkerResponse> {
+        self.check_protected_worker_configuration()?;
         self.validate_registration()?;
         self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
         let group_policies = self.discover_parallel_group_policies().await?;
@@ -10118,7 +10165,7 @@ impl Worker {
         }
         self.update_validation_confirmed
             .store(false, Ordering::SeqCst);
-        if self.has_update_validators() {
+        if self.worker_needs_update_validation() {
             self.require_update_validation_support().await?;
         }
         self.sticky_registration_confirmed
@@ -10162,7 +10209,7 @@ impl Worker {
                     "queries": queries,
                     "query_contracts": argument_vector_contracts(&queries),
                     "signals": signals,
-                    "signal_contracts": argument_vector_contracts(&signals),
+                    "signal_contracts": self.worker_signal_contracts(&signals),
                     "updates": updates,
                     "update_contracts": argument_vector_contracts(&updates),
                     "update_validators": update_validators,
@@ -10210,7 +10257,8 @@ impl Worker {
                     Some(DURABLE_SELECTION_CAPABILITY.to_string()),
                     Some(MEMO_UPSERTS_CAPABILITY.to_string()),
                     Some(TYPED_SEARCH_ATTRIBUTES_CAPABILITY.to_string()),
-                    Some(activity_checkpoint::CAPABILITY.to_string()),
+                    (!self.client.protection_enabled())
+                        .then(|| activity_checkpoint::CAPABILITY.to_string()),
                     self.client
                         .local_activities_enabled
                         .then(|| "local_activities".to_string()),
@@ -10233,12 +10281,17 @@ impl Worker {
                         .then(|| "nexus_cooperative_cancellation".to_string()),
                     (!self.queries.is_empty()).then(|| QUERY_TASKS_CAPABILITY.to_string()),
                     (!self.updates.is_empty()).then(|| WORKFLOW_UPDATES_CAPABILITY.to_string()),
-                    self.has_update_validators()
+                    self.worker_needs_update_validation()
                         .then(|| UPDATE_VALIDATION_TASKS_CAPABILITY.to_string()),
+                    (self.client.protection_enabled() && !self.queries.is_empty())
+                        .then(|| worker_payload::PROTECTED_QUERY_TASKS.to_string()),
+                    (self.client.protection_enabled() && !self.updates.is_empty())
+                        .then(|| worker_payload::PROTECTED_UPDATE_TASKS.to_string()),
                     Some(condition_input_order::CAPABILITY.to_string()),
                     (!group_policies.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
-                    worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION)
-                        .then(|| MESSAGE_STREAMS_CAPABILITY.to_string()),
+                    (!self.client.protection_enabled()
+                        && worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION))
+                    .then(|| MESSAGE_STREAMS_CAPABILITY.to_string()),
                 ]
                 .into_iter()
                 .flatten()
@@ -10284,7 +10337,7 @@ impl Worker {
                 .store(true, Ordering::SeqCst);
         }
         self.update_validation_confirmed.store(
-            response.registered && self.has_update_validators(),
+            response.registered && self.worker_needs_update_validation(),
             Ordering::SeqCst,
         );
         self.query_authority_confirmed.store(
@@ -10589,6 +10642,7 @@ impl Worker {
     /// and `configured_limit`) is handled the same way, and direct callers
     /// receive [`Error::WorkflowTaskHistoryLimitExceeded`].
     pub async fn run_once(&self) -> Result<usize> {
+        self.check_protected_worker_configuration()?;
         self.validate_registration()?;
         if self.client.worker_sessions_enabled {
             self.require_session_registration()?;
@@ -11182,7 +11236,7 @@ impl Worker {
     /// `ActivityResultTooLarge` failure instead, so the worker keeps running.
     /// Returns the settlement and whether it was that failure.
     #[allow(clippy::too_many_arguments)]
-    pub(crate) async fn settle_activity_completion<T: Serialize + Clone>(
+    pub(crate) async fn settle_activity_completion<T: Serialize>(
         &self,
         task_id: &str,
         attempt_id: &str,
@@ -11191,24 +11245,44 @@ impl Worker {
         value: &T,
         codec: &str,
     ) -> Result<(ActivitySettlement, bool)> {
-        let completion = self
-            .settle_activity_report(
+        let completion = async {
+            // Freeze the protected frame and any offload reference before the
+            // lease-bound resend loop.
+            let result = self.client.seal_worker_payload(
+                &AvroValue::from_serialize(value)?,
+                codec,
+                Boundary::ActivityResult,
+            )?;
+            let mut body = activity_completion_body(attempt_id, owner, result);
+            let mut payloads = JsonPayloads::DEFAULT;
+            if self.client.protection_enabled() {
+                let path = format!("/worker/activity-tasks/{task_id}/complete");
+                let protocol = self
+                    .client
+                    .worker_request_protocol(RequestProtocol::DefaultWorker)?;
+                self.client
+                    .check_activity_lease_request(&path, Some(&body))?;
+                self.client
+                    .externalize_runtime_payloads(&mut body, &path, protocol)
+                    .await?;
+                self.client
+                    .check_activity_lease_request(&path, Some(&body))?;
+                payloads.externalize = false;
+            }
+            self.settle_activity_report(
                 ActivityReport::Completed,
                 task_id,
                 attempt_id,
                 owner,
                 lease_deadline,
                 || {
-                    self.client.complete_activity_task(
-                        task_id,
-                        attempt_id,
-                        owner,
-                        value.clone(),
-                        codec,
-                    )
+                    self.client
+                        .complete_activity_task_with_body(task_id, attempt_id, &body, payloads)
                 },
             )
-            .await;
+            .await
+        }
+        .await;
         let error = match completion {
             Ok(settlement) => return Ok((settlement, false)),
             Err(error) if activity_result_too_large(&error) => error,
@@ -11300,6 +11374,7 @@ impl Worker {
         // on query tasks; an older Server omits the key and leaves the
         // rebuild's entry unattested.
         let replay_entry = replay_clock::attestation(&wire["task"]);
+        let protected_offer = self.check_protected_query_offer(&wire["task"]);
         let response: PollQueryTaskResponse = serde_json::from_value(wire)?;
         if response.outcome().should_stop() {
             return Ok(ManagedPollOutcome::Stop);
@@ -11318,11 +11393,17 @@ impl Worker {
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
 
-        let execution = query_authority::Authority::protect(
-            authority.as_ref(),
-            self,
-            self.execute_query_task_with_authority(task, authority.as_ref(), replay_entry),
-        )
+        let execution = query_authority::Authority::protect(authority.as_ref(), self, async {
+            protected_offer.map_err(|_| {
+                QueryTaskExecutionFailure::new(
+                    "invalid_query_arguments",
+                    "Protected query argument validation failed.",
+                    "QueryPayloadDecodeFailed",
+                )
+            })?;
+            self.execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
+                .await
+        })
         .await;
         let execution = match execution {
             Err(_) => return Ok(ManagedPollOutcome::Handled),
@@ -11338,33 +11419,37 @@ impl Worker {
         };
         match execution {
             Ok(value) => {
-                let result_envelope = match encode_typed_envelope(&value, &codec) {
-                    Ok(result_envelope) => result_envelope,
-                    Err(error) => {
-                        let failure = query_authority::Authority::protect(
-                            authority.as_ref(),
-                            self,
-                            self.client.fail_query_task(
-                                &query_task_id,
-                                &lease_owner,
-                                attempt,
-                                error.to_string(),
-                                "query_result_encode_failed",
-                                "QueryResultEncodeFailed",
-                            ),
-                        )
-                        .await;
-                        let Ok(failure) = failure else {
-                            return Ok(ManagedPollOutcome::Handled);
-                        };
-                        if let Err(error) = failure {
-                            if !query_task_rejection_is_final(&error) {
-                                return Err(error);
+                let result_envelope =
+                    match self
+                        .client
+                        .seal_worker_payload(&value, &codec, Boundary::QueryResult)
+                    {
+                        Ok(result_envelope) => result_envelope,
+                        Err(error) => {
+                            let failure = query_authority::Authority::protect(
+                                authority.as_ref(),
+                                self,
+                                self.client.fail_query_task(
+                                    &query_task_id,
+                                    &lease_owner,
+                                    attempt,
+                                    error.to_string(),
+                                    "query_result_encode_failed",
+                                    "QueryResultEncodeFailed",
+                                ),
+                            )
+                            .await;
+                            let Ok(failure) = failure else {
+                                return Ok(ManagedPollOutcome::Handled);
+                            };
+                            if let Err(error) = failure {
+                                if !query_task_rejection_is_final(&error) {
+                                    return Err(error);
+                                }
                             }
+                            return Ok(ManagedPollOutcome::Handled);
                         }
-                        return Ok(ManagedPollOutcome::Handled);
-                    }
-                };
+                    };
 
                 let completion = query_authority::Authority::protect(
                     authority.as_ref(),
@@ -11627,10 +11712,19 @@ impl Worker {
 
     async fn execute_query_task_inner(
         &self,
-        task: QueryTask,
+        mut task: QueryTask,
         authority: Option<&query_authority::Authority>,
         replay_entry: replay_clock::Attestation,
     ) -> std::result::Result<AvroValue, QueryTaskExecutionFailure> {
+        self.client
+            .project_query_claim(&mut task, Boundary::QueryInput)
+            .map_err(|_| {
+                QueryTaskExecutionFailure::new(
+                    "invalid_query_arguments",
+                    "Protected query argument validation failed.",
+                    "QueryPayloadDecodeFailed",
+                )
+            })?;
         validate_query_task_payloads(&task).map_err(|error| {
             QueryTaskExecutionFailure::new(
                 "query_payload_decode_failed",
@@ -12050,7 +12144,7 @@ impl Worker {
 
     fn prepare_workflow_task_execution(
         &self,
-        task: WorkflowTask,
+        mut task: WorkflowTask,
         observation: Option<&CancellationRequest>,
     ) -> Result<PreparedWorkflowTask> {
         if (self.allow_cancellation_scope_authoring || self.allow_cancellation_scope_delivery)
@@ -12058,6 +12152,7 @@ impl Worker {
         {
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
+        self.client.project_workflow_claim(&mut task)?;
         validate_workflow_task_payloads(&task)?;
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
@@ -12465,7 +12560,7 @@ impl Worker {
 
     async fn execute_session_activity_task_inner(
         &self,
-        task: ActivityTask,
+        mut task: ActivityTask,
         invocation: worker_session::ActivityInvocation,
     ) -> Result<AvroValue> {
         let worker_session::ActivityInvocation {
@@ -12474,6 +12569,7 @@ impl Worker {
             retry_info,
             heartbeat_resume,
         } = invocation;
+        self.client.project_activity_claim(&mut task)?;
         validate_activity_task_payloads(&task)?;
         if worker_session.is_some()
             && (task.lease_owner.as_deref() != Some(self.worker_id.as_str())

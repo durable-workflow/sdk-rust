@@ -382,3 +382,208 @@ async fn migration_readers_use_authoritative_plain_envelopes_and_reject_encrypte
         ))
     ));
 }
+
+const WORKFLOW_COMPLETE: &str = "/api/worker/workflow-tasks/protected-replay/complete";
+const ACTIVITY_COMPLETE: &str = "/api/worker/activity-tasks/protected-activity/complete";
+
+fn drop_first_completion(path: &str, number: usize) -> bool {
+    matches!(path, WORKFLOW_COMPLETE | ACTIVITY_COMPLETE) && number == 1
+}
+
+fn completion_response(path: &str) -> Option<(&'static str, String)> {
+    matches!(path, WORKFLOW_COMPLETE | ACTIVITY_COMPLETE).then(|| {
+        (
+            "200 OK",
+            json!({"protocol_version":WORKER_PROTOCOL_VERSION,"outcome":"completed"}).to_string(),
+        )
+    })
+}
+
+#[tokio::test]
+async fn protected_replay_reuses_the_committed_side_effect_and_seals_new_commands_once() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        response_override: Some(completion_response),
+        drop_request: Some(drop_first_completion),
+        ..Default::default()
+    });
+    let calls = Arc::new(AtomicUsize::new(0));
+    let mut worker = Worker::new(client(&server, NAMESPACE, true), "queue");
+    worker.register_workflow_avro_value("closed", {
+        let calls = Arc::clone(&calls);
+        move |ctx, input| {
+            let calls = Arc::clone(&calls);
+            async move {
+                let side = ctx.side_effect_avro_value(|| {
+                    calls.fetch_add(1, Ordering::SeqCst);
+                    AvroValue::Null
+                })?;
+                Ok(AvroValue::Array(vec![input, side]))
+            }
+        }
+    });
+    let input = AvroValue::Array(vec![AvroValue::Long(i64::MAX), AvroValue::Null]);
+    let side = AvroValue::String("private side effect λ".into());
+    let task: WorkflowTask = serde_json::from_value(json!({
+        "task_id":"protected-replay",
+        "workflow_id":"wf",
+        "run_id":"run",
+        "workflow_type":"closed",
+        "payload_codec":"avro",
+        "arguments":protected(&input, Boundary::WorkflowInput),
+        "history_events":[{"event_type":"SideEffectRecorded", "payload":{
+            "sequence":1,
+            "result":protected(&side, Boundary::SideEffectResult)["blob"]
+        }}]
+    }))
+    .unwrap();
+    let original_blob = task.history_events[0].payload["result"].clone();
+    for _ in 0..2 {
+        let commands = worker.execute_workflow_task(task.clone()).unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["type"], "complete_workflow");
+        assert_eq!(
+            decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+            AvroValue::Array(vec![input.clone(), side.clone()]),
+        );
+        assert_eq!(task.history_events[0].payload["result"], original_blob);
+    }
+    let commands = worker.execute_workflow_task(task).unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+    worker = worker.with_storage_admission(Arc::default());
+    worker
+        .client
+        .complete_workflow_task("protected-replay", "worker", 1, commands)
+        .await
+        .unwrap();
+    let submitted = server.request_bodies(WORKFLOW_COMPLETE);
+    assert_eq!(submitted.len(), 2);
+    assert_eq!(submitted[0], submitted[1]);
+    assert_eq!(
+        open(
+            &submitted[0]["commands"][0]["result"],
+            Boundary::WorkflowResult
+        ),
+        AvroValue::Array(vec![input, side]),
+    );
+    assert!(!submitted[0].to_string().contains("private side effect"));
+}
+
+#[tokio::test]
+async fn protected_activity_reuses_result_frame_after_an_uncertain_completion() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        response_override: Some(completion_response),
+        drop_request: Some(drop_first_completion),
+        ..Default::default()
+    });
+    let worker = Worker::new(client(&server, NAMESPACE, true), "queue");
+    let value = AvroValue::Array(vec![
+        AvroValue::String("private activity".into()),
+        AvroValue::Null,
+    ]);
+    let result = worker
+        .settle_activity_completion(
+            "protected-activity",
+            "original-attempt",
+            "worker",
+            Some(tokio::time::Instant::now() + Duration::from_secs(10)),
+            &value,
+            DEFAULT_CODEC,
+        )
+        .await
+        .unwrap();
+    assert!(matches!(result, (ActivitySettlement::Recorded, false)));
+    let submitted = server.request_bodies(ACTIVITY_COMPLETE);
+    assert_eq!(submitted.len(), 2);
+    assert_eq!(submitted[0], submitted[1]);
+    assert_eq!(submitted[0]["activity_attempt_id"], "original-attempt");
+    assert_eq!(
+        open(&submitted[0]["result"], Boundary::ActivityResult),
+        value
+    );
+    assert!(!submitted[0].to_string().contains("private activity"));
+}
+
+#[tokio::test]
+async fn protected_update_validation_requires_the_original_offer_and_matches_its_argument_contract()
+{
+    let server = MockWorkerServer::start();
+    let mut worker = Worker::new(client(&server, NAMESPACE, true), "queue").worker_id("validator");
+    worker.register_workflow_avro_value("protected", |_ctx, args| async move { Ok(args) });
+    let ran = Arc::new(AtomicUsize::new(0));
+    worker.register_update_avro_value("protected", "approve", {
+        let ran = Arc::clone(&ran);
+        move |_, args| {
+            let ran = Arc::clone(&ran);
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+                Ok(args)
+            }
+        }
+    });
+    let args = protected(
+        &AvroValue::Array(vec![AvroValue::Long(i64::MAX)]),
+        Boundary::UpdateInput,
+    );
+    let valid = json!({
+        "namespace":NAMESPACE, "lease_owner":"validator",
+        "update_validation_task_id":"token", "update_validation_attempt":1,
+        "workflow_id":"wf", "run_id":"run", "workflow_type":"protected", "update_name":"approve",
+        "payload_codec":"avro",
+        "workflow_arguments":protected(&AvroValue::Array(vec![]), Boundary::WorkflowInput),
+        "update_arguments":args,
+        "protected_update":{"require_validator":false,"contract":argument_vector_contracts(&["approve".into()])[0]},
+    });
+    assert!(worker.decide_update_validation(valid.clone()).await.is_ok());
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    for field in ["contract", "require_validator"] {
+        let mut altered = valid.clone();
+        altered["protected_update"][field] = json!(true);
+        assert_eq!(
+            worker
+                .decide_update_validation(altered)
+                .await
+                .unwrap_err()
+                .0,
+            "invalid_update_arguments"
+        );
+    }
+    let mut stale = valid;
+    stale["lease_owner"] = json!("previous-worker");
+    assert_eq!(
+        worker.decide_update_validation(stale).await.unwrap_err().0,
+        "invalid_update_arguments"
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn protected_worker_refuses_scalar_and_cross_boundary_start_arguments() {
+    let server = MockWorkerServer::start();
+    let mut worker = Worker::new(client(&server, NAMESPACE, true), "queue");
+    let calls = Arc::new(AtomicUsize::new(0));
+    worker.register_workflow_avro_value("entry", {
+        let calls = Arc::clone(&calls);
+        move |_, args| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(args) }
+        }
+    });
+    let frame = json!({
+        "task_id":"protected-entry",
+        "workflow_id":"wf",
+        "run_id":"run",
+        "workflow_type":"entry",
+        "payload_codec":"avro"
+    });
+    let args = AvroValue::Long(i64::MAX);
+    for (frame_value, context) in [
+        (args.clone(), Boundary::WorkflowInput),
+        (AvroValue::Array(vec![args]), Boundary::ActivityInput),
+    ] {
+        let mut invalid = frame.clone();
+        invalid["arguments"] = protected(&frame_value, context);
+        let task = serde_json::from_value(invalid).unwrap();
+        assert!(worker.execute_workflow_task(task).is_err());
+    }
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}

@@ -609,6 +609,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.run-closed-all-failure"
             | "corpus.signal-external"
             | "corpus.activity-lease-loss"
+            | "corpus.signal-external-applied-value"
     ) {
         return Err(format!(
             "replay fixture {fixture_id} has no registered Rust workflow {workflow_type:?}"
@@ -703,9 +704,22 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     let completion_storage_refusals = fixture["worker_task"]["completion_storage_refusals"]
         .as_u64()
         .unwrap_or(0);
-    let external = if fixture["worker_task"]["external_input"] == true {
-        let blob = task["arguments"]["blob"].as_str().unwrap().to_owned();
-        task["arguments"] = json!({"codec":"avro", "external_payload":{
+    let external_path = if workflow_type == "corpus.signal-external-applied-value" {
+        Some("/history_events/2/payload/value")
+    } else if fixture["worker_task"]["external_input"] == true {
+        Some("/arguments")
+    } else {
+        None
+    };
+    let external = if let Some(path) = external_path {
+        let envelope = task
+            .pointer_mut(path)
+            .ok_or_else(|| format!("{fixture_id} missing external payload slot {path}"))?;
+        let blob = envelope["blob"]
+            .as_str()
+            .ok_or_else(|| format!("{fixture_id} missing wire blob at {path}"))?
+            .to_owned();
+        *envelope = json!({"codec":"avro", "external_payload":{
             "schema":"durable-workflow.v2.runtime-external-payload-reference.v1", "codec":"avro",
             "reference_id":"ep_00000000000000000000000001", "size_bytes":blob.len(),
             "sha256":format!("{:x}", Sha256::digest(blob.as_bytes()))}});
@@ -947,6 +961,13 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     "signals": ctx.signals("changed"),
                     "update_arguments": arguments,
                 }))
+            });
+        }
+        "corpus.signal-external-applied-value" => {
+            worker.register_workflow_avro_value(workflow_type, |ctx, _input| async move {
+                Ok(AvroValue::Array(
+                    ctx.wait_signal_avro_value("restore").await?,
+                ))
             });
         }
         "corpus.side-effect-version" => {

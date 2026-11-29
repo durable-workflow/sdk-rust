@@ -203,9 +203,11 @@ pub(super) fn has_unresolved_payload(
     fn contains(value: &Value, path: &[&str]) -> bool {
         match path.split_first() {
             None => value.get("external_payload").is_some(),
-            Some((&"*", rest)) => value
-                .as_array()
-                .is_some_and(|items| items.iter().any(|item| contains(item, rest))),
+            Some((&"*", rest)) => value.as_array().is_some_and(|items| {
+                items
+                    .iter()
+                    .any(|item| applies_to_history_slot(item, rest) && contains(item, rest))
+            }),
             Some((field, rest)) => value.get(*field).is_some_and(|value| contains(value, rest)),
         }
     }
@@ -260,6 +262,8 @@ fn envelope_paths(path: &str, protocol: RequestProtocol) -> Vec<Vec<&'static str
 fn history_paths(prefix: &[&'static str], paths: &mut Vec<Vec<&'static str>>) {
     for field in [
         &["arguments"][..],
+        &["value"],
+        &["input"],
         &["result"],
         &["output"],
         &["activity", "arguments"],
@@ -299,10 +303,26 @@ fn at<'a>(value: &'a mut Value, path: &[&str], output: &mut Vec<&'a mut Value>) 
     if *key == "*" {
         if let Some(items) = value.as_array_mut() {
             for item in items {
-                at(item, rest, output);
+                if applies_to_history_slot(item, rest) {
+                    at(item, rest, output);
+                }
             }
         }
     } else if let Some(value) = value.get_mut(*key) {
         at(value, rest, output);
     }
+}
+
+fn applies_to_history_slot(entry: &Value, remaining_path: &[&str]) -> bool {
+    // These generic field names are payload carriers only on signal events.
+    if !matches!(remaining_path, ["payload", "value" | "input"]) {
+        return true;
+    }
+    matches!(
+        entry
+            .get("event_type")
+            .or_else(|| entry.get("type"))
+            .and_then(Value::as_str),
+        Some("SignalApplied" | "SignalReceived")
+    )
 }

@@ -1,0 +1,65 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-external-signal-applied-value",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.signal-external-applied-value",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "corpus.signal-external-applied-value"
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "SignalWaitOpened",
+      "payload": {
+        "sequence": 1,
+        "signal_name": "restore",
+        "signal_wait_id": "durable-wait"
+      }
+    },
+    {
+      "sequence": 3,
+      "event_type": "SignalApplied",
+      "payload": {
+        "sequence": 1,
+        "signal_name": "restore",
+        "signal_wait_id": "durable-wait",
+        "workflow_command_id": "retained-signal",
+        "signal_id": "original-signal",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwGBP7//////////wEACiJzaWduYWwgcGF5bG9hZCDOuwA="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": [
+      9223372036854775807,
+      null,
+      "signal payload λ"
+    ]
+  },
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": [
+        9223372036854775807,
+        null,
+        "signal payload λ"
+      ]
+    }
+  ]
+}

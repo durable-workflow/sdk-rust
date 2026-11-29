@@ -366,6 +366,7 @@ impl Client {
                     Err(Error::Transport(_)) if retries < max_retries => retries += 1,
                     response => {
                         let mut value = crate::worker_poll_response(response)?;
+                        self.assert_protected_response_namespace(value.pointer("/task/namespace"))?;
                         if value.get("task").is_some_and(|task| !task.is_null()) {
                             if let Some(slot) = &self.worker_task_slot {
                                 slot.claimed();

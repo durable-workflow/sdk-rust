@@ -131,11 +131,14 @@ impl Client {
     ) -> Result<usize> {
         // Inline details already require this discovery for ordinary payload
         // handling. Learn a lower request cap before its aggregate-size check.
-        let inline = payload_paths(body, path, protocol).iter().any(|pointer| {
-            body.pointer(pointer).is_some_and(|value| {
-                value.is_string() || (value["codec"] == DEFAULT_CODEC && value["blob"].is_string())
-            })
-        });
+        let inline = payload_paths(body, path, protocol, self.protection_enabled())
+            .iter()
+            .any(|pointer| {
+                body.pointer(pointer).is_some_and(|value| {
+                    value.is_string()
+                        || (value["codec"] == DEFAULT_CODEC && value["blob"].is_string())
+                })
+            });
         if inline {
             self.runtime_upload_policy(protocol).await?;
         }
@@ -166,7 +169,7 @@ impl Client {
         protocol: RequestProtocol,
     ) -> Result<()> {
         let mut payloads = Vec::new();
-        for path in payload_paths(body, path, protocol) {
+        for path in payload_paths(body, path, protocol, self.protection_enabled()) {
             let Some(value) = body.pointer(&path) else {
                 continue;
             };
@@ -607,7 +610,12 @@ fn is_workflow_completion(path: &str, protocol: RequestProtocol) -> bool {
 }
 
 // Only protocol-owned slots are eligible; arbitrary application maps are not envelopes.
-fn payload_paths(body: &Value, path: &str, protocol: RequestProtocol) -> Vec<String> {
+fn payload_paths(
+    body: &Value,
+    path: &str,
+    protocol: RequestProtocol,
+    protected: bool,
+) -> Vec<String> {
     let path = path.split('?').next().unwrap_or(path);
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
     let mut paths = Vec::new();
@@ -624,7 +632,14 @@ fn payload_paths(body: &Value, path: &str, protocol: RequestProtocol) -> Vec<Str
                     .enumerate()
                 {
                     let command_type = command["type"].as_str().unwrap_or_default();
-                    if let Some(field) = workflow_command_payload_field(command_type) {
+                    let protected_inline_only = protected
+                        && matches!(
+                            command_type,
+                            "record_side_effect" | "start_child_workflow" | "continue_as_new"
+                        );
+                    if let Some(field) = workflow_command_payload_field(command_type)
+                        .filter(|_| !protected_inline_only)
+                    {
                         paths.push(format!("/commands/{index}/{field}"));
                     }
                     if command_type == "record_local_activity" {

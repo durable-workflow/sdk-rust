@@ -100,14 +100,23 @@ ordinary worker registration does not enable it.
 - Activity options cover retries, start-to-close, schedule-to-start,
   schedule-to-close, heartbeat timeouts, cancellation, and heartbeats.
 
-### Protected control-plane payloads
+### Protected client and worker payloads
 
 Enable the Rust `payload-protection` feature and set an application-held
 `PayloadProtection` keyring on `Client::builder(...).payload_protection(...)`.
-Use a Native Server and a worker that support the corresponding protected
-operation. Protected workflow inputs and results, signal arguments, and update
-and query arguments and results bind the encrypted Avro value to the
-authoritative namespace and logical payload boundary.
+Give the worker a client configured with the same namespace and a keyring
+with a writer key. Workflow and remote activity arguments and results,
+signal arguments, update and query arguments and results, and recorded
+side effects bind the encrypted Avro value to the authoritative namespace
+and payload boundary.
+
+A compatible Native Server routes protected query and update tasks and
+holds protected updates for worker validation before acceptance. The worker
+authenticates recorded values before replay and seals new completions before
+sending them. Protected signal-with-start, local activities, streams, service
+operations, and application heartbeat details are explicitly refused. The
+protected worker configuration currently requires ordinary tasks and rejects
+cooperative cancellation and worker sessions at registration.
 
 For retryable signals and updates, call `prepare_signal` or `prepare_update`,
 persist the serialized command, and then call `send_prepared_command`. Restore

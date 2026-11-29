@@ -14,7 +14,7 @@
 //! rejected update and is never delivered to workflow code.
 
 use crate::{
-    path_segment, AvroValue, Client, Error, ManagedPollOutcome, QueryContext, QueryTask,
+    path_segment, AvroValue, Boundary, Client, Error, ManagedPollOutcome, QueryContext, QueryTask,
     RegisteredQuery, RegistrationKind, RequestProtocol, Result, Worker,
 };
 use serde::Serialize;
@@ -323,7 +323,16 @@ impl Client {
             Some(&json!({
                 "lease_owner": lease_owner,
                 "update_validation_attempt": update_validation_attempt,
-                "failure": rejection.wire(reason),
+                "failure": if self.protection_enabled() {
+                    let message = if reason == "invalid_update_arguments" {
+                        "Protected update argument validation failed."
+                    } else {
+                        "Protected update validation failed."
+                    };
+                    UpdateRejection::new(message).wire(reason)
+                } else {
+                    rejection.wire(reason)
+                },
             })),
         )
         .await
@@ -527,7 +536,7 @@ impl Worker {
 
     /// A fresh parking slot for one workflow poll, or `None` without validators.
     pub(crate) fn update_validation_poll_slot(&self) -> Result<Option<Slot>> {
-        if !self.has_update_validators() {
+        if !self.worker_needs_update_validation() {
             return Ok(None);
         }
         if !self.update_validation_confirmed.load(Ordering::SeqCst) {
@@ -579,6 +588,15 @@ impl Worker {
                     )
             })
             .await?;
+        if self.client.protection_enabled()
+            && info["worker_protocol"]["server_capabilities"]
+                [crate::worker_payload::PROTECTED_UPDATE_TASKS]
+                != true
+        {
+            return Err(Error::UpdateValidationUnavailable(
+                "Server does not advertise protected pre-accept update validation".into(),
+            ));
+        }
         if !server_supports_update_validation_tasks(&info) {
             return Err(Error::UpdateValidationUnavailable(
                 "this worker declares update validators, but the Server does not advertise synchronous pre-accept update validation with atomic multiplexed workflow/update-validation polling; refusing registration so validated updates cannot be accepted without validator approval".into(),
@@ -713,7 +731,19 @@ impl Worker {
             .await
             .map_err(|error| failed(format!("cannot resolve validation payloads: {error}")))?;
         let task = envelope["task"].take();
-        let query: QueryTask = serde_json::from_value(json!({
+        let validator = self
+            .update_validators
+            .get(&workflow_type)
+            .and_then(|validators| validators.get(&update_name));
+        let protected = self
+            .check_protected_update_offer(&task, &update_name, validator.is_some())
+            .map_err(|_| {
+                (
+                    "invalid_update_arguments",
+                    UpdateRejection::new("Protected update argument validation failed."),
+                )
+            })?;
+        let mut query: QueryTask = serde_json::from_value(json!({
             "query_task_id": task["update_validation_task_id"],
             "query_task_attempt": task["update_validation_attempt"],
             "workflow_id": task["workflow_id"],
@@ -728,6 +758,14 @@ impl Worker {
             "run_status": task["run_status"],
         }))
         .map_err(|error| failed(format!("malformed update validation task: {error}")))?;
+        self.client
+            .project_query_claim(&mut query, Boundary::UpdateInput)
+            .map_err(|_| {
+                (
+                    "invalid_update_arguments",
+                    UpdateRejection::new("Protected update argument validation failed."),
+                )
+            })?;
         crate::validate_query_task_payloads(&query)
             .map_err(|error| failed(format!("cannot decode validation payloads: {error}")))?;
         if !self.workflows.contains_key(&workflow_type) {
@@ -742,11 +780,10 @@ impl Worker {
         {
             return Err(failed(format!("unknown update {update_name:?}")));
         }
-        let Some(validator) = self
-            .update_validators
-            .get(&workflow_type)
-            .and_then(|validators| validators.get(&update_name))
-        else {
+        let Some(validator) = validator else {
+            if protected {
+                return Ok(());
+            }
             return Err(failed(format!(
                 "update validator {update_name:?} is not declared"
             )));
