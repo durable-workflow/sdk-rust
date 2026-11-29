@@ -20,6 +20,8 @@ pub mod metrics;
 mod nexus;
 pub mod pagination;
 mod parallel_policy;
+#[cfg(feature = "payload-protection")]
+pub mod payload_protection;
 pub use parallel_policy::ParallelFailurePolicy;
 mod query_authority;
 mod raw_request;
