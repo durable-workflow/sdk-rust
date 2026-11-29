@@ -8,7 +8,8 @@
   `jiff::SignedDuration` for signed differences. Workflow history continues to
   use RFC 3339 strings and canonical UTC fields retain six fractional digits.
   Authority timestamps explicitly refuse leap seconds, which Jiff would
-  otherwise normalize to the preceding second. (sdk-rust#283)
+  otherwise normalize to the preceding second, and instants outside Jiff's
+  supported range. Text-only fields retain their original values. (sdk-rust#283)
 
 ## 4.26.0
 
