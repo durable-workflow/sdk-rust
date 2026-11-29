@@ -121,7 +121,7 @@ impl Client {
         Ok(())
     }
 
-    async fn fetch_runtime_payload(
+    pub(super) async fn fetch_runtime_payload(
         &self,
         reference: &Reference,
         protocol: RequestProtocol,

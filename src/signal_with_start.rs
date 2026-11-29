@@ -152,6 +152,7 @@ impl Client {
         signal_input: S,
         options: SignalWithStartOptions,
     ) -> Result<Value> {
+        self.refuse_unsupported_protected_boundary()?;
         options.start.validate()?;
         validate_user_signal_name(signal_name)?;
         let request_id = match &options.request_id {

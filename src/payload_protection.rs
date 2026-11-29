@@ -14,44 +14,14 @@ use crate::{
     decode_avro_value_blob, encode_avro_value, AvroValue, PayloadEnvelope, StrictAvroDatumReader,
 };
 
-const HEADER: [u8; 10] = [0xc3, 0x01, 0x0b, 0xa7, 0x0c, 0x3f, 0xd6, 0xc3, 0x11, 0xca];
+use crate::payload_protection::Boundary;
+
+use crate::client_payload::PROTECTED_VALUE_V1_HEADER as HEADER;
 const PLAIN_HEADER: [u8; 10] = [0xc3, 0x01, 0xe2, 0xa3, 0x3d, 0xff, 0x55, 0x80, 0x22, 0x37];
 const VERSION: i32 = 1;
 const ALGORITHM: &str = "xchacha20poly1305-ietf";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
-
-/// The logical payload boundary authenticated with the owning namespace.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Boundary {
-    WorkflowInput,
-    WorkflowResult,
-    ActivityInput,
-    ActivityResult,
-    SignalInput,
-    UpdateInput,
-    UpdateResult,
-    QueryInput,
-    QueryResult,
-    SideEffectResult,
-}
-
-impl Boundary {
-    fn wire_name(self) -> &'static str {
-        match self {
-            Self::WorkflowInput => "workflow_input",
-            Self::WorkflowResult => "workflow_result",
-            Self::ActivityInput => "activity_input",
-            Self::ActivityResult => "activity_result",
-            Self::SignalInput => "signal_input",
-            Self::UpdateInput => "update_input",
-            Self::UpdateResult => "update_result",
-            Self::QueryInput => "query_input",
-            Self::QueryResult => "query_result",
-            Self::SideEffectResult => "side_effect_result",
-        }
-    }
-}
 
 /// Scope established by the application or protocol admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -107,6 +77,10 @@ pub enum ProtectionError {
     PlaintextInvalid,
     #[error("payload_protection_required")]
     ProtectionRequired,
+    #[error("payload_protection_boundary_unsupported")]
+    BoundaryUnsupported,
+    #[error("payload_protection_invalid_prepared_command")]
+    InvalidPreparedCommand,
     #[error("payload_protection_invalid_context")]
     InvalidContext,
     #[error("payload_protection_invalid_key_configuration")]
@@ -120,6 +94,14 @@ pub struct PayloadProtection {
     keys: BTreeMap<String, XChaCha20Poly1305>,
     active_key_id: Option<String>,
     allow_plaintext: bool,
+}
+
+impl std::fmt::Debug for PayloadProtection {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("PayloadProtection")
+            .finish_non_exhaustive()
+    }
 }
 
 impl PayloadProtection {
@@ -222,6 +204,23 @@ impl PayloadProtection {
         envelope: &PayloadEnvelope,
         context: ProtectionContext<'_>,
     ) -> Result<AvroValue, ProtectionError> {
+        self.open_with_policy(envelope, context, self.allow_plaintext)
+    }
+
+    pub(crate) fn open_strict(
+        &self,
+        envelope: &PayloadEnvelope,
+        context: ProtectionContext<'_>,
+    ) -> Result<AvroValue, ProtectionError> {
+        self.open_with_policy(envelope, context, false)
+    }
+
+    fn open_with_policy(
+        &self,
+        envelope: &PayloadEnvelope,
+        context: ProtectionContext<'_>,
+        allow_plaintext: bool,
+    ) -> Result<AvroValue, ProtectionError> {
         if envelope.codec != "avro" {
             return Err(ProtectionError::EnvelopeUnsupported);
         }
@@ -231,7 +230,7 @@ impl PayloadProtection {
                 .map_err(|_| ProtectionError::EnvelopeUnsupported)?,
         );
         if wire.starts_with(&PLAIN_HEADER) {
-            if !self.allow_plaintext {
+            if !allow_plaintext {
                 return Err(ProtectionError::ProtectionRequired);
             }
             return decode_avro_value_blob(&envelope.blob)

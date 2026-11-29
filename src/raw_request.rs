@@ -343,6 +343,7 @@ impl Client {
         request: RawRequest,
         protocol: RequestProtocol,
     ) -> Result<RawResponse> {
+        self.refuse_unsupported_protected_boundary()?;
         let path = request.path()?;
         let method = request.method.as_reqwest();
         let mut observation = ClientObservation::new(self, &method, &path, protocol);

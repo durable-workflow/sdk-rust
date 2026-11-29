@@ -100,6 +100,28 @@ ordinary worker registration does not enable it.
 - Activity options cover retries, start-to-close, schedule-to-start,
   schedule-to-close, heartbeat timeouts, cancellation, and heartbeats.
 
+### Protected control-plane payloads
+
+Enable the Rust `payload-protection` feature and set an application-held
+`PayloadProtection` keyring on `Client::builder(...).payload_protection(...)`.
+Use a Native Server and a worker that support the corresponding protected
+operation. Protected workflow inputs and results, signal arguments, and update
+and query arguments and results bind the encrypted Avro value to the
+authoritative namespace and logical payload boundary.
+
+For retryable signals and updates, call `prepare_signal` or `prepare_update`,
+persist the serialized command, and then call `send_prepared_command`. Restore
+that record after a restart or lost response. Choosing the same request ID
+with newly protected arguments generates different ciphertext. When the
+namespace uses external payload storage, the record keeps the verified
+reference. A reader with the retained key can resend it without an active
+writer key.
+
+Distribute a new read key to each participant before selecting it as the
+active writer. Retain the old keys needed to replay history or read results.
+Keep sensitive values out of visible metadata such as IDs, handler names,
+memo, search attributes, and application-supplied error text.
+
 ### Signal and update request IDs
 
 Every signal and update sends a `request_id` body field: the key you pass to a

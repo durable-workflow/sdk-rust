@@ -10,8 +10,10 @@ mod cancellation_replay_clock;
 mod cancellation_scope;
 mod cancellation_scope_history;
 mod cancellation_scope_replay;
+mod client_payload;
 mod condition_input_order;
 mod cooperative_cancellation;
+use client_payload::Boundary;
 mod external_signal;
 mod failure_reporting;
 pub mod interceptors;
@@ -21,7 +23,19 @@ mod nexus;
 pub mod pagination;
 mod parallel_policy;
 #[cfg(feature = "payload-protection")]
-pub mod payload_protection;
+mod prepared_payload;
+#[cfg(feature = "payload-protection")]
+#[path = "payload_protection.rs"]
+mod protected_value;
+
+/// Logical payload boundaries and application-held protection keys.
+pub mod payload_protection {
+    pub use crate::client_payload::Boundary;
+    #[cfg(feature = "payload-protection")]
+    pub use crate::prepared_payload::PreparedPayloadCommand;
+    #[cfg(feature = "payload-protection")]
+    pub use crate::protected_value::{PayloadProtection, ProtectionContext, ProtectionError};
+}
 pub use parallel_policy::ParallelFailurePolicy;
 mod query_authority;
 mod raw_request;
@@ -315,6 +329,34 @@ enum RequestProtocol {
     Worker(&'static str),
 }
 
+#[derive(Clone, Copy)]
+struct JsonPayloads {
+    resolve: bool,
+    externalize: bool,
+}
+
+#[derive(Clone, Copy)]
+struct JsonRequestOptions {
+    timeout: Duration,
+    payloads: JsonPayloads,
+}
+
+impl JsonPayloads {
+    const DEFAULT: Self = Self {
+        resolve: true,
+        externalize: true,
+    };
+    const UNRESOLVED: Self = Self {
+        resolve: false,
+        externalize: true,
+    };
+    #[cfg(feature = "payload-protection")]
+    const PREPARED: Self = Self {
+        resolve: true,
+        externalize: false,
+    };
+}
+
 pub type Result<T> = std::result::Result<T, Error>;
 
 pub use nexus::{
@@ -363,6 +405,9 @@ pub enum Error {
     },
     #[error("codec error: {0}")]
     Codec(String),
+    #[cfg(feature = "payload-protection")]
+    #[error(transparent)]
+    PayloadProtection(#[from] payload_protection::ProtectionError),
     #[error(transparent)]
     QueryFailed(QueryFailure),
     #[error(transparent)]
@@ -3307,6 +3352,10 @@ fn decode_avro_value_blob(blob: &str) -> Result<AvroValue> {
         ));
     }
 
+    if bytes.starts_with(&client_payload::PROTECTED_VALUE_V1_HEADER) {
+        return Err(Error::Codec("payload_envelope_unsupported".to_string()));
+    }
+
     let fingerprint: [u8; 8] = bytes[2..10]
         .try_into()
         .map_err(|_| Error::Codec("invalid Avro fingerprint length".to_string()))?;
@@ -3560,6 +3609,8 @@ pub struct Client {
     control_token: Option<String>,
     worker_token: Option<String>,
     namespace: String,
+    #[cfg(feature = "payload-protection")]
+    payload_protection: Option<Arc<payload_protection::PayloadProtection>>,
     max_external_payload_bytes: usize,
     /// Cap on one decoded response body (`ClientBuilder::max_response_bytes`).
     max_response_bytes: usize,
@@ -3637,6 +3688,8 @@ impl Client {
             control_token: None,
             worker_token: None,
             namespace: "default".to_string(),
+            #[cfg(feature = "payload-protection")]
+            payload_protection: None,
             timeout: Duration::from_secs(60),
             max_external_payload_bytes: 64 * 1024 * 1024,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
@@ -3740,7 +3793,7 @@ impl Client {
     ) -> Result<WorkflowHandle> {
         options.validate()?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
-        let input_envelope = encode_typed_envelope(&input, DEFAULT_CODEC)?;
+        let input_envelope = self.encode_client_payload(&input, Boundary::WorkflowInput)?;
         let body = self.with_observability_context(json!({
             "workflow_id": workflow_id,
             "workflow_type": workflow_type,
@@ -3786,7 +3839,8 @@ impl Client {
     /// `retained: true`; a different intent is refused with
     /// [`Error::is_request_id_conflict`]. Choose the key yourself with
     /// [`Client::signal_workflow_with_request_id`] when the application must be
-    /// able to retry the same logical signal after a transport failure.
+    /// able to retry the same logical signal after a transport failure. With
+    /// payload protection, persist a command from `prepare_signal` before sending it.
     pub async fn signal_workflow<T: Serialize>(
         &self,
         workflow_id: &str,
@@ -3802,7 +3856,8 @@ impl Client {
     ///
     /// Resend the identical signal with the same key after an uncertain
     /// outcome: the Server returns the retained receipt instead of admitting a
-    /// second signal, for as long as the retained run's details are kept.
+    /// second signal, for as long as the retained run's details are kept. With
+    /// payload protection, use `prepare_signal` and resend the saved command.
     pub async fn signal_workflow_with_request_id<T: Serialize>(
         &self,
         workflow_id: &str,
@@ -3840,6 +3895,7 @@ impl Client {
         message_id: &str,
         input: T,
     ) -> Result<Value> {
+        self.refuse_unsupported_protected_boundary()?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let body = json!({
             "message_id": message_id,
@@ -3900,7 +3956,7 @@ impl Client {
         validate_user_signal_name(signal_name)?;
         validate_request_id(request_id)?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
-        let input_envelope = encode_typed_envelope(&input, DEFAULT_CODEC)?;
+        let input_envelope = self.encode_client_payload(&input, Boundary::SignalInput)?;
         let body = self.with_observability_context(json!({
             "input": input_envelope,
             "request_id": request_id,
@@ -3921,15 +3977,10 @@ impl Client {
             ),
         };
         let receipt = self
-            .request_json(
-                reqwest::Method::POST,
-                &path,
-                RequestProtocol::ControlPlane,
-                Some(&body),
-            )
-            .await
-            .map_err(|error| error.with_sent_request_id(request_id))?;
-        Ok(with_request_id(receipt, request_id))
+            .send_payload_command(&path, &body, request_id, JsonPayloads::DEFAULT)
+            .await?;
+        self.assert_protected_response_namespace(receipt.get("namespace"))?;
+        Ok(receipt)
     }
 
     /// Close the current run as cancelled immediately.
@@ -4169,7 +4220,7 @@ impl Client {
                         .to_string(),
                 )
             })?;
-        decode_wire_avro_value(envelope, DEFAULT_CODEC)
+        self.decode_client_payload(envelope, Boundary::QueryResult)
     }
 
     async fn query_workflow_target<T: Serialize>(
@@ -4186,7 +4237,7 @@ impl Client {
             .get("result_envelope")
             .filter(|envelope| !envelope.is_null())
         {
-            return decode_wire_value(envelope, DEFAULT_CODEC);
+            return self.decode_client_json(envelope, Boundary::QueryResult);
         }
 
         Ok(response.get("result").cloned().unwrap_or(Value::Null))
@@ -4201,7 +4252,7 @@ impl Client {
         input: T,
     ) -> Result<Value> {
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
-        let body = json!({"input": encode_typed_envelope(&input, DEFAULT_CODEC)?});
+        let body = json!({"input": self.encode_client_payload(&input, Boundary::QueryInput)?});
         let path = match run_id {
             Some(run_id) => {
                 format!(
@@ -4232,6 +4283,7 @@ impl Client {
             }
             Err(error) => return Err(error),
         };
+        self.assert_protected_result_receipt(&response, true)?;
         Ok(response)
     }
 
@@ -4247,8 +4299,10 @@ impl Client {
     /// The Server waits for the update to complete. When its wait ends first,
     /// this returns [`Error::UpdateStillPending`], never `Null`: read the
     /// outcome later with [`Client::update_outcome`] and the pending update's
-    /// id, or send the update again with the same `request_id`. A handler that
-    /// returned null is `Ok(Value::Null)`.
+    /// id, or send the update again with the same `request_id` when the
+    /// client uses plain payloads. With protection enabled, use
+    /// `prepare_update` and resend the saved command. A handler that returned
+    /// null is `Ok(Value::Null)`.
     pub async fn update_workflow<T: Serialize>(
         &self,
         workflow_id: &str,
@@ -4259,7 +4313,7 @@ impl Client {
         let response = self
             .update_workflow_response(workflow_id, update_name, input, request_id)
             .await?;
-        Self::submitted_update_value(workflow_id, response)
+        self.submitted_update_value(workflow_id, response)
     }
 
     /// Send a synchronous update and return the Server's full receipt instead
@@ -4298,7 +4352,7 @@ impl Client {
         let response = self
             .update_workflow_response(workflow_id, update_name, input, request_id)
             .await?;
-        Self::submitted_update_avro_value(workflow_id, response)
+        self.submitted_update_avro_value(workflow_id, response)
     }
 
     async fn update_workflow_response<T: Serialize>(
@@ -4322,20 +4376,39 @@ impl Client {
         };
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let body = self.with_observability_context(json!({
-            "input": encode_typed_envelope(&input, DEFAULT_CODEC)?,
+            "input": self.encode_client_payload(&input, Boundary::UpdateInput)?,
             "wait_for": "completed",
             "request_id": request_id,
         }));
         let receipt = self
-            .request_json(
+            .send_payload_command(&path, &body, &request_id, JsonPayloads::DEFAULT)
+            .await?;
+        self.assert_protected_result_receipt(
+            &receipt,
+            receipt.get("update_status").and_then(Value::as_str) == Some("completed"),
+        )?;
+        Ok(receipt)
+    }
+
+    async fn send_payload_command(
+        &self,
+        path: &str,
+        body: &Value,
+        request_id: &str,
+        payloads: JsonPayloads,
+    ) -> Result<Value> {
+        let receipt = self
+            .metrics_request(
                 reqwest::Method::POST,
-                &path,
+                path,
                 RequestProtocol::ControlPlane,
-                Some(&body),
+                Some(body),
+                Duration::from_secs(60),
+                payloads,
             )
             .await
-            .map_err(|error| error.with_sent_request_id(&request_id))?;
-        Ok(with_request_id(receipt, &request_id))
+            .map_err(|error| error.with_sent_request_id(request_id))?;
+        Ok(with_request_id(receipt, request_id))
     }
 
     pub async fn describe_workflow(&self, workflow_id: &str) -> Result<WorkflowDescription> {
@@ -4348,7 +4421,7 @@ impl Client {
                 Option::<&Value>::None,
             )
             .await?;
-        data.decode_payloads()?;
+        self.decode_workflow_description(&mut data)?;
         Ok(data)
     }
 
@@ -4371,7 +4444,7 @@ impl Client {
                 Option::<&Value>::None,
             )
             .await?;
-        data.decode_payloads()?;
+        self.decode_workflow_description(&mut data)?;
         Ok(data)
     }
 
@@ -4442,6 +4515,7 @@ impl Client {
         max_items: usize,
         wait: Duration,
     ) -> Result<WorkflowStreamPage> {
+        self.refuse_unsupported_protected_boundary()?;
         let max_items = max_items.clamp(1, 500);
         let wait_seconds = wait.as_secs().min(MAX_LONG_POLL_TIMEOUT_SECONDS);
         let path = format!(
@@ -4528,6 +4602,7 @@ impl Client {
         items: &[WorkflowStreamAppendItem],
         max_pending_items: Option<u64>,
     ) -> Result<WorkflowStreamAppendResult> {
+        self.refuse_unsupported_protected_boundary()?;
         if items.is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_items_empty: append requires at least one item".to_string(),
@@ -5750,7 +5825,7 @@ impl Client {
         body: Option<&B>,
         timeout: Duration,
     ) -> Result<T> {
-        self.metrics_request(method, path, protocol, body, timeout, true)
+        self.metrics_request(method, path, protocol, body, timeout, JsonPayloads::DEFAULT)
             .await
     }
 
@@ -5810,8 +5885,15 @@ impl Client {
         body: Option<&B>,
         timeout: Duration,
     ) -> Result<T> {
-        self.metrics_request(method, path, protocol, body, timeout, false)
-            .await
+        self.metrics_request(
+            method,
+            path,
+            protocol,
+            body,
+            timeout,
+            JsonPayloads::UNRESOLVED,
+        )
+        .await
     }
 
     async fn send_json_with_timeout<T: DeserializeOwned, B: Serialize + ?Sized>(
@@ -5820,9 +5902,13 @@ impl Client {
         path: &str,
         protocol: RequestProtocol,
         body: Option<&B>,
-        timeout: Duration,
+        options: JsonRequestOptions,
         observation: &metrics::ClientObservation,
     ) -> Result<T> {
+        let JsonRequestOptions { timeout, payloads } = options;
+        if !matches!(protocol, RequestProtocol::ControlPlane) {
+            self.refuse_unsupported_protected_boundary()?;
+        }
         #[cfg(feature = "telemetry")]
         self.begin_observability_discovery(&method, path);
         let continuation_report = matches!(
@@ -5903,8 +5989,10 @@ impl Client {
                 if report.is_none() && is_task_report(path) {
                     unexternalized = Some(body.clone());
                 }
-                self.externalize_runtime_payloads(&mut body, path, protocol)
-                    .await?;
+                if payloads.externalize {
+                    self.externalize_runtime_payloads(&mut body, path, protocol)
+                        .await?;
+                }
                 self.check_activity_lease_request(path, Some(&body))?;
             }
             if let Some(mut report) = report {
@@ -7320,6 +7408,8 @@ pub struct ClientBuilder {
     control_token: Option<String>,
     worker_token: Option<String>,
     namespace: String,
+    #[cfg(feature = "payload-protection")]
+    payload_protection: Option<Arc<payload_protection::PayloadProtection>>,
     timeout: Duration,
     max_external_payload_bytes: usize,
     max_response_bytes: usize,
@@ -7399,6 +7489,18 @@ impl ClientBuilder {
         self
     }
 
+    /// Enable protection for workflow inputs and results, signal inputs, and
+    /// update and query inputs and results on the control plane. Protected
+    /// workers need a compatible SDK with the same namespace and read keys.
+    #[cfg(feature = "payload-protection")]
+    pub fn payload_protection(
+        mut self,
+        protection: Arc<payload_protection::PayloadProtection>,
+    ) -> Self {
+        self.payload_protection = Some(protection);
+        self
+    }
+
     pub fn timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
@@ -7457,6 +7559,8 @@ impl ClientBuilder {
             control_token: self.control_token,
             worker_token: self.worker_token,
             namespace: self.namespace,
+            #[cfg(feature = "payload-protection")]
+            payload_protection: self.payload_protection,
             max_external_payload_bytes: self.max_external_payload_bytes,
             max_response_bytes: self.max_response_bytes,
             worker_storage_admission: None,
@@ -22260,6 +22364,8 @@ mod tests {
     mod local_activity;
     mod nexus;
     mod path_segments;
+    #[cfg(feature = "payload-protection")]
+    mod protected_client;
     mod run_closed_settlement;
     mod runtime_payloads;
     mod runtime_uploads;

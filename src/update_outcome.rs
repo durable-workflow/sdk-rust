@@ -13,8 +13,7 @@ use std::{fmt, sync::atomic::Ordering, time::Duration};
 use serde_json::Value;
 
 use crate::{
-    decode_wire_avro_value, decode_wire_value, path_segment, AvroValue, Client, Error,
-    RequestProtocol, Result, WorkflowHandle, DEFAULT_CODEC,
+    path_segment, AvroValue, Boundary, Client, Error, RequestProtocol, Result, WorkflowHandle,
 };
 
 /// The cluster capability that advertises `GET /workflows/{id}/updates/{update_id}`.
@@ -182,7 +181,8 @@ fn unrecognized(workflow_id: &str, update_id: &str, receipt: Value) -> Error {
     }
 }
 
-fn completed_update_avro_value(receipt: &Value) -> Result<AvroValue> {
+fn completed_update_avro_value(client: &Client, receipt: &Value) -> Result<AvroValue> {
+    client.assert_protected_result_receipt(receipt, true)?;
     let envelope = receipt
         .get("result_envelope")
         .filter(|envelope| !envelope.is_null())
@@ -192,7 +192,7 @@ fn completed_update_avro_value(receipt: &Value) -> Result<AvroValue> {
                     .to_string(),
             )
         })?;
-    decode_wire_avro_value(envelope, DEFAULT_CODEC)
+    client.decode_client_payload(envelope, Boundary::UpdateResult)
 }
 
 impl Client {
@@ -229,7 +229,7 @@ impl Client {
             .get("result_envelope")
             .filter(|envelope| !envelope.is_null())
         {
-            Some(envelope) => decode_wire_value(envelope, DEFAULT_CODEC),
+            Some(envelope) => self.decode_client_json(envelope, Boundary::UpdateResult),
             None => Ok(receipt.get("result").cloned().unwrap_or(Value::Null)),
         }
     }
@@ -244,7 +244,7 @@ impl Client {
         let receipt = self
             .completed_update_outcome(workflow_id, update_id, wait_timeout_seconds)
             .await?;
-        completed_update_avro_value(&receipt)
+        completed_update_avro_value(self, &receipt)
     }
 
     /// Read an accepted update's Server receipt by update id. It writes nothing.
@@ -297,6 +297,10 @@ impl Client {
                 timeout,
             )
             .await?;
+        self.assert_protected_result_receipt(
+            &receipt,
+            receipt.get("update_status").and_then(Value::as_str) == Some("completed"),
+        )?;
         if !is_receipt_for(&receipt, workflow_id, update_id) {
             return Err(unrecognized(workflow_id, update_id, receipt));
         }
@@ -374,24 +378,30 @@ impl WorkflowHandle {
 
 impl Client {
     /// Decode a submitted update's completion-wait receipt.
-    pub(crate) fn submitted_update_value(workflow_id: &str, receipt: Value) -> Result<Value> {
+    pub(crate) fn submitted_update_value(
+        &self,
+        workflow_id: &str,
+        receipt: Value,
+    ) -> Result<Value> {
         let receipt = reject_pending_update(workflow_id, receipt, false)?;
+        self.assert_protected_result_receipt(&receipt, true)?;
         if let Some(envelope) = receipt
             .get("result_envelope")
             .filter(|envelope| !envelope.is_null())
         {
-            return decode_wire_value(envelope, DEFAULT_CODEC);
+            return self.decode_client_json(envelope, Boundary::UpdateResult);
         }
         Ok(receipt.get("result").cloned().unwrap_or(receipt))
     }
 
     /// Decode a submitted update's completion-wait receipt as a typed Avro value.
     pub(crate) fn submitted_update_avro_value(
+        &self,
         workflow_id: &str,
         receipt: Value,
     ) -> Result<AvroValue> {
         let receipt = reject_pending_update(workflow_id, receipt, false)?;
-        completed_update_avro_value(&receipt)
+        completed_update_avro_value(self, &receipt)
     }
 }
 
