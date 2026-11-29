@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Next major migration:** replay, cancellation, and heartbeat checkpoint
+  accessors return `durable_workflow::Timestamp`, a re-export of
+  `jiff::Timestamp`. Use `std::time::Duration` for positive offsets and
+  `jiff::SignedDuration` for signed differences. Workflow history continues to
+  use RFC 3339 strings and canonical UTC fields retain six fractional digits.
+  Authority timestamps explicitly refuse leap seconds, which Jiff would
+  otherwise normalize to the preceding second. (sdk-rust#283)
+
 ## 4.26.0
 
 - Durable parallel groups can cancel eligible siblings after a failure or

@@ -53,7 +53,7 @@ fn observe(history: Vec<HistoryEvent>, nested: bool) -> Value {
         };
         let time = inner.replay_now().ok();
         assert_eq!(time,inner.replay_now().ok());
-        AvroValue::from_serialize(&json!({"time":time.map(|time|time.to_rfc3339_opts(chrono::SecondsFormat::Micros,true)),"failed":failed}))
+        AvroValue::from_serialize(&json!({"time":time.map(|time|time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string()),"failed":failed}))
     })).into_json().unwrap();
     assert!(ctx.take_commands().unwrap().is_empty());
     assert!(ctx.replay_now().is_err());

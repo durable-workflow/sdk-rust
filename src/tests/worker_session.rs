@@ -21,12 +21,12 @@ fn near_expiry_affinity() -> Value {
         .duration_since(UNIX_EPOCH)
         .unwrap();
     let mut value = affinity();
-    value["lease_expires_at"] = json!(chrono::DateTime::from_timestamp(
+    value["lease_expires_at"] = json!(crate::from_unix_parts(
         deadline.as_secs() as i64,
         deadline.subsec_nanos()
     )
     .unwrap()
-    .to_rfc3339());
+    .to_string());
     value
 }
 

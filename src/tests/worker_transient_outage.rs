@@ -213,9 +213,10 @@ const COMPLETE: &str = "/api/worker/activity-tasks/retry-task/complete";
 
 fn stamp(after: Duration) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + after;
-    DateTime::from_timestamp(now.as_secs() as i64, now.subsec_nanos())
+    crate::from_unix_parts(now.as_secs() as i64, now.subsec_nanos())
         .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
 }
 
 fn activity_delivery(lease: Duration) -> String {
@@ -906,10 +907,10 @@ async fn plain_500s_then_retry_after_never_stop_polling_or_heartbeats() {
 /// `Retry-After` as an HTTP-date about two seconds from now.
 fn unavailable_until_two_seconds_from_now() -> &'static str {
     let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_secs(2);
-    let at = DateTime::from_timestamp(at.as_secs() as i64, 0).unwrap();
+    let at = crate::from_unix_parts(at.as_secs() as i64, 0).unwrap();
     let status = format!(
         "503 Service Unavailable\r\nretry-after: {}",
-        at.format("%a, %d %b %Y %H:%M:%S GMT")
+        at.strftime("%a, %d %b %Y %H:%M:%S GMT")
     );
     Box::leak(status.into_boxed_str())
 }

@@ -568,7 +568,7 @@ canonical cancellation refreshes retain their five-second budget.
 ### Workflow time and the replay clock
 
 `WorkflowContext::replay_now()` returns a replay-safe UTC
-`chrono::DateTime<Utc>` that advances with consumed history. Every replay of
+`durable_workflow::Timestamp` that advances with consumed history. Every replay of
 the same history returns the same values, so workflow code can use it for
 deadlines and elapsed time.
 
@@ -590,7 +590,7 @@ use std::time::Duration;
 use durable_workflow::{json, Worker};
 # fn configure(worker: &mut Worker) {
 worker.register_workflow("orders.wait-ready", |ctx, args| async move {
-    let deadline = ctx.replay_now()? + chrono::Duration::hours(1);
+    let deadline = ctx.replay_now()? + Duration::from_secs(3_600);
     while ctx.replay_now()? < deadline {
         if ctx.activity("orders.poll", args.clone()).await? == json!(true) {
             return Ok(json!("ready"));

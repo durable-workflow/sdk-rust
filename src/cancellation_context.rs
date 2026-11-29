@@ -1,5 +1,4 @@
 use super::*;
-use chrono::{SecondsFormat, Utc};
 use std::sync::Weak;
 
 /// One immutable local request in the ordered cancellation lineage.
@@ -78,8 +77,8 @@ pub struct CancellationContext {
     reason: Option<String>,
     requester: BTreeMap<String, String>,
     source: String,
-    requested_at: DateTime<Utc>,
-    cleanup_deadline_at: DateTime<Utc>,
+    requested_at: Timestamp,
+    cleanup_deadline_at: Timestamp,
     lineage: Vec<CancellationLineage>,
     cause: Option<RecordedCause>,
     scope_origin: Option<Box<ScopedCancellationContext>>,
@@ -223,13 +222,10 @@ impl CancellationContext {
                 "cancellation lineage does not match its request identities",
             ));
         }
-        let requested_at = DateTime::parse_from_rfc3339(context_text(value, "requested_at")?)
-            .map_err(|_| invalid_context("cancellation request timestamp is invalid"))?
-            .with_timezone(&Utc);
-        let cleanup_deadline_at =
-            DateTime::parse_from_rfc3339(context_text(value, "cleanup_deadline_at")?)
-                .map_err(|_| invalid_context("cancellation deadline timestamp is invalid"))?
-                .with_timezone(&Utc);
+        let requested_at = parse_timestamp(context_text(value, "requested_at")?)
+            .map_err(|_| invalid_context("cancellation request timestamp is invalid"))?;
+        let cleanup_deadline_at = parse_timestamp(context_text(value, "cleanup_deadline_at")?)
+            .map_err(|_| invalid_context("cancellation deadline timestamp is invalid"))?;
         if cleanup_deadline_at <= requested_at {
             return Err(invalid_context(
                 "cancellation deadline must follow the original request",
@@ -262,10 +258,8 @@ impl CancellationContext {
         };
         let root = &origin.root_context;
         let last = self.lineage.last().unwrap();
-        let authority =
-            DateTime::parse_from_rfc3339(context_text(value, "scope_authority_deadline_at")?)
-                .map_err(|_| invalid_context("scoped cancellation authority timestamp is invalid"))?
-                .with_timezone(&Utc);
+        let authority = parse_timestamp(context_text(value, "scope_authority_deadline_at")?)
+            .map_err(|_| invalid_context("scoped cancellation authority timestamp is invalid"))?;
         if self.parent_request_id.as_deref() != Some(origin.request_id())
             || self.root_request_id != root.root_request_id
             || self.root_workflow_instance_id != root.root_workflow_instance_id
@@ -333,10 +327,10 @@ impl CancellationContext {
     pub fn source(&self) -> &str {
         &self.source
     }
-    pub fn requested_at(&self) -> DateTime<Utc> {
+    pub fn requested_at(&self) -> Timestamp {
         self.requested_at
     }
-    pub fn deadline(&self) -> DateTime<Utc> {
+    pub fn deadline(&self) -> Timestamp {
         self.cleanup_deadline_at
     }
     pub fn scope_origin(&self) -> Option<&ScopedCancellationContext> {
@@ -374,7 +368,7 @@ impl CancellationContext {
             .map_err(|_| Error::WorkflowStatePoisoned)?
             .cancellation_time()?;
         Ok((self.cleanup_deadline_at - time)
-            .to_std()
+            .try_into()
             .unwrap_or(Duration::ZERO))
     }
 
@@ -396,8 +390,8 @@ impl CancellationContext {
             "root_workflow_run_id": self.root_workflow_run_id,
             "parent_request_id": self.parent_request_id, "reason": self.reason,
             "requester": self.requester, "source": self.source,
-            "requested_at": self.requested_at.to_rfc3339_opts(SecondsFormat::Micros, true),
-            "cleanup_deadline_at": self.cleanup_deadline_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "requested_at": format_microseconds(self.requested_at),
+            "cleanup_deadline_at": format_microseconds(self.cleanup_deadline_at),
             "lineage": self.lineage.iter().map(CancellationLineage::to_value).collect::<Vec<_>>(),
         });
         match self.cause {
@@ -420,7 +414,7 @@ pub struct ScopedCancellationLineage {
     workflow_instance_id: String,
     workflow_run_id: String,
     scope_id: String,
-    cleanup_deadline_at: DateTime<Utc>,
+    cleanup_deadline_at: Timestamp,
 }
 
 impl ScopedCancellationLineage {
@@ -436,7 +430,7 @@ impl ScopedCancellationLineage {
     pub fn scope_id(&self) -> &str {
         &self.scope_id
     }
-    pub fn deadline(&self) -> DateTime<Utc> {
+    pub fn deadline(&self) -> Timestamp {
         self.cleanup_deadline_at
     }
 
@@ -444,7 +438,7 @@ impl ScopedCancellationLineage {
         json!({
             "request_id": self.request_id, "workflow_instance_id": self.workflow_instance_id,
             "workflow_run_id": self.workflow_run_id, "scope_id": self.scope_id,
-            "cleanup_deadline_at": self.cleanup_deadline_at.to_rfc3339_opts(SecondsFormat::Micros, true),
+            "cleanup_deadline_at": format_microseconds(self.cleanup_deadline_at),
         })
     }
 }
@@ -492,7 +486,7 @@ impl ScopedCancellationContext {
                 invalid_context("scope remaining() requires its original consumed delivery")
             })?;
         Ok((self.deadline().min(*ceiling) - state.cancellation_time()?)
-            .to_std()
+            .try_into()
             .unwrap_or(Duration::ZERO))
     }
 
@@ -516,7 +510,7 @@ impl ScopedCancellationContext {
             lineage.push(json!({"request_id":context.request_id(),
                 "workflow_instance_id":local.workflow_instance_id(),
                 "workflow_run_id":local.workflow_run_id(), "scope_id":"root",
-                "cleanup_deadline_at":context.deadline().to_rfc3339_opts(SecondsFormat::Micros, true)}));
+                "cleanup_deadline_at":format_microseconds(context.deadline())}));
         } else {
             root["request_id"] = json!(context.root_request_id());
             root["parent_request_id"] = Value::Null;
@@ -524,7 +518,7 @@ impl ScopedCancellationContext {
             lineage.extend(context.lineage().iter().map(|entry| json!({
                 "request_id":entry.request_id(), "workflow_instance_id":entry.workflow_instance_id(),
                 "workflow_run_id":entry.workflow_run_id(), "scope_id":"root",
-                "cleanup_deadline_at":context.deadline().to_rfc3339_opts(SecondsFormat::Micros, true)})));
+                "cleanup_deadline_at":format_microseconds(context.deadline())})));
         }
         Self::from_value(
             &json!({"schema":"durable-workflow.scoped-cancellation-context/v1",
@@ -586,12 +580,10 @@ impl ScopedCancellationContext {
                 workflow_instance_id: context_text(entry, "workflow_instance_id")?.to_owned(),
                 workflow_run_id: context_text(entry, "workflow_run_id")?.to_owned(),
                 scope_id: context_text(entry, "scope_id")?.to_owned(),
-                cleanup_deadline_at: DateTime::parse_from_rfc3339(context_text(
-                    entry,
-                    "cleanup_deadline_at",
-                )?)
-                .map_err(|_| invalid_context("scoped cancellation deadline timestamp is invalid"))?
-                .with_timezone(&Utc),
+                cleanup_deadline_at: parse_timestamp(context_text(entry, "cleanup_deadline_at")?)
+                    .map_err(|_| {
+                    invalid_context("scoped cancellation deadline timestamp is invalid")
+                })?,
             };
             if index == 0
                 && (address.request_id != root.request_id
@@ -667,13 +659,13 @@ impl ScopedCancellationContext {
     pub fn root_scope_id(&self) -> &str {
         &self.lineage[0].scope_id
     }
-    pub fn requested_at(&self) -> DateTime<Utc> {
+    pub fn requested_at(&self) -> Timestamp {
         self.root_context.requested_at()
     }
-    pub fn root_deadline(&self) -> DateTime<Utc> {
+    pub fn root_deadline(&self) -> Timestamp {
         self.root_context.deadline()
     }
-    pub fn deadline(&self) -> DateTime<Utc> {
+    pub fn deadline(&self) -> Timestamp {
         self.lineage.last().unwrap().cleanup_deadline_at
     }
     pub fn to_value(&self) -> Value {

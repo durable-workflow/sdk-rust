@@ -122,7 +122,8 @@ process logs.
 
 `tests/replay_clock_redrive_server.rs` is an ignored Linux qualifier for the
 published-package Server #980 cohort. Copy it into a fresh exact-registry
-consumer with `chrono`, `sha2`, `serde_json` and Tokio available. The caller
+consumer with `jiff`, `sha2`, `serde_json` and Tokio available. Use the
+fixture from the selected SDK tag when verifying an earlier SDK. The caller
 must bind the package/source/lock/build/executable and qualified native 3.11
 index/platform/source identities before selecting the runtime. Use the same
 isolated numeric-loopback environment and synthetic authentication as above.

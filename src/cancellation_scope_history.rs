@@ -2,7 +2,6 @@
 //! These facts alone grant no callback, stop, or publication authority.
 
 use super::*;
-use chrono::{SecondsFormat, Utc};
 use serde::ser::{SerializeMap, SerializeSeq};
 
 const FIELDS: [&str; 4] = [
@@ -55,18 +54,17 @@ fn positive(value: &Value) -> bool {
         .is_some_and(|value| value > 0 && value <= i64::MAX as u64)
 }
 
-pub(super) fn timestamp(value: &Value) -> Result<DateTime<Utc>> {
+pub(super) fn timestamp(value: &Value) -> Result<Timestamp> {
     value
         .as_str()
-        .and_then(|value| DateTime::parse_from_rfc3339(value).ok())
-        .map(|value| value.with_timezone(&Utc))
+        .and_then(|value| parse_timestamp(value).ok())
         .ok_or_else(|| invalid("scope authority requires an original timestamp with timezone"))
 }
 
 pub(super) fn boundary_scope_states(
     context: &ScopedCancellationContext,
     preparation: &Value,
-) -> Result<BTreeMap<String, (ScopedCancellationContext, DateTime<Utc>)>> {
+) -> Result<BTreeMap<String, (ScopedCancellationContext, Timestamp)>> {
     let mut states = BTreeMap::from([(
         context.scope_id().to_owned(),
         (
@@ -98,7 +96,7 @@ pub(super) fn boundary_scope_states(
 fn delivery_scope_states(
     delivery: &HistoryEvent,
     prefix: &[HistoryEvent],
-) -> Result<BTreeMap<String, (ScopedCancellationContext, DateTime<Utc>)>> {
+) -> Result<BTreeMap<String, (ScopedCancellationContext, Timestamp)>> {
     let preparations: Vec<_> = prefix
         .iter()
         .filter(|row| {
@@ -199,7 +197,7 @@ fn cleanup_timer(event: &HistoryEvent, prefix: &[HistoryEvent]) -> Result<bool> 
     Ok(true)
 }
 
-fn event_time(event: &HistoryEvent) -> Result<DateTime<Utc>> {
+fn event_time(event: &HistoryEvent) -> Result<Timestamp> {
     timestamp(
         event
             .raw
@@ -225,8 +223,8 @@ fn event_sequence(event: &HistoryEvent) -> Result<u64> {
         .and_then(Value::as_u64)
         .ok_or_else(|| invalid("scope proof lacks canonical event order"))
 }
-fn canonical_time(time: DateTime<Utc>) -> String {
-    time.to_rfc3339_opts(SecondsFormat::Micros, true)
+fn canonical_time(time: Timestamp) -> String {
+    format_microseconds(time)
 }
 fn policy(value: &Value) -> bool {
     matches!(
@@ -667,7 +665,7 @@ fn descendants_from_prefix(
     prefix: &[HistoryEvent],
     scope: &str,
     run: &str,
-    authority: DateTime<Utc>,
+    authority: Timestamp,
 ) -> Result<Value> {
     let openings: BTreeMap<_, _> = prefix
         .iter()
@@ -772,7 +770,7 @@ fn descendants_from_prefix(
 #[derive(Clone, Debug)]
 pub(super) struct ScopeRequest {
     pub context: ScopedCancellationContext,
-    pub timestamp: DateTime<Utc>,
+    pub timestamp: Timestamp,
     pub history_index: usize,
 }
 
@@ -780,7 +778,7 @@ pub(super) struct ScopeRequest {
 pub(super) struct ScopeBoundary {
     pub context: ScopedCancellationContext,
     pub boundary: CancellationDelivery,
-    pub authority_deadline: DateTime<Utc>,
+    pub authority_deadline: Timestamp,
     pub event: HistoryEvent,
 }
 
@@ -1230,17 +1228,17 @@ impl CancellationScopeDeliveryBudget {
     }
 
     /// Narrow the original budget, without granting a new request or lease.
-    pub fn restrict(&mut self, authority_deadline: DateTime<Utc>) -> Result<()> {
+    pub fn restrict(&mut self, authority_deadline: Timestamp) -> Result<()> {
         let unix = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_err(|_| Error::Timeout)?;
-        let now = DateTime::<Utc>::from_timestamp(
+        let now = from_unix_parts(
             i64::try_from(unix.as_secs()).map_err(|_| Error::Timeout)?,
             unix.subsec_nanos(),
         )
         .ok_or(Error::Timeout)?;
         let remaining = (authority_deadline - now)
-            .to_std()
+            .try_into()
             .unwrap_or(Duration::ZERO);
         self.expires_at = self.expires_at.min(tokio::time::Instant::now() + remaining);
         self.remaining()
@@ -1272,7 +1270,7 @@ impl CancellationScopeDeliveryReceipt {
     pub fn boundary(&self) -> &CancellationDelivery {
         &self.preparation.boundary
     }
-    pub fn authority_deadline(&self) -> DateTime<Utc> {
+    pub fn authority_deadline(&self) -> Timestamp {
         self.preparation.authority_deadline
     }
     pub fn history(&self) -> &[HistoryEvent] {

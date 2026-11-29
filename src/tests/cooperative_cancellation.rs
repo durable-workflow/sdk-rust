@@ -50,14 +50,16 @@ fn scoped_run_native_child_and_grandchild_preserve_every_origin_and_original_bud
         assert_eq!(
             context
                 .requested_at()
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string(),
             "2026-10-04T00:00:00.123456Z"
         );
         let origin = context.scope_origin().unwrap();
         assert_eq!(
             origin
                 .root_deadline()
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string(),
             "2026-10-04T00:00:30.123456Z"
         );
         assert_eq!(origin.requested_at(), context.requested_at());
@@ -86,7 +88,8 @@ fn scoped_run_native_child_and_grandchild_preserve_every_origin_and_original_bud
         assert_eq!(
             context
                 .deadline()
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string(),
             deadline
         );
         assert!(matches!(
@@ -796,7 +799,7 @@ fn cooperative_context_retains_original_snapshot_and_detached_copies() {
     );
     assert_eq!(
         context.deadline() - context.requested_at(),
-        chrono::Duration::seconds(30)
+        jiff::SignedDuration::from_secs(30)
     );
 }
 
@@ -5717,7 +5720,8 @@ fn scoped_child_of(root: &CancellationContext) -> Value {
     child.as_object_mut().unwrap().remove("cause");
     let deadline = origin
         .deadline()
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string();
     child["schema"] = json!("durable-workflow.cancellation-context/v2");
     child["request_id"] = json!("req-child");
     child["parent_request_id"] = json!(origin.request_id());

@@ -1,8 +1,8 @@
 //! Worker-held session routing. Session memory is never durable workflow state.
 
 use crate::{
-    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, HandlerKind, HistoryEvent,
-    RequestProtocol, Result,
+    parse_timestamp, percent_encode_path_segment, unix_parts, ActivityCall, AvroValue, Client,
+    Error, HandlerKind, HistoryEvent, RequestProtocol, Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -205,10 +205,9 @@ impl WorkerSession {
             ));
         }
         let expires = lease_deadline(affinity)?;
-        let ttl =
-            chrono::DateTime::parse_from_rfc3339(affinity["ttl_expires_at"].as_str().unwrap())
-                .map_err(|_| invalid("invalid session TTL deadline"))?;
-        let ttl = (ttl.timestamp(), ttl.timestamp_subsec_nanos());
+        let ttl = parse_timestamp(affinity["ttl_expires_at"].as_str().unwrap())
+            .map_err(|_| invalid("invalid session TTL deadline"))?;
+        let ttl = unix_parts(ttl);
         let mut state = self
             .state
             .lock()
@@ -233,14 +232,13 @@ fn lease_deadline(affinity: &Value) -> Result<Instant> {
     for field in ["lease_expires_at", "ttl_expires_at"] {
         let deadline = affinity[field]
             .as_str()
-            .and_then(|value| chrono::DateTime::parse_from_rfc3339(value).ok())
+            .and_then(|value| parse_timestamp(value).ok())
             .ok_or_else(|| invalid("session receipt requires valid lease and TTL deadlines"))?;
-        let timestamp = deadline.timestamp();
+        let (timestamp, nanos) = unix_parts(deadline);
         if timestamp < 0 {
             return Err(invalid("session lease or TTL already expired"));
         }
-        let deadline = std::time::UNIX_EPOCH
-            + Duration::new(timestamp as u64, deadline.timestamp_subsec_nanos());
+        let deadline = std::time::UNIX_EPOCH + Duration::new(timestamp as u64, nanos);
         let remaining = deadline
             .duration_since(now)
             .map_err(|_| invalid("session lease or TTL already expired"))?;

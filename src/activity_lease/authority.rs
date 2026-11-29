@@ -2,9 +2,9 @@
 
 use super::MAX_REQUEST_WINDOW;
 use crate::{
-    percent_encode_path_segment, wait_for_worker_stop, Client, Error, Result, WorkerSession,
+    format_microseconds, parse_timestamp, percent_encode_path_segment, wait_for_worker_stop,
+    Client, Error, Result, Timestamp, WorkerSession,
 };
-use chrono::{DateTime, FixedOffset, SecondsFormat};
 use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::{
@@ -17,8 +17,6 @@ use tokio::time::Instant as Clock;
 
 mod session;
 
-type Timestamp = DateTime<FixedOffset>;
-
 fn lost(message: &str) -> Error {
     Error::ActivityExecutionAbandoned(format!("activity lease: {message}"))
 }
@@ -27,9 +25,8 @@ fn timestamp(value: &Value) -> Result<Timestamp> {
     let text = value
         .as_str()
         .ok_or_else(|| lost("missing original UTC6 timing"))?;
-    let date =
-        DateTime::parse_from_rfc3339(text).map_err(|_| lost("invalid original UTC6 timing"))?;
-    if date.to_rfc3339_opts(SecondsFormat::Micros, true) != text {
+    let date = parse_timestamp(text).map_err(|_| lost("invalid original UTC6 timing"))?;
+    if format_microseconds(date) != text {
         return Err(lost(
             "original timing must be UTC with six fractional digits",
         ));
@@ -38,8 +35,8 @@ fn timestamp(value: &Value) -> Result<Timestamp> {
 }
 
 fn duration(later: Timestamp, earlier: Timestamp) -> Result<Duration> {
-    let value = (later - earlier)
-        .to_std()
+    let value: Duration = (later - earlier)
+        .try_into()
         .map_err(|_| lost("expired timing"))?;
     if value.is_zero() {
         return Err(lost("expired timing"));
@@ -53,8 +50,10 @@ fn until(start: Clock, later: Timestamp, earlier: Timestamp) -> Result<Clock> {
         .ok_or_else(|| lost("timing exceeds the local clock"))
 }
 
-fn interval(seconds: i64) -> Result<chrono::TimeDelta> {
-    chrono::TimeDelta::try_seconds(seconds)
+fn interval(seconds: i64) -> Result<jiff::SignedDuration> {
+    seconds
+        .checked_mul(1_000)
+        .map(|_| jiff::SignedDuration::from_secs(seconds))
         .ok_or_else(|| lost("heartbeat interval is out of range"))
 }
 
@@ -172,8 +171,8 @@ impl State {
                 .zip(heartbeat_interval)
                 .map(|(bound, seconds)| {
                     bound
-                        .checked_sub_signed(interval(seconds)?)
-                        .ok_or_else(|| lost("heartbeat timing underflow"))
+                        .checked_sub(interval(seconds)?)
+                        .map_err(|_| lost("heartbeat timing underflow"))
                 })
                 .transpose()?,
             heartbeat_interval,
@@ -293,8 +292,8 @@ impl State {
         }
         if let Some(interval) = self.heartbeat_interval {
             let deadline = progress
-                .checked_add_signed(self::interval(interval)?)
-                .ok_or_else(|| lost("heartbeat deadline overflow"))?;
+                .checked_add(self::interval(interval)?)
+                .map_err(|_| lost("heartbeat deadline overflow"))?;
             let heartbeat_until = until(started, deadline, progress)?;
             if heartbeat_until <= Clock::now() {
                 return Err(lost("heartbeat progress consumed in transport"));

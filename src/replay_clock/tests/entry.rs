@@ -44,10 +44,18 @@ fn entry_carrier_accepts_only_a_complete_v1_object_for_this_run() {
     assert_eq!(
         parsed
             .started_at
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string(),
         ENTRY
     );
-    assert_eq!(parsed.started_at.timestamp_subsec_micros(), 891_234);
+    assert_eq!(
+        parsed
+            .started_at
+            .as_nanosecond()
+            .rem_euclid(1_000_000_000)
+            .div_euclid(1_000),
+        891_234
+    );
     assert!(!parsed.redrive);
     assert!(
         entry(&task(carrier("redrive_replayed_started_at", ENTRY)))
@@ -59,7 +67,10 @@ fn entry_carrier_accepts_only_a_complete_v1_object_for_this_run() {
         "2026-03-04T05:06:07.000000Z",
     )))
     .unwrap();
-    assert_eq!(whole.started_at.timestamp_subsec_nanos(), 0);
+    assert_eq!(
+        whole.started_at.as_nanosecond().rem_euclid(1_000_000_000),
+        0
+    );
 
     assert_eq!(entry(&json!({"run_id":RUN})), None);
     assert_eq!(entry(&task(Value::Null)), None);
@@ -157,11 +168,8 @@ fn entry_read_returns_the_carrier_and_replays_identically() {
                 assert_eq!(read(&inner), entry, "repeated reads are stable");
                 inner.sleep(Duration::from_secs(1)).await?;
                 let timer = read(&inner);
-                let elapsed = (inner.replay_now()?
-                    - DateTime::parse_from_rfc3339(&entry)
-                        .unwrap()
-                        .with_timezone(&Utc))
-                .num_milliseconds();
+                let elapsed =
+                    (inner.replay_now()? - crate::parse_timestamp(&entry).unwrap()).as_millis();
                 AvroValue::from_serialize(
                     &json!({"entry":entry,"timer":timer,"elapsed_ms":elapsed}),
                 )
@@ -301,7 +309,8 @@ fn entry_carrier_does_not_open_cancellation_callbacks() {
         state
             .replay_time()
             .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string(),
         ENTRY
     );
     state.cancellation_clock = Some(crate::cancellation_replay_clock::ReplayClock::new(
@@ -321,7 +330,7 @@ fn entry_carrier_reaches_the_workflow_task_execution_path() {
     worker.register_workflow("clock", |ctx, _args| async move {
         Ok(json!(ctx
             .replay_now()
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+            .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
             .ok()))
     });
     let wire = json!({
@@ -347,7 +356,8 @@ fn entry_reading_worker() -> Worker {
     worker.register_replayed_workflow("clock", String::new, |ctx, _args, state| async move {
         let entry = ctx
             .replay_now()?
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true);
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string();
         state.update(|value| *value = entry.clone())?;
         Ok(json!(entry))
     });
@@ -368,7 +378,7 @@ fn tolerant_worker() -> Worker {
     worker.register_replayed_workflow("clock", String::new, |ctx, _args, state| async move {
         let entry = ctx.replay_now().map_or_else(
             |_| "none".to_string(),
-            |time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            |time| time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
         );
         state.update(|value| *value = entry.clone())?;
         Ok(json!(entry))
@@ -551,7 +561,7 @@ async fn an_empty_group_keeps_the_entry_clock_and_its_attestation_rule() {
             ctx.parallel(Vec::new()).await?;
             let read = ctx.replay_now().map_or_else(
                 |_| "none".to_string(),
-                |time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+                |time| time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
             );
             state.update(|value| *value = read.clone())?;
             Ok(json!(read))
@@ -615,7 +625,7 @@ async fn update_validation_rebuild_follows_the_validation_tasks_attestation() {
     worker.register_replayed_workflow("clock", String::new, |ctx, _args, state| async move {
         let entry = ctx.replay_now().map_or_else(
             |_| "none".to_string(),
-            |time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            |time| time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string(),
         );
         state.update(|value| *value = entry)?;
         ctx.sleep(Duration::from_secs(3600)).await?;

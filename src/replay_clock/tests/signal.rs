@@ -21,7 +21,7 @@ fn signal(sequence: u64, time: &str) -> Vec<HistoryEvent> {
 fn time(ctx: &WorkflowContext) -> Option<String> {
     ctx.replay_now()
         .ok()
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+        .map(|time| time.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
 }
 
 fn observe(history: Vec<HistoryEvent>) -> Value {
@@ -198,7 +198,8 @@ fn replay_now_signal_time_and_reuse_do_not_borrow_unrelated_authority() {
     assert_eq!(
         snapshot_time(&history, DEFAULT_CODEC)
             .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string(),
         "2025-12-01T00:00:00.123456Z"
     );
     history[1].payload["reused_recorded_at"] = json!("invalid");
@@ -314,7 +315,8 @@ async fn replay_now_signal_queries_use_the_selected_existing_prefix() {
     worker.register_query("signal-clock", "snapshot", |ctx, _| async move {
         Ok(json!(ctx
             .replay_now()?
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string()))
     });
     worker.register_replayed_query::<u64, _, _>(
         "signal-clock",
@@ -322,7 +324,8 @@ async fn replay_now_signal_queries_use_the_selected_existing_prefix() {
         |ctx, _, _| async move {
             Ok(json!(ctx
                 .replay_now()?
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+                .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string()))
         },
     );
     let mut history = signal(1, SIGNAL_TIME);

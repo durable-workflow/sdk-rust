@@ -1,5 +1,6 @@
 //! Bounded portable observations, never task/receipt/lease authority.
 
+use crate::{from_unix_parts, parse_timestamp};
 use std::collections::HashMap;
 
 use opentelemetry::{
@@ -67,7 +68,7 @@ pub(crate) fn retain_poll_observations(
         .duration_since(std::time::UNIX_EPOCH)
         .ok()
         .and_then(|elapsed| {
-            chrono::DateTime::<chrono::Utc>::from_timestamp(
+            from_unix_parts(
                 i64::try_from(elapsed.as_secs()).ok()?,
                 elapsed.subsec_nanos(),
             )
@@ -95,7 +96,7 @@ pub(crate) fn retain_poll_observations(
         && task.get("lease_expires_at").is_none_or(|deadline| {
             deadline
                 .as_str()
-                .and_then(|deadline| chrono::DateTime::parse_from_rfc3339(deadline).ok())
+                .and_then(|deadline| parse_timestamp(deadline).ok())
                 .is_some_and(|deadline| now.is_some_and(|now| deadline > now))
         });
     if !valid {

@@ -8,9 +8,10 @@ const HEARTBEAT: &str = "/api/worker/activity-tasks/lease-task/heartbeat";
 
 fn timestamp(after: Duration) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + after;
-    DateTime::from_timestamp(now.as_secs() as i64, now.subsec_nanos())
+    crate::from_unix_parts(now.as_secs() as i64, now.subsec_nanos())
         .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
 }
 
 fn delivery() -> Value {
@@ -300,10 +301,11 @@ fn heartbeat_budget(path: &str, body: &str, number: usize) -> Option<(&'static s
     if path == POLL {
         let mut wire = delivery();
         wire["task"]["retry_policy"] = json!({"heartbeat_timeout":1});
-        let delivered =
-            DateTime::parse_from_rfc3339(wire["server_time"].as_str().unwrap()).unwrap();
-        wire["task"]["deadlines"]["heartbeat"] = json!((delivered + chrono::TimeDelta::seconds(1))
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+        let delivered = crate::parse_timestamp(wire["server_time"].as_str().unwrap()).unwrap();
+        wire["task"]["deadlines"]["heartbeat"] = json!((delivered
+            + jiff::SignedDuration::from_secs(1))
+        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string());
         return Some(("200 OK", wire.to_string()));
     }
     if path == HEARTBEAT {

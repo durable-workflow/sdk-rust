@@ -6,10 +6,10 @@
 //! advice is shared by a Client's clones, so every lane of a worker backs off
 //! together, and any successful answer clears it.
 
+use crate::from_unix_parts;
+use jiff::fmt::rfc2822::DateTimeParser;
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
-
-use chrono::{DateTime, Utc};
 
 /// The longest `Retry-After` a worker honors.
 pub(crate) const CAP: Duration = Duration::from_secs(30);
@@ -22,13 +22,10 @@ pub(crate) fn parse(value: &str, now: SystemTime) -> Option<Duration> {
         // An overlong number is still a valid, very long delay.
         return Some(value.parse().map_or(CAP, Duration::from_secs).min(CAP));
     }
-    let at = DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .with_timezone(&Utc);
+    let at = DateTimeParser::new().parse_timestamp(value).ok()?;
     let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    let now =
-        DateTime::<Utc>::from_timestamp(i64::try_from(now.as_secs()).ok()?, now.subsec_nanos())?;
-    Some((at - now).to_std().unwrap_or(Duration::ZERO).min(CAP))
+    let now = from_unix_parts(i64::try_from(now.as_secs()).ok()?, now.subsec_nanos())?;
+    Some((at - now).try_into().unwrap_or(Duration::ZERO).min(CAP))
 }
 
 /// The newest `Retry-After` deadline the Server advised.

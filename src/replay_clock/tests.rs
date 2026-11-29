@@ -41,7 +41,8 @@ fn read(context: &WorkflowContext) -> String {
     context
         .replay_now()
         .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+        .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+        .to_string()
 }
 
 fn ready(context: &WorkflowContext, mut future: WorkflowFuture) -> AvroValue {
@@ -60,17 +61,25 @@ fn replay_now_deadline_loop_advances_and_cold_replays_identically() {
     let execute = || {
         let ctx = context(history.clone());
         let future_ctx = ctx.clone();
-        ready(&ctx,Box::pin(async move {
-            let initial=future_ctx.replay_now()?; let deadline=initial+chrono::Duration::seconds(3);
-            let mut times=vec![];
-            while future_ctx.replay_now()?<deadline {
-                assert_eq!(future_ctx.replay_now()?,future_ctx.replay_now()?);
-                future_ctx.sleep(Duration::from_secs(1)).await?;
-                times.push(read(&future_ctx));
-                assert!(times.len()<=3);
-            }
-            AvroValue::from_serialize(&json!({"times":times,"elapsed":(future_ctx.replay_now()?-initial).num_seconds()}))
-        })).into_json().unwrap()
+        ready(
+            &ctx,
+            Box::pin(async move {
+                let initial = future_ctx.replay_now()?;
+                let deadline = initial + jiff::SignedDuration::from_secs(3);
+                let mut times = vec![];
+                while future_ctx.replay_now()? < deadline {
+                    assert_eq!(future_ctx.replay_now()?, future_ctx.replay_now()?);
+                    future_ctx.sleep(Duration::from_secs(1)).await?;
+                    times.push(read(&future_ctx));
+                    assert!(times.len() <= 3);
+                }
+                AvroValue::from_serialize(
+                    &json!({"times":times,"elapsed":(future_ctx.replay_now()?-initial).as_secs()}),
+                )
+            }),
+        )
+        .into_json()
+        .unwrap()
     };
     let first = execute();
     assert_eq!(first, execute());
@@ -257,7 +266,9 @@ fn replay_now_snapshot_prefix_and_update_handler_are_exact_and_immutable() {
     assert_eq!(
         snapshot_time(&history, DEFAULT_CODEC)
             .unwrap()
-            .timestamp_subsec_micros(),
+            .as_nanosecond()
+            .rem_euclid(1_000_000_000)
+            .div_euclid(1_000),
         0
     );
     let saved = serde_json::to_value(&history).unwrap();
@@ -278,7 +289,9 @@ fn replay_now_snapshot_prefix_and_update_handler_are_exact_and_immutable() {
     assert_eq!(
         update_time(std::slice::from_ref(&accepted), "u1")
             .unwrap()
-            .timestamp_subsec_micros(),
+            .as_nanosecond()
+            .rem_euclid(1_000_000_000)
+            .div_euclid(1_000),
         123456
     );
     assert!(update_time(std::slice::from_ref(&accepted), "u2").is_none());
@@ -292,13 +305,13 @@ async fn replay_now_actual_query_and_update_callbacks_use_their_own_prefix() {
     worker.register_query("clock", "inspect", |ctx, _args| async move {
         Ok(json!(ctx
             .replay_now()
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+            .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
             .ok()))
     });
     worker.register_update("clock", "inspect", |ctx, _args| async move {
         Ok(json!(ctx
             .replay_now()
-            .map(|t| t.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+            .map(|t| t.strftime("%Y-%m-%dT%H:%M:%S%.6fZ").to_string())
             .ok()))
     });
     let mut history = vec![start()];
@@ -492,7 +505,8 @@ async fn replay_now_reconstructed_query_uses_consumed_prefix_not_snapshot_tail()
         |ctx, _state, _args| async move {
             Ok(json!(ctx
                 .replay_now()?
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+                .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string()))
         },
     );
     let mut history = vec![start()];

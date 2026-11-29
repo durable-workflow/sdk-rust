@@ -364,17 +364,17 @@ async fn replay_now_child_snapshot_and_reconstructed_queries_use_their_actual_pr
         },
     );
     worker.register_query("clock-child-parent", "snapshot", |ctx, _args| async move {
-        Ok(json!(ctx.replay_now().ok().map(
-            |time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-        )))
+        Ok(json!(ctx.replay_now().ok().map(|time| time
+            .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+            .to_string())))
     });
     worker.register_replayed_query::<u64, _, _>(
         "clock-child-parent",
         "reconstructed",
         |ctx, _state, _args| async move {
-            Ok(json!(ctx.replay_now().ok().map(
-                |time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-            )))
+            Ok(json!(ctx.replay_now().ok().map(|time| time
+                .strftime("%Y-%m-%dT%H:%M:%S%.6fZ")
+                .to_string())))
         },
     );
     let mut history = child(1, "ChildRunCompleted", CHILD_TIME);

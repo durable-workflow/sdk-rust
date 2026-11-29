@@ -102,8 +102,8 @@ use std::{
 
 use apache_avro::{from_avro_datum, to_avro_datum, types::Value as AvroDatum, Schema};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
-use chrono::DateTime;
 use futures_util::{future::OptionFuture, task::noop_waker_ref, FutureExt as _};
+pub use jiff::Timestamp;
 pub use local_activity::LocalActivityOptions;
 pub use raw_request::{
     worker_protocol_compatible, HttpRefusal, RawMethod, RawRequest, RawResponse,
@@ -118,9 +118,15 @@ use sha2::{Digest, Sha256};
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 use thiserror::Error;
+use timestamp::{
+    format_microseconds, format_variable_precision, from_unix_parts, parse_timestamp, unix_parts,
+    valid_timestamp_text,
+};
 pub use update_outcome::{UpdatePending, UpdateWaitStage};
 pub use uuid::Uuid;
 pub use worker_session::{WorkerSession, WorkerSessionOptions};
+
+mod timestamp;
 
 pub const WORKER_PROTOCOL_VERSION: &str = "1.20";
 pub const MINIMUM_WORKER_PROTOCOL_VERSION: &str = "1.19";
@@ -1105,7 +1111,7 @@ impl SearchAttributeValue {
             Self::DateTime(value) => {
                 let value =
                     normalize_string(value, "datetime", MAX_SEARCH_ATTRIBUTE_STRING_LENGTH)?;
-                if DateTime::parse_from_rfc3339(&value).is_err() {
+                if !valid_timestamp_text(&value) {
                     return Err(SearchAttributeUpdateError::InvalidDateTime(key.to_string()));
                 }
                 Ok(Self::DateTime(value))
@@ -1788,7 +1794,7 @@ impl ScheduleOrigin {
             .payload
             .get("occurrence_time")
             .and_then(Value::as_str)
-            .filter(|time| DateTime::parse_from_rfc3339(time).is_ok())
+            .filter(|time| valid_timestamp_text(time))
             .map(str::to_string);
         let trigger_number = event
             .payload
@@ -6938,10 +6944,10 @@ fn poll_lease_deadline(
     wire: &Value,
     requested: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
-    let parse = |value: &Value| DateTime::parse_from_rfc3339(value.as_str()?).ok();
+    let parse = |value: &Value| parse_timestamp(value.as_str()?).ok();
     let expires = parse(&wire["task"]["lease_expires_at"])?;
     let server = parse(&wire["server_time"])?;
-    requested.checked_add((expires - server).to_std().ok()?)
+    requested.checked_add((expires - server).try_into().ok()?)
 }
 
 fn worker_storage_admission_body(error: &Error) -> Option<Value> {
@@ -8602,7 +8608,7 @@ pub struct QueryContext {
     workflow_input_avro_value: AvroValue,
     history_events: Arc<Vec<HistoryEvent>>,
     signal_events: Arc<Vec<QuerySignal>>,
-    replay_time: Option<DateTime<chrono::Utc>>,
+    replay_time: Option<Timestamp>,
 }
 
 impl QueryContext {
@@ -18611,8 +18617,7 @@ fn condition_reopen_timeout(
             .filter(|value| !value.is_null())
             .or_else(|| event.raw.get("recorded_at"))
             .and_then(Value::as_str)
-            .and_then(|time| DateTime::parse_from_rfc3339(time).ok())
-            .map(|time| time.with_timezone(&chrono::Utc))
+            .and_then(|time| parse_timestamp(time).ok())
     };
     let opened_at = history
         .iter()
@@ -18630,7 +18635,7 @@ fn condition_reopen_timeout(
     let (Some(opened_at), Some(latest)) = (opened_at, latest) else {
         return Some(authored);
     };
-    let elapsed_ms = i128::from((latest - opened_at).num_milliseconds().max(0));
+    let elapsed_ms = (latest - opened_at).as_millis().max(0);
     let remaining_ms = i128::from(authored) * 1000 - elapsed_ms;
     if remaining_ms <= 0 {
         return Some(0);
@@ -19351,8 +19356,7 @@ impl ActivityContext {
     /// Producer acknowledgement time, with full fractional precision.
     pub fn last_heartbeat_at(
         &self,
-    ) -> std::result::Result<Option<&DateTime<chrono::Utc>>, ActivityHeartbeatResumeUnavailable>
-    {
+    ) -> std::result::Result<Option<&Timestamp>, ActivityHeartbeatResumeUnavailable> {
         Ok(self
             .last_heartbeat_checkpoint()?
             .map(|value| value.acknowledged_at()))
@@ -21709,7 +21713,7 @@ fn workflow_failure_command(
             "WorkflowCancellationRequested",
             "durable_workflow::CancellationScopeRequested",
             json!({"reason":"scope_cancelled", "request_id":cancellation.context.request_id(),
-                "cleanup_deadline_at":cancellation.context.deadline().to_rfc3339(),
+                "cleanup_deadline_at":format_variable_precision(cancellation.context.deadline()),
                 "cancellation":cancellation.context.to_value()}),
         ),
         Error::NonDeterministicReplay(_) => (

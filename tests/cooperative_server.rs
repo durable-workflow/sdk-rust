@@ -1384,9 +1384,7 @@ async fn qualify_scoped_remote_stop(grouped: bool, policy: CancellationPolicy) {
         .find(|row| row["event_type"] == "WorkflowCompleted")
         .unwrap();
     assert!(
-        chrono::DateTime::parse_from_rfc3339(terminal["timestamp"].as_str().unwrap())
-            .unwrap()
-            .with_timezone(&chrono::Utc)
+        str::parse::<jiff::Timestamp>(terminal["timestamp"].as_str().unwrap()).unwrap()
             < context.deadline()
     );
     if policy == CancellationPolicy::WaitCancellationCompleted {
@@ -1524,17 +1522,12 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     let replacement = run_scope_worker(&client, &queue, &format!("{queue}-replacement"));
     replacement.register().await.unwrap();
     let deadline =
-        chrono::DateTime::parse_from_rfc3339(&accepted.cancellation_request.cleanup_deadline_at)
-            .unwrap();
+        str::parse::<jiff::Timestamp>(&accepted.cancellation_request.cleanup_deadline_at).unwrap();
     let wall = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap();
-    let now =
-        chrono::DateTime::<chrono::Utc>::from_timestamp(wall.as_secs() as i64, wall.subsec_nanos())
-            .unwrap();
-    let remaining = (deadline.with_timezone(&chrono::Utc) - now)
-        .to_std()
-        .unwrap();
+    let now = jiff::Timestamp::from_nanosecond(i128::try_from(wall.as_nanos()).unwrap()).unwrap();
+    let remaining: Duration = (deadline - now).try_into().unwrap();
     let final_history = tokio::time::timeout(
         remaining,
         tick_until(&replacement, &handle, "WorkflowCancelled"),
@@ -1570,8 +1563,7 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
         .find(|row| row["event_type"] == "WorkflowCancelled")
         .unwrap();
     assert!(
-        chrono::DateTime::parse_from_rfc3339(terminal["timestamp"].as_str().unwrap()).unwrap()
-            < deadline
+        str::parse::<jiff::Timestamp>(terminal["timestamp"].as_str().unwrap()).unwrap() < deadline
     );
     println!("Root/scope SIGKILL and original budget: {final_history}");
 }
@@ -1720,7 +1712,7 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
     assert_eq!(completed.load(Ordering::SeqCst), 1);
     let events = snapshot["events"].as_array().unwrap();
     let event_time = |kind| {
-        chrono::DateTime::parse_from_rfc3339(
+        str::parse::<jiff::Timestamp>(
             events
                 .iter()
                 .find(|event| event["event_type"] == kind)
@@ -1731,14 +1723,12 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
         .unwrap()
     };
     let deadline =
-        chrono::DateTime::parse_from_rfc3339(&request.cancellation_request.cleanup_deadline_at)
-            .unwrap();
-    let delivery_budget = (deadline - event_time("CooperativeCancellationDelivered"))
-        .to_std()
-        .unwrap()
-        .as_secs_f64();
-    let completed_budget = (deadline - event_time("ActivityCompleted"))
-        .to_std()
+        str::parse::<jiff::Timestamp>(&request.cancellation_request.cleanup_deadline_at).unwrap();
+    let delivery_budget =
+        Duration::try_from(deadline - event_time("CooperativeCancellationDelivered"))
+            .unwrap()
+            .as_secs_f64();
+    let completed_budget = Duration::try_from(deadline - event_time("ActivityCompleted"))
         .unwrap()
         .as_secs_f64();
     let observed = observations.lock().unwrap();

@@ -38,7 +38,6 @@ mkdir -p "$NEXUS_STATE_DIR/php" "$NEXUS_STATE_DIR/python"
 cp tests/nexus/composer.json tests/nexus/composer.lock "$NEXUS_STATE_DIR/php/"
 composer install --working-dir="$NEXUS_STATE_DIR/php" --no-dev --prefer-dist
 python -m pip install --target "$NEXUS_STATE_DIR/python" -r tests/nexus/requirements.txt -c tests/nexus/requirements.lock
-cp tests/nexus/Cargo.lock Cargo.lock
 CARGO_TARGET_DIR="$NEXUS_STATE_DIR/target" cargo build --locked --example nexus_cooperation
 ```
 

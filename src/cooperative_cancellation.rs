@@ -195,10 +195,10 @@ impl CancellationRequest {
         self.validate_observation()?;
         current.validate_observation()?;
         if self.request_id != current.request_id
-            || DateTime::parse_from_rfc3339(&self.requested_at).unwrap()
-                != DateTime::parse_from_rfc3339(&current.requested_at).unwrap()
-            || DateTime::parse_from_rfc3339(&self.cleanup_deadline_at).unwrap()
-                != DateTime::parse_from_rfc3339(&current.cleanup_deadline_at).unwrap()
+            || parse_timestamp(&self.requested_at).unwrap()
+                != parse_timestamp(&current.requested_at).unwrap()
+            || parse_timestamp(&self.cleanup_deadline_at).unwrap()
+                != parse_timestamp(&current.cleanup_deadline_at).unwrap()
         {
             return Err(invalid(
                 "observation changed the original request or cleanup deadline",
@@ -219,9 +219,9 @@ impl CancellationRequest {
     pub(crate) fn from_observation(value: &Value) -> Result<Self> {
         let requested_at = text(value, "requested_at")?;
         let cleanup_deadline_at = text(value, "cleanup_deadline_at")?;
-        let requested = DateTime::parse_from_rfc3339(requested_at)
+        let requested = parse_timestamp(requested_at)
             .map_err(|_| invalid("requested_at must be a timestamp with a timezone"))?;
-        let deadline = DateTime::parse_from_rfc3339(cleanup_deadline_at)
+        let deadline = parse_timestamp(cleanup_deadline_at)
             .map_err(|_| invalid("cleanup_deadline_at must be a timestamp with a timezone"))?;
         if deadline <= requested {
             return Err(invalid("cleanup deadline must follow the original request"));
@@ -494,9 +494,9 @@ impl CancellationHistory {
         observation: Option<&CancellationRequest>,
     ) -> Result<Self> {
         if let Some(observed) = observation {
-            let requested = DateTime::parse_from_rfc3339(&observed.requested_at)
+            let requested = parse_timestamp(&observed.requested_at)
                 .map_err(|_| invalid("observed request timestamp is invalid"))?;
-            let deadline = DateTime::parse_from_rfc3339(&observed.cleanup_deadline_at)
+            let deadline = parse_timestamp(&observed.cleanup_deadline_at)
                 .map_err(|_| invalid("observed cleanup deadline is invalid"))?;
             if observed.request_id.trim().is_empty()
                 || deadline <= requested
@@ -550,10 +550,10 @@ impl CancellationHistory {
                     .or_else(|| event.raw.get("timestamp"))
                     .and_then(Value::as_str)
                     .ok_or_else(|| invalid("canonical request lacks its recorded timestamp"))?;
-                let requested = DateTime::parse_from_rfc3339(recorded_at)
+                let requested = parse_timestamp(recorded_at)
                     .map_err(|_| invalid("canonical request timestamp is invalid"))?;
                 let deadline_text = text(&event.payload, "cleanup_deadline_at")?;
-                let deadline = DateTime::parse_from_rfc3339(deadline_text)
+                let deadline = parse_timestamp(deadline_text)
                     .map_err(|_| invalid("canonical cleanup deadline is invalid"))?;
                 let context = event
                     .payload
@@ -591,9 +591,8 @@ impl CancellationHistory {
                     ));
                 }
                 if let Some(observed) = observation {
-                    let observed_deadline =
-                        DateTime::parse_from_rfc3339(&observed.cleanup_deadline_at)
-                            .map_err(|_| invalid("observed cleanup deadline is invalid"))?;
+                    let observed_deadline = parse_timestamp(&observed.cleanup_deadline_at)
+                        .map_err(|_| invalid("observed cleanup deadline is invalid"))?;
                     if observed.request_id != request_id || observed_deadline != deadline {
                         return Err(invalid(
                             "observation changes the original request or cleanup deadline",
@@ -605,11 +604,7 @@ impl CancellationHistory {
                         request_id: request_id.to_owned(),
                         requested_at: context.as_ref().map_or_else(
                             || recorded_at.to_owned(),
-                            |context| {
-                                context
-                                    .requested_at()
-                                    .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
-                            },
+                            |context| format_microseconds(context.requested_at()),
                         ),
                         cleanup_deadline_at: deadline_text.to_owned(),
                         history_refresh_page_token: observation
@@ -1545,7 +1540,7 @@ impl Client {
                 return Err(invalid("workflow heartbeat did not acknowledge the exact leased claim"));
             }
             let expires = text(&response, "lease_expires_at")?;
-            DateTime::parse_from_rfc3339(expires).map_err(|_| invalid("workflow heartbeat lease expiry must include a timezone"))?;
+            parse_timestamp(expires).map_err(|_| invalid("workflow heartbeat lease expiry must include a timezone"))?;
             let run_status = text(&response, "run_status")?;
             if !matches!(run_status, "pending" | "running" | "waiting") {
                 return Err(invalid("workflow heartbeat did not acknowledge an active run"));
@@ -2085,20 +2080,18 @@ impl Worker {
         ) {
             let mut worker = self.clone();
             let admission = worker.client.worker_storage_admission.as_mut().unwrap();
-            let deadline = DateTime::parse_from_rfc3339(&request.cleanup_deadline_at)
+            let deadline = parse_timestamp(&request.cleanup_deadline_at)
                 .map_err(|_| invalid("invalid original cleanup deadline"))?;
             let monotonic_now = tokio::time::Instant::now();
             let unix = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map_err(|_| Error::Timeout)?;
-            let now = DateTime::<chrono::Utc>::from_timestamp(
+            let now = from_unix_parts(
                 i64::try_from(unix.as_secs()).map_err(|_| Error::Timeout)?,
                 unix.subsec_nanos(),
             )
             .ok_or(Error::Timeout)?;
-            let remaining = (deadline.with_timezone(&chrono::Utc) - now)
-                .to_std()
-                .unwrap_or(Duration::ZERO);
+            let remaining = (deadline - now).try_into().unwrap_or(Duration::ZERO);
             admission.workflow_completion_retry_deadline = Some(monotonic_now + remaining);
             completion_worker = Some(worker);
         }
@@ -2407,7 +2400,7 @@ impl ActivityClaimGuard {
         ]
         .iter()
         .any(|field| text(receipt, field).is_err())
-            || DateTime::parse_from_rfc3339(text(receipt, "cleanup_deadline_at")?).is_err()
+            || parse_timestamp(text(receipt, "cleanup_deadline_at")?).is_err()
         {
             return Ok(());
         }
@@ -2502,12 +2495,12 @@ impl ActivityClaimGuard {
                     bounds.push(text(session, "ttl_expires_at")?);
                 }
                 for bound in bounds {
-                    let deadline = DateTime::parse_from_rfc3339(bound)
+                    let deadline = parse_timestamp(bound)
                         .map_err(|_| invalid("activity deadline must include a timezone"))?;
                     let now = SystemTime::now()
                         .duration_since(UNIX_EPOCH)
                         .map_err(|_| invalid("activity observation clock precedes the epoch"))?;
-                    if !u128::try_from(deadline.timestamp_millis())
+                    if !u128::try_from(deadline.as_nanosecond().div_euclid(1_000_000))
                         .is_ok_and(|millis| millis > now.as_millis())
                     {
                         return Err(invalid("activity ownership or execution deadline elapsed"));
