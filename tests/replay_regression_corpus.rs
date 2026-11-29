@@ -15,14 +15,21 @@ use std::{
 use durable_workflow::{
     decode_payload, encode_payload, json, ActivityOptions, ActivityRetryPolicy, AvroValue,
     ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult, ContinueAsNewOptions,
-    ContinueAsNewTarget, Error, ParallelOperation, ParallelResult, PayloadEnvelope,
-    SearchAttributeUpdate, SelectionKey, StickyCacheOptions, Value, Worker, WorkerRetryPolicy,
-    WorkflowContext, WorkflowInstance, DEFAULT_CODEC,
+    ContinueAsNewTarget, Error, ParallelFailurePolicy, ParallelOperation, ParallelResult,
+    ParallelSettledResult, PayloadEnvelope, SearchAttributeUpdate, SelectionKey,
+    StickyCacheOptions, Value, Worker, WorkerRetryPolicy, WorkflowContext, WorkflowInstance,
+    DEFAULT_CODEC,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 const FIXTURE_SCHEMA: &str = "durable-workflow.replay-regression/v1";
+const PARALLEL_CANCEL: &str = "corpus.parallel-cancel-remaining-cold-replay";
+const PARALLEL_SETTLE: &str = "corpus.parallel-settle-cold-replay";
+
+fn explicit_parallel_workflow(value: Option<&str>) -> bool {
+    matches!(value, Some(PARALLEL_CANCEL | PARALLEL_SETTLE))
+}
 
 #[path = "replay_regression_corpus/business_clock.rs"]
 mod business_clock;
@@ -217,6 +224,12 @@ fn handle_request(
         "/api/cluster/info" if update_validation::validation_task(task) => {
             update_validation::capable_cluster_info()
         }
+        "/api/cluster/info" if explicit_parallel_workflow(task["workflow_type"].as_str()) => {
+            json!({"worker_protocol": {"server_capabilities": {
+                "parallel_group_policies": {"supported": true, "version": 1,
+                    "policies": ["cancel_remaining", "settle"]},
+            }}}).to_string()
+        }
         "/api/cluster/info" => json!({"limits": {"max_payload_bytes": 2097152}}).to_string(),
         _ if storage_refused => json!({
             "reason": "storage_pressure",
@@ -259,6 +272,15 @@ fn handle_request(
             })
             .to_string()
         }
+        "/api/worker/register" if explicit_parallel_workflow(task["workflow_type"].as_str()) => json!({
+            "worker_id": registration["worker_id"],
+            "task_queue": registration["task_queue"],
+            "namespace": "default",
+            "registered": true,
+            "heartbeat_interval_seconds": 3600,
+            "capabilities": registration["capabilities"],
+            "capability_manifest": registration["capability_manifest"],
+        }).to_string(),
         "/api/worker/register" if task.get("query_task_id").is_some() => json!({
             "worker_id":"regression-corpus-worker","registered":true,
             "server_capabilities":{"query_task_authority":true}
@@ -536,6 +558,8 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.message-stream-batch"
             | "corpus.message-stream-partial-batches"
             | "corpus.nested-parallel"
+            | PARALLEL_CANCEL
+            | PARALLEL_SETTLE
             | "corpus.typed-replayed"
             | "corpus.memo-signed-zero"
             | "corpus.search-attribute-type-mismatch"
@@ -712,6 +736,49 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             .map_err(|error| format!("{fixture_id} sticky cache configuration failed: {error}"))?;
     }
     match workflow_type {
+        PARALLEL_CANCEL | PARALLEL_SETTLE => {
+            let policy = if workflow_type == PARALLEL_CANCEL {
+                ParallelFailurePolicy::CancelRemaining
+            } else {
+                ParallelFailurePolicy::Settle
+            };
+            worker = worker.parallel_group_policies([policy]);
+            worker.register_workflow(workflow_type, move |ctx, _input| async move {
+                let operations = vec![
+                    ParallelOperation::activity("leading", json!([])),
+                    ParallelOperation::activity("failing", json!([])),
+                    ParallelOperation::timer(Duration::from_secs(5)),
+                ];
+                if policy == ParallelFailurePolicy::Settle {
+                    let outcomes = ctx.parallel_settled(operations).await?;
+                    let descriptions =
+                        outcomes
+                            .iter()
+                            .map(|outcome| match outcome {
+                                ParallelSettledResult::Succeeded(ParallelResult::Activity(
+                                    value,
+                                )) if value.is_null() => "activity:null",
+                                ParallelSettledResult::Failed(Error::ActivityFailed(_)) => "failed",
+                                ParallelSettledResult::Succeeded(ParallelResult::Timer) => "timer",
+                                _ => "unexpected",
+                            })
+                            .collect::<Vec<_>>();
+                    return Ok(json!({"results": descriptions}));
+                }
+
+                match ctx.parallel_cancel_remaining(operations).await {
+                    Err(Error::ParallelFailed(failure))
+                        if matches!(*failure.cause, Error::ActivityFailed(_)) =>
+                    {
+                        Ok(json!({"failed_member": failure.member_path,
+                            "completed_before_failure": failure.completed.iter()
+                                .map(|completion| &completion.member_path).collect::<Vec<_>>() }))
+                    }
+                    Err(error) => Err(error),
+                    Ok(_) => Ok(json!({"unexpected": "parallel group did not fail"})),
+                }
+            });
+        }
         "corpus.continue-as-new-promoted" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 ctx.continue_as_new_with_target(

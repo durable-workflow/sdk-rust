@@ -750,6 +750,42 @@ Keep workflow command order deterministic:
 See the runnable [`workflow_testing`](examples/workflow_testing.rs) example and
 [`workflow_testing` tests](tests/workflow_testing.rs).
 
+### Choose how a parallel group handles failure
+
+`ctx.parallel(...)` and its `ctx.join(...)` alias return a typed
+`Error::ParallelFailed` when a member fails. If replay sees several failures
+together, the default selects the first by declaration order. Remaining
+members keep running unless cancelled.
+
+Opt a worker into the explicit policies its workflows use:
+
+```rust
+use durable_workflow::{ParallelFailurePolicy, Worker};
+
+let worker = Worker::new(client, "payments").parallel_group_policies([
+    ParallelFailurePolicy::CancelRemaining,
+    ParallelFailurePolicy::Settle,
+]);
+```
+
+- `ctx.parallel_cancel_remaining(operations).await` raises the first recorded
+  failure after the Server cancels eligible open siblings. Members configured
+  to abandon cancellation keep running. Members configured to wait for
+  cancellation completion cannot join this group.
+- `ctx.parallel_settled(operations).await` waits for every member. Each outcome
+  is a `ParallelSettledResult::Succeeded` or `ParallelSettledResult::Failed`
+  in declaration order, including nested groups. Call `.avro_value().await`
+  when you need lossless fixed Avro results.
+- `ctx.parallel_propagate(operations).await` raises the first failure in
+  recorded event order. Siblings keep running. Enable
+  `ParallelFailurePolicy::Propagate` on the worker to use it.
+
+The Server must advertise and acknowledge the chosen version 1 policy in the
+worker registration. Use one policy across a nested group. Explicit groups
+support queued activities, timers, and conditions that suspend on their first
+evaluation. Child workflows form a single-level child-only group. Keep the chosen policy stable
+for running histories.
+
 ### Choose the successor build when continuing as new
 
 `ctx.continue_as_new(args)` keeps the current run's build pin. To use the
