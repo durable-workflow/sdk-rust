@@ -18,6 +18,7 @@ use base64::Engine as _;
 
 pub(super) const PROTECTED_QUERY_TASKS: &str = "protected_query_tasks_v1";
 pub(super) const PROTECTED_UPDATE_TASKS: &str = "protected_update_tasks_v1";
+pub(super) const PROTECTED_SIGNAL_VALIDATION: &str = "protected_signal_validation_v1";
 
 impl Worker {
     pub(super) fn check_protected_worker_configuration(&self) -> Result<()> {
@@ -40,15 +41,46 @@ impl Worker {
     pub(super) fn worker_needs_update_validation(&self) -> bool {
         self.has_update_validators()
             || (self.client.protection_enabled() && !self.updates.is_empty())
+            || self.worker_uses_protected_signals()
     }
 
-    pub(super) fn worker_signal_contracts(&self, signals: &[String]) -> Vec<Value> {
-        // Rust's signal API receives an unconstrained Avro argument vector.
-        // Native protects declared signal names without inspecting the vector.
-        if self.client.protection_enabled() {
-            return Vec::new();
+    pub(super) fn worker_uses_protected_signals(&self) -> bool {
+        self.client.protection_enabled() && self.signals.values().any(|names| !names.is_empty())
+    }
+
+    pub(super) fn check_protected_signal_offer(&self, _task: &Value) -> Result<()> {
+        #[cfg(feature = "payload-protection")]
+        {
+            let name = _task["signal_name"].as_str().unwrap_or_default();
+            let workflow_type = _task["workflow_type"].as_str().unwrap_or_default();
+            let offer = &_task["protected_signal"];
+            if !self.client.protection_enabled()
+                || _task["namespace"].as_str() != Some(self.client.namespace.as_str())
+                || _task["lease_owner"].as_str() != Some(self.worker_id.as_str())
+                || _task["payload_codec"] != DEFAULT_CODEC
+                || _task.get("protected_update").is_some()
+                || _task.get("update_arguments").is_some()
+                || !offer["contract"].is_object()
+                || !self
+                    .signals
+                    .get(workflow_type)
+                    .is_some_and(|names| names.iter().any(|declared| declared == name))
+            {
+                return Err(ProtectionError::AuthenticationFailed.into());
+            }
+            self.client.check_protected_command(
+                _task.get("signal_arguments"),
+                offer,
+                name,
+                Boundary::SignalInput,
+            )
         }
-        argument_vector_contracts(signals)
+        #[cfg(not(feature = "payload-protection"))]
+        {
+            Err(crate::Error::UpdateValidationUnavailable(
+                "protected signal validation requires payload protection".into(),
+            ))
+        }
     }
 
     pub(super) fn check_protected_query_offer(&self, _task: &Value) -> Result<()> {

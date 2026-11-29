@@ -667,6 +667,7 @@ pub(super) fn validate_resource_capability(value: &str) -> Result<()> {
                 | "sticky_execution"
                 | "cooperative_cancellation"
                 | "timeout_cleanup"
+                | crate::worker_payload::PROTECTED_SIGNAL_VALIDATION
         )
     {
         return Err(invalid(

@@ -9646,6 +9646,8 @@ impl Worker {
     /// including lossless Avro values. This replaces the previous declaration;
     /// an empty slice declares no signals. Names are sorted and deduplicated.
     /// Existing runs retain the declarations captured when they started.
+    /// With payload protection, registration requires Server support for
+    /// validating protected signal arguments before admission.
     pub fn declare_workflow_signals(
         &mut self,
         workflow_type: &str,
@@ -10209,7 +10211,7 @@ impl Worker {
                     "queries": queries,
                     "query_contracts": argument_vector_contracts(&queries),
                     "signals": signals,
-                    "signal_contracts": self.worker_signal_contracts(&signals),
+                    "signal_contracts": argument_vector_contracts(&signals),
                     "updates": updates,
                     "update_contracts": argument_vector_contracts(&updates),
                     "update_validators": update_validators,
@@ -10287,6 +10289,8 @@ impl Worker {
                         .then(|| worker_payload::PROTECTED_QUERY_TASKS.to_string()),
                     (self.client.protection_enabled() && !self.updates.is_empty())
                         .then(|| worker_payload::PROTECTED_UPDATE_TASKS.to_string()),
+                    self.worker_uses_protected_signals()
+                        .then(|| worker_payload::PROTECTED_SIGNAL_VALIDATION.to_string()),
                     Some(condition_input_order::CAPABILITY.to_string()),
                     (!group_policies.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
                     (!self.client.protection_enabled()
