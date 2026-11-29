@@ -131,14 +131,11 @@ impl Client {
     ) -> Result<usize> {
         // Inline details already require this discovery for ordinary payload
         // handling. Learn a lower request cap before its aggregate-size check.
-        let inline = payload_paths(body, path, protocol)
-            .iter()
-            .any(|pointer| {
-                body.pointer(pointer).is_some_and(|value| {
-                    value.is_string()
-                        || (value["codec"] == DEFAULT_CODEC && value["blob"].is_string())
-                })
-            });
+        let inline = payload_paths(body, path, protocol).iter().any(|pointer| {
+            body.pointer(pointer).is_some_and(|value| {
+                value.is_string() || (value["codec"] == DEFAULT_CODEC && value["blob"].is_string())
+            })
+        });
         if inline {
             self.runtime_upload_policy(protocol).await?;
         }
