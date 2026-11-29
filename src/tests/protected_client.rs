@@ -5,6 +5,7 @@ use crate::payload_protection::{
 
 const UPDATE_PATH: &str = "/api/workflows/wf/runs/run/update/approve";
 const SIGNAL_PATH: &str = "/api/workflows/wf/signal/wake";
+const ATOMIC_SIGNAL_PATH: &str = "/api/workflows/wf/signal-with-start/wake";
 const NAMESPACE: &str = "tenant-a";
 
 fn protection(writer: bool) -> Arc<PayloadProtection> {
@@ -169,6 +170,85 @@ async fn prepared_admissions_keep_exact_ciphertext_across_lost_reply_and_restora
         ))
     ));
     assert_eq!(server.request_count(SIGNAL_PATH), 2);
+}
+
+#[tokio::test]
+async fn protected_atomic_signal_restores_both_ciphertexts_and_start_options() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        response_override: Some(|path| match path {
+            "/api/cluster/info" => Some((
+                "200 OK",
+                json!({"capabilities":{"signal_with_start":true}}).to_string(),
+            )),
+            ATOMIC_SIGNAL_PATH => Some((
+                "201 Created",
+                json!({"namespace":NAMESPACE,"retained":true}).to_string(),
+            )),
+            _ => None,
+        }),
+        drop_request: Some(|path, number| path == ATOMIC_SIGNAL_PATH && number == 1),
+        ..Default::default()
+    });
+    let writer = client(&server, NAMESPACE, true);
+    let options = SignalWithStartOptions::new()
+        .request_id("atomic-once")
+        .business_key("order-42")
+        .closed_run_policy(ClosedRunPolicy::StartNewRun)
+        .start(WorkflowStartOptions::new().execution_timeout_seconds(7200));
+    let command = writer
+        .prepare_signal_with_start(
+            "echo",
+            "queue",
+            "wf",
+            "wake",
+            (i64::MIN, None::<u8>, "private start λ"),
+            Vec::<i64>::new(),
+            options,
+        )
+        .await
+        .unwrap();
+    let persisted = serde_json::to_string(&command).unwrap();
+    assert!(!persisted.contains("private start"));
+    assert!(matches!(
+        writer.send_prepared_command(&command).await,
+        Err(Error::Transport(_))
+    ));
+    drop(writer);
+
+    let restored = serde_json::from_str(&persisted).unwrap();
+    let reader = client(&server, NAMESPACE, false);
+    let receipt = reader.send_prepared_command(&restored).await.unwrap();
+    assert_eq!(receipt["request_id"], "atomic-once");
+    assert_eq!(receipt["retained"], true);
+    let requests = server.request_bodies(ATOMIC_SIGNAL_PATH);
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0], requests[1]);
+    assert_eq!(requests[1]["closed_run_policy"], "start_new_run");
+    assert_eq!(requests[1]["business_key"], "order-42");
+    assert_eq!(requests[1]["execution_timeout_seconds"], 7200);
+    assert_eq!(
+        open(&requests[1]["input"], Boundary::WorkflowInput),
+        AvroValue::Array(vec![
+            AvroValue::Long(i64::MIN),
+            AvroValue::Null,
+            AvroValue::String("private start λ".into()),
+        ])
+    );
+    assert_eq!(
+        open(&requests[1]["signal_input"], Boundary::SignalInput),
+        AvroValue::Array(vec![])
+    );
+
+    let mut swapped: Value = serde_json::from_str(&persisted).unwrap();
+    swapped["operation"]["signal_input"] = swapped["input"].clone();
+    let swapped = serde_json::from_value(swapped).unwrap();
+    assert!(matches!(
+        reader.send_prepared_command(&swapped).await,
+        Err(Error::PayloadProtection(
+            ProtectionError::AuthenticationFailed
+        ))
+    ));
+    assert_eq!(server.request_count(ATOMIC_SIGNAL_PATH), 2);
 }
 
 #[tokio::test]

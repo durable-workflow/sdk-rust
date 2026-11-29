@@ -8,13 +8,13 @@
 
 use std::sync::atomic::Ordering;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::{
-    encode_typed_envelope, generated_request_id, normalize_avro_arguments, path_segment,
-    validate_request_id, validate_user_signal_name, with_request_id, AvroValue, Client, Error,
-    RequestProtocol, Result, WorkflowStartOptions, DEFAULT_CODEC,
+    generated_request_id, normalize_avro_arguments, path_segment, validate_request_id,
+    validate_user_signal_name, with_request_id, AvroValue, Boundary, Client, Error,
+    RequestProtocol, Result, WorkflowStartOptions,
 };
 
 /// The cluster capability that advertises
@@ -22,7 +22,8 @@ use crate::{
 pub(crate) const SIGNAL_WITH_START_CAPABILITY: &str = "signal_with_start";
 
 /// What an open run means for the intake (the start's `duplicate_policy`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
 #[non_exhaustive]
 pub enum OpenRunPolicy {
     /// Signal the open run (`use-existing`, the default). Its input,
@@ -44,7 +45,8 @@ impl OpenRunPolicy {
 }
 
 /// What a closed current run means for the intake.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 #[non_exhaustive]
 pub enum ClosedRunPolicy {
     /// Refuse with `run_not_active` (the default). A closed run is never
@@ -111,6 +113,64 @@ impl SignalWithStartOptions {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct AtomicStart {
+    workflow_type: String,
+    task_queue: String,
+    execution_timeout_seconds: u64,
+    run_timeout_seconds: u64,
+    duplicate_policy: OpenRunPolicy,
+    closed_run_policy: ClosedRunPolicy,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    business_key: Option<String>,
+}
+
+impl AtomicStart {
+    pub(super) fn new(
+        workflow_type: &str,
+        task_queue: &str,
+        options: &SignalWithStartOptions,
+    ) -> Result<Self> {
+        options.start.validate()?;
+        Ok(Self {
+            workflow_type: workflow_type.into(),
+            task_queue: task_queue.into(),
+            execution_timeout_seconds: options.start.execution_timeout_seconds,
+            run_timeout_seconds: options.start.run_timeout_seconds,
+            duplicate_policy: options.open_run_policy,
+            closed_run_policy: options.closed_run_policy,
+            business_key: options.business_key.clone(),
+        })
+    }
+
+    #[cfg(feature = "payload-protection")]
+    pub(super) fn validate(&self) -> Result<()> {
+        WorkflowStartOptions {
+            execution_timeout_seconds: self.execution_timeout_seconds,
+            run_timeout_seconds: self.run_timeout_seconds,
+        }
+        .validate()
+    }
+
+    pub(super) fn body(&self, input: &Value, signal_input: &Value, request_id: &str) -> Value {
+        let mut fields = json!(self);
+        fields["input"] = input.clone();
+        fields["signal_input"] = signal_input.clone();
+        fields["request_id"] = json!(request_id);
+        fields
+    }
+}
+
+pub(super) fn atomic_signal_path(workflow_id: &str, signal_name: &str) -> Result<String> {
+    validate_user_signal_name(signal_name)?;
+    Ok(format!(
+        "/workflows/{}/signal-with-start/{}",
+        path_segment("workflow_id", workflow_id)?,
+        path_segment("signal_name", signal_name)?,
+    ))
+}
+
 impl Client {
     /// Start the workflow or reuse its open run, and signal it, in one Server
     /// transaction (native Server `capabilities.signal_with_start`).
@@ -132,6 +192,9 @@ impl Client {
     /// name, arguments and workflow type returns the original receipt with
     /// `retained: true`, even after the run closed or continued, and starts
     /// nothing.
+    /// With payload protection, persist the output of `prepare_signal_with_start`
+    /// and resend it with `send_prepared_command` to preserve both ciphertexts
+    /// when recovering a request in another process.
     ///
     /// Before sending, the client checks discovery and returns
     /// [`Error::SignalWithStartUnavailable`] when the Server does not
@@ -152,35 +215,35 @@ impl Client {
         signal_input: S,
         options: SignalWithStartOptions,
     ) -> Result<Value> {
-        self.refuse_unsupported_protected_boundary()?;
-        options.start.validate()?;
-        validate_user_signal_name(signal_name)?;
+        #[cfg(feature = "payload-protection")]
+        if self.protection_enabled() {
+            let command = self
+                .prepare_signal_with_start(
+                    workflow_type,
+                    task_queue,
+                    workflow_id,
+                    signal_name,
+                    input,
+                    signal_input,
+                    options,
+                )
+                .await?;
+            return self.send_prepared_command(&command).await;
+        }
+        let start = AtomicStart::new(workflow_type, task_queue, &options)?;
         let request_id = match &options.request_id {
             Some(request_id) => request_id.clone(),
             None => Self::generate_signal_with_start_request_id(),
         };
         validate_request_id(&request_id)?;
-        let path = format!(
-            "/workflows/{}/signal-with-start/{}",
-            path_segment("workflow_id", workflow_id)?,
-            path_segment("signal_name", signal_name)?,
-        );
+        let path = atomic_signal_path(workflow_id, signal_name)?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let signal_input = normalize_avro_arguments(AvroValue::from_serialize(&signal_input)?);
-        let mut body = json!({
-            "workflow_type": workflow_type,
-            "task_queue": task_queue,
-            "input": encode_typed_envelope(&input, DEFAULT_CODEC)?,
-            "signal_input": encode_typed_envelope(&signal_input, DEFAULT_CODEC)?,
-            "execution_timeout_seconds": options.start.execution_timeout_seconds,
-            "run_timeout_seconds": options.start.run_timeout_seconds,
-            "duplicate_policy": options.open_run_policy.as_str(),
-            "closed_run_policy": options.closed_run_policy.as_str(),
-            "request_id": request_id,
-        });
-        if let Some(business_key) = &options.business_key {
-            body["business_key"] = json!(business_key);
-        }
+        let body = start.body(
+            &self.encode_client_payload(&input, Boundary::WorkflowInput)?,
+            &self.encode_client_payload(&signal_input, Boundary::SignalInput)?,
+            &request_id,
+        );
         self.require_signal_with_start().await?;
         let body = self.with_observability_context(body);
         let receipt = self
@@ -205,7 +268,7 @@ impl Client {
 
     /// Refuse a Server that does not advertise `signal_with_start`. Discovery
     /// runs until a Server advertises it; after that the client remembers it.
-    async fn require_signal_with_start(&self) -> Result<()> {
+    pub(super) async fn require_signal_with_start(&self) -> Result<()> {
         if self.signal_with_start_supported.load(Ordering::SeqCst) {
             return Ok(());
         }
