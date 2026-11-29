@@ -10,10 +10,8 @@ mod cancellation_replay_clock;
 mod cancellation_scope;
 mod cancellation_scope_history;
 mod cancellation_scope_replay;
-mod client_payload;
 mod condition_input_order;
 mod cooperative_cancellation;
-use client_payload::Boundary;
 mod external_signal;
 mod failure_reporting;
 pub mod interceptors;
@@ -22,6 +20,10 @@ pub mod metrics;
 mod nexus;
 pub mod pagination;
 mod parallel_policy;
+pub use parallel_policy::ParallelFailurePolicy;
+
+mod client_payload;
+use client_payload::Boundary;
 #[cfg(feature = "payload-protection")]
 mod prepared_payload;
 #[cfg(feature = "payload-protection")]
@@ -36,7 +38,7 @@ pub mod payload_protection {
     #[cfg(feature = "payload-protection")]
     pub use crate::protected_value::{PayloadProtection, ProtectionContext, ProtectionError};
 }
-pub use parallel_policy::ParallelFailurePolicy;
+
 mod query_authority;
 mod raw_request;
 mod replay_clock;

@@ -305,3 +305,80 @@ async fn external_preparation_keeps_reference_and_refuses_plaintext_in_a_restore
     ));
     assert_eq!(server.request_count(SIGNAL_PATH), 2);
 }
+
+fn migration_response(path: &str) -> Option<(&'static str, String)> {
+    if path == "/api/cluster/info" {
+        return Some((
+            "200 OK",
+            json!({"capabilities":{"update_outcome_reads":true}}).to_string(),
+        ));
+    }
+    if path == "/api/workflows/legacy" {
+        return Some(("200 OK", json!({
+            "namespace":NAMESPACE, "status":"Completed", "input":[4], "output":"preview",
+            "input_envelope":encode_avro_value(&AvroValue::Array(vec![AvroValue::Long(4)])).unwrap(),
+            "output_envelope":encode_avro_value(&AvroValue::Long(i64::MIN)).unwrap(),
+        }).to_string()));
+    }
+    if path.contains("/updates/legacy-update") {
+        return Some(("200 OK", json!({
+            "namespace":NAMESPACE, "update_status":"completed", "update_id":"legacy-update", "result":"preview",
+            "result_envelope":encode_avro_value(&AvroValue::Long(i64::MAX)).unwrap(),
+        }).to_string()));
+    }
+    if path.contains("/updates/suspicious-echo") {
+        return Some(("200 OK", json!({
+            "namespace":NAMESPACE, "update_status":"completed", "update_id":"suspicious-echo", "result":"preview",
+            "result_envelope":protected(&AvroValue::Long(i64::MAX), Boundary::UpdateResult),
+        }).to_string()));
+    }
+    None
+}
+
+#[tokio::test]
+async fn migration_readers_use_authoritative_plain_envelopes_and_reject_encrypted_echoes() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        response_override: Some(migration_response),
+        ..Default::default()
+    });
+    let strict = client(&server, NAMESPACE, false);
+    assert!(matches!(
+        strict.describe_workflow("legacy").await,
+        Err(Error::PayloadProtection(
+            ProtectionError::ProtectionRequired
+        ))
+    ));
+    let migration = Arc::new(
+        PayloadProtection::new([("fixture".into(), [17; 32])], None)
+            .unwrap()
+            .allow_plaintext_reads(),
+    );
+    let reader = Client::builder(server.base_url())
+        .namespace(NAMESPACE)
+        .payload_protection(migration)
+        .build()
+        .unwrap();
+    assert_eq!(
+        reader
+            .describe_workflow("legacy")
+            .await
+            .unwrap()
+            .output_avro_value,
+        Some(AvroValue::Long(i64::MIN))
+    );
+    assert_eq!(
+        reader
+            .update_outcome_avro_value("legacy", "legacy-update", None)
+            .await
+            .unwrap(),
+        AvroValue::Long(i64::MAX)
+    );
+    assert!(matches!(
+        reader
+            .update_outcome_avro_value("legacy", "suspicious-echo", None)
+            .await,
+        Err(Error::PayloadProtection(
+            ProtectionError::ProtectionRequired
+        ))
+    ));
+}

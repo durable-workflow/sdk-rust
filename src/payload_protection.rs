@@ -138,6 +138,10 @@ impl PayloadProtection {
         self
     }
 
+    pub(crate) fn plaintext_reads_enabled(&self) -> bool {
+        self.allow_plaintext
+    }
+
     /// Protect once at admission. Retain the returned envelope across retries.
     pub fn protect(
         &self,

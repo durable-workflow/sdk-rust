@@ -119,6 +119,8 @@ writer key.
 
 Distribute a new read key to each participant before selecting it as the
 active writer. Retain the old keys needed to replay history or read results.
+Use `allow_plaintext_reads` during a migration to read existing plain Avro
+values from their verified envelopes.
 Keep sensitive values out of visible metadata such as IDs, handler names,
 memo, search attributes, and application-supplied error text.
 

@@ -121,16 +121,14 @@ impl Client {
         #[cfg(feature = "payload-protection")]
         if self.protection_enabled() {
             self.assert_protected_response_namespace(_receipt.get("namespace"))?;
-            if _receipt
+            let envelope = _receipt.get("result_envelope");
+            let has_plain_projection = _receipt
                 .get("result")
-                .is_some_and(|value| !safe_projection(value))
-                || _receipt
-                    .pointer("/control_plane/result")
-                    .is_some_and(|value| !safe_projection(value))
-                || (_require_envelope
-                    && !_receipt
-                        .get("result_envelope")
-                        .is_some_and(Value::is_object))
+                .into_iter()
+                .chain(_receipt.pointer("/control_plane/result"))
+                .any(|value| !safe_projection(value));
+            if (_require_envelope && !envelope.is_some_and(Value::is_object))
+                || (has_plain_projection && !self.is_migration_envelope(envelope))
             {
                 return Err(ProtectionError::ProtectionRequired.into());
             }
@@ -155,35 +153,34 @@ impl Client {
         description: &mut WorkflowDescription,
     ) -> Result<()> {
         self.assert_protected_response_namespace(description.raw.get("namespace"))?;
-        if description
+        let input = description
+            .raw
+            .get("input_envelope")
+            .filter(|value| !value.is_null());
+        let output = description
+            .output_envelope
+            .as_ref()
+            .filter(|value| !value.is_null());
+        let input_preview = description
             .raw
             .get("input")
-            .is_some_and(|value| !safe_projection(value))
-            || description
+            .filter(|value| !value.is_null());
+        if (input_preview.is_some_and(|value| !safe_projection(value))
+            && !self.is_migration_envelope(input))
+            || (description
                 .output
                 .as_ref()
                 .is_some_and(|value| !safe_projection(value))
+                && !self.is_migration_envelope(output))
         {
             return Err(ProtectionError::ProtectionRequired.into());
         }
-        if let Some(input) = description
-            .raw
-            .get("input_envelope")
-            .filter(|value| !value.is_null())
-        {
+        if let Some(input) = input {
             self.decode_client_payload(input, Boundary::WorkflowInput)?;
-        } else if description
-            .raw
-            .get("input")
-            .is_some_and(|value| !value.is_null())
-        {
+        } else if input_preview.is_some() {
             return Err(ProtectionError::ProtectionRequired.into());
         }
-        if let Some(output) = description
-            .output_envelope
-            .as_ref()
-            .filter(|value| !value.is_null())
-        {
+        if let Some(output) = output {
             let value = self.decode_client_payload(output, Boundary::WorkflowResult)?;
             description.output = Some(value.clone().into_json()?);
             description.output_avro_value = Some(value);
@@ -191,6 +188,16 @@ impl Client {
             return Err(ProtectionError::ProtectionRequired.into());
         }
         Ok(())
+    }
+
+    #[cfg(feature = "payload-protection")]
+    fn is_migration_envelope(&self, value: Option<&Value>) -> bool {
+        self.payload_protection
+            .as_ref()
+            .is_some_and(|protection| protection.plaintext_reads_enabled())
+            && value
+                .and_then(|value| exact_inline(value).ok())
+                .is_some_and(|envelope| crate::decode_avro_value(&envelope).is_ok())
     }
 }
 
