@@ -24,7 +24,14 @@ fn time(ctx: &WorkflowContext) -> Option<String> {
         .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
 }
 
-fn observe(history: Vec<HistoryEvent>) -> Value {
+/// Replay one signal wait after a redrive entry whose start is `START`.
+fn observe(mut history: Vec<HistoryEvent>) -> Value {
+    if !history
+        .iter()
+        .any(|event| event.event_type == "WorkflowStarted")
+    {
+        history.insert(0, start());
+    }
     let ctx = context(history);
     let inner = ctx.clone();
     let output = ready(
@@ -44,7 +51,7 @@ fn observe(history: Vec<HistoryEvent>) -> Value {
 }
 
 #[test]
-fn replay_now_signal_consumption_cold_replays_backward_and_equal_times() {
+fn replay_now_signal_deliveries_keep_the_prior_value_on_cold_and_repeated_replay() {
     for last in ["2025-12-31T23:59:59.123456Z", SIGNAL_TIME] {
         let mut history = vec![start()];
         history.extend(signal(1, SIGNAL_TIME));
@@ -57,7 +64,7 @@ fn replay_now_signal_consumption_cold_replays_backward_and_equal_times() {
                 Box::pin(async move {
                     assert_eq!(read(&inner), START);
                     assert_eq!(inner.wait_signal("ready").await?, vec![json!("delivery-1")]);
-                    assert_eq!(read(&inner), SIGNAL_TIME);
+                    assert_eq!(read(&inner), START);
                     assert_eq!(read(&inner), read(&inner));
                     assert_eq!(inner.wait_signal("ready").await?, vec![json!("delivery-2")]);
                     AvroValue::from_serialize(&time(&inner))
@@ -70,7 +77,7 @@ fn replay_now_signal_consumption_cold_replays_backward_and_equal_times() {
             assert!(ctx.replay_now().is_err());
             result
         };
-        assert_eq!(execute(), json!(last));
+        assert_eq!(execute(), json!(START));
         assert_eq!(execute(), execute());
     }
 }
@@ -108,7 +115,7 @@ fn replay_now_signal_future_and_buffered_rows_are_not_consumption() {
     let inner = ctx.clone();
     let mut future: WorkflowFuture = Box::pin(async move {
         inner.wait_signal("ready").await?;
-        assert_eq!(read(&inner), SIGNAL_TIME);
+        assert_eq!(read(&inner), START);
         std::future::pending().await
     });
     assert!(Worker::poll_workflow_future(&ctx, &mut future)
@@ -143,7 +150,7 @@ fn replay_now_signal_identity_and_explicit_counter_are_required_without_changing
             }
             let output = observe(history);
             assert_eq!(output["arguments"], json!(["delivery-1"]));
-            assert!(output["time"].is_null());
+            assert_eq!(output["time"], json!(START));
         }
         let mut history = signal(1, SIGNAL_TIME);
         history[index]
@@ -152,10 +159,10 @@ fn replay_now_signal_identity_and_explicit_counter_are_required_without_changing
             .unwrap()
             .remove("sequence");
         history[index].raw.insert("sequence".into(), json!(1));
-        assert!(observe(history)["time"].is_null());
+        assert_eq!(observe(history)["time"], json!(START));
         let mut history = signal(1, SIGNAL_TIME);
         history[index].payload["workflow_sequence"] = json!(2);
-        assert!(observe(history)["time"].is_null());
+        assert_eq!(observe(history)["time"], json!(START));
         let mut history = signal(1, SIGNAL_TIME);
         history[index]
             .payload
@@ -165,17 +172,18 @@ fn replay_now_signal_identity_and_explicit_counter_are_required_without_changing
         history[index]
             .raw
             .insert("signal_name".into(), json!("ready"));
-        assert!(observe(history)["time"].is_null());
+        assert_eq!(observe(history)["time"], json!(START));
     }
 }
 
 #[test]
-fn replay_now_signal_time_and_reuse_do_not_borrow_unrelated_authority() {
+fn replay_now_signal_never_reads_applied_time_or_reuse() {
     for bad in [
         None,
         Some(Value::Null),
         Some(json!("invalid")),
         Some(json!(42)),
+        Some(json!("2099-01-01T00:00:00Z")),
     ] {
         let mut history = vec![start()];
         history.extend(signal(1, SIGNAL_TIME));
@@ -187,45 +195,106 @@ fn replay_now_signal_time_and_reuse_do_not_borrow_unrelated_authority() {
                 history[2].raw.remove("recorded_at");
             }
         }
-        assert!(observe(history)["time"].is_null());
+        assert_eq!(observe(history)["time"], json!(START));
     }
     let mut history = signal(1, SIGNAL_TIME);
     history[1].payload["reused_recorded_at"] = json!("2025-12-01T00:00:00.123456Z");
-    assert_eq!(
-        observe(history.clone())["time"],
-        json!("2025-12-01T00:00:00.123456Z")
-    );
+    assert_eq!(observe(history.clone())["time"], json!(START));
+    // Snapshot queries keep their existing rule for the final boundary.
     assert_eq!(
         snapshot_time(&history, DEFAULT_CODEC)
             .unwrap()
             .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
         "2025-12-01T00:00:00.123456Z"
     );
-    history[1].payload["reused_recorded_at"] = json!("invalid");
-    assert!(observe(history)["time"].is_null());
-    let mut history = signal(1, SIGNAL_TIME);
-    history[1].raw.insert("timestamp".into(), json!("invalid"));
-    assert!(observe(history)["time"].is_null());
+    let output = observe(signal(1, SIGNAL_TIME));
+    assert_eq!(output["arguments"], json!(["delivery-1"]));
+    assert_eq!(output["time"], json!(START));
+    // Without a prior value the clock stays unavailable.
+    let ctx = context(signal(1, SIGNAL_TIME));
+    let inner = ctx.clone();
+    ready(
+        &ctx,
+        Box::pin(async move {
+            inner.wait_signal("ready").await?;
+            assert!(inner.replay_now().is_err());
+            Ok(AvroValue::Null)
+        }),
+    );
+}
+
+/// .github#215: the Server records `SignalApplied` when the resuming task
+/// completes, so a first execution (delivery on the task) and a replay of the
+/// recorded `SignalApplied` both keep the value readable before the wait.
+#[test]
+fn replay_now_signal_first_run_equals_replay_of_the_applied_record() {
+    const PRIOR: &str = "2026-01-01T00:00:01.250001Z";
+    let mut prefix = vec![start()];
+    prefix.extend(timer(1, PRIOR));
+    let [opened, applied]: [HistoryEvent; 2] = signal(2, SIGNAL_TIME).try_into().unwrap();
+    let received = event(
+        "SignalReceived",
+        json!({"signal_name":"ready","workflow_command_id":"signal-command-2",
+            "arguments":applied.payload["value"].clone()}),
+        "2026-01-01T00:00:04.000001Z",
+    );
+    let run = |history: Vec<HistoryEvent>, resume: bool| {
+        let ctx = context(history);
+        if resume {
+            ctx.state.lock().unwrap().resume_signal = Some(ResumeSignal {
+                signal_name: "ready".into(),
+                arguments: vec![AvroValue::String("delivery-2".into())],
+            });
+        }
+        let inner = ctx.clone();
+        let output = ready(
+            &ctx,
+            Box::pin(async move {
+                inner.sleep(Duration::from_secs(1)).await?;
+                let before = time(&inner);
+                let arguments = inner.wait_signal("ready").await?;
+                let after = time(&inner);
+                assert_eq!(after, time(&inner));
+                AvroValue::from_serialize(&json!([before, after, arguments]))
+            }),
+        )
+        .into_json()
+        .unwrap();
+        assert!(ctx.take_commands().unwrap().is_empty());
+        output
+    };
+    let expected = json!([PRIOR, PRIOR, ["delivery-2"]]);
+    // First execution: the wait opened earlier, the delivery is on this task.
+    let mut first = prefix.clone();
+    first.push(opened.clone());
+    assert_eq!(run(first.clone(), true), expected);
+    // A delivery on the task before the wait opened.
+    assert_eq!(run(prefix.clone(), true), expected);
+    // Replay after the resuming task's completion wrote `SignalApplied`.
+    let mut replayed = first;
+    replayed.extend([received, applied]);
+    assert_eq!(run(replayed.clone(), false), expected);
+    assert_eq!(run(replayed.clone(), false), run(replayed, false));
 }
 
 #[test]
 fn replay_now_signal_ambiguous_order_payload_and_invalid_timeout_are_unavailable() {
     let mut history = signal(1, SIGNAL_TIME);
     history.swap(0, 1);
-    assert!(observe(history)["time"].is_null());
+    assert_eq!(observe(history)["time"], json!(START));
     for kind in ["TimerScheduled", "TimerFired", "TimerCancelled"] {
         let mut history = signal(1, SIGNAL_TIME);
         history.push(event(kind,json!({"sequence":1,"timer_kind":"signal_timeout","signal_wait_id":"wait-1","timer_id":"signal-timeout"}),"2099-01-01T00:00:00Z"));
-        assert!(observe(history)["time"].is_null());
+        assert_eq!(observe(history)["time"], json!(START));
     }
     let mut history = signal(1, SIGNAL_TIME);
     history[0].payload["timeout_seconds"] = json!("5");
-    assert!(observe(history)["time"].is_null());
+    assert_eq!(observe(history)["time"], json!(START));
     let mut history = signal(1, SIGNAL_TIME);
     history[1].payload.as_object_mut().unwrap().remove("value");
     let result = observe(history);
     assert_eq!(result["arguments"], json!([]));
-    assert!(result["time"].is_null());
+    assert_eq!(result["time"], json!(START));
     for duplicate in [0, 1] {
         let mut history = signal(1, SIGNAL_TIME);
         history.push(history[duplicate].clone());
@@ -239,7 +308,7 @@ fn replay_now_signal_ambiguous_order_payload_and_invalid_timeout_are_unavailable
 }
 
 #[test]
-fn replay_now_signal_task_resume_without_applied_record_stays_unavailable() {
+fn replay_now_signal_task_resume_without_applied_record_keeps_the_prior_value() {
     for opened in [false, true] {
         let mut history = vec![start()];
         if opened {
@@ -258,7 +327,7 @@ fn replay_now_signal_task_resume_without_applied_record_stays_unavailable() {
                     inner.wait_signal("ready").await?,
                     vec![json!("task-delivery")]
                 );
-                assert!(inner.replay_now().is_err());
+                assert_eq!(read(&inner), START);
                 Ok(AvroValue::Null)
             }),
         );
@@ -271,9 +340,12 @@ fn replay_now_signal_interleaved_error_polls_restore_the_outer_scope() {
     let _guard = Guard::enter(&outer);
     let mut tasks = vec![];
     for expected in [SIGNAL_TIME, "2026-01-01T00:00:02.123456Z"] {
-        let ctx = context(signal(1, expected));
+        let mut history = timer(1, expected);
+        history.extend(signal(2, "2099-01-01T00:00:00Z"));
+        let ctx = context(history);
         let inner = ctx.clone();
         let future: WorkflowFuture = Box::pin(async move {
+            inner.sleep(Duration::from_secs(1)).await?;
             inner.wait_signal("ready").await?;
             assert_eq!(read(&inner), expected);
             tokio::task::yield_now().await;
@@ -300,12 +372,13 @@ fn replay_now_signal_interleaved_error_polls_restore_the_outer_scope() {
 }
 
 #[tokio::test]
-async fn replay_now_signal_queries_use_the_selected_existing_prefix() {
+async fn replay_now_signal_queries_keep_snapshot_rules_and_rebuild_the_prior_value() {
     let mut worker = Worker::new(Client::new("http://127.0.0.1:8080").unwrap(), "clock-tests");
     worker.register_replayed_workflow(
         "signal-clock",
         || 0_u64,
         |ctx, _, _| async move {
+            ctx.sleep(Duration::from_secs(1)).await?;
             ctx.wait_signal("ready").await?;
             ctx.wait_signal("ready").await?;
             Ok(Value::Null)
@@ -325,10 +398,13 @@ async fn replay_now_signal_queries_use_the_selected_existing_prefix() {
                 .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
         },
     );
-    let mut history = signal(1, SIGNAL_TIME);
-    for query in ["snapshot", "reconstructed"] {
+    const PRIOR: &str = "2026-01-01T00:00:01.250001Z";
+    let mut history = vec![start()];
+    history.extend(timer(1, PRIOR));
+    history.extend(signal(2, SIGNAL_TIME));
+    for (query, expected) in [("snapshot", SIGNAL_TIME), ("reconstructed", PRIOR)] {
         if query == "reconstructed" {
-            history.push(signal(2, "2099-01-01T00:00:00Z").remove(0));
+            history.push(signal(3, "2099-01-01T00:00:00Z").remove(0));
         }
         let task:QueryTask=serde_json::from_value(json!({"query_task_id":"signal-q","workflow_type":"signal-clock","query_name":query,"payload_codec":DEFAULT_CODEC,"history_events":history})).unwrap();
         assert_eq!(
@@ -338,7 +414,8 @@ async fn replay_now_signal_queries_use_the_selected_existing_prefix() {
                 .unwrap()
                 .into_json()
                 .unwrap(),
-            json!(SIGNAL_TIME)
+            json!(expected),
+            "{query}"
         );
     }
     assert!(snapshot_time(&history, DEFAULT_CODEC).is_none());

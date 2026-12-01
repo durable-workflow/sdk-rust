@@ -19598,7 +19598,7 @@ impl SignalCall {
                     }
                     state.command_cursor += 1;
                     if let Some(value) = value {
-                        state.consume_replay_sequence(sequence, &self.parallel_group_path);
+                        state.consume_signal_delivery(Some(sequence), &self.parallel_group_path);
                         return Poll::Ready(Ok(value));
                     }
                     if state
@@ -19610,7 +19610,7 @@ impl SignalCall {
                             .resume_signal
                             .take()
                             .expect("matching resume signal is present");
-                        state.consume_unproven_boundary(&self.parallel_group_path);
+                        state.consume_signal_delivery(None, &self.parallel_group_path);
                         return Poll::Ready(Ok(signal.arguments));
                     }
 
@@ -19652,7 +19652,7 @@ impl SignalCall {
                 .resume_signal
                 .take()
                 .expect("matching resume signal is present");
-            state.consume_unproven_boundary(&self.parallel_group_path);
+            state.consume_signal_delivery(None, &self.parallel_group_path);
             return Poll::Ready(Ok(signal.arguments));
         }
 

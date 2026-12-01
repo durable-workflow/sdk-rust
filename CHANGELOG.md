@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Changed
+
+- `replay_now()` keeps its previous value after `wait_signal()` returns a
+  delivery, on the first execution and on every replay. It no longer reads the
+  `SignalApplied` time, which the Server records only when the resuming task
+  completes, and a delivery that arrives with the current task no longer makes
+  the clock unavailable. Grouped signal waits, query snapshot rules and the
+  cancellation budget clock are unchanged. (durable-workflow/.github#215)
+
+### Upgrade note
+
+- In-flight runs that read `replay_now()` after a signal wait now replay the
+  value from before the wait instead of the `SignalApplied` time. Version such
+  code, or drain those runs, before upgrading workers.
+
 ## 4.31.0
 
 ### Changed

@@ -22,7 +22,7 @@ counter identity to order emitted events.
 | Scalar remote activity | Existing validated command sequence/type/result correlation, then the selected terminal event | Selected recorded time; successful redrive reuse retains `reused_recorded_at`; the existing Core failure branch uses its event time |
 | Scalar plain timer | Existing validated `TimerScheduled`/`TimerFired` pair, exact sequence/ID/delay | Matched fire time, with recorded reuse provenance |
 | Scalar child result | One schedule, optional start and unique parent `ChildRunCompleted` / `ChildRunFailed` / `ChildRunCancelled` / `ChildRunTerminated`, with matching nonempty child call, instance, run and type identities | Parent resolution event time for both send and throw; child `closed_at` and `reused_recorded_at` are not this branch's clock authority |
-| Scalar persisted signal delivery | One `SignalWaitOpened` followed by a unique `SignalApplied`, matching nonempty wait ID/name and explicit command sequence, with the persisted value consumed. A configured timeout requires valid numeric metadata and either no scheduled timer or the exact ordered schedule/cancel pair | Applied event time, preserving valid `reused_recorded_at` exactly as Core signal resume does |
+| Scalar signal delivery | A `wait_signal()` that returns a delivery: the task's own signal, or a replayed `SignalWaitOpened`/`SignalApplied` with the persisted value consumed | Unchanged: the value readable just before the wait, including unavailable and the entry-attestation state. `SignalApplied` time is never read; snapshot queries keep their existing rule |
 | Scalar satisfied condition | Any satisfied result: an immediately true predicate, live re-evaluation of an opened wait, a recorded `ConditionWaitSatisfied` (including ordered-input resolutions), or a reopen chain that ends satisfied | Unchanged: the value readable just before the wait, including unavailable and the entry-attestation state. `ConditionWaitSatisfied` time is never read |
 | Scalar condition timeout with Core resolution | One canonical wait, its exact ordered condition-timeout schedule/fire pair as below, and a `ConditionWaitTimedOut` with matching identity, explicit counter and timeout definition | The fire's `recorded_at` when the resolution's time is exactly equal; otherwise unchanged. An ordered-input timeout is unchanged. Without timer evidence it is unavailable |
 | Persisted remote Activity all group | Exact authored group/path and each consumed member lifecycle/type/sequence/execution identity | Canonical v1 millisecond aggregate on success, full chosen precision; exact agreed failure at v1 millisecond precision |
@@ -116,36 +116,27 @@ poll/error scope restoration. The separate child corpus consumer runs unchanged
 against base and candidate production code, retaining an exact behavioral
 negative rather than a compilation failure.
 
-The scalar persisted-signal cohort follows Core
-[`4b2cdc55` `WorkflowExecutor::resumeSignal`](https://github.com/durable-workflow/workflow/blob/4b2cdc5507120d9c213b0b02a85738bec96c574a/src/V2/Support/WorkflowExecutor.php#L1434),
-which supplies `RedriveReplayClock::recordedAt` for the matched `SignalApplied`.
-Rust consumes that recorded wait by command sequence and signal name. Business
-time additionally requires matching nonempty persisted wait IDs and explicit
-numeric command counters, the canonical persisted value, one ordered open/apply
-pair. Missing/conflicting identity, duplicate/order
-ambiguity or invalid/missing time leaves time unavailable while
-preserving existing signal results, commands and cancellation behavior.
+Scalar signal deliveries follow the cross-SDK decision in
+[.github#215](https://github.com/durable-workflow/.github/issues/215), as
+satisfied condition waits do. For an external worker, the Server appends
+`SignalApplied` when the resuming workflow task completes, after the code
+following `wait_signal()` has run, so a first execution cannot read that time.
+Rust therefore leaves the clock unchanged when a scalar signal wait returns a
+delivery: one that arrived with the current task, or a replayed recorded
+`SignalApplied`, including timed waits whose timeout timer was cancelled. The
+read after the wait equals the read just before it. An unavailable value stays
+unavailable, and an unattested entry stays unattested for query rebuilds.
+Grouped signal waits keep their unavailable clock. The cancellation budget
+clock advances exactly as before.
 
-A visible `SignalReceived` is not application. Neither an unconsumed future row
-nor task-resume arguments without the committed applied carrier advance this
-clock. Core query reconstruction has a separate committed received-event legacy
-fallback; this cohort does not invent that authority for Rust or read a mutable
-projection as persisted time. No new observation envelope, event, wire field,
-marker, RPC or inline persistence fence is introduced. Reconstructed/snapshot
-queries retain the existing actually consumed/inspected prefix rules.
-
-Successful scalar timed waits follow the same consumed applied boundary. At
-[Core `ce24207e`](https://github.com/durable-workflow/workflow/blob/ce24207ef86856e64f97b939c9aeef9d1fb387c8/src/V2/Support/WorkflowExecutor.php#L1341),
-a signal already pending at the call may win even a zero timeout without a
-timer. A parked wait instead records open, schedule, cancel, then apply.
-[`TimerCancellation::record`](https://github.com/durable-workflow/workflow/blob/ce24207ef86856e64f97b939c9aeef9d1fb387c8/src/V2/Support/TimerCancellation.php#L55)
-preserves the scheduled timeout's ID, kind, wait/name, sequence, delay and fire
-time. Rust requires that complete ordered identity, consistent numeric timeout
-and valid cancellation metadata. Timer timestamps never replace the selected
-applied event's time. Missing, mismatched, duplicate, fired, grouped or otherwise
-ambiguous timeout evidence leaves business time unavailable while preserving
-legacy signal results. A timeout-only history remains outside this cohort, as do
-task-only and received-event resume paths. No timeout API or wire field is added.
+A visible `SignalReceived` is not application, and an unconsumed future row
+does not move the clock. Snapshot queries keep their existing rule: the final
+inspected boundary of a validated open/apply pair (with a configured timeout's
+exact schedule/cancel pair) reads its `SignalApplied` time, preserving valid
+`reused_recorded_at` as Core signal resume does. Rust's `wait_signal()` authors
+no timeout, so a signal-wait timeout never resolves a Rust wait; a timeout-only
+history stays pending. No new observation envelope, event, wire field, marker,
+RPC or inline persistence fence is introduced.
 
 Scalar condition results follow the cross-SDK decision in
 [.github#215](https://github.com/durable-workflow/.github/issues/215). For an
