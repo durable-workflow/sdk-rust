@@ -735,12 +735,27 @@ impl WorkflowState {
         }
     }
 
-    pub(super) fn consume_unproven_boundary(&mut self, path: &[ParallelGroupMetadata]) {
+    /// The clock after a scalar signal wait returns its delivery (.github#215).
+    /// The Server records `SignalApplied` when the resuming task completes,
+    /// after the code following the wait has run. So the clock keeps the value
+    /// readable before the wait, whether the delivery came with this task or
+    /// is replayed from its recorded `SignalApplied` (`sequence`). Grouped
+    /// waits keep their unavailable clock. The cancellation budget clock
+    /// advances as before.
+    pub(super) fn consume_signal_delivery(
+        &mut self,
+        sequence: Option<u64>,
+        path: &[ParallelGroupMetadata],
+    ) {
         if path.is_empty() {
             self.observation_pending = false;
+        } else {
+            self.replay_clock.unavailable();
         }
-        self.replay_clock.unavailable();
-        self.unavailable_cancellation_boundary(path);
+        match sequence {
+            Some(sequence) => self.advance_cancellation_sequence(sequence, path),
+            None => self.unavailable_cancellation_boundary(path),
+        }
     }
 
     pub(super) fn consume_replay_group(&mut self, sequences: &[u64], failed: Option<GroupFailure>) {
@@ -855,8 +870,8 @@ impl WorkflowContext {
     /// unhandled [`Error::ReplayClockUnavailable`] fails the workflow like
     /// any error.
     ///
-    /// Supported boundaries are correlated scalar activity, timer, child and
-    /// signal results, scalar condition timeouts, persisted Activity, Timer and
+    /// Supported boundaries are correlated scalar activity, timer and child
+    /// results, scalar condition timeouts, persisted Activity, Timer and
     /// Child all groups, and the recorded decision returned by `select()` and
     /// `select_keyed()`. Later completions of other selection members leave
     /// that read unchanged until another boundary is consumed. Inline metadata,
@@ -876,6 +891,11 @@ impl WorkflowContext {
     /// input timeout, and a zero-timeout wait that resolves without history,
     /// also leave it unchanged. Missing or ambiguous timer evidence is
     /// unavailable.
+    ///
+    /// A scalar [`WorkflowContext::wait_signal`] that returns a delivery also
+    /// leaves the clock unchanged, whether the delivery arrived with this task
+    /// or is replayed from its recorded `SignalApplied`. The Server writes that
+    /// record when the resuming task completes, so its time is never read.
     /// Cancellation's existing budget clock is unchanged.
     /// Migrate business decisions through normal workflow versioning. Event
     /// timestamps do not provide a total order; retain stream/counter identity.
