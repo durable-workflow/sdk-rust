@@ -23,9 +23,10 @@ counter identity to order emitted events.
 | Scalar plain timer | Existing validated `TimerScheduled`/`TimerFired` pair, exact sequence/ID/delay | Matched fire time, with recorded reuse provenance |
 | Scalar child result | One schedule, optional start and unique parent `ChildRunCompleted` / `ChildRunFailed` / `ChildRunCancelled` / `ChildRunTerminated`, with matching nonempty child call, instance, run and type identities | Parent resolution event time for both send and throw; child `closed_at` and `reused_recorded_at` are not this branch's clock authority |
 | Scalar persisted signal delivery | One `SignalWaitOpened` followed by a unique `SignalApplied`, matching nonempty wait ID/name and explicit command sequence, with the persisted value consumed. A configured timeout requires valid numeric metadata and either no scheduled timer or the exact ordered schedule/cancel pair | Applied event time, preserving valid `reused_recorded_at` exactly as Core signal resume does |
-| Scalar persisted condition outcome | One ordered canonical wait open/resolution, matching physical wait, logical occurrence, explicit command counter, key/fingerprint and timeout definition | Consumed satisfied/timed-out resolution event time, preserving its precision; timer and scalar redrive helpers are not substituted |
+| Scalar satisfied condition | Any satisfied result: an immediately true predicate, live re-evaluation of an opened wait, a recorded `ConditionWaitSatisfied` (including ordered-input resolutions), or a reopen chain that ends satisfied | Unchanged: the value readable just before the wait, including unavailable and the entry-attestation state. `ConditionWaitSatisfied` time is never read |
+| Scalar condition timeout with Core resolution | One canonical wait, its exact ordered condition-timeout schedule/fire pair as below, and a `ConditionWaitTimedOut` with matching identity, explicit counter and timeout definition | The fire's `recorded_at` when the resolution's time is exactly equal; otherwise unchanged. An ordered-input timeout is unchanged. Without timer evidence it is unavailable |
 | Persisted remote Activity all group | Exact authored group/path and each consumed member lifecycle/type/sequence/execution identity | Canonical v1 millisecond aggregate on success, full chosen precision; exact agreed failure at v1 millisecond precision |
-| Persisted scalar condition timeout without explicit resolution | One canonical wait and its exact ordered schedule/fire pair, with complete identity/definition/counters and unique physical timer | Executor uses the fired event’s own `recorded_at`; Core query has no corresponding resolution authority |
+| Persisted scalar condition timeout without explicit resolution | One canonical wait and its exact ordered schedule/fire pair, with a complete wait definition, matching wait ID/counters/timer ID/delay on the timer rows and a unique physical timer | Executor uses the fired event’s own `recorded_at`, on the first execution and on replay; Core query has no corresponding resolution authority |
 | Persisted plain Timer all group | Exact authored paths/counters and one matching schedule/fire per member, with unique physical timer IDs | Canonical v1 consumed-group millisecond fold, first descriptor on ties, full selected event precision; no grouped query authority |
 | Persisted Child all group | Exact authored paths/counters, one parent schedule, optional start and at most one resolution per canonical child call | Parent resolution `recorded_at` or represented `created_at`, using the same canonical v1 success/failure fold; distinct calls may reuse one child run |
 | Persisted mixed all group | Exact authored paths spanning remote Activity, plain Timer or Child members, with the same lifecycle and identity checks for each kind | One canonical v1 fold in authored order across those consumed members |
@@ -146,22 +147,32 @@ ambiguous timeout evidence leaves business time unavailable while preserving
 legacy signal results. A timeout-only history remains outside this cohort, as do
 task-only and received-event resume paths. No timeout API or wire field is added.
 
-Canonical persisted scalar condition outcomes follow Core
-[`resumeConditionResolution`](https://github.com/durable-workflow/workflow/blob/ce24207ef86856e64f97b939c9aeef9d1fb387c8/src/V2/Support/WorkflowExecutor.php#L875).
-The actual selected `ConditionWaitSatisfied` or `ConditionWaitTimedOut` supplies
-its own recorded time. Rust's existing canonical parser must first validate the
-wait and occurrence identities, predicate definition, timeout backing and result.
-The clock additionally requires one ordered open/resolution pair with explicit
-numeric counters and complete matching definitions; legacy fallback parsing
-may still return a result when that time authority is missing. Each actual
-physical resolution in a logical reopen chain advances only when consumed.
+Scalar condition results follow the cross-SDK decision in
+[.github#215](https://github.com/durable-workflow/.github/issues/215). For an
+external worker, the Server records `ConditionWaitSatisfied`, and an
+ordered-input `ConditionWaitTimedOut`, only when the resuming workflow task
+completes. Workflow code after the wait runs before that time exists, so the
+first execution cannot read it. Rust therefore leaves the clock unchanged when a
+scalar wait returns satisfied: through an already true predicate, through live
+re-evaluation of an opened wait, through a recorded `ConditionWaitSatisfied`,
+or through a reopen chain that ends satisfied. The read after the wait equals the
+read just before it. An unavailable value stays unavailable, and an unattested
+entry stays unattested for query rebuilds.
 
-The explicit resolution branch does not borrow a timeout fire's time. Core's live timeout branch has its own timer/fired-row time
-input; it is not inferred for Rust from an unrelated timer. Predicate callbacks
-still have explicit unavailability inside the invocation. Synchronous local
-true/zero-timeout paths preserve the already accepted previous-prefix behavior,
-without inventing a new committed time. Unknown/malformed persisted resolution
-time invalidates the consumed boundary instead of borrowing the previous one.
+A non-ordered timeout reads the unique correlated `condition_timeout`
+`TimerFired` of the wait's final physical open, as described below. That fire
+precedes the resuming task, so the first execution and every replay read the
+same row. When Core also records `ConditionWaitTimedOut` for that wait, its
+identity, counter and timeout definition must match. Its time is used only when
+it is exactly equal to the fire; a different instant leaves the clock unchanged.
+Ordered-input timeouts (`condition_wait_input_order` of
+`durable_receipt_order`) and authored zero-timeout waits that resolve without
+history also leave it unchanged. A timeout without its timer evidence, or with
+duplicate, mis-correlated or invalidly timed evidence, is unavailable. Only the
+logical wait's final consumed result moves the clock; an orphaned earlier timeout
+in a reopen chain does not. Snapshot queries keep their existing rule, which
+reads the final consumed resolution event.
+
 Grouped conditions and their dedicated prefix algorithms remain outside this
 scalar cohort. Canonical Rust occurrence fields are existing parser authority;
 this source adds no occurrence field or producer representation to Core.
@@ -215,7 +226,9 @@ key/fingerprint, timer ID/kind, command sequence and delay through
 and the scheduled/fired history. It intentionally need not append a
 `ConditionWaitTimedOut` event. This source change adds no field or producer.
 
-One ordered open/schedule/fire and complete matching metadata are required.
+One ordered open/schedule/fire with matching wait ID, command counter, timer
+ID/kind and delay is required. Timer rows need not repeat the wait's key,
+fingerprint or occurrence; a definition field a timer row does carry must match.
 A cancelled, aliased, duplicate, reordered, superseded or otherwise ambiguous
 physical wait cannot provide time. A logical reopen uses the final actually
 consumed physical wait; an old orphan timeout cannot supply a pending reopen's

@@ -610,9 +610,16 @@ deadlines and elapsed time.
   by Server 3.6.0 and later). A redrive successor whose history proves the
   original start uses that start.
 - **After a supported durable step** (a remote activity, a plain timer, a child
-  workflow, a persisted signal delivery, a condition wait, or a validated
-  all-group of activities, timers or children) it returns that step's recorded
-  time.
+  workflow, a persisted signal delivery, a condition wait timeout, or a
+  validated all-group of activities, timers or children) it returns that step's
+  recorded time. A condition timeout's time is its timeout timer's
+  `TimerFired`.
+- **After a satisfied condition wait** it returns the same value as just before
+  the wait, or stays unavailable if it was unavailable. The Server records
+  `ConditionWaitSatisfied` only when the task that resumed the workflow
+  completes, after the code following the wait has already run, so the SDK
+  never reads that time. An ordered-input condition timeout also keeps the
+  previous value.
 - **After `select()` or `select_keyed()`** returns the validated winner, it
   returns the recorded `SelectionResolved` decision time. A losing member that
   completes later does not change that read.
@@ -673,6 +680,15 @@ entry. A running workflow whose code branches on that, for example with
 `replay_now().ok()` at entry, takes the other branch when it replays on the
 new SDK, or when the Server is upgraded to 3.6.0 or later. Version such code or
 drain those runs before you upgrade.
+
+**Upgrading to 4.30.0:** earlier 4.x releases returned the
+`ConditionWaitSatisfied` time after a satisfied condition wait when they
+replayed it, and the previous value on the first execution. A running workflow
+that reads `replay_now()` after a satisfied wait now replays the previous value
+instead. Core timeouts whose `ConditionWaitTimedOut` time differs from the
+timeout timer's fire, and ordered-input timeouts, now keep the previous value;
+a timeout without that timer evidence is unavailable. Version workflow code that
+makes decisions from these reads, or drain those runs before you upgrade.
 
 See [the replay-clock source notes](https://github.com/durable-workflow/sdk-rust/blob/main/docs/replay-clock-source.md)
 for the exact boundary rules.

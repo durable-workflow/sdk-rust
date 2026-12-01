@@ -86,7 +86,7 @@ fn replay_now_condition_timeout_ignores_payload_reuse_deadline_and_unconsumed_fu
 }
 
 #[test]
-fn replay_now_condition_timeout_requires_complete_native_definition_and_explicit_counters() {
+fn replay_now_condition_timeout_requires_matching_native_definition_and_explicit_counters() {
     let original = timeout(1, 0, 30, FIRED);
     for index in [1, 2] {
         for field in [
@@ -96,6 +96,7 @@ fn replay_now_condition_timeout_requires_complete_native_definition_and_explicit
         ] {
             for replacement in [None, Some(json!("foreign")), Some(Value::Null)] {
                 let mut history = original.clone();
+                let omitted = replacement.is_none();
                 match replacement {
                     Some(value) => {
                         history[index].payload[field] = value;
@@ -108,7 +109,13 @@ fn replay_now_condition_timeout_requires_complete_native_definition_and_explicit
                             .remove(field);
                     }
                 }
-                assert!(observe(history, 30).is_null());
+                // Native timer rows need not repeat the wait's definition;
+                // one they carry must match it.
+                if omitted {
+                    assert_eq!(observe(history, 30), json!(FIRED));
+                } else {
+                    assert!(observe(history, 30).is_null());
+                }
             }
         }
         for sequence in [json!("1"), json!(2)] {
@@ -251,4 +258,181 @@ async fn replay_now_condition_fired_only_does_not_grant_snapshot_or_reconstructe
         );
     }
     assert_eq!(observe(timeout(1, 0, 30, FIRED), 30), json!(FIRED));
+}
+
+/// Rule T: Native records only the condition-timeout fire, before the resuming
+/// workflow task, so the first execution and every replay read that row.
+#[test]
+fn replay_now_condition_timeout_reads_the_fire_on_first_run_and_replay() {
+    for prior in [false, true] {
+        let mut history = vec![start()];
+        if prior {
+            history.extend(timer(1, "2026-01-01T00:00:01.5Z"));
+        }
+        let sequence = history.len() as u64 / 2 + 1;
+        history.extend(timeout(sequence, 0, 30, FIRED));
+        let run = || {
+            let ctx = context(history.clone());
+            let inner = ctx.clone();
+            ready(
+                &ctx,
+                Box::pin(async move {
+                    if prior {
+                        inner.sleep(Duration::from_secs(1)).await?;
+                    }
+                    let result = inner.wait_condition(options(30), || Ok(false)).await?;
+                    assert_eq!(result, ConditionWaitResult::TimedOut);
+                    AvroValue::from_serialize(&read(&inner))
+                }),
+            )
+            .into_json()
+            .unwrap()
+        };
+        assert_eq!(run(), json!(FIRED));
+        assert_eq!(run(), run());
+    }
+}
+
+/// Rule K: the SDK writes an ordered-input timeout when the resuming task
+/// completes, so neither execution can read a new time for it.
+#[test]
+fn replay_now_ordered_input_condition_timeout_keeps_the_prior_value() {
+    let mut identity = json!({"sequence":2,"condition_wait_id":"wait-2",
+        "condition_wait_occurrence_id":"rust:condition-wait:0","condition_key":"ready",
+        "condition_definition_fingerprint":"sha256:ready-v1",
+        "condition_wait_input_order":"durable_receipt_order"});
+    let mut opened = identity.clone();
+    opened["timeout_seconds"] = json!(30);
+    let mut timer_payload = identity.clone();
+    timer_payload["timer_kind"] = json!("condition_timeout");
+    timer_payload["timer_id"] = json!("timeout-2");
+    timer_payload["delay_seconds"] = json!(30);
+    let numbered = |sequence: u64, kind: &str, payload: Value, time: &str| {
+        let mut event = event(kind, payload, time);
+        event.raw.insert("sequence".into(), json!(sequence));
+        event
+    };
+    let mut prefix = vec![numbered(
+        1,
+        "WorkflowStarted",
+        json!({"recovery_kind":"redrive","replayed_started_at":START}),
+        "2026-02-01T00:00:00Z",
+    )];
+    for (offset, step) in timer(1, "2026-01-01T00:00:01.5Z").into_iter().enumerate() {
+        prefix.push(numbered(
+            2 + offset as u64,
+            &step.event_type.clone(),
+            step.payload,
+            "2026-01-01T00:00:01.5Z",
+        ));
+    }
+    let mut first = prefix.clone();
+    first.push(numbered(4, "ConditionWaitOpened", opened, START));
+    first.push(numbered(5, "TimerScheduled", timer_payload.clone(), START));
+    first.push(numbered(6, "TimerFired", timer_payload, FIRED));
+    identity["timeout_seconds"] = json!(30);
+    identity["timer_fired_sequence"] = json!(6);
+    identity["timer_id"] = json!("timeout-2");
+    let mut replayed = first.clone();
+    replayed.push(numbered(
+        7,
+        "ConditionWaitTimedOut",
+        identity,
+        "2026-01-01T00:00:06.000001Z",
+    ));
+    let run = |history: Vec<HistoryEvent>, live: bool| {
+        let ctx = context(history);
+        {
+            let mut state = ctx.state.lock().unwrap();
+            state.condition_input_order_supported = true;
+            state.condition_wait_pending_input_sequence = Some(None);
+        }
+        let inner = ctx.clone();
+        let output = ready(
+            &ctx,
+            Box::pin(async move {
+                inner.sleep(Duration::from_secs(1)).await?;
+                let before = read(&inner);
+                let result = inner.wait_condition(options(30), || Ok(false)).await?;
+                assert_eq!(result, ConditionWaitResult::TimedOut);
+                assert_eq!(read(&inner), before);
+                AvroValue::from_serialize(&read(&inner))
+            }),
+        )
+        .into_json()
+        .unwrap();
+        let commands = ctx.take_commands().unwrap();
+        assert_eq!(commands.len(), usize::from(live), "{commands:?}");
+        if live {
+            assert_eq!(commands[0]["type"], "resolve_condition_wait");
+            assert_eq!(commands[0]["satisfied"], false);
+        }
+        output
+    };
+    assert_eq!(run(first, true), json!("2026-01-01T00:00:01.500000Z"));
+    assert_eq!(
+        run(replayed.clone(), false),
+        json!("2026-01-01T00:00:01.500000Z")
+    );
+    assert_eq!(run(replayed.clone(), false), run(replayed, false));
+}
+
+#[test]
+fn replay_now_condition_reopen_chain_ending_in_timeout_reads_the_terminal_fire() {
+    let first = timeout(2, 0, 30, "2099-01-01T00:00:00Z");
+    let second = timeout(3, 0, 20, FIRED);
+    let mut history = vec![start()];
+    history.extend(timer(1, "2026-01-01T00:00:01.5Z"));
+    history.extend([
+        first[0].clone(),
+        first[1].clone(),
+        second[0].clone(),
+        first[2].clone(),
+        second[1].clone(),
+        second[2].clone(),
+    ]);
+    let ctx = context(history);
+    let inner = ctx.clone();
+    let output = ready(
+        &ctx,
+        Box::pin(async move {
+            inner.sleep(Duration::from_secs(1)).await?;
+            let result = inner.wait_condition(options(30), || Ok(false)).await?;
+            assert_eq!(result, ConditionWaitResult::TimedOut);
+            AvroValue::from_serialize(&read(&inner))
+        }),
+    )
+    .into_json()
+    .unwrap();
+    assert_eq!(output, json!(FIRED));
+}
+
+/// The ordinary Native shape: timer rows carry the wait ID, counter, timer ID,
+/// kind and delay, but not the wait's key, fingerprint or occurrence.
+#[test]
+fn replay_now_condition_timeout_reads_a_native_fire_without_definition_fields() {
+    let mut history = vec![start()];
+    history.extend(timeout(1, 0, 30, FIRED));
+    for event in &mut history[2..] {
+        let payload = event.payload.as_object_mut().unwrap();
+        for field in [
+            "condition_wait_occurrence_id",
+            "condition_key",
+            "condition_definition_fingerprint",
+            "fire_at",
+            "fired_at",
+        ] {
+            payload.remove(field);
+        }
+    }
+    assert_eq!(observe(history.clone(), 30), json!(FIRED));
+    let mut resolution = history[1].clone();
+    resolution.event_type = "ConditionWaitTimedOut".into();
+    resolution.raw.insert("recorded_at".into(), json!(FIRED));
+    history.push(resolution);
+    assert_eq!(observe(history.clone(), 30), json!(FIRED));
+    history[4]
+        .raw
+        .insert("recorded_at".into(), json!("2026-01-01T00:00:05.654322Z"));
+    assert_eq!(observe(history, 30), json!(START));
 }

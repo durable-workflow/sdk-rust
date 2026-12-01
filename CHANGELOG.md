@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+### Changed
+
+- `replay_now()` keeps its previous value after a scalar condition wait that
+  returns `Satisfied`, on the first execution and on every replay. It no longer
+  reads the `ConditionWaitSatisfied` time, which the Server records only when
+  the resuming task completes. A condition timeout reads its
+  `condition_timeout` `TimerFired` time. A Core `ConditionWaitTimedOut` is
+  used only when its time equals that fire; otherwise, and for ordered-input
+  timeouts, the value is unchanged. Query snapshot rules are unchanged.
+  (durable-workflow/.github#215)
+
+### Upgrade note
+
+- In-flight runs that read `replay_now()` after a satisfied condition wait now
+  replay the previous value instead of the `ConditionWaitSatisfied` time, and
+  a timeout without its timeout timer evidence is unavailable. Version such
+  code, or drain those runs, before upgrading workers.
+
 ## 4.29.0
 
 ### Added
