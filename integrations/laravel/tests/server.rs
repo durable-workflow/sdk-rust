@@ -189,6 +189,16 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
         .await
         .assert_status(202);
     wait_for_status(&app, &workflow_id, "approved").await;
+    // An instance addressed by ID, as another request would build it, waits for the result.
+    let first_receipt: Receipt = workflows
+        .workflow(&workflow_id)
+        .result_with(WorkflowResultOptions {
+            poll_interval: Duration::from_millis(250),
+            timeout: Duration::from_secs(60),
+        })
+        .await
+        .expect("the workflow addressed by ID completes");
+    assert_eq!(first_receipt.order_id, first);
 
     // The entry point's own handle: start, signal and wait for the typed result.
     let second = order_id();
@@ -243,6 +253,6 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
         "{stderr}"
     );
     println!(
-        "PASS: Laravel app started, signalled, queried, updated and completed workflows on queue {queue}"
+        "PASS: Laravel app started, signalled, queried, updated and completed workflows, and read a result by ID, on queue {queue}"
     );
 }

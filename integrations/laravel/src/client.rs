@@ -151,16 +151,17 @@ impl DurableWorkflow {
 
     /// A handle to the workflow with `workflow_id`, without contacting the Server.
     ///
-    /// Signals, queries, updates and cancellation go to the workflow's current run. Waiting for a
-    /// result needs the handle that [`start`](Self::start) returned.
+    /// Signals, queries, updates, cancellation and waiting for the result go to the workflow's
+    /// current run.
     #[must_use]
     pub fn workflow(&self, workflow_id: impl Into<String>) -> WorkflowInstance {
+        let id = workflow_id.into();
         let target = match &self.backend {
-            Backend::Client(client) => Target::Client(client.clone()),
+            Backend::Client(client) => Target::Server(client.workflow_handle(id.clone(), None)),
             Backend::Fake(fake) => Target::Fake(Arc::clone(fake)),
         };
         WorkflowInstance {
-            id: workflow_id.into(),
+            id,
             run_id: None,
             workflow_type: None,
             target,
@@ -300,8 +301,7 @@ pub struct WorkflowInstance {
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone)]
 enum Target {
-    Started(WorkflowHandle),
-    Client(Client),
+    Server(WorkflowHandle),
     Fake(Arc<DurableWorkflowFake>),
 }
 
@@ -311,7 +311,7 @@ impl WorkflowInstance {
             id: handle.workflow_id.clone(),
             run_id: handle.run_id.clone(),
             workflow_type: Some(handle.workflow_type.clone()),
-            target: Target::Started(handle),
+            target: Target::Server(handle),
         }
     }
 
@@ -333,12 +333,12 @@ impl WorkflowInstance {
         self.workflow_type.as_deref()
     }
 
-    /// The SDK handle, when this instance came from a start against a Server.
+    /// The SDK handle, or `None` for a fake.
     #[must_use]
     pub fn handle(&self) -> Option<&WorkflowHandle> {
         match &self.target {
-            Target::Started(handle) => Some(handle),
-            Target::Client(_) | Target::Fake(_) => None,
+            Target::Server(handle) => Some(handle),
+            Target::Fake(_) => None,
         }
     }
 
@@ -349,11 +349,8 @@ impl WorkflowInstance {
     /// Returns the SDK's error, such as a closed run or an undeclared signal.
     pub async fn signal<T: Serialize>(&self, name: &str, input: T) -> Result<()> {
         match &self.target {
-            Target::Started(handle) => {
+            Target::Server(handle) => {
                 handle.signal(name, input).await?;
-            }
-            Target::Client(client) => {
-                client.signal_workflow(&self.id, name, input).await?;
             }
             Target::Fake(fake) => fake.record_signal(&self.id, name, &input)?,
         }
@@ -371,8 +368,7 @@ impl WorkflowInstance {
         input: T,
     ) -> Result<R> {
         let value = match &self.target {
-            Target::Started(handle) => handle.query(name, input).await?,
-            Target::Client(client) => client.query_workflow(&self.id, name, input).await?,
+            Target::Server(handle) => handle.query(name, input).await?,
             Target::Fake(fake) => fake.record_query(&self.id, name, &input)?,
         };
         Ok(serde_json::from_value(value)?)
@@ -389,8 +385,7 @@ impl WorkflowInstance {
         input: T,
     ) -> Result<R> {
         let value = match &self.target {
-            Target::Started(handle) => handle.update(name, input, None).await?,
-            Target::Client(client) => client.update_workflow(&self.id, name, input, None).await?,
+            Target::Server(handle) => handle.update(name, input, None).await?,
             Target::Fake(fake) => fake.record_update(&self.id, name, &input)?,
         };
         Ok(serde_json::from_value(value)?)
@@ -400,8 +395,8 @@ impl WorkflowInstance {
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error for a failed, cancelled, terminated or timed-out workflow, and
-    /// [`Error::Unsupported`] for an instance from [`DurableWorkflow::workflow`].
+    /// Returns the SDK's error for a failed, cancelled, terminated or timed-out workflow, or
+    /// [`Error::Json`] when the result doesn't decode into `R`.
     pub async fn result<R: DeserializeOwned>(&self) -> Result<R> {
         self.result_with(WorkflowResultOptions::default()).await
     }
@@ -416,11 +411,7 @@ impl WorkflowInstance {
         options: WorkflowResultOptions,
     ) -> Result<R> {
         match &self.target {
-            Target::Started(handle) => Ok(handle.result_typed(options).await?),
-            Target::Client(_) => Err(Error::Unsupported(format!(
-                "waiting for the result of workflow {} needs the instance that DurableWorkflow::start returned",
-                self.id
-            ))),
+            Target::Server(handle) => Ok(handle.result_typed(options).await?),
             Target::Fake(fake) => Ok(serde_json::from_value(fake.record_result(&self.id)?)?),
         }
     }
@@ -436,11 +427,8 @@ impl WorkflowInstance {
             ..WorkflowCommandOptions::default()
         };
         match &self.target {
-            Target::Started(handle) => {
+            Target::Server(handle) => {
                 handle.cancel(options).await?;
-            }
-            Target::Client(client) => {
-                client.cancel_workflow(&self.id, options).await?;
             }
             Target::Fake(fake) => fake.record_cancel(&self.id, reason),
         }

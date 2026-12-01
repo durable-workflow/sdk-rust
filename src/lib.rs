@@ -3846,6 +3846,44 @@ impl Client {
         Ok(discovery)
     }
 
+    /// A handle to an existing workflow, built from its ID without contacting
+    /// the Server.
+    ///
+    /// Use it to signal, query, update, cancel, describe or wait for the
+    /// result of a workflow that another process started. Calls without a
+    /// run ID address the workflow's current run, following continue-as-new.
+    /// Pass `run_id` to also use the `*_selected_run` methods, which address
+    /// that run only. The Server checks that the workflow exists when a call
+    /// is made, and reports an unknown workflow or run then.
+    ///
+    /// The handle's `workflow_type` is empty, because the caller doesn't
+    /// supply it. It names the workflow only in typed-result decoding errors.
+    /// Set the public field when you know the type.
+    ///
+    /// ```no_run
+    /// # async fn wait(client: durable_workflow::Client) -> durable_workflow::Result<()> {
+    /// use durable_workflow::WorkflowResultOptions;
+    ///
+    /// let handle = client.workflow_handle("order-42", None);
+    /// handle.signal("approve", ()).await?;
+    /// let total: u64 = handle.result_typed(WorkflowResultOptions::default()).await?;
+    /// # let _ = total;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn workflow_handle(
+        &self,
+        workflow_id: impl Into<String>,
+        run_id: Option<String>,
+    ) -> WorkflowHandle {
+        WorkflowHandle {
+            client: self.clone(),
+            workflow_id: workflow_id.into(),
+            run_id,
+            workflow_type: String::new(),
+        }
+    }
+
     pub async fn start_workflow<T: Serialize>(
         &self,
         workflow_type: &str,
@@ -34646,6 +34684,61 @@ mod tests {
             1
         );
         assert_eq!(server.request_count("/api/workflows/wf-selected"), 1);
+    }
+
+    #[tokio::test]
+    async fn workflow_handle_addresses_an_existing_workflow_by_id() {
+        let server = MockWorkerServer::start();
+        let client = Client::builder(server.base_url())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        let options = WorkflowResultOptions {
+            poll_interval: Duration::ZERO,
+            timeout: Duration::from_secs(1),
+        };
+
+        let current = client.workflow_handle("wf-selected", None);
+        assert_eq!(current.workflow_id, "wf-selected");
+        assert_eq!(current.run_id, None);
+        assert_eq!(current.workflow_type, "");
+        assert_eq!(
+            current
+                .result(options)
+                .await
+                .expect("a handle built by ID waits for the current run's result"),
+            json!("current run output")
+        );
+        assert!(matches!(
+            current.result_selected_run(options).await,
+            Err(Error::Codec(_))
+        ));
+
+        let selected = client.workflow_handle("wf-selected", Some("run-selected".to_string()));
+        let Error::WorkflowCancelled(outcome) = selected
+            .result_selected_run(options)
+            .await
+            .expect_err("the selected run is cancelled")
+        else {
+            panic!("expected selected run cancellation");
+        };
+        assert_eq!(outcome.run_id.as_deref(), Some("run-selected"));
+        assert_eq!(
+            server.request_count("/api/workflows/wf-selected/runs/run-selected"),
+            1
+        );
+        assert_eq!(server.request_count("/api/workflows/wf-selected"), 1);
+
+        let cancelled = client
+            .workflow_handle("wf-lifecycle", None)
+            .cancel(WorkflowCommandOptions::new().reason("cleanup requested"))
+            .await
+            .expect("a handle built by ID sends commands to the current run");
+        assert_eq!(cancelled.run_id.as_deref(), Some("run-current"));
+        assert_eq!(
+            server.request_count("/api/workflows/wf-lifecycle/cancel"),
+            1
+        );
     }
 
     #[tokio::test]
