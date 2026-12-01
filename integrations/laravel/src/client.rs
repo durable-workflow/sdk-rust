@@ -8,8 +8,8 @@ use durable_workflow::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::Result;
 use crate::testing::DurableWorkflowFake;
-use crate::{Error, Result};
 
 /// Start and interact with workflows from a Laravel application.
 ///
@@ -186,7 +186,8 @@ impl DurableWorkflow {
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    /// Returns the SDK's error, or [`Error::Json`](crate::Error::Json) when the result doesn't
+    /// decode into `R`.
     pub async fn query<R: DeserializeOwned, T: Serialize>(
         &self,
         workflow_id: &str,
@@ -201,7 +202,8 @@ impl DurableWorkflow {
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    /// Returns the SDK's error, or [`Error::Json`](crate::Error::Json) when the result doesn't
+    /// decode into `R`.
     pub async fn update<R: DeserializeOwned, T: Serialize>(
         &self,
         workflow_id: &str,
@@ -361,7 +363,8 @@ impl WorkflowInstance {
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    /// Returns the SDK's error, or [`Error::Json`](crate::Error::Json) when the result doesn't
+    /// decode into `R`.
     pub async fn query<R: DeserializeOwned, T: Serialize>(
         &self,
         name: &str,
@@ -378,7 +381,8 @@ impl WorkflowInstance {
     ///
     /// # Errors
     ///
-    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    /// Returns the SDK's error, or [`Error::Json`](crate::Error::Json) when the result doesn't
+    /// decode into `R`.
     pub async fn update<R: DeserializeOwned, T: Serialize>(
         &self,
         name: &str,
@@ -396,7 +400,7 @@ impl WorkflowInstance {
     /// # Errors
     ///
     /// Returns the SDK's error for a failed, cancelled, terminated or timed-out workflow, or
-    /// [`Error::Json`] when the result doesn't decode into `R`.
+    /// [`Error::Json`](crate::Error::Json) when the result doesn't decode into `R`.
     pub async fn result<R: DeserializeOwned>(&self) -> Result<R> {
         self.result_with(WorkflowResultOptions::default()).await
     }
