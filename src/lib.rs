@@ -18858,16 +18858,32 @@ impl Future for ConditionWaitCall {
                     .failure(sequence)
                     .is_some_and(|outcome| outcome.sibling_cancellation)
                 {
+                    if let (Some(result), Some(previous)) = (result, previous_sequence) {
+                        state.consume_condition_result(
+                            previous,
+                            result == ConditionWaitResult::Satisfied,
+                            &self.parallel_group_path,
+                        );
+                    }
                     state.command_cursor = cursor + 1;
                     return Poll::Pending;
                 }
                 result = recorded_result;
                 ordered_wait = recorded_ordered_wait;
                 if result.is_some() {
-                    state.consume_replay_sequence(sequence, &self.parallel_group_path);
+                    state.advance_cancellation_sequence(sequence, &self.parallel_group_path);
                 }
                 previous_sequence = Some(sequence);
                 cursor += 1;
+            }
+            // Only the logical wait's final physical result moves the replay
+            // clock; an orphaned earlier timeout in a reopen chain does not.
+            if let (Some(result), Some(sequence)) = (result, previous_sequence) {
+                state.consume_condition_result(
+                    sequence,
+                    result == ConditionWaitResult::Satisfied,
+                    &self.parallel_group_path,
+                );
             }
             state.command_cursor = cursor;
             if pending_delivery {
