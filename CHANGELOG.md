@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 4.31.0
+
 ### Changed
 
 - `replay_now()` keeps its previous value after a scalar condition wait that
