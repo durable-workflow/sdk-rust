@@ -71,6 +71,7 @@ fn replay_now_condition_timeout_ignores_payload_reuse_deadline_and_unconsumed_fu
     assert_eq!(observe(history, 30), json!(FIRED));
     for time in [None, Some(Value::Null), Some(json!("bad")), Some(json!(42))] {
         let mut history = timeout(1, 0, 30, FIRED);
+        let absent = time.is_none();
         match time {
             Some(value) => {
                 history[2].raw.insert("recorded_at".into(), value);
@@ -80,8 +81,14 @@ fn replay_now_condition_timeout_ignores_payload_reuse_deadline_and_unconsumed_fu
             }
         }
         history[2].raw.insert("created_at".into(), json!(FIRED));
+        assert!(observe(history.clone(), 30).is_null());
+        // Only an absent `recorded_at` takes the public history's `timestamp`.
         history[2].raw.insert("timestamp".into(), json!(FIRED));
-        assert!(observe(history, 30).is_null());
+        if absent {
+            assert_eq!(observe(history, 30), json!(FIRED));
+        } else {
+            assert!(observe(history, 30).is_null());
+        }
     }
 }
 

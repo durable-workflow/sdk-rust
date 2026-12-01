@@ -101,10 +101,17 @@ fn boundary_time(event: &HistoryEvent, query: bool) -> Option<DateTime<Utc>> {
     if internal {
         // Core query replay requires the explicit condition resolution. Its
         // executor-only fired-time branch does not grant callback authority.
+        // The public history API spells the same recorded time `timestamp`.
+        // A present `recorded_at`, even an invalid one, is never replaced.
         return if query {
             None
         } else {
-            parse(event.raw.get("recorded_at"))
+            parse(
+                event
+                    .raw
+                    .get("recorded_at")
+                    .or_else(|| event.raw.get("timestamp")),
+            )
         };
     }
     recorded_time(

@@ -235,6 +235,8 @@ consumed physical wait; an old orphan timeout cannot supply a pending reopen's
 clock. Indexing reads identities once, and accessors only read the consumed
 boundary. Payload `fired_at`, deadline, reuse, insertion aliases and an
 unrepresented timer-row fallback do not replace the selected `recorded_at`.
+Only an event without `recorded_at` reads `timestamp`, the public history API's
+name for the same recorded time.
 Missing or invalid time is unavailable while legacy results remain unchanged.
 
 This fired-only authority is executor-specific. Current Core query replay stops
