@@ -7,20 +7,23 @@ rust-version = "1.99"
 description = "Laravel for Rust integration for the Durable Workflow Rust SDK"
 license = "MIT"
 repository = "https://github.com/durable-workflow/sdk-rust"
-homepage = "https://rust.durable-workflow.com/"
+homepage = "https://durable-workflow.com/docs/polyglot/rust-coming-from-laravel-workflows/"
+documentation = "https://docs.rs/durable-workflow-laravel"
 readme = "README.md"
 keywords = ["durable", "workflow", "laravel", "worker", "sdk"]
 categories = ["api-bindings", "asynchronous"]
-# Not released yet. A release decision publishes this crate separately from the
-# core SDK, with a registry version requirement on `durable-workflow`.
-publish = false
+include = ["/src/**", "/examples/**", "/Cargo.toml", "/README.md", "/CHANGELOG.md"]
+# Published separately from the core SDK by .github/workflows/release-laravel.yml.
+publish = ["crates-io"]
 
 # A standalone package with its own lock, so the core SDK's lock, MSRV and
 # dependency graph never include the 0.1.x Laravel crates.
 [workspace]
 
 [dependencies]
-durable-workflow = { path = "../..", default-features = false }
+# The path builds against this checkout. The published crate requires this
+# registry version.
+durable-workflow = { version = "4.30.0", path = "../..", default-features = false }
 # Laravel for Rust is 0.1.x and expects API churn: pin the exact release.
 # `laravel-rust` pins `laravel-rust-workflow` and its other crates to the same version.
 laravel = { package = "laravel-rust", version = "=0.1.2", default-features = false }
