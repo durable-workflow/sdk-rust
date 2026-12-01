@@ -1,0 +1,312 @@
+name: Release Laravel integration
+
+run-name: Release ${{ inputs.release_tag }} at ${{ inputs.release_commit }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: Existing immutable tag, durable-workflow-laravel-<version>
+        required: true
+        type: string
+      release_commit:
+        description: Exact source commit for publication
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-laravel-${{ inputs.release_tag }}
+  cancel-in-progress: false
+
+# Publishes the durable-workflow-laravel companion crate with the same job
+# isolation as release.yml: only `publish` has id-token and the crates.io
+# credential, and it runs no crate build or test. The gate requires CI's
+# target branch qualification (including the real-Server Laravel job) at the
+# tagged commit. scripts/ci/publish-laravel-crate.sh holds the phases.
+jobs:
+  gate:
+    name: Gate the package (no publication credential)
+    if: >-
+      github.repository == 'durable-workflow/sdk-rust' &&
+      github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      checks: read
+    outputs:
+      publish_required: ${{ steps.gate.outputs.publish_required }}
+      crate_sha256: ${{ steps.gate.outputs.crate_sha256 }}
+      cargo_version: ${{ steps.gate.outputs.cargo_version }}
+      gated_artifact_id: ${{ steps.gated-upload.outputs.artifact-id }}
+      gated_artifact_digest: ${{ steps.gated-upload.outputs.artifact-digest }}
+      source_run_id: ${{ github.run_id }}
+      source_run_attempt: ${{ github.run_attempt }}
+    steps:
+      - name: Check out maintained release tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          persist-credentials: false
+
+      - name: Check out immutable package source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 0
+          ref: ${{ format('refs/tags/{0}', inputs.release_tag) }}
+          path: release-source
+          persist-credentials: false
+
+      - name: Set up Python for dependency trust
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.12'
+
+      - name: Bootstrap verified dependency trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python,cargo,curl,git
+
+      # laravel-rust 0.1.2 requires Rust 1.99; the companion crate has its own lock and MSRV.
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: stable
+
+      - name: Reproduce, build and gate the package
+        id: gate
+        working-directory: release-source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          LARAVEL_GATED_PACKAGE_FILE: ${{ github.workspace }}/gated-package.crate
+        run: ../release-tools/scripts/ci/publish-laravel-crate.sh gate
+
+      - name: Hand the gated package to the publish job
+        id: gated-upload
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          archive: 'false'
+          if-no-files-found: error
+          path: gated-package.crate
+
+  publish:
+    name: Upload the gated package (only job with the publication credential)
+    needs: gate
+    if: >-
+      github.repository == 'durable-workflow/sdk-rust' &&
+      github.ref == 'refs/heads/main' &&
+      needs.gate.outputs.publish_required == 'true'
+    runs-on: ubuntu-latest
+    environment: crates-io
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Check out maintained release tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: '0'
+          persist-credentials: 'false'
+          ref: ${{ github.sha }}
+
+      - name: Download the gated package
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
+        with:
+          artifact-ids: ${{ needs.gate.outputs.gated_artifact_id }}
+          digest-mismatch: error
+          github-token: ${{ github.token }}
+          path: isolated-gated-package
+          repository: ${{ github.repository }}
+          run-id: ${{ needs.gate.outputs.source_run_id }}
+
+      - name: Validate the gated package handoff
+        env:
+          ARTIFACT_DIRECTORY: isolated-gated-package
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.gate.outputs.gated_artifact_digest }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.gate.outputs.gated_artifact_id }}
+          EXPECTED_SOURCE_RUN_ATTEMPT: ${{ needs.gate.outputs.source_run_attempt }}
+          EXPECTED_SOURCE_RUN_ID: ${{ needs.gate.outputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'producer artifact digest is not an exact SHA-256 digest\n' >&2
+            exit 1
+          fi
+          for identity in "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"; do
+            if [[ ! "$identity" =~ ^[1-9][0-9]*$ ]]; then
+              printf 'producer artifact identity is invalid\n' >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$ARTIFACT_DIRECTORY" =~ ^isolated-[a-z0-9][a-z0-9._-]*$ ]]; then
+            printf 'artifact validation directory is unsafe\n' >&2
+            exit 1
+          fi
+          mapfile -d '' entries < <(
+            /usr/bin/find "$ARTIFACT_DIRECTORY" -mindepth 1 -maxdepth 1 -print0
+          )
+          if [ "${#entries[@]}" -ne 1 ] || [ ! -f "${entries[0]}" ] || [ -L "${entries[0]}" ]; then
+            printf 'artifact handoff must contain exactly one regular file\n' >&2
+            exit 1
+          fi
+          observed_digest="$(/usr/bin/sha256sum "${entries[0]}")"
+          observed_digest="${observed_digest%% *}"
+          if [ "$observed_digest" != "$EXPECTED_ARTIFACT_DIGEST" ]; then
+            printf 'artifact digest mismatch: expected %s, got %s\n' \
+              "$EXPECTED_ARTIFACT_DIGEST" "$observed_digest" >&2
+            exit 1
+          fi
+          printf 'validated artifact %s from run %s attempt %s\n' \
+            "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"
+
+      - name: Check out immutable package source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 0
+          ref: ${{ format('refs/tags/{0}', inputs.release_tag) }}
+          path: release-source
+          persist-credentials: false
+
+      - name: Set up Python for dependency trust
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.12'
+
+      - name: Bootstrap verified dependency trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python,cargo,curl,git
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: stable
+
+      - name: Preflight the gated package without the publication credential
+        working-directory: release-source
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          LARAVEL_GATED_PACKAGE_FILE: ${{ github.workspace }}/isolated-gated-package/gated-package.crate
+          LARAVEL_GATED_SHA256: ${{ needs.gate.outputs.gated_artifact_digest }}
+          LARAVEL_GATED_CRATE_SHA256: ${{ needs.gate.outputs.crate_sha256 }}
+          LARAVEL_GATED_CARGO_VERSION: ${{ needs.gate.outputs.cargo_version }}
+        run: ../scripts/ci/publish-laravel-crate.sh preflight
+
+      - name: Obtain a short-lived crates.io publication token
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@c6f97d42243bad5fab37ca0427f495c86d5b1a18  # v1.0.5
+        env:
+          NODE_OPTIONS: --use-openssl-ca
+          NODE_EXTRA_CA_CERTS: ''
+          NODE_USE_SYSTEM_CA: '0'
+          NODE_TLS_REJECT_UNAUTHORIZED: '1'
+
+      - name: Publish the gated package
+        working-directory: release-source
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
+        run: ../scripts/ci/publish-laravel-crate.sh publish
+
+  verify:
+    name: Verify the published package (no publication credential)
+    needs: [gate, publish]
+    if: >-
+      always() &&
+      github.repository == 'durable-workflow/sdk-rust' &&
+      github.ref == 'refs/heads/main' &&
+      needs.gate.result == 'success' &&
+      (needs.publish.result == 'success' || needs.publish.result == 'skipped')
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Check out maintained release tooling
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          ref: ${{ github.workflow_sha }}
+          path: release-tools
+          persist-credentials: false
+
+      - name: Check out immutable package source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 0
+          ref: ${{ format('refs/tags/{0}', inputs.release_tag) }}
+          path: release-source
+          persist-credentials: false
+
+      - name: Set up Python for dependency trust
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: '3.12'
+
+      - name: Bootstrap verified dependency trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python,cargo,curl,git
+
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: stable
+
+      - name: Read back the published crate and build a fresh consumer
+        working-directory: release-source
+        env:
+          RELEASE_TAG: ${{ inputs.release_tag }}
+          RELEASE_COMMIT: ${{ inputs.release_commit }}
+          LARAVEL_GATED_SHA256: ${{ needs.gate.outputs.crate_sha256 }}
+        run: ../release-tools/scripts/ci/publish-laravel-crate.sh verify
+
+  release:
+    name: Create the source GitHub Release
+    needs: verify
+    if: >-
+      always() &&
+      github.repository == 'durable-workflow/sdk-rust' &&
+      github.ref == 'refs/heads/main' &&
+      needs.verify.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Check out immutable package source
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          ref: ${{ format('refs/tags/{0}', inputs.release_tag) }}
+          path: release-source
+          persist-credentials: false
+
+      - name: Create the source GitHub Release
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ inputs.release_tag }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#durable-workflow-laravel-}"
+          awk -v heading="## ${version}" '
+            $0 == heading { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' release-source/integrations/laravel/CHANGELOG.md > "${RUNNER_TEMP}/notes.md"
+          if ! grep -q '[^[:space:]]' "${RUNNER_TEMP}/notes.md"; then
+            printf 'integrations/laravel/CHANGELOG.md has no entry for %s\n' "$version" >&2
+            exit 1
+          fi
+          if ! gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release create "$RELEASE_TAG" --verify-tag --latest=false \
+              --notes-file "${RUNNER_TEMP}/notes.md" --title "durable-workflow-laravel ${version}"
+          fi
