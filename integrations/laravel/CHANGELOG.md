@@ -1,0 +1,20 @@
+# Changelog
+
+## Unreleased
+
+## 0.1.0
+
+### Added
+
+- First release of the Laravel for Rust integration for the Durable Workflow
+  Rust SDK, built for `laravel-rust` 0.1.2.
+- `DurableWorkflowServiceProvider` reads the `DurableWorkflowConfig` section
+  from `DURABLE_WORKFLOW_*` variables and registers the SDK client, the
+  `DurableWorkflow` entry point and the worker in the container.
+- `cargo artisan durable-workflow:work` runs a worker until Ctrl+C or SIGTERM.
+- `DurableWorkflow`, injected as `Inject<DurableWorkflow>` or resolved with
+  `workflows()`, starts, signals, queries, updates and cancels workflows and
+  waits for typed results, including for workflows addressed by ID.
+- `DurableWorkflow::fake(&app)` records what the application does, answers
+  with canned values and provides `assert_workflow_started`,
+  `assert_signal_sent` and the other assertions.

@@ -1,6 +1,6 @@
 # Durable Workflow for Laravel for Rust
 
-`durable-workflow-laravel` makes the [Durable Workflow Rust SDK](../../README.md) feel native in a
+`durable-workflow-laravel` makes the [Durable Workflow Rust SDK](https://github.com/durable-workflow/sdk-rust) feel native in a
 [Laravel for Rust](https://laravel.com/rust) application, as the PHP SDK's Laravel bridge does
 for PHP Laravel:
 
@@ -13,21 +13,19 @@ for PHP Laravel:
 | Test fake | `DurableWorkflow::fake(&app)`, with `assert_workflow_started`, `assert_signal_sent` and more |
 
 Coming from Laravel's own workflows? Read
-[Coming from Laravel workflows](../../docs/coming-from-laravel-workflows.md).
+[Coming from Laravel workflows (Rust)](https://durable-workflow.com/docs/polyglot/rust-coming-from-laravel-workflows/).
 
 ## Install
 
-The crate is not on crates.io yet. Add it and the SDK from this repository, so both use the
-same `durable-workflow` package:
-
-```toml
-[dependencies]
-durable-workflow = { git = "https://github.com/durable-workflow/sdk-rust" }
-durable-workflow-laravel = { git = "https://github.com/durable-workflow/sdk-rust" }
-laravel = { package = "laravel-rust", version = "=0.1.2" }
+```sh
+cargo add durable-workflow-laravel
+cargo add durable-workflow --no-default-features
+cargo add laravel-rust@=0.1.2 --rename laravel
 ```
 
-It requires Rust 1.99 or newer, as Laravel for Rust does. Laravel for Rust is 0.1.x and its
+Workflow and activity code uses the core `durable-workflow` crate too. Its default feature pins
+a dependency for Rust 1.86, which this crate doesn't need: it requires Rust 1.99 or newer, as
+Laravel for Rust does. Laravel for Rust is 0.1.x and its
 API may change in any minor release, so this crate pins `laravel-rust` 0.1.2 exactly. The core
 `durable-workflow` crate does not depend on Laravel.
 
