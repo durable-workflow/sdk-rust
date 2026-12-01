@@ -563,24 +563,28 @@ impl Clock {
                 .or_else(|| condition_timeouts.boundary(history, &indices, sequence))
                 .map(|index| (sequence, index))
         }));
+        let time = start_time(history);
+        let fresh_selection_start = if selections.is_empty() {
+            None
+        } else if declares_redrive(history) {
+            time.and_then(|_| {
+                history
+                    .iter()
+                    .find(|event| event.event_type == "WorkflowStarted")?
+                    .payload["resume_step_sequence"]
+                    .as_u64()
+                    .filter(|sequence| *sequence > 0)
+            })
+        } else {
+            Some(0)
+        };
         // Index identities once. Timestamps are read only when that boundary
         // is actually consumed, never by scanning ahead from the accessor.
         Self {
-            time: start_time(history),
+            time,
             boundaries,
             selections,
-            fresh_selection_start: if declares_redrive(history) {
-                start_time(history).and_then(|_| {
-                    history
-                        .iter()
-                        .find(|event| event.event_type == "WorkflowStarted")?
-                        .payload["resume_step_sequence"]
-                        .as_u64()
-                        .filter(|sequence| *sequence > 0)
-                })
-            } else {
-                Some(0)
-            },
+            fresh_selection_start,
             parallel_activities: parallel_activity::members(history, commands),
             parallel_timers: parallel_timer::members(history, commands),
             parallel_children: parallel_child::members(history, commands),
