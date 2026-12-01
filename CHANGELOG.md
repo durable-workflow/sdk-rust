@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 4.32.0
+
 ### Changed
 
 - `replay_now()` keeps its previous value after `wait_signal()` returns a
