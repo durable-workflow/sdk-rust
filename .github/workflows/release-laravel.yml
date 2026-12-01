@@ -44,6 +44,7 @@ jobs:
       gated_artifact_id: ${{ steps.gated-upload.outputs.artifact-id }}
       gated_artifact_digest: ${{ steps.gated-upload.outputs.artifact-digest }}
       source_run_id: ${{ github.run_id }}
+      source_run_attempt: ${{ github.run_attempt }}
     steps:
       - name: Check out maintained release tooling
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
@@ -125,6 +126,46 @@ jobs:
           repository: ${{ github.repository }}
           run-id: ${{ needs.gate.outputs.source_run_id }}
 
+      - name: Validate the gated package handoff
+        env:
+          ARTIFACT_DIRECTORY: isolated-gated-package
+          EXPECTED_ARTIFACT_DIGEST: ${{ needs.gate.outputs.gated_artifact_digest }}
+          EXPECTED_ARTIFACT_ID: ${{ needs.gate.outputs.gated_artifact_id }}
+          EXPECTED_SOURCE_RUN_ATTEMPT: ${{ needs.gate.outputs.source_run_attempt }}
+          EXPECTED_SOURCE_RUN_ID: ${{ needs.gate.outputs.source_run_id }}
+        run: |
+          set -euo pipefail
+          if [[ ! "$EXPECTED_ARTIFACT_DIGEST" =~ ^[0-9a-f]{64}$ ]]; then
+            printf 'producer artifact digest is not an exact SHA-256 digest\n' >&2
+            exit 1
+          fi
+          for identity in "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"; do
+            if [[ ! "$identity" =~ ^[1-9][0-9]*$ ]]; then
+              printf 'producer artifact identity is invalid\n' >&2
+              exit 1
+            fi
+          done
+          if [[ ! "$ARTIFACT_DIRECTORY" =~ ^isolated-[a-z0-9][a-z0-9._-]*$ ]]; then
+            printf 'artifact validation directory is unsafe\n' >&2
+            exit 1
+          fi
+          mapfile -d '' entries < <(
+            /usr/bin/find "$ARTIFACT_DIRECTORY" -mindepth 1 -maxdepth 1 -print0
+          )
+          if [ "${#entries[@]}" -ne 1 ] || [ ! -f "${entries[0]}" ] || [ -L "${entries[0]}" ]; then
+            printf 'artifact handoff must contain exactly one regular file\n' >&2
+            exit 1
+          fi
+          observed_digest="$(/usr/bin/sha256sum "${entries[0]}")"
+          observed_digest="${observed_digest%% *}"
+          if [ "$observed_digest" != "$EXPECTED_ARTIFACT_DIGEST" ]; then
+            printf 'artifact digest mismatch: expected %s, got %s\n' \
+              "$EXPECTED_ARTIFACT_DIGEST" "$observed_digest" >&2
+            exit 1
+          fi
+          printf 'validated artifact %s from run %s attempt %s\n' \
+            "$EXPECTED_ARTIFACT_ID" "$EXPECTED_SOURCE_RUN_ID" "$EXPECTED_SOURCE_RUN_ATTEMPT"
+
       - name: Check out immutable package source
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
@@ -154,7 +195,8 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_COMMIT: ${{ inputs.release_commit }}
           LARAVEL_GATED_PACKAGE_FILE: ${{ github.workspace }}/isolated-gated-package/gated-package.crate
-          LARAVEL_GATED_SHA256: ${{ needs.gate.outputs.crate_sha256 }}
+          LARAVEL_GATED_SHA256: ${{ needs.gate.outputs.gated_artifact_digest }}
+          LARAVEL_GATED_CRATE_SHA256: ${{ needs.gate.outputs.crate_sha256 }}
           LARAVEL_GATED_CARGO_VERSION: ${{ needs.gate.outputs.cargo_version }}
         run: ../release-tools/scripts/ci/publish-laravel-crate.sh preflight
 

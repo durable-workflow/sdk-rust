@@ -108,6 +108,11 @@ require_gated_package() {
         printf 'gated package digest is not a SHA-256 digest\n' >&2
         exit 1
     fi
+    # The artifact digest from the upload and the gate's own .crate digest must agree.
+    if [[ "${LARAVEL_GATED_CRATE_SHA256:?LARAVEL_GATED_CRATE_SHA256 is required}" != "$expected" ]]; then
+        printf 'the gated artifact digest differs from the gated .crate digest\n' >&2
+        exit 1
+    fi
     if [[ ! -f "$gated" || -L "$gated" || "$(digest "$gated")" != "$expected" ]]; then
         printf 'gated package does not match its recorded digest\n' >&2
         exit 1
