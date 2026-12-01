@@ -19,8 +19,6 @@ pub enum Error {
     Json(serde_json::Error),
     /// The test fake has no canned value for a query, update or result.
     Fake(String),
-    /// The operation needs a handle from [`DurableWorkflow::start`](crate::DurableWorkflow::start).
-    Unsupported(String),
 }
 
 /// The result type of the Laravel integration.
@@ -43,7 +41,7 @@ impl fmt::Display for Error {
             Self::Sdk(error) => write!(f, "{error}"),
             Self::Config(message) => write!(f, "invalid Durable Workflow configuration: {message}"),
             Self::Json(error) => write!(f, "Durable Workflow value conversion failed: {error}"),
-            Self::Fake(message) | Self::Unsupported(message) => f.write_str(message),
+            Self::Fake(message) => f.write_str(message),
         }
     }
 }
@@ -53,7 +51,7 @@ impl std::error::Error for Error {
         match self {
             Self::Sdk(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::Config(_) | Self::Fake(_) | Self::Unsupported(_) => None,
+            Self::Config(_) | Self::Fake(_) => None,
         }
     }
 }

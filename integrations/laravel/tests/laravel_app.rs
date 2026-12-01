@@ -307,6 +307,16 @@ async fn handlers_reach_the_server_with_the_laravel_configuration_and_the_contro
         .await
         .assert_status(202);
 
+    // An instance addressed by ID carries an SDK handle for the workflow's current run.
+    let workflows = app.resolve::<DurableWorkflow>().await;
+    let by_id = workflows.workflow(&id);
+    let handle = by_id
+        .handle()
+        .expect("a Server-backed instance has an SDK handle");
+    assert_eq!(handle.workflow_id, id);
+    assert_eq!(handle.run_id, None);
+    assert_eq!(by_id.run_id(), None);
+
     let requests = requests.lock().unwrap();
     // The SDK may read the Server's capabilities first; the commands follow in order.
     let commands: Vec<&Captured> = requests

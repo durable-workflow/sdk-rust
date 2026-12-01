@@ -13,6 +13,15 @@
   timeouts, the value is unchanged. Query snapshot rules are unchanged.
   (durable-workflow/.github#215)
 
+### Upgrade note
+
+- In-flight runs that read `replay_now()` after a satisfied condition wait now
+  replay the previous value instead of the `ConditionWaitSatisfied` time, and
+  a timeout without its timeout timer evidence is unavailable. Version such
+  code, or drain those runs, before upgrading workers.
+
+## 4.30.0
+
 ### Security
 
 - `Debug` output of `Client` and `ClientBuilder`, and of every type that
@@ -23,12 +32,13 @@
   in the base URL are redacted too. Rotate any token that may have been logged
   this way. (durable-workflow/sdk-rust#351)
 
-### Upgrade note
+### Added
 
-- In-flight runs that read `replay_now()` after a satisfied condition wait now
-  replay the previous value instead of the `ConditionWaitSatisfied` time, and
-  a timeout without its timeout timer evidence is unavailable. Version such
-  code, or drain those runs, before upgrading workers.
+- `Client::workflow_handle(workflow_id, run_id)` builds a `WorkflowHandle` for
+  an existing workflow without contacting the Server. Use it to signal, query,
+  update, cancel or wait for the result of a workflow that another process
+  started. Without a run ID, calls follow the current run.
+  (durable-workflow/sdk-rust#351)
 
 ## 4.29.0
 
