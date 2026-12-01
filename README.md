@@ -681,7 +681,7 @@ entry. A running workflow whose code branches on that, for example with
 new SDK, or when the Server is upgraded to 3.6.0 or later. Version such code or
 drain those runs before you upgrade.
 
-**Upgrading to 4.30.0:** earlier 4.x releases returned the
+**Upgrading to 4.31.0:** earlier 4.x releases returned the
 `ConditionWaitSatisfied` time after a satisfied condition wait when they
 replayed it, and the previous value on the first execution. A running workflow
 that reads `replay_now()` after a satisfied wait now replays the previous value
