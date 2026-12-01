@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+## 4.28.0
+
+### Added
+
+- `replay_now()` advances when an ordinary persisted `parallel()` group consumes
+  a mix of remote activities, plain timers, and child workflow results. It
+  returns the recorded instant of the most recent consumed boundary, comparing
+  at millisecond precision and choosing the first authored member on ties.
+  The returned instant retains its original precision.
+  (durable-workflow/.github#215)
+
+### Upgrade note
+
+- Existing workflows that branch on `Error::ReplayClockUnavailable` after
+  one of these mixed groups can take a different branch after upgrade. Version
+  that branch before upgrading workers if it can change the workflow's next
+  commands.
+
 ## 4.27.0
 
 ### Added
