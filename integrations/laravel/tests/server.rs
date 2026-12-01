@@ -1,0 +1,248 @@
+//! Qualifies the integration against a real Durable Workflow Server.
+//!
+//! The example Laravel application runs `durable-workflow:work` in its own process, as
+//! `cargo artisan durable-workflow:work` would. The test drives the same application in process:
+//! its HTTP handlers start, signal and query a workflow through `Inject<DurableWorkflow>`, and
+//! the worker's activity resolves a Laravel service. SIGTERM then stops the worker cleanly.
+//!
+//! ```sh
+//! cargo build --example laravel_app
+//! DURABLE_WORKFLOW_RUNTIME_URL=http://127.0.0.1:8080 DURABLE_WORKFLOW_TOKEN=... \
+//!   LARAVEL_APP_BIN=target/debug/examples/laravel_app \
+//!   cargo test --test server -- --ignored --nocapture
+//! ```
+
+mod support;
+
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use durable_workflow::{Uuid, Value, WorkflowResultOptions, json};
+use durable_workflow_laravel::{DurableWorkflow, StartOptions};
+use laravel::config::Env;
+use laravel::testing::MakesHttpRequests;
+
+use support::app::{Approval, ORDER_WORKFLOW, Order, Receipt, order_workflow_id};
+
+fn required(name: &str) -> String {
+    std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
+}
+
+/// The worker process, killed if the test fails before it stops the worker itself.
+struct WorkerProcess {
+    child: Child,
+    stderr: Arc<Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+impl WorkerProcess {
+    fn spawn(env: &[(String, String)]) -> Self {
+        let mut child = Command::new(required("LARAVEL_APP_BIN"))
+            .args(["durable-workflow:work", "--poll-timeout", "1"])
+            .envs(env.iter().map(|(key, value)| (key, value)))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("the example application starts");
+        let stderr = Arc::new(Mutex::new(String::new()));
+        let output = Arc::clone(&stderr);
+        let pipe = child.stderr.take().expect("piped stderr");
+        let reader = std::thread::spawn(move || {
+            for line in BufReader::new(pipe).lines().map_while(Result::ok) {
+                eprintln!("worker: {line}");
+                let mut output = output.lock().unwrap();
+                output.push_str(&line);
+                output.push('\n');
+            }
+        });
+        Self {
+            child,
+            stderr,
+            reader: Some(reader),
+        }
+    }
+
+    fn stderr(&self) -> String {
+        self.stderr.lock().unwrap().clone()
+    }
+
+    async fn wait_for_output(&mut self, expected: &str) {
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while !self.stderr().contains(expected) {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                panic!(
+                    "the worker exited with {status} before `{expected}`:\n{}",
+                    self.stderr()
+                );
+            }
+            assert!(
+                Instant::now() < deadline,
+                "no `{expected}` from the worker:\n{}",
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Send SIGTERM, wait for the exit, and return the status with the complete stderr.
+    async fn terminate(mut self) -> (std::process::ExitStatus, String) {
+        let pid = self.child.id().to_string();
+        let sent = tokio::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .await
+            .unwrap();
+        assert!(sent.success(), "SIGTERM reaches the worker");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                if let Some(reader) = self.reader.take() {
+                    reader.join().unwrap();
+                }
+                return (status, self.stderr());
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the worker stops after SIGTERM:\n{}",
+                self.stderr()
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+}
+
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+/// An order ID that is unique per run and fits the Avro long range.
+fn order_id() -> u64 {
+    Uuid::new_v4().as_u64_pair().0 >> 1
+}
+
+async fn wait_for_status(app: &laravel::Application, workflow_id: &str, expected: &str) {
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let response = app.get(format!("/api/orders/{workflow_id}")).await;
+        let body: Value = serde_json::from_str(&response.text()).unwrap_or(Value::Null);
+        if body["status"] == expected {
+            return;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "workflow {workflow_id} never reported {expected}: {}",
+            response.text()
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    }
+}
+
+#[laravel::test]
+#[ignore = "requires a Durable Workflow Server and the built laravel_app example"]
+async fn a_laravel_app_runs_workflows_on_a_real_server() {
+    let queue = format!("laravel-e2e-{}", Uuid::new_v4().simple());
+    let env = vec![
+        (
+            "DURABLE_WORKFLOW_RUNTIME_URL".to_owned(),
+            required("DURABLE_WORKFLOW_RUNTIME_URL"),
+        ),
+        (
+            "DURABLE_WORKFLOW_TOKEN".to_owned(),
+            required("DURABLE_WORKFLOW_TOKEN"),
+        ),
+        ("DURABLE_WORKFLOW_TASK_QUEUE".to_owned(), queue.clone()),
+    ];
+    let mut worker = WorkerProcess::spawn(&env);
+    worker
+        .wait_for_output(&format!(
+            "Starting Durable Workflow worker on task queue {queue}."
+        ))
+        .await;
+
+    let app = support::app::configure()
+        .replace_env(Env::from_iter(env.iter().cloned()))
+        .create();
+
+    // HTTP handlers start, query and signal the workflow through Inject<DurableWorkflow>.
+    let first = order_id();
+    let workflow_id = order_workflow_id(first);
+    app.post("/api/orders")
+        .json(json!({ "id": first, "cents": 1999 }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "workflow_id": workflow_id }));
+    wait_for_status(&app, &workflow_id, "waiting").await;
+    let workflows = app.resolve::<DurableWorkflow>().await;
+    let note: Value = workflows
+        .update(&workflow_id, "note", json!({ "text": "gift wrap" }))
+        .await
+        .expect("the worker answers the update");
+    assert!(note.to_string().contains("gift wrap"), "{note}");
+    app.post(format!("/api/orders/{workflow_id}/approve"))
+        .json(json!({ "by": "taylor" }))
+        .await
+        .assert_status(202);
+    wait_for_status(&app, &workflow_id, "approved").await;
+
+    // The entry point's own handle: start, signal and wait for the typed result.
+    let second = order_id();
+    let order = Order {
+        id: second,
+        cents: 500,
+    };
+    let instance = workflows
+        .start_with(
+            ORDER_WORKFLOW,
+            order.clone(),
+            StartOptions::new().id(order_workflow_id(second)),
+        )
+        .await
+        .expect("the start reaches the Server");
+    assert_eq!(instance.workflow_type(), Some(ORDER_WORKFLOW));
+    assert!(instance.run_id().is_some());
+    instance
+        .signal(
+            "approve",
+            Approval {
+                by: "otwell".to_owned(),
+            },
+        )
+        .await
+        .expect("the signal reaches the Server");
+    let receipt: Receipt = instance
+        .result_with(WorkflowResultOptions {
+            poll_interval: Duration::from_millis(250),
+            timeout: Duration::from_secs(60),
+        })
+        .await
+        .expect("the workflow completes");
+    assert_eq!(receipt.order_id, second);
+    // The activity ran in the worker process and resolved a Laravel service there.
+    assert_eq!(
+        receipt.charge,
+        format!("charged 500 cents for order {second}")
+    );
+    assert!(
+        json!(receipt.approval).to_string().contains("otwell"),
+        "{receipt:?}"
+    );
+
+    let (status, stderr) = worker.terminate().await;
+    assert!(
+        status.success(),
+        "the worker exits cleanly on SIGTERM: {status}\n{stderr}"
+    );
+    assert!(
+        stderr.contains("Durable Workflow worker stopped."),
+        "{stderr}"
+    );
+    println!(
+        "PASS: Laravel app started, signalled, queried, updated and completed workflows on queue {queue}"
+    );
+}

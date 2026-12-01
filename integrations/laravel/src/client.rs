@@ -1,0 +1,497 @@
+use std::fmt;
+use std::sync::Arc;
+
+use durable_workflow::{
+    Client, Uuid, Value, WorkflowCommandOptions, WorkflowHandle, WorkflowResultOptions,
+    WorkflowStartOptions,
+};
+use serde::Serialize;
+use serde::de::DeserializeOwned;
+
+use crate::testing::DurableWorkflowFake;
+use crate::{Error, Result};
+
+/// Start and interact with workflows from a Laravel application.
+///
+/// This is the counterpart of the PHP bridge's `DurableWorkflow` facade. The service provider
+/// registers it in the container, so a handler takes it as an `Inject<DurableWorkflow>` argument,
+/// and other code calls [`workflows()`](crate::workflows):
+///
+/// ```no_run
+/// use durable_workflow_laravel::DurableWorkflow;
+/// use laravel::prelude::*;
+///
+/// #[derive(serde::Deserialize, serde::Serialize, laravel::validation::Validate)]
+/// struct Order { id: u64 }
+///
+/// async fn store(workflows: Inject<DurableWorkflow>, Json(order): Json<Order>) -> laravel::Result<String> {
+///     let workflow = workflows.start("orders.checkout", order).await?;
+///
+///     Ok(workflow.id().to_owned())
+/// }
+///
+/// async fn approve(workflows: Inject<DurableWorkflow>, Params(id): Params<String>) -> laravel::Result<()> {
+///     workflows.signal(&id, "approve", ()).await?;
+///
+///     Ok(())
+/// }
+/// ```
+///
+/// Workflows start on the configured task queue with a generated ID unless [`StartOptions`]
+/// name others. In tests, [`DurableWorkflow::fake`] replaces the service with a fake that records
+/// what the application does.
+#[derive(Clone)]
+pub struct DurableWorkflow {
+    backend: Backend,
+    task_queue: String,
+}
+
+// The service lives in the container behind an `Arc`, so the size difference costs nothing.
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum Backend {
+    Client(Client),
+    Fake(Arc<DurableWorkflowFake>),
+}
+
+impl DurableWorkflow {
+    /// Use `client`, starting workflows on `task_queue` by default.
+    pub fn new(client: Client, task_queue: impl Into<String>) -> Self {
+        Self {
+            backend: Backend::Client(client),
+            task_queue: task_queue.into(),
+        }
+    }
+
+    /// Record calls in `fake` instead of sending them, starting workflows on `task_queue` by
+    /// default.
+    ///
+    /// In a Laravel test, [`DurableWorkflow::fake`] builds the fake and swaps it in for you.
+    pub fn with_fake(fake: Arc<DurableWorkflowFake>, task_queue: impl Into<String>) -> Self {
+        Self {
+            backend: Backend::Fake(fake),
+            task_queue: task_queue.into(),
+        }
+    }
+
+    /// The SDK client, for operations this entry point doesn't cover, or `None` for a fake.
+    #[must_use]
+    pub fn client(&self) -> Option<&Client> {
+        match &self.backend {
+            Backend::Client(client) => Some(client),
+            Backend::Fake(_) => None,
+        }
+    }
+
+    /// The task queue that [`start`](Self::start) uses unless the options name another.
+    #[must_use]
+    pub fn task_queue(&self) -> &str {
+        &self.task_queue
+    }
+
+    /// Start a workflow of `workflow_type` with `input`, on the configured task queue and with a
+    /// generated workflow ID.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, such as a duplicate workflow ID or a transport failure.
+    pub async fn start<T: Serialize>(
+        &self,
+        workflow_type: &str,
+        input: T,
+    ) -> Result<WorkflowInstance> {
+        self.start_with(workflow_type, input, StartOptions::new())
+            .await
+    }
+
+    /// Start a workflow with explicit options.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, such as invalid timeouts, a duplicate workflow ID or a transport
+    /// failure.
+    pub async fn start_with<T: Serialize>(
+        &self,
+        workflow_type: &str,
+        input: T,
+        options: StartOptions,
+    ) -> Result<WorkflowInstance> {
+        let task_queue = options
+            .task_queue
+            .unwrap_or_else(|| self.task_queue.clone());
+        let workflow_id = options
+            .workflow_id
+            .unwrap_or_else(|| generate_workflow_id(workflow_type));
+        let timeouts = options.timeouts;
+        match &self.backend {
+            Backend::Client(client) => {
+                let handle = client
+                    .start_workflow_with_options(
+                        workflow_type,
+                        &task_queue,
+                        &workflow_id,
+                        timeouts,
+                        input,
+                    )
+                    .await?;
+                Ok(WorkflowInstance::started(handle))
+            }
+            Backend::Fake(fake) => {
+                let started =
+                    fake.record_start(workflow_type, &workflow_id, &task_queue, &timeouts, &input)?;
+                Ok(WorkflowInstance {
+                    id: started.workflow_id,
+                    run_id: started.run_id,
+                    workflow_type: Some(started.workflow_type),
+                    target: Target::Fake(Arc::clone(fake)),
+                })
+            }
+        }
+    }
+
+    /// A handle to the workflow with `workflow_id`, without contacting the Server.
+    ///
+    /// Signals, queries, updates and cancellation go to the workflow's current run. Waiting for a
+    /// result needs the handle that [`start`](Self::start) returned.
+    #[must_use]
+    pub fn workflow(&self, workflow_id: impl Into<String>) -> WorkflowInstance {
+        let target = match &self.backend {
+            Backend::Client(client) => Target::Client(client.clone()),
+            Backend::Fake(fake) => Target::Fake(Arc::clone(fake)),
+        };
+        WorkflowInstance {
+            id: workflow_id.into(),
+            run_id: None,
+            workflow_type: None,
+            target,
+        }
+    }
+
+    /// Send the signal `name` with `input` to the workflow with `workflow_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, such as an unknown workflow or a closed run.
+    pub async fn signal<T: Serialize>(
+        &self,
+        workflow_id: &str,
+        name: &str,
+        input: T,
+    ) -> Result<()> {
+        self.workflow(workflow_id).signal(name, input).await
+    }
+
+    /// Run the query `name` with `input` against the workflow with `workflow_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    pub async fn query<R: DeserializeOwned, T: Serialize>(
+        &self,
+        workflow_id: &str,
+        name: &str,
+        input: T,
+    ) -> Result<R> {
+        self.workflow(workflow_id).query(name, input).await
+    }
+
+    /// Send the update `name` with `input` to the workflow with `workflow_id`, and wait for its
+    /// result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    pub async fn update<R: DeserializeOwned, T: Serialize>(
+        &self,
+        workflow_id: &str,
+        name: &str,
+        input: T,
+    ) -> Result<R> {
+        self.workflow(workflow_id).update(name, input).await
+    }
+
+    /// Request cancellation of the workflow with `workflow_id`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, such as an unknown workflow or a closed run.
+    pub async fn cancel(&self, workflow_id: &str, reason: Option<&str>) -> Result<()> {
+        self.workflow(workflow_id).cancel(reason).await
+    }
+}
+
+impl fmt::Debug for DurableWorkflow {
+    /// Shows the backend kind only. The SDK client holds credentials.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let backend = match self.backend {
+            Backend::Client(_) => "client",
+            Backend::Fake(_) => "fake",
+        };
+        f.debug_struct("DurableWorkflow")
+            .field("backend", &backend)
+            .field("task_queue", &self.task_queue)
+            .finish()
+    }
+}
+
+/// The options of [`DurableWorkflow::start_with`].
+///
+/// ```
+/// use durable_workflow_laravel::StartOptions;
+///
+/// let options = StartOptions::new()
+///     .id("order-42")
+///     .queue("orders")
+///     .execution_timeout_seconds(86_400)
+///     .run_timeout_seconds(3_600);
+/// ```
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct StartOptions {
+    workflow_id: Option<String>,
+    task_queue: Option<String>,
+    timeouts: WorkflowStartOptions,
+}
+
+impl StartOptions {
+    /// The defaults: a generated ID, the configured task queue and the SDK's timeouts.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Start the workflow with this ID instead of a generated one.
+    #[must_use]
+    pub fn id(mut self, workflow_id: impl Into<String>) -> Self {
+        self.workflow_id = Some(workflow_id.into());
+        self
+    }
+
+    /// Start the workflow on this task queue instead of the configured one.
+    #[must_use]
+    pub fn queue(mut self, task_queue: impl Into<String>) -> Self {
+        self.task_queue = Some(task_queue.into());
+        self
+    }
+
+    /// The Server-enforced deadline of the whole workflow, across continue-as-new runs.
+    #[must_use]
+    pub fn execution_timeout_seconds(mut self, seconds: u64) -> Self {
+        self.timeouts = self.timeouts.execution_timeout_seconds(seconds);
+        self
+    }
+
+    /// The Server-enforced deadline of each run.
+    #[must_use]
+    pub fn run_timeout_seconds(mut self, seconds: u64) -> Self {
+        self.timeouts = self.timeouts.run_timeout_seconds(seconds);
+        self
+    }
+}
+
+/// A workflow that the application started or addresses by ID.
+#[derive(Clone)]
+pub struct WorkflowInstance {
+    id: String,
+    run_id: Option<String>,
+    workflow_type: Option<String>,
+    target: Target,
+}
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum Target {
+    Started(WorkflowHandle),
+    Client(Client),
+    Fake(Arc<DurableWorkflowFake>),
+}
+
+impl WorkflowInstance {
+    fn started(handle: WorkflowHandle) -> Self {
+        Self {
+            id: handle.workflow_id.clone(),
+            run_id: handle.run_id.clone(),
+            workflow_type: Some(handle.workflow_type.clone()),
+            target: Target::Started(handle),
+        }
+    }
+
+    /// The workflow ID.
+    #[must_use]
+    pub fn id(&self) -> &str {
+        &self.id
+    }
+
+    /// The run that the start created, when this instance came from a start.
+    #[must_use]
+    pub fn run_id(&self) -> Option<&str> {
+        self.run_id.as_deref()
+    }
+
+    /// The workflow type, when this instance came from a start.
+    #[must_use]
+    pub fn workflow_type(&self) -> Option<&str> {
+        self.workflow_type.as_deref()
+    }
+
+    /// The SDK handle, when this instance came from a start against a Server.
+    #[must_use]
+    pub fn handle(&self) -> Option<&WorkflowHandle> {
+        match &self.target {
+            Target::Started(handle) => Some(handle),
+            Target::Client(_) | Target::Fake(_) => None,
+        }
+    }
+
+    /// Send the signal `name` with `input` to the workflow's current run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, such as a closed run or an undeclared signal.
+    pub async fn signal<T: Serialize>(&self, name: &str, input: T) -> Result<()> {
+        match &self.target {
+            Target::Started(handle) => {
+                handle.signal(name, input).await?;
+            }
+            Target::Client(client) => {
+                client.signal_workflow(&self.id, name, input).await?;
+            }
+            Target::Fake(fake) => fake.record_signal(&self.id, name, &input)?,
+        }
+        Ok(())
+    }
+
+    /// Run the query `name` with `input` against the workflow's current run.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    pub async fn query<R: DeserializeOwned, T: Serialize>(
+        &self,
+        name: &str,
+        input: T,
+    ) -> Result<R> {
+        let value = match &self.target {
+            Target::Started(handle) => handle.query(name, input).await?,
+            Target::Client(client) => client.query_workflow(&self.id, name, input).await?,
+            Target::Fake(fake) => fake.record_query(&self.id, name, &input)?,
+        };
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Send the update `name` with `input` to the workflow's current run and wait for its result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, or [`Error::Json`] when the result doesn't decode into `R`.
+    pub async fn update<R: DeserializeOwned, T: Serialize>(
+        &self,
+        name: &str,
+        input: T,
+    ) -> Result<R> {
+        let value = match &self.target {
+            Target::Started(handle) => handle.update(name, input, None).await?,
+            Target::Client(client) => client.update_workflow(&self.id, name, input, None).await?,
+            Target::Fake(fake) => fake.record_update(&self.id, name, &input)?,
+        };
+        Ok(serde_json::from_value(value)?)
+    }
+
+    /// Wait up to 30 seconds for the workflow's result.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error for a failed, cancelled, terminated or timed-out workflow, and
+    /// [`Error::Unsupported`] for an instance from [`DurableWorkflow::workflow`].
+    pub async fn result<R: DeserializeOwned>(&self) -> Result<R> {
+        self.result_with(WorkflowResultOptions::default()).await
+    }
+
+    /// Wait for the workflow's result, polling and timing out as `options` say.
+    ///
+    /// # Errors
+    ///
+    /// As [`result`](Self::result).
+    pub async fn result_with<R: DeserializeOwned>(
+        &self,
+        options: WorkflowResultOptions,
+    ) -> Result<R> {
+        match &self.target {
+            Target::Started(handle) => Ok(handle.result_typed(options).await?),
+            Target::Client(_) => Err(Error::Unsupported(format!(
+                "waiting for the result of workflow {} needs the instance that DurableWorkflow::start returned",
+                self.id
+            ))),
+            Target::Fake(fake) => Ok(serde_json::from_value(fake.record_result(&self.id)?)?),
+        }
+    }
+
+    /// Request cancellation of the workflow's current run, with an optional reason.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error, such as a closed run.
+    pub async fn cancel(&self, reason: Option<&str>) -> Result<()> {
+        let options = WorkflowCommandOptions {
+            reason: reason.map(str::to_owned),
+            ..WorkflowCommandOptions::default()
+        };
+        match &self.target {
+            Target::Started(handle) => {
+                handle.cancel(options).await?;
+            }
+            Target::Client(client) => {
+                client.cancel_workflow(&self.id, options).await?;
+            }
+            Target::Fake(fake) => fake.record_cancel(&self.id, reason),
+        }
+        Ok(())
+    }
+}
+
+impl fmt::Debug for WorkflowInstance {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("WorkflowInstance")
+            .field("id", &self.id)
+            .field("run_id", &self.run_id)
+            .field("workflow_type", &self.workflow_type)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A workflow ID such as `orders-checkout-6f1c…`: the type's letters and digits, then a UUID.
+pub(crate) fn generate_workflow_id(workflow_type: &str) -> String {
+    let mut prefix = String::with_capacity(workflow_type.len());
+    for character in workflow_type.chars() {
+        if character.is_ascii_alphanumeric() {
+            prefix.push(character.to_ascii_lowercase());
+        } else if !prefix.is_empty() && !prefix.ends_with('-') {
+            prefix.push('-');
+        }
+    }
+    let prefix = prefix.trim_end_matches('-');
+    let prefix = if prefix.is_empty() {
+        "workflow"
+    } else {
+        prefix
+    };
+    format!("{prefix}-{}", Uuid::new_v4().simple())
+}
+
+/// A start's input, query or update value, as JSON for the fake and its assertions.
+pub(crate) fn to_json<T: Serialize>(value: &T) -> Result<Value> {
+    Ok(serde_json::to_value(value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generated_ids_start_with_a_slug_of_the_type() {
+        let id = generate_workflow_id("Orders.Checkout::v2");
+        assert!(id.starts_with("orders-checkout-v2-"), "{id}");
+        assert_eq!(id.len(), "orders-checkout-v2-".len() + 32);
+        assert!(generate_workflow_id("..").starts_with("workflow-"));
+        assert_ne!(generate_workflow_id("a"), generate_workflow_id("a"));
+    }
+}
