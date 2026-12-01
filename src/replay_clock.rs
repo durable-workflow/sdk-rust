@@ -101,10 +101,17 @@ fn boundary_time(event: &HistoryEvent, query: bool) -> Option<DateTime<Utc>> {
     if internal {
         // Core query replay requires the explicit condition resolution. Its
         // executor-only fired-time branch does not grant callback authority.
+        // The public history API spells the same recorded time `timestamp`.
+        // A present `recorded_at`, even an invalid one, is never replaced.
         return if query {
             None
         } else {
-            parse(event.raw.get("recorded_at"))
+            parse(
+                event
+                    .raw
+                    .get("recorded_at")
+                    .or_else(|| event.raw.get("timestamp")),
+            )
         };
     }
     recorded_time(
@@ -244,6 +251,10 @@ fn declares_redrive(history: &[HistoryEvent]) -> bool {
 pub(super) struct Clock {
     time: Option<DateTime<Utc>>,
     boundaries: HashMap<u64, usize>,
+    /// The workflow clock after a consumed scalar condition timeout:
+    /// `Some(index)` reads that event, `None` keeps the prior value, and a
+    /// missing sequence is unavailable. Snapshot queries keep `boundaries`.
+    condition_timeouts: HashMap<u64, Option<usize>>,
     selections: HashMap<String, Option<usize>>,
     fresh_selection_start: Option<u64>,
     parallel_activities: parallel::Members,
@@ -557,12 +568,18 @@ impl Clock {
                 boundaries.insert(sequence, index);
             }
         }
-        let condition_timeouts = condition_timeout::Index::new(history);
-        boundaries.extend(conditions.into_iter().filter_map(|(sequence, indices)| {
-            condition::boundary(history, &indices, sequence)
-                .or_else(|| condition_timeouts.boundary(history, &indices, sequence))
-                .map(|index| (sequence, index))
-        }));
+        let timeouts = condition_timeout::Index::new(history);
+        let mut condition_timeouts = HashMap::new();
+        for (sequence, indices) in conditions {
+            if let Some(index) = condition::boundary(history, &indices, sequence)
+                .or_else(|| timeouts.boundary(history, &indices, sequence))
+            {
+                boundaries.insert(sequence, index);
+            }
+            if let Some(clock) = timeouts.clock(history, &indices, sequence) {
+                condition_timeouts.insert(sequence, clock);
+            }
+        }
         let time = start_time(history);
         let fresh_selection_start = if selections.is_empty() {
             None
@@ -583,6 +600,7 @@ impl Clock {
         Self {
             time,
             boundaries,
+            condition_timeouts,
             selections,
             fresh_selection_start,
             parallel_activities: parallel_activity::members(history, commands),
@@ -682,6 +700,39 @@ impl WorkflowState {
             self.replay_clock.unavailable();
         }
         self.advance_cancellation_sequence(sequence, path);
+    }
+
+    /// The clock after a consumed condition result (.github#215). A satisfied
+    /// scalar wait keeps the value readable before the wait, as do ordered
+    /// input timeouts and Core timeouts whose resolution time differs from the
+    /// condition-timeout fire. Other scalar timeouts read that fire. Grouped
+    /// conditions keep their unavailable clock. The cancellation sequence is
+    /// advanced separately for each consumed physical wait.
+    pub(super) fn consume_condition_result(
+        &mut self,
+        sequence: u64,
+        satisfied: bool,
+        path: &[ParallelGroupMetadata],
+    ) {
+        if !path.is_empty() {
+            self.replay_clock.unavailable();
+            return;
+        }
+        self.observation_pending = false;
+        if satisfied {
+            return;
+        }
+        match self.replay_clock.condition_timeouts.get(&sequence).copied() {
+            Some(None) => {}
+            Some(Some(index)) => {
+                self.replay_clock.at_entry = false;
+                self.replay_clock.time = self
+                    .history_events
+                    .get(index)
+                    .and_then(|event| boundary_time(event, QUERY_REPLAY.with(Cell::get)));
+            }
+            None => self.replay_clock.unavailable(),
+        }
     }
 
     pub(super) fn consume_unproven_boundary(&mut self, path: &[ParallelGroupMetadata]) {
@@ -804,12 +855,27 @@ impl WorkflowContext {
     /// unhandled [`Error::ReplayClockUnavailable`] fails the workflow like
     /// any error.
     ///
-    /// Supported boundaries are correlated scalar activity, timer, child, signal
-    /// and condition results, persisted Activity, Timer and Child all groups,
-    /// and the recorded decision returned by `select()` and `select_keyed()`.
-    /// Later completions of other selection members leave that read unchanged
-    /// until another boundary is consumed. Inline metadata, local completions
-    /// and other grouped families remain unavailable.
+    /// Supported boundaries are correlated scalar activity, timer, child and
+    /// signal results, scalar condition timeouts, persisted Activity, Timer and
+    /// Child all groups, and the recorded decision returned by `select()` and
+    /// `select_keyed()`. Later completions of other selection members leave
+    /// that read unchanged until another boundary is consumed. Inline metadata,
+    /// local completions and other grouped families remain unavailable.
+    ///
+    /// A scalar condition wait that returns
+    /// [`ConditionWaitResult::Satisfied`](crate::ConditionWaitResult::Satisfied)
+    /// leaves the clock unchanged: the read after the wait equals the read just
+    /// before it, including an unavailable one. This holds whether the
+    /// predicate was already true, became true in this task, or the Server
+    /// recorded `ConditionWaitSatisfied`, whose time is never read. That record
+    /// is written when the resuming task completes, so a first execution could
+    /// not read it. A timeout reads the recorded time of the wait's
+    /// `condition_timeout` `TimerFired`, which precedes the resuming task. When
+    /// the history also has `ConditionWaitTimedOut`, its time is used only
+    /// when it equals that fire; otherwise the clock is unchanged. An ordered
+    /// input timeout, and a zero-timeout wait that resolves without history,
+    /// also leave it unchanged. Missing or ambiguous timer evidence is
+    /// unavailable.
     /// Cancellation's existing budget clock is unchanged.
     /// Migrate business decisions through normal workflow versioning. Event
     /// timestamps do not provide a total order; retain stream/counter identity.

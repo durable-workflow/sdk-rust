@@ -73,7 +73,60 @@ impl<'a> Index<'a> {
     ) -> Option<usize> {
         // A persisted explicit resolution has its own, different Core branch.
         let [opened] = indices else { return None };
-        let open = &history[*opened];
+        self.fired(history, *opened, indices, sequence)
+    }
+
+    /// The workflow clock after a consumed scalar condition timeout
+    /// (.github#215 rules T, K and U): `Some(Some(index))` reads that event,
+    /// `Some(None)` keeps the value from before the wait, and `None` is
+    /// unavailable. A satisfied result never reaches this decision.
+    pub(super) fn clock(
+        &self,
+        history: &[HistoryEvent],
+        indices: &[usize],
+        sequence: u64,
+    ) -> Option<Option<usize>> {
+        let (opened, resolved) = match indices {
+            [opened] => (*opened, None),
+            [opened, resolved] => (*opened, Some(*resolved)),
+            _ => return None,
+        };
+        let open = &history[opened];
+        if open.event_type != "ConditionWaitOpened" {
+            return None;
+        }
+        if crate::condition_input_order::marked(&open.payload) {
+            // Rule K: the SDK writes an ordered-input timeout when the
+            // resuming task completes. No first execution can read that time.
+            return Some(None);
+        }
+        if resolved.is_some_and(|index| history[index].event_type != "ConditionWaitTimedOut") {
+            return None;
+        }
+        // Rule T: the correlated condition-timeout fire precedes the resuming
+        // task, so the first execution and every replay read the same row.
+        let fired = self.fired(history, opened, indices, sequence)?;
+        let Some(resolved) = resolved else {
+            return Some(Some(fired));
+        };
+        // Core also records its resolution. Its identity must match the wait,
+        // and its instant is used only when it equals the fire (else rule K).
+        super::condition::boundary(history, indices, sequence)?;
+        let fired_at = super::boundary_time(&history[fired], false)?;
+        let resolved_at = super::recorded_time(&history[resolved], false)?;
+        Some((fired_at == resolved_at).then_some(resolved))
+    }
+
+    /// The unique `TimerFired` of this wait's condition-timeout timer, whose
+    /// condition events are exactly `indices`.
+    fn fired(
+        &self,
+        history: &[HistoryEvent],
+        opened: usize,
+        indices: &[usize],
+        sequence: u64,
+    ) -> Option<usize> {
+        let open = &history[opened];
         if open.event_type != "ConditionWaitOpened" || !counter(open, sequence) {
             return None;
         }
@@ -98,7 +151,7 @@ impl<'a> Index<'a> {
         let [scheduled, fired] = timers.as_slice() else {
             return None;
         };
-        if !(*opened < *scheduled && *scheduled < *fired)
+        if !(opened < *scheduled && *scheduled < *fired)
             || history[*scheduled].event_type != "TimerScheduled"
             || history[*fired].event_type != "TimerFired"
         {
@@ -122,8 +175,14 @@ impl<'a> Index<'a> {
             {
                 return None;
             }
+            // Native timer rows correlate by wait ID, counter and timer ID.
+            // A definition field a timer row does carry must still match.
             for key in identity {
-                if event.payload.get(key) != open.payload.get(key) {
+                if event
+                    .payload
+                    .get(key)
+                    .is_some_and(|value| Some(value) != open.payload.get(key))
+                {
                     return None;
                 }
             }
@@ -135,7 +194,7 @@ impl<'a> Index<'a> {
         }
         let occurrence = open.payload.get("condition_wait_occurrence_id")?.as_str()?;
         let opens = self.opens_by_occurrence.get(occurrence)?;
-        let next = opens.partition_point(|&index| index <= *opened);
+        let next = opens.partition_point(|&index| index <= opened);
         if opens.get(next).is_some_and(|&index| index < *fired) {
             // A later physical open superseded this wait before its old timer
             // fired. The legacy reopen resolver decides the final call outcome.
