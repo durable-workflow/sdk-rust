@@ -182,25 +182,25 @@
     }
   ],
   "expected": {
-    "workflow_tasks": [
-      {
-        "command_sequence": [
-          {
-            "type": "complete_workflow",
-            "result": {
-              "winner": "first",
-              "time": "2026-11-01T00:00:04.123456Z",
-              "unchanged_prefix": true
-            }
-          }
-        ]
-      }
-    ]
-  },
-  "workflow_tasks": [
-    {
-      "workflow_id": "selection-clock-workflow",
-      "run_id": "selection-clock-run"
+    "type": "complete_workflow",
+    "result": {
+      "winner": "first",
+      "time": "2026-11-01T00:00:04.123456Z",
+      "unchanged_prefix": true
     }
-  ]
+  },
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": {
+        "winner": "first",
+        "time": "2026-11-01T00:00:04.123456Z",
+        "unchanged_prefix": true
+      }
+    }
+  ],
+  "worker_task": {
+    "workflow_id": "selection-clock-workflow",
+    "payload_codec": "avro"
+  }
 }
