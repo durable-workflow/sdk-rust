@@ -613,6 +613,9 @@ deadlines and elapsed time.
   workflow, a persisted signal delivery, a condition wait, or a validated
   all-group of activities, timers or children) it returns that step's recorded
   time.
+- **After `select()` or `select_keyed()`** returns the validated winner, it
+  returns the recorded `SelectionResolved` decision time. A losing member that
+  completes later does not change that read.
 - **Repeated reads** between two durable steps return the same value.
 
 A deadline loop around a durable timer therefore terminates, and the difference
@@ -646,8 +649,8 @@ error. The clock is unavailable:
 - after inline and local operations: side effects, version markers, local
   activities and memo or search-attribute upserts. These stay unavailable until
   the platform defines a persisted time for those steps;
-- after group modes other than the validated all-groups, and inside condition
-  predicates;
+- after group modes other than the validated all-groups and durable
+  selections, and inside condition predicates;
 - in cancellation callbacks.
 
 Query handlers read the time of the rebuilt workflow prefix only when its final
