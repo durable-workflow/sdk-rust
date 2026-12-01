@@ -90,7 +90,11 @@ impl WorkerProcess {
     /// Send SIGTERM, wait for the exit, and return the status with the complete stderr.
     async fn terminate(mut self) -> (std::process::ExitStatus, String) {
         let pid = self.child.id().to_string();
-        let sent = Command::new("kill").args(["-TERM", &pid]).status().unwrap();
+        let sent = tokio::process::Command::new("kill")
+            .args(["-TERM", &pid])
+            .status()
+            .await
+            .unwrap();
         assert!(sent.success(), "SIGTERM reaches the worker");
         let deadline = Instant::now() + Duration::from_secs(60);
         loop {
