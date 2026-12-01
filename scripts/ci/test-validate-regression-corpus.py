@@ -1121,6 +1121,80 @@ class ReplaySemanticIdentityTest(unittest.TestCase):
                 "HEAD",
             )
 
+    def _replacement(self, revision: object | None, protocol: str = "1.2") -> dict:
+        replacement = json.loads(json.dumps(REPLAY_FIXTURE))
+        replacement["id"] = "rust-side-effect-version-cold-replay-revised"
+        replacement["protocol_version"] = protocol
+        replacement["history"][1]["payload"]["change_id"] = "cold-restart-revised"
+        replacement["supersedes"] = [REPLAY_FIXTURE["id"]]
+        if revision is not None:
+            replacement["fixture_revision"] = revision
+        return replacement
+
+    def _write_replacement(self, document: dict) -> None:
+        (self.fixture.parent / "side-effect-version-revised.json").write_text(
+            json.dumps(document),
+            encoding="utf-8",
+        )
+
+    def _validate_head(self) -> dict:
+        return VALIDATOR.validate(
+            self.root,
+            Path("regression-corpus-policy.json"),
+            "HEAD",
+        )
+
+    def test_same_protocol_supersession_requires_a_higher_fixture_revision(self) -> None:
+        self._write_replacement(self._replacement(None))
+        with self.assertRaisesRegex(
+            VALIDATOR.CorpusError,
+            "at a lower fixture_revision of the same protocol version",
+        ):
+            self._validate_head()
+        for invalid in (0, True, "2"):
+            self._write_replacement(self._replacement(invalid))
+            with self.assertRaisesRegex(
+                VALIDATOR.CorpusError,
+                "fixture_revision must be a positive integer",
+            ):
+                self._validate_head()
+
+        self._write_replacement(self._replacement(2))
+        result = self._validate_head()
+        self.assertEqual(2, result["counts"]["replay"]["current"])
+        self.assertTrue(self.fixture.exists())
+
+    def test_a_mislabelled_protocol_version_is_corrected_with_a_revision_bump(self) -> None:
+        mislabelled = self._replacement(None, protocol="1.3")
+        self._write_replacement(mislabelled)
+        self._git("add", ".")
+        self._git(
+            "-c",
+            "user.name=Replay Corpus Test",
+            "-c",
+            "user.email=replay-corpus@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "superseded with a raised protocol label",
+        )
+
+        corrected = dict(mislabelled, protocol_version="1.2", fixture_revision=2)
+        self._write_replacement(corrected)
+        result = self._validate_head()
+        self.assertEqual(2, result["counts"]["replay"]["current"])
+
+        changed_history = json.loads(json.dumps(corrected))
+        changed_history["history"][1]["payload"]["change_id"] = "another-change"
+        for invalid in (
+            changed_history,
+            dict(mislabelled, protocol_version="1.2"),
+            dict(mislabelled, fixture_revision=2),
+        ):
+            self._write_replacement(invalid)
+            with self.assertRaises(VALIDATOR.CorpusError):
+                self._validate_head()
+
     def test_workflow_input_default_cannot_satisfy_guarded_replay_growth(self) -> None:
         duplicate = json.loads(json.dumps(REPLAY_FIXTURE))
         duplicate["id"] = "rust-side-effect-version-cold-replay-default-input"
