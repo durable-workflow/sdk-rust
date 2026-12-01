@@ -1,0 +1,372 @@
+//! The integration inside a real Laravel for Rust application, without a Durable Workflow
+//! Server: the provider, configuration, container services, HTTP handlers, the console command,
+//! the fake, and the requests the real SDK client sends.
+
+mod support;
+
+use std::sync::{Arc, Mutex};
+
+use durable_workflow::{Value, json};
+use durable_workflow_laravel::{
+    DEFAULT_TASK_QUEUE, DurableWorkflow, DurableWorkflowConfig, DurableWorkflowServiceProvider,
+    DurableWorkflowWorkers, StartOptions,
+};
+use laravel::Application;
+use laravel::config::Env;
+use laravel::testing::{MakesConsoleRequests, MakesHttpRequests};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::TcpListener;
+
+use support::app::{Approval, ORDER_WORKFLOW, Order, order_workflow_id};
+
+fn app(env: &[(&str, &str)]) -> Application {
+    support::app::configure()
+        .replace_env(Env::from_iter(env.iter().copied()))
+        .create()
+}
+
+#[laravel::test]
+async fn the_provider_sets_the_config_section_and_registers_services_and_the_command() {
+    let app = app(&[
+        ("DURABLE_WORKFLOW_RUNTIME_URL", "https://runtime.example"),
+        ("DURABLE_WORKFLOW_NAMESPACE", "orders"),
+        ("DURABLE_WORKFLOW_TASK_QUEUE", "checkout"),
+        ("DURABLE_WORKFLOW_CLIENT_TOKEN", "control-secret"),
+    ]);
+
+    let config = app.config().section::<DurableWorkflowConfig>();
+    assert_eq!(config.runtime_url, "https://runtime.example");
+    assert_eq!(config.namespace, "orders");
+    assert_eq!(config.task_queue, "checkout");
+    assert_eq!(config.control_token.as_deref(), Some("control-secret"));
+
+    let workflows = app.resolve::<DurableWorkflow>().await;
+    assert_eq!(workflows.task_queue(), "checkout");
+    assert!(workflows.client().is_some());
+    assert!(!format!("{workflows:?}").contains("secret"));
+    let _ = app.resolve::<durable_workflow::Client>().await;
+    let _ = app.resolve::<DurableWorkflowWorkers>().await;
+
+    app.command("list")
+        .await
+        .assert_successful()
+        .assert_output_contains("durable-workflow:work");
+    app.command("durable-workflow:work --help")
+        .await
+        .assert_successful()
+        .assert_output_contains("--poll-timeout");
+}
+
+#[laravel::test]
+async fn config_callbacks_override_the_environment() {
+    let app = support::app::configure()
+        .replace_env(Env::default())
+        .with_config(|config, _| {
+            config.section_mut::<DurableWorkflowConfig>().task_queue = "from-config".to_owned();
+        })
+        .create();
+
+    assert_eq!(
+        app.resolve::<DurableWorkflow>().await.task_queue(),
+        "from-config"
+    );
+    assert_eq!(
+        app.config().section::<DurableWorkflowConfig>().runtime_url,
+        durable_workflow_laravel::DEFAULT_RUNTIME_URL
+    );
+}
+
+#[laravel::test]
+async fn invalid_configuration_stops_the_application() {
+    let app = app(&[("DURABLE_WORKFLOW_RUNTIME_URL", "ftp://runtime.example")]);
+    app.command("list")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("http or https");
+
+    let unparsable = support::app::configure()
+        .replace_env(Env::from_iter([(
+            "DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS",
+            "soon",
+        )]))
+        .try_create();
+    assert!(
+        unparsable.is_err(),
+        "an unparsable variable stops the application"
+    );
+}
+
+#[laravel::test]
+async fn the_fake_records_what_http_handlers_do() {
+    let app = app(&[]);
+    let workflows = DurableWorkflow::fake(&app);
+    let id = order_workflow_id(42);
+    workflows.set_query_result(&id, "status", "approved");
+
+    app.post("/api/orders")
+        .json(json!({ "id": 42, "cents": 1999 }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "workflow_id": id }));
+    app.post(format!("/api/orders/{id}/approve"))
+        .json(json!({ "by": "taylor" }))
+        .await
+        .assert_status(202);
+    app.get(format!("/api/orders/{id}"))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "workflow_id": id, "status": "approved" }));
+
+    workflows
+        .assert_workflow_started_with(
+            ORDER_WORKFLOW,
+            Order {
+                id: 42,
+                cents: 1999,
+            },
+        )
+        .assert_workflow_started_where(ORDER_WORKFLOW, |started| {
+            started.workflow_id == id && started.task_queue == DEFAULT_TASK_QUEUE
+        })
+        .assert_signal_sent_with(
+            &id,
+            "approve",
+            Approval {
+                by: "taylor".to_owned(),
+            },
+        )
+        .assert_query_requested(&id, "status");
+}
+
+#[laravel::test]
+async fn the_fake_is_resolved_from_anywhere_in_the_application() {
+    let app = app(&[("DURABLE_WORKFLOW_TASK_QUEUE", "jobs")]);
+    let workflows = DurableWorkflow::fake(&app);
+
+    app.scope(async || {
+        durable_workflow_laravel::workflows()
+            .await
+            .unwrap()
+            .start_with("reports.nightly", (), StartOptions::new().id("nightly"))
+            .await
+            .unwrap();
+    })
+    .await;
+
+    workflows.assert_workflow_started_where("reports.nightly", |started| {
+        started.workflow_id == "nightly" && started.task_queue == "jobs"
+    });
+}
+
+#[laravel::test]
+async fn the_work_command_refuses_invalid_options_and_missing_registrations() {
+    let app = app(&[]);
+    app.command("durable-workflow:work --poll-timeout 61")
+        .await
+        .assert_exit_code(2);
+
+    let bare = Application::configure()
+        .replace_env(Env::default())
+        .with_providers(|providers| {
+            providers.add(DurableWorkflowServiceProvider::new());
+        })
+        .create();
+    bare.command("durable-workflow:work")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("no workflows or activities are registered");
+}
+
+#[laravel::test]
+async fn a_failing_worker_callback_fails_the_command() {
+    let app = Application::configure()
+        .replace_env(Env::default())
+        .with_providers(|providers| {
+            providers.add(
+                DurableWorkflowServiceProvider::new().worker(|mut worker, _| {
+                    worker.register_workflow("twice", |_, input| async move { Ok(input) });
+                    worker.register_workflow("twice", |_, input| async move { Ok(input) });
+                    Ok(worker)
+                }),
+            );
+        })
+        .create();
+    app.command("durable-workflow:work")
+        .await
+        .assert_exit_code(1)
+        .assert_error_output_contains("duplicate_registration");
+}
+
+/// One request that the stub Server received.
+#[derive(Debug)]
+struct Captured {
+    line: String,
+    headers: Vec<(String, String)>,
+    body: Value,
+}
+
+impl Captured {
+    fn header(&self, name: &str) -> Option<&str> {
+        self.headers
+            .iter()
+            .find(|(key, _)| key == name)
+            .map(|(_, value)| value.as_str())
+    }
+}
+
+/// A loopback stub that answers a workflow start and accepts everything else.
+async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&requests);
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut raw = Vec::new();
+            let header_end = loop {
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).await.unwrap();
+                if count == 0 {
+                    break None;
+                }
+                raw.extend_from_slice(&buffer[..count]);
+                if let Some(end) = raw.windows(4).position(|window| window == b"\r\n\r\n") {
+                    break Some(end + 4);
+                }
+            };
+            let Some(header_end) = header_end else {
+                continue;
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end]).to_string();
+            let mut lines = head.lines();
+            let line = lines.next().unwrap_or_default().to_owned();
+            let headers: Vec<(String, String)> = lines
+                .filter_map(|line| line.split_once(':'))
+                .map(|(key, value)| (key.trim().to_ascii_lowercase(), value.trim().to_owned()))
+                .collect();
+            let length = headers
+                .iter()
+                .find(|(key, _)| key == "content-length")
+                .map_or(0, |(_, value)| value.parse::<usize>().unwrap());
+            while raw.len() < header_end + length {
+                let mut buffer = [0; 4096];
+                let count = stream.read(&mut buffer).await.unwrap();
+                assert!(count > 0, "the client closed before sending its body");
+                raw.extend_from_slice(&buffer[..count]);
+            }
+            let body: Value = serde_json::from_slice(&raw[header_end..header_end + length])
+                .unwrap_or(Value::Null);
+            let reply = if line.starts_with("POST ") && line.contains("/workflows ") {
+                json!({
+                    "workflow_id": body["workflow_id"],
+                    "run_id": "run-1",
+                    "workflow_type": body["workflow_type"],
+                })
+            } else {
+                json!({ "request_id": body["request_id"] })
+            };
+            observed.lock().unwrap().push(Captured {
+                line,
+                headers,
+                body,
+            });
+            let reply = reply.to_string();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                reply.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+            let _ = stream.shutdown().await;
+        }
+    });
+    (url, requests)
+}
+
+#[laravel::test]
+async fn handlers_reach_the_server_with_the_laravel_configuration_and_the_control_credential() {
+    let (url, requests) = stub_server().await;
+    let app = app(&[
+        ("DURABLE_WORKFLOW_RUNTIME_URL", url.as_str()),
+        ("DURABLE_WORKFLOW_NAMESPACE", "orders"),
+        ("DURABLE_WORKFLOW_TASK_QUEUE", "checkout"),
+        ("DURABLE_WORKFLOW_CLIENT_TOKEN", "control-secret"),
+        ("DURABLE_WORKFLOW_WORKER_TOKEN", "worker-secret"),
+    ]);
+    let id = order_workflow_id(7);
+
+    app.post("/api/orders")
+        .json(json!({ "id": 7, "cents": 500 }))
+        .await
+        .assert_ok()
+        .assert_json(json!({ "workflow_id": id }));
+    app.post(format!("/api/orders/{id}/approve"))
+        .json(json!({ "by": "taylor" }))
+        .await
+        .assert_status(202);
+
+    let requests = requests.lock().unwrap();
+    // The SDK may read the Server's capabilities first; the commands follow in order.
+    let commands: Vec<&Captured> = requests
+        .iter()
+        .filter(|request| request.line.starts_with("POST "))
+        .collect();
+    assert_eq!(commands.len(), 2, "{requests:#?}");
+    let start = commands[0];
+    assert!(
+        start.line.starts_with("POST /api/workflows "),
+        "{}",
+        start.line
+    );
+    assert_eq!(start.body["workflow_type"], ORDER_WORKFLOW);
+    assert_eq!(start.body["workflow_id"], id);
+    assert_eq!(start.body["task_queue"], "checkout");
+    let signal = commands[1];
+    assert!(
+        signal
+            .line
+            .starts_with(&format!("POST /api/workflows/{id}/signal/approve ")),
+        "{}",
+        signal.line
+    );
+    for request in requests.iter() {
+        assert_eq!(
+            request.header("authorization"),
+            Some("Bearer control-secret")
+        );
+        assert_eq!(request.header("x-namespace"), Some("orders"));
+    }
+}
+
+/// The worker keeps retrying an unreachable Server, and Ctrl+C still stops it promptly. Stopping
+/// during a failed registration reports that failure.
+#[laravel::test]
+async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
+    let app = app(&[
+        ("DURABLE_WORKFLOW_RUNTIME_URL", "http://127.0.0.1:9"),
+        ("DURABLE_WORKFLOW_TASK_QUEUE", "unreachable"),
+    ]);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(30),
+        app.command("durable-workflow:work --poll-timeout 1")
+            .sends_signal(laravel::console::Signal::Interrupt)
+            .into_future(),
+    )
+    .await
+    .expect("the worker stops after the interrupt");
+    result.assert_error_output_contains(
+        "Starting Durable Workflow worker on task queue unreachable.",
+    );
+    if result
+        .error_output()
+        .contains("Durable Workflow worker stopped.")
+    {
+        result.assert_successful();
+    } else {
+        result
+            .assert_exit_code(1)
+            .assert_error_output_contains("/api/worker/register");
+    }
+}
