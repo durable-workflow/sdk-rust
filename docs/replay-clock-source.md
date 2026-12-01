@@ -28,6 +28,7 @@ counter identity to order emitted events.
 | Persisted scalar condition timeout without explicit resolution | One canonical wait and its exact ordered schedule/fire pair, with complete identity/definition/counters and unique physical timer | Executor uses the fired event’s own `recorded_at`; Core query has no corresponding resolution authority |
 | Persisted plain Timer all group | Exact authored paths/counters and one matching schedule/fire per member, with unique physical timer IDs | Canonical v1 consumed-group millisecond fold, first descriptor on ties, full selected event precision; no grouped query authority |
 | Persisted Child all group | Exact authored paths/counters, one parent schedule, optional start and at most one resolution per canonical child call | Parent resolution `recorded_at` or represented `created_at`, using the same canonical v1 success/failure fold; distinct calls may reuse one child run |
+| Persisted mixed all group | Exact authored paths spanning remote Activity, plain Timer or Child members, with the same lifecycle and identity checks for each kind | One canonical v1 fold in authored order across those consumed members |
 | Snapshot query | Immutable inspected prefix whose final boundary has the same validated activity/timer/child/signal/condition correlation, or explicit redrive start | Repeated reads of that prefix are equal; unknown/invalid final boundary is unavailable |
 | Replayed-instance query | Clock of the actual reconstructed workflow prefix, rather than a later visible row | Same scalar boundary rules; grouped executor aggregation is not query authority |
 | Direct update handler | Unique committed `UpdateAccepted` correlated to the handler's update ID | That event's validated time; missing/ambiguous acceptance is unavailable |
@@ -187,6 +188,12 @@ selection remains the [OPEN compatibility/versioning proposal](https://github.co
 without rewriting legacy outcomes. Grouped snapshot and reconstructed-query time
 remain unavailable: Core's successful query group-send supplies no aggregate.
 A later consumed supported scalar boundary can establish query time again.
+
+Mixed `all` groups collect the qualified Activity, Timer and Child members
+in one authored sequence. Each sequence must have a single kind and each
+recorded member must match the group's complete path. Equal identity strings
+in different kinds belong to distinct identity domains. The same millisecond
+selection applies across the group.
 
 The measured reference in `tests/fixtures/replay-clock-carbon-reference.json`
 uses PHP 8.4.27 and Carbon 3.15.1 at `ce0e5636`. Its
