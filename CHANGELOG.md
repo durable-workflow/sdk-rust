@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 4.30.0
+
 ### Security
 
 - `Debug` output of `Client` and `ClientBuilder`, and of every type that
