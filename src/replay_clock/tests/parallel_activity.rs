@@ -372,7 +372,9 @@ fn replay_now_mixed_activity_timer_group_requires_the_timer_clock() {
     let later = "2026-01-01T00:00:05.123456Z";
     for (timer_time, expected) in [(later, Some(later)), ("invalid", None)] {
         let mut history = history.clone();
-        history[3].raw.insert("recorded_at".into(), json!(timer_time));
+        history[3]
+            .raw
+            .insert("recorded_at".into(), json!(timer_time));
         let ctx = context(history);
         let inner = ctx.clone();
         ready(
