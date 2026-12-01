@@ -8,7 +8,7 @@ use std::collections::HashSet;
 pub(super) fn all_path(path: &[ParallelGroupMetadata], kind: &str) -> bool {
     !path.is_empty()
         && path.iter().all(|entry| {
-            entry.parallel_group_kind == kind
+            (entry.parallel_group_kind == kind || entry.parallel_group_kind == "mixed")
                 && entry
                     .parallel_group_mode
                     .as_deref()
@@ -95,17 +95,29 @@ pub(super) struct Members(pub(super) HashMap<u64, Member>);
 
 impl Members {
     pub(super) fn consumed_time(
-        &self,
+        families: &[(&str, &Members)],
         history: &[HistoryEvent],
         sequences: &[u64],
         failed: Option<GroupFailure>,
     ) -> Option<DateTime<Utc>> {
-        let root = self.0.get(sequences.first()?)?.path.first()?;
-        if root.parallel_group_base_sequence != *sequences.first()?
+        let member_at = |sequence| {
+            let mut matches = families
+                .iter()
+                .filter_map(|&(kind, members)| Some((kind, members.0.get(sequence)?)));
+            let member = matches.next()?;
+            matches.next().is_none().then_some(member)
+        };
+        let first_sequence = sequences.first()?;
+        let (first_kind, first_member) = member_at(first_sequence)?;
+        let root = first_member.path.first()?;
+        let declared_mixed = root.parallel_group_kind == "mixed";
+        if root.parallel_group_base_sequence != *first_sequence
             || root.parallel_group_size != sequences.len()
+            || (!declared_mixed && root.parallel_group_kind != first_kind)
         {
             return None;
         }
+        let mut mixed = false;
         let mut identities = HashSet::new();
         let mut success: Option<(i64, DateTime<Utc>)> = None;
         let mut failure: Option<(i64, u64)> = None;
@@ -114,7 +126,8 @@ impl Members {
             _ => None,
         };
         for (index, sequence) in sequences.iter().enumerate() {
-            let member = self.0.get(sequence)?;
+            let (kind, member) = member_at(sequence)?;
+            mixed |= kind != first_kind;
             let mut expected = root.clone();
             expected.parallel_group_index = index;
             if member.path.first()? != &expected
@@ -122,7 +135,7 @@ impl Members {
                     .parallel_group_base_sequence
                     .checked_add(index as u64)?
                     != *sequence
-                || !identities.insert(&member.identity)
+                || !identities.insert((kind, &member.identity))
             {
                 return None;
             }
@@ -140,6 +153,9 @@ impl Members {
                     success = Some((ms, time));
                 }
             }
+        }
+        if mixed != declared_mixed {
+            return None;
         }
         match failed {
             Some(selected) => {

@@ -185,6 +185,23 @@ pub(super) fn register_parallel_timer(worker: &mut Worker, workflow_type: &str) 
     });
 }
 
+pub(super) fn register_parallel_mixed(worker: &mut Worker, workflow_type: &str) {
+    worker.register_workflow(workflow_type, |ctx, _| async move {
+        let values = ctx
+            .parallel(vec![
+                ParallelOperation::activity("clock-a", json!([])),
+                ParallelOperation::timer(Duration::from_secs(1)),
+            ])
+            .await?;
+        let time = ctx.replay_now().ok();
+        Ok(json!({
+            "members": values.len(),
+            "time": time.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            "unchanged_prefix": time.is_some() && time == ctx.replay_now().ok(),
+        }))
+    });
+}
+
 pub(super) fn register_parallel_child(worker: &mut Worker, workflow_type: &str) {
     worker.register_workflow(workflow_type, |ctx, _| async move {
         let operations = || {

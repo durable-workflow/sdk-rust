@@ -646,23 +646,16 @@ impl WorkflowState {
         self.replay_clock.time = if QUERY_REPLAY.with(Cell::get) {
             None
         } else {
-            self.replay_clock
-                .parallel_activities
-                .consumed_time(&self.history_events, sequences, failed)
-                .or_else(|| {
-                    self.replay_clock.parallel_timers.consumed_time(
-                        &self.history_events,
-                        sequences,
-                        failed,
-                    )
-                })
-                .or_else(|| {
-                    self.replay_clock.parallel_children.consumed_time(
-                        &self.history_events,
-                        sequences,
-                        failed,
-                    )
-                })
+            parallel::Members::consumed_time(
+                &[
+                    ("activity", &self.replay_clock.parallel_activities),
+                    ("timer", &self.replay_clock.parallel_timers),
+                    ("child", &self.replay_clock.parallel_children),
+                ],
+                &self.history_events,
+                sequences,
+                failed,
+            )
         };
         self.advance_cancellation_sequences(sequences, failed.map(GroupFailure::sequence));
     }
