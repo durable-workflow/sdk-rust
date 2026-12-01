@@ -186,3 +186,98 @@ fn static_credential_absence_empty_and_role_precedence_stay_distinct() {
         })
     ));
 }
+
+const DEBUG_SECRETS: [&str; 6] = [
+    "shared-secret-7f3a",
+    "control-secret-91c2",
+    "worker-secret-4d8e",
+    "url-user-secret-2b6f",
+    "url-password-secret-c05d",
+    "url-query-secret-e1a9",
+];
+
+fn credentialed_builder() -> ClientBuilder {
+    Client::builder(
+        "https://url-user-secret-2b6f:url-password-secret-c05d@runtime.example.test:8443/base?key=url-query-secret-e1a9#url-query-secret-e1a9",
+    )
+    .token(Some(DEBUG_SECRETS[0].into()))
+    .control_token(Some(DEBUG_SECRETS[1].into()))
+    .worker_token(Some(DEBUG_SECRETS[2].into()))
+    .namespace("orders")
+}
+
+fn assert_no_secret(rendered: &str) {
+    for secret in DEBUG_SECRETS {
+        assert!(
+            !rendered.contains(secret),
+            "Debug output contains a credential: {rendered}"
+        );
+    }
+}
+
+#[test]
+fn client_and_builder_debug_redact_every_credential() {
+    let builder = credentialed_builder();
+    for rendered in [format!("{builder:?}"), format!("{builder:#?}")] {
+        assert_no_secret(&rendered);
+        assert!(rendered.contains("runtime.example.test:8443"), "{rendered}");
+        assert!(rendered.contains("orders"), "{rendered}");
+    }
+    assert!(format!("{builder:?}").contains(
+        r#"base_url: "https://<redacted>@runtime.example.test:8443/base?<redacted>#<redacted>""#
+    ));
+    assert!(format!("{builder:?}").contains(
+        r#"token: Some("<redacted>"), control_token: Some("<redacted>"), worker_token: Some("<redacted>")"#
+    ));
+
+    let client = builder.build().unwrap();
+    let handle = WorkflowHandle {
+        client: client.clone(),
+        workflow_id: "order-1".into(),
+        run_id: Some("run-1".into()),
+        workflow_type: "orders.checkout".into(),
+    };
+    for rendered in [
+        format!("{client:?}"),
+        format!("{client:#?}"),
+        format!("{handle:?}"),
+        format!("{handle:#?}"),
+    ] {
+        assert_no_secret(&rendered);
+        assert!(rendered.contains("<redacted>"), "{rendered}");
+        assert!(rendered.contains("runtime.example.test:8443"), "{rendered}");
+    }
+    assert!(format!("{handle:?}").contains("order-1"));
+}
+
+#[test]
+fn debug_shows_absent_and_empty_credentials_without_values() {
+    let absent = Client::builder("http://127.0.0.1:1").build().unwrap();
+    assert!(format!("{absent:?}").contains(
+        r#"base_url: "http://127.0.0.1:1/", namespace: "default", token: None, control_token: None, worker_token: None"#
+    ));
+    let empty = Client::builder("http://127.0.0.1:1")
+        .token(Some(String::new()))
+        .build()
+        .unwrap();
+    assert!(format!("{empty:?}").contains(r#"token: Some("<redacted>"), control_token: None"#));
+    let unparseable = Client::builder("not a url shared-secret-7f3a")
+        .build()
+        .unwrap();
+    let rendered = format!("{unparseable:?}");
+    assert_no_secret(&rendered);
+    assert!(rendered.contains(r#"base_url: "<unparseable base URL>""#));
+}
+
+#[tokio::test]
+async fn transport_errors_omit_base_url_credentials() {
+    let client =
+        Client::builder("http://url-user-secret-2b6f:url-password-secret-c05d@127.0.0.1:1")
+            .token(Some(DEBUG_SECRETS[0].into()))
+            .build()
+            .unwrap();
+    let error = client.health().await.unwrap_err();
+    assert!(matches!(error, Error::Transport(_)), "{error:?}");
+    assert_no_secret(&error.to_string());
+    assert_no_secret(&format!("{error:?}"));
+}
