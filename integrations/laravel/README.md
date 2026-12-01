@@ -112,8 +112,9 @@ async fn approve(workflows: Inject<DurableWorkflow>, Params(id): Params<String>)
 
 `start` uses the configured task queue and a generated workflow ID such as
 `orders-checkout-<uuid>`. The returned `WorkflowInstance` signals, queries, updates, cancels and
-waits for the typed result (`result::<T>()`). `DurableWorkflow::client()` returns the SDK client
-for everything else.
+waits for the typed result (`result::<T>()`). `workflows.workflow(id)` returns the same kind of
+instance for a workflow started elsewhere, such as in an earlier request. `DurableWorkflow::client()`
+returns the SDK client for everything else.
 
 ## Run a worker
 

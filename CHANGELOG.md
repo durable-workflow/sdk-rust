@@ -12,6 +12,14 @@
   in the base URL are redacted too. Rotate any token that may have been logged
   this way. (durable-workflow/sdk-rust#351)
 
+### Added
+
+- `Client::workflow_handle(workflow_id, run_id)` builds a `WorkflowHandle` for
+  an existing workflow without contacting the Server. Use it to signal, query,
+  update, cancel or wait for the result of a workflow that another process
+  started. Without a run ID, calls follow the current run.
+  (durable-workflow/sdk-rust#351)
+
 ## 4.29.0
 
 ### Added
