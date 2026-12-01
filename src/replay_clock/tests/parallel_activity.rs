@@ -343,7 +343,7 @@ fn replay_now_group_refuses_reused_execution_identity_and_keeps_legacy_group_sha
 }
 
 #[test]
-fn replay_now_mixed_activity_timer_group_does_not_borrow_activity_only_aggregation() {
+fn replay_now_mixed_activity_timer_group_requires_the_timer_clock() {
     let operations = || {
         vec![
             ParallelOperation::activity("clock-a", json!([])),
@@ -369,14 +369,30 @@ fn replay_now_mixed_activity_timer_group_does_not_borrow_activity_only_aggregati
             &descriptors[1].group_path,
         );
     }
-    let ctx = context(history);
-    let inner = ctx.clone();
-    ready(
-        &ctx,
-        Box::pin(async move {
-            assert_eq!(inner.parallel(operations()).await?.len(), 2);
-            assert!(inner.replay_now().is_err());
-            Ok(AvroValue::Null)
-        }),
-    );
+    let later = "2026-01-01T00:00:05.123456Z";
+    for (timer_time, expected) in [(later, Some(later)), ("invalid", None)] {
+        let mut history = history.clone();
+        history[3].raw.insert("recorded_at".into(), json!(timer_time));
+        let ctx = context(history);
+        let inner = ctx.clone();
+        ready(
+            &ctx,
+            Box::pin(async move {
+                assert_eq!(
+                    inner.parallel(operations()).await?,
+                    vec![
+                        ParallelResult::Activity(json!("result-0")),
+                        ParallelResult::Timer
+                    ]
+                );
+                let time = inner
+                    .replay_now()
+                    .ok()
+                    .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+                assert_eq!(time.as_deref(), expected);
+                Ok(AvroValue::Null)
+            }),
+        );
+        assert!(ctx.take_commands().unwrap().is_empty());
+    }
 }
