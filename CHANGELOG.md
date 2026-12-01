@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 4.29.0
+
+### Added
+
+- `replay_now()` returns the recorded selection decision time after
+  `select()` or `select_keyed()` returns its validated winner. Repeated reads
+  stay equal even when a competing operation completed later in history.
+  (durable-workflow/.github#215)
+
+### Upgrade note
+
+- Version any workflow branch that changes its commands based on whether
+  replay time is available after a selection before upgrading its workers.
+
 ## 4.28.0
 
 ### Added
