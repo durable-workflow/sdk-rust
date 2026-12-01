@@ -112,9 +112,9 @@ jobs:
       - name: Check out maintained release tooling
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
-          ref: ${{ github.workflow_sha }}
-          path: release-tools
-          persist-credentials: false
+          fetch-depth: '0'
+          persist-credentials: 'false'
+          ref: ${{ github.sha }}
 
       - name: Download the gated package
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c  # v8
@@ -198,7 +198,7 @@ jobs:
           LARAVEL_GATED_SHA256: ${{ needs.gate.outputs.gated_artifact_digest }}
           LARAVEL_GATED_CRATE_SHA256: ${{ needs.gate.outputs.crate_sha256 }}
           LARAVEL_GATED_CARGO_VERSION: ${{ needs.gate.outputs.cargo_version }}
-        run: ../release-tools/scripts/ci/publish-laravel-crate.sh preflight
+        run: ../scripts/ci/publish-laravel-crate.sh preflight
 
       - name: Obtain a short-lived crates.io publication token
         id: crates-auth
@@ -215,7 +215,7 @@ jobs:
           RELEASE_TAG: ${{ inputs.release_tag }}
           RELEASE_COMMIT: ${{ inputs.release_commit }}
           CARGO_REGISTRY_TOKEN: ${{ steps.crates-auth.outputs.token }}
-        run: ../release-tools/scripts/ci/publish-laravel-crate.sh publish
+        run: ../scripts/ci/publish-laravel-crate.sh publish
 
   verify:
     name: Verify the published package (no publication credential)
