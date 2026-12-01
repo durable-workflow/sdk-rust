@@ -602,6 +602,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.business-replay-clock-parallel-timer"
             | "corpus.business-replay-clock-parallel-mixed"
             | "corpus.business-replay-clock-parallel-child"
+            | "corpus.business-replay-clock-selection"
             | "corpus.business-replay-clock-entry"
             | "corpus.nexus-result"
             | "corpus.schedule-origin-window"
@@ -845,6 +846,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         }
         "corpus.business-replay-clock-parallel-mixed" => {
             business_clock::register_parallel_mixed(&mut worker, workflow_type)
+        }
+        "corpus.business-replay-clock-selection" => {
+            business_clock::register_selection(&mut worker, workflow_type)
         }
         "corpus.business-replay-clock-parallel-activity" => {
             business_clock::register_parallel_activity(&mut worker, workflow_type)

@@ -244,6 +244,8 @@ fn declares_redrive(history: &[HistoryEvent]) -> bool {
 pub(super) struct Clock {
     time: Option<DateTime<Utc>>,
     boundaries: HashMap<u64, usize>,
+    selections: HashMap<String, Option<usize>>,
+    fresh_selection_start: Option<u64>,
     parallel_activities: parallel::Members,
     parallel_timers: parallel::Members,
     parallel_children: parallel::Members,
@@ -472,11 +474,21 @@ impl Clock {
     pub(super) fn new(history: &[HistoryEvent], commands: &[RecordedCommand]) -> Self {
         let supported: HashMap<_, _> = commands.iter().filter_map(supported_boundary).collect();
         let mut boundaries = HashMap::new();
+        let mut selections = HashMap::new();
         let mut children: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut signals: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut conditions: HashMap<u64, Vec<usize>> = HashMap::new();
         let mut signal_timers: HashMap<&str, Vec<usize>> = HashMap::new();
         for (index, event) in history.iter().enumerate() {
+            if event.event_type == "SelectionResolved" {
+                if let Some(group) = event.payload["selection_group_id"].as_str() {
+                    selections
+                        .entry(group.to_owned())
+                        .and_modify(|index| *index = None)
+                        .or_insert(Some(index));
+                }
+                continue;
+            }
             if event.event_type.starts_with("Timer") {
                 if let Some(wait) = event.payload.get("signal_wait_id").and_then(Value::as_str) {
                     signal_timers.entry(wait).or_default().push(index);
@@ -551,11 +563,28 @@ impl Clock {
                 .or_else(|| condition_timeouts.boundary(history, &indices, sequence))
                 .map(|index| (sequence, index))
         }));
+        let time = start_time(history);
+        let fresh_selection_start = if selections.is_empty() {
+            None
+        } else if declares_redrive(history) {
+            time.and_then(|_| {
+                history
+                    .iter()
+                    .find(|event| event.event_type == "WorkflowStarted")?
+                    .payload["resume_step_sequence"]
+                    .as_u64()
+                    .filter(|sequence| *sequence > 0)
+            })
+        } else {
+            Some(0)
+        };
         // Index identities once. Timestamps are read only when that boundary
         // is actually consumed, never by scanning ahead from the accessor.
         Self {
-            time: start_time(history),
+            time,
             boundaries,
+            selections,
+            fresh_selection_start,
             parallel_activities: parallel_activity::members(history, commands),
             parallel_timers: parallel_timer::members(history, commands),
             parallel_children: parallel_child::members(history, commands),
@@ -568,6 +597,31 @@ impl Clock {
     pub(super) fn unavailable(&mut self) {
         self.time = None;
         self.at_entry = false;
+    }
+
+    fn selection_time(
+        &self,
+        history: &[HistoryEvent],
+        group: &str,
+        base_sequence: u64,
+        resolution_index: usize,
+    ) -> Option<DateTime<Utc>> {
+        let marker_index = self.selections.get(group).copied().flatten()?;
+        if marker_index <= resolution_index || base_sequence < self.fresh_selection_start? {
+            return None;
+        }
+        let marker = &history[marker_index];
+        // A redrive may copy old boundary evidence. The new insertion time
+        // of a reused selection is not the original decision time.
+        if marker.payload.get("reused_from_run_id").is_some()
+            || marker.payload.get("reused_recorded_at").is_some()
+        {
+            return None;
+        }
+        recorded_time(marker, false).filter(|time| {
+            let nanos = time.timestamp_subsec_nanos();
+            nanos < 1_000_000_000 && nanos % 1000 == 0
+        })
     }
 
     /// Ordinary entry time from a validated task carrier, before any
@@ -660,9 +714,20 @@ impl WorkflowState {
         self.advance_cancellation_sequences(sequences, failed.map(GroupFailure::sequence));
     }
 
-    pub(super) fn consume_replay_selection(&mut self, group: &str) {
+    pub(super) fn consume_replay_selection(
+        &mut self,
+        group: &str,
+        base_sequence: u64,
+        resolution_index: usize,
+    ) {
         self.observation_pending = false;
-        self.replay_clock.unavailable();
+        self.replay_clock.at_entry = false;
+        self.replay_clock.time = self.replay_clock.selection_time(
+            &self.history_events,
+            group,
+            base_sequence,
+            resolution_index,
+        );
         self.advance_cancellation_selection(group);
     }
 
@@ -740,9 +805,11 @@ impl WorkflowContext {
     /// any error.
     ///
     /// Supported boundaries are correlated scalar activity, timer, child, signal
-    /// and condition results, and persisted Activity, Timer and Child all
-    /// groups. Inline metadata and local completions, and other grouped
-    /// families remain unavailable.
+    /// and condition results, persisted Activity, Timer and Child all groups,
+    /// and the recorded decision returned by `select()` and `select_keyed()`.
+    /// Later completions of other selection members leave that read unchanged
+    /// until another boundary is consumed. Inline metadata, local completions
+    /// and other grouped families remain unavailable.
     /// Cancellation's existing budget clock is unchanged.
     /// Migrate business decisions through normal workflow versioning. Event
     /// timestamps do not provide a total order; retain stream/counter identity.

@@ -30,11 +30,12 @@ counter identity to order emitted events.
 | Persisted Child all group | Exact authored paths/counters, one parent schedule, optional start and at most one resolution per canonical child call | Parent resolution `recorded_at` or represented `created_at`, using the same canonical v1 success/failure fold; distinct calls may reuse one child run |
 | Persisted mixed all group | Exact authored paths spanning remote Activity, plain Timer or Child members, with the same lifecycle and identity checks for each kind | One canonical v1 fold in authored order across those consumed members |
 | Snapshot query | Immutable inspected prefix whose final boundary has the same validated activity/timer/child/signal/condition correlation, or explicit redrive start | Repeated reads of that prefix are equal; unknown/invalid final boundary is unavailable |
-| Replayed-instance query | Clock of the actual reconstructed workflow prefix, rather than a later visible row | Same scalar boundary rules; grouped executor aggregation is not query authority |
+| Replayed-instance query | Clock of the actual reconstructed workflow prefix | Same scalar and validated selection rules. The grouped executor aggregate is unavailable |
 | Direct update handler | Unique committed `UpdateAccepted` correlated to the handler's update ID | That event's validated time; missing/ambiguous acceptance is unavailable |
 | Executor condition predicate | Current executor exposes a full signal/update view without retaining the exact triggering consumed prefix | Unavailable inside the predicate; enclosing workflow scope is restored on return/error |
 | Inline side effect/version/memo/search/local result | User code can resume before its event is persisted | Unavailable on first execution and the corresponding cold path in this cohort; no implicit marker/yield/fence |
-| Signal timeout result, other grouped/selection/Nexus or cancellation callback | Their dedicated clock algorithms are outside this initial cohort | Explicitly unavailable; existing execution/cancellation behavior remains intact |
+| Durable selection | The validated winner's unique `SelectionResolved` marker, ordered after the referenced terminal event | The marker's recorded time, including its precision. Later completions of other members leave repeated reads unchanged |
+| Signal timeout result, other grouped results, selection-handle awaits, Nexus or cancellation callback | Their dedicated clock algorithms are outside this cohort | Explicitly unavailable; existing execution/cancellation behavior remains intact |
 
 The mutable workflow clock is bound only during handler construction and each
 future poll. A separate execution-local guard restores its predecessor on

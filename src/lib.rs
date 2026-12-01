@@ -17221,7 +17221,7 @@ impl Future for SelectCall {
             )));
         };
         let member = self.members[member_position].clone();
-        let (handles, resolution_sequence) = {
+        let (handles, resolution) = {
             let mut state = match self.ctx.state.lock() {
                 Ok(state) => state,
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
@@ -17257,7 +17257,7 @@ impl Future for SelectCall {
                 )));
             }
             let expected_winner_identity = &identities[member_position];
-            let resolution_sequence = match validated_selection_resolution_sequence(
+            let resolution = match validated_selection_resolution(
                 &state,
                 &marker,
                 &member,
@@ -17286,13 +17286,14 @@ impl Future for SelectCall {
                 return Poll::Ready(Err(error));
             }
             state.selection_marker_cursor += 1;
-            (handles, resolution_sequence)
+            (handles, resolution)
         };
 
         let mut winner_failure = None;
         let mut flat_results = Vec::with_capacity(member.size);
         if marker.outcome == "failed" {
-            let resolution_offset = match resolution_sequence
+            let resolution_offset = match resolution
+                .sequence
                 .checked_sub(member.base_sequence)
                 .and_then(|offset| usize::try_from(offset).ok())
             {
@@ -17302,7 +17303,7 @@ impl Future for SelectCall {
                         "selection_resolution_event_mismatch",
                         member.base_sequence,
                         "failure event within selected member bounds",
-                        &resolution_sequence.to_string(),
+                        &resolution.sequence.to_string(),
                         "selection failure event is outside the authored member",
                     )))
                 }
@@ -17360,7 +17361,11 @@ impl Future for SelectCall {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
-            .consume_replay_selection(&marker.selection_group_id);
+            .consume_replay_selection(
+                &marker.selection_group_id,
+                marker.selection_group_base_sequence,
+                resolution.event_index,
+            );
         Poll::Ready(Ok(SelectionResult {
             key: winner.key.clone(),
             index: winner.index,
@@ -17409,12 +17414,18 @@ fn selection_operation_identity(
     String::new()
 }
 
-fn validated_selection_resolution_sequence(
+#[derive(Clone, Copy)]
+struct SelectionResolution {
+    sequence: u64,
+    event_index: usize,
+}
+
+fn validated_selection_resolution(
     state: &WorkflowState,
     marker: &SelectionMarker,
     member: &SelectionMemberPlan,
     expected_identity: &str,
-) -> Result<u64> {
+) -> Result<SelectionResolution> {
     if expected_identity.is_empty() {
         return Err(invalid_recorded_history(
             "selection_operation_identity_missing",
@@ -17465,7 +17476,7 @@ fn validated_selection_resolution_sequence(
         .map(|command| (command.sequence(), command))
         .collect::<BTreeMap<_, _>>();
     let mut resolved_conditions = BTreeSet::new();
-    for event in state.history_events.iter() {
+    for (event_index, event) in state.history_events.iter().enumerate() {
         let Some(sequence) = durable_event_sequence(event) else {
             continue;
         };
@@ -17505,14 +17516,21 @@ fn validated_selection_resolution_sequence(
                     "selection terminal history cannot be bound to its winner marker",
                 )
             })?;
-        candidates.push((event_id.to_string(), event.event_type.clone(), sequence));
+        candidates.push((
+            event_id,
+            event.event_type.as_str(),
+            SelectionResolution {
+                sequence,
+                event_index,
+            },
+        ));
     }
     let resolution = if marker.outcome == "failed" {
         candidates.first()
     } else {
         candidates.last()
     };
-    let Some((event_id, event_type, sequence)) = resolution else {
+    let Some((event_id, event_type, resolution)) = resolution.copied() else {
         return Err(invalid_recorded_history(
             "selection_resolution_event_missing",
             member.base_sequence,
@@ -17521,7 +17539,7 @@ fn validated_selection_resolution_sequence(
             "selection winner marker has no matching durable terminal event",
         ));
     };
-    if event_id != &marker.resolution_event_id || event_type != &marker.resolution_event_type {
+    if event_id != marker.resolution_event_id || event_type != marker.resolution_event_type {
         return Err(invalid_recorded_history(
             "selection_resolution_event_mismatch",
             member.base_sequence,
@@ -17533,7 +17551,7 @@ fn validated_selection_resolution_sequence(
             "selection winner marker does not reference the event that made its member terminal",
         ));
     }
-    Ok(*sequence)
+    Ok(resolution)
 }
 
 fn selection_member_recorded_command(
@@ -23492,6 +23510,65 @@ mod tests {
         let commands = ctx.take_commands().expect("selection commands");
         assert_eq!(commands[0]["selection_member_key"], json!(0));
         assert_eq!(commands[1]["selection_member_key"], json!("named"));
+    }
+
+    #[test]
+    fn selection_replay_clock_consumes_only_the_validated_decision() {
+        let mut history = canonical_selection_history();
+        let decision = history
+            .iter()
+            .position(|event| event.event_type == "SelectionResolved")
+            .unwrap();
+        let recorded = "2026-11-01T00:00:04.123456Z";
+        history[decision]
+            .raw
+            .insert("recorded_at".into(), json!(recorded));
+        history
+            .last_mut()
+            .unwrap()
+            .raw
+            .insert("recorded_at".into(), json!("2026-11-01T00:00:06.000000Z"));
+
+        let mut early = history.clone();
+        early.swap(decision - 1, decision);
+        let mut invalid = history.clone();
+        invalid[decision]
+            .raw
+            .insert("timestamp".into(), json!("invalid"));
+        let mut duplicate = history.clone();
+        duplicate.push(history[decision].clone());
+        let mut reused = history.clone();
+        reused[decision].payload["reused_from_run_id"] = json!("other-run");
+
+        for (history, expected, query) in [
+            (history.clone(), Some(recorded), false),
+            (history, Some(recorded), true),
+            (early, None, false),
+            (invalid, None, false),
+            (duplicate, None, false),
+            (reused, None, false),
+        ] {
+            let ctx = workflow_context(history);
+            let _scope = if query {
+                replay_clock::Guard::query(&ctx)
+            } else {
+                replay_clock::Guard::enter(&ctx)
+            };
+            let mut selection = Box::pin(keyed_activity_selection(&ctx));
+            let mut task = TaskContext::from_waker(noop_waker_ref());
+            let Poll::Ready(Ok(selected)) = selection.as_mut().poll(&mut task) else {
+                panic!("invalid clock evidence must preserve the recorded selection");
+            };
+            assert_eq!(selected.key, SelectionKey::Name("fast".into()));
+            for _ in 0..2 {
+                let time = ctx
+                    .replay_now()
+                    .ok()
+                    .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true));
+                assert_eq!(time.as_deref(), expected);
+            }
+            assert!(ctx.take_commands().unwrap().is_empty());
+        }
     }
 
     #[test]
