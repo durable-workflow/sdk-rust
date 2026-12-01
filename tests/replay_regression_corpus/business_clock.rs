@@ -202,6 +202,30 @@ pub(super) fn register_parallel_mixed(worker: &mut Worker, workflow_type: &str) 
     });
 }
 
+pub(super) fn register_selection(worker: &mut Worker, workflow_type: &str) {
+    worker.register_workflow(workflow_type, |ctx, _| async move {
+        let selection = ctx
+            .select_keyed(vec![
+                (
+                    "first",
+                    ParallelOperation::activity("golden.activity-one", json!([])),
+                ),
+                (
+                    "second",
+                    ParallelOperation::activity("golden.activity-two", json!([])),
+                ),
+            ])
+            .await?;
+        let time = ctx.replay_now().ok();
+        let unchanged_prefix = time.is_some() && time == ctx.replay_now().ok();
+        Ok(json!({
+            "winner": selection.key,
+            "time": time.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            "unchanged_prefix": unchanged_prefix,
+        }))
+    });
+}
+
 pub(super) fn register_parallel_child(worker: &mut Worker, workflow_type: &str) {
     worker.register_workflow(workflow_type, |ctx, _| async move {
         let operations = || {
