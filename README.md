@@ -1814,6 +1814,8 @@ Abrupt process death may lose spans; telemetry is not exactly-once delivery.
 - [Rust SDK guide](https://durable-workflow.com/docs/2.0/polyglot/rust/)
 - [Self-hosted Server guide](https://durable-workflow.com/docs/2.0/polyglot/server/)
 - [Cloud early access](https://cloud.durable-workflow.com/early-access)
+- [Laravel for Rust integration](https://github.com/durable-workflow/sdk-rust/tree/main/integrations/laravel)
+  and [Coming from Laravel workflows](https://github.com/durable-workflow/sdk-rust/blob/main/docs/coming-from-laravel-workflows.md)
 
 ## Nexus service calls
 

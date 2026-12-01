@@ -1,0 +1,179 @@
+# Durable Workflow for Laravel for Rust
+
+`durable-workflow-laravel` makes the [Durable Workflow Rust SDK](../../README.md) feel native in a
+[Laravel for Rust](https://laravel.com/rust) application, as the PHP SDK's Laravel bridge does
+for PHP Laravel:
+
+| Laravel piece | This crate |
+| --- | --- |
+| Service provider | `DurableWorkflowServiceProvider` builds the client and the worker from config and registers them in the container |
+| Config | The `DurableWorkflowConfig` section, read from `DURABLE_WORKFLOW_*` variables |
+| Facade | `DurableWorkflow`, injected as `Inject<DurableWorkflow>` or resolved with `durable_workflow_laravel::workflows()` |
+| Artisan command | `cargo artisan durable-workflow:work` |
+| Test fake | `DurableWorkflow::fake(&app)`, with `assert_workflow_started`, `assert_signal_sent` and more |
+
+Coming from Laravel's own workflows? Read
+[Coming from Laravel workflows](../../docs/coming-from-laravel-workflows.md).
+
+## Install
+
+The crate is not on crates.io yet. Add it and the SDK from this repository, so both use the
+same `durable-workflow` package:
+
+```toml
+[dependencies]
+durable-workflow = { git = "https://github.com/durable-workflow/sdk-rust" }
+durable-workflow-laravel = { git = "https://github.com/durable-workflow/sdk-rust" }
+laravel = { package = "laravel-rust", version = "=0.1.2" }
+```
+
+It requires Rust 1.99 or newer, as Laravel for Rust does. Laravel for Rust is 0.1.x and its
+API may change in any minor release, so this crate pins `laravel-rust` 0.1.2 exactly. The core
+`durable-workflow` crate does not depend on Laravel.
+
+## Register the provider
+
+```rust
+use durable_workflow_laravel::DurableWorkflowServiceProvider;
+
+fn main() -> std::process::ExitCode {
+    laravel::Application::configure()
+        .with_providers(|providers| {
+            providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, _app| {
+                worker.register_typed_workflow("orders.checkout", |ctx, order_id: u64| async move {
+                    ctx.activity_typed::<_, String>("orders.charge", order_id).await
+                });
+                worker.register_typed_activity("orders.charge", |_ctx, order_id: u64| async move {
+                    Ok(format!("charged order {order_id}"))
+                });
+                Ok(worker)
+            }));
+        })
+        .run()
+}
+```
+
+The `worker` callback receives the `durable_workflow::Worker` that `durable-workflow:work` runs,
+so it can register workflows, activities, queries and updates and set any worker option. It also
+receives the `Application`. SDK tasks run outside Laravel's request context, so an activity
+that needs a Laravel service runs its body in `app.scope(async || ...)`.
+
+## Configure
+
+| Setting | Variable | Default |
+| --- | --- | --- |
+| `runtime_url` | `DURABLE_WORKFLOW_RUNTIME_URL`, then `DURABLE_WORKFLOW_SERVER_URL` | `http://localhost:8080` |
+| `namespace` | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
+| `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `rust-workers` |
+| `token` | `DURABLE_WORKFLOW_TOKEN` | none |
+| `control_token` | `DURABLE_WORKFLOW_CLIENT_TOKEN` | none |
+| `worker_token` | `DURABLE_WORKFLOW_WORKER_TOKEN` | none |
+| `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5`, at most `60` |
+| `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
+| `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | generated |
+
+`runtime_url` is the Server origin or the complete Cloud namespace runtime URL, without `/api`.
+The application's client uses `token` or `control_token` and never receives `worker_token`, so a
+web process can run without the worker credential. The worker uses `worker_token` (or `token`) for
+task polling and `control_token` (or `token`) for control-plane requests.
+The section's `Debug` output redacts every credential. An invalid setting stops the application
+at boot with a message that names it.
+
+Change a setting in code with a config callback, which runs after the provider:
+
+```rust
+laravel::Application::configure().with_config(|config, _env| {
+    config.section_mut::<DurableWorkflowConfig>().task_queue = "orders".to_owned();
+});
+```
+
+## Start and interact with workflows
+
+```rust
+use durable_workflow_laravel::{DurableWorkflow, StartOptions};
+use laravel::prelude::*;
+
+async fn checkout(workflows: Inject<DurableWorkflow>, Params(order_id): Params<u64>) -> laravel::Result<String> {
+    let workflow = workflows
+        .start_with("orders.checkout", order_id, StartOptions::new().id(format!("order-{order_id}")))
+        .await?;
+
+    Ok(workflow.id().to_owned())
+}
+
+async fn approve(workflows: Inject<DurableWorkflow>, Params(id): Params<String>) -> laravel::Result<()> {
+    workflows.signal(&id, "approve", ()).await?;
+    let status: String = workflows.query(&id, "status", ()).await?;
+    let note: String = workflows.update(&id, "note", "gift wrap").await?;
+
+    Ok(())
+}
+```
+
+`start` uses the configured task queue and a generated workflow ID such as
+`orders-checkout-<uuid>`. The returned `WorkflowInstance` signals, queries, updates, cancels and
+waits for the typed result (`result::<T>()`). `DurableWorkflow::client()` returns the SDK client
+for everything else.
+
+## Run a worker
+
+```sh
+cargo artisan durable-workflow:work
+cargo artisan durable-workflow:work --queue orders --poll-timeout 10 --worker-id web-1
+```
+
+The command builds a worker with the worker credential, runs the `worker` callbacks, and polls
+until Ctrl+C or SIGTERM. It then finishes its current tasks and exits with status 0. It refuses
+to start without registered workflows or activities, or with a handler name registered twice.
+
+## Test with the fake
+
+```rust
+use durable_workflow_laravel::DurableWorkflow;
+use laravel::testing::prelude::*;
+use serde_json::json;
+
+#[laravel::test]
+async fn checkout_starts_the_workflow(app: Application) {
+    let workflows = DurableWorkflow::fake(&app);
+    workflows.set_query_result("order-42", "status", "approved");
+
+    app.post("/api/orders/42/checkout").await.assert_ok();
+
+    workflows
+        .assert_workflow_started_with("orders.checkout", 42)
+        .assert_workflow_started_where("orders.checkout", |started| started.workflow_id == "order-42");
+}
+```
+
+The fake records starts, signals, queries, updates, result waits and cancellations, and answers
+queries, updates and results with values set by `set_query_result`, `set_update_result` and
+`set_workflow_result`. Its assertions are `assert_workflow_started`,
+`assert_workflow_started_with`, `assert_workflow_started_where`, `assert_workflow_started_times`,
+`assert_workflow_not_started`, `assert_nothing_started`, `assert_signal_sent`,
+`assert_signal_sent_with`, `assert_signal_not_sent`, `assert_query_requested`,
+`assert_query_requested_with`, `assert_update_requested`, `assert_update_requested_with`,
+`assert_result_requested` and `assert_cancel_requested`.
+
+## Development
+
+The crate is a standalone package with its own `Cargo.lock`, so the core SDK's lock and MSRV
+never include Laravel. From this directory:
+
+```sh
+cargo fmt --check
+cargo clippy --locked --all-targets -- -D warnings
+cargo test --locked
+```
+
+`tests/laravel_app.rs` runs a real Laravel application without a Server. `tests/server.rs`
+qualifies the integration against a real Server: the example application
+(`examples/laravel_app.rs`) runs `durable-workflow:work` as its own process while the test
+starts, queries, updates and signals workflows through the application's HTTP routes.
+
+```sh
+cargo build --locked --example laravel_app
+DURABLE_WORKFLOW_RUNTIME_URL=http://127.0.0.1:8080 DURABLE_WORKFLOW_TOKEN=... \
+  LARAVEL_APP_BIN=target/debug/examples/laravel_app \
+  cargo test --locked --test server -- --ignored --nocapture
+```

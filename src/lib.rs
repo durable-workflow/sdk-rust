@@ -3601,7 +3601,12 @@ fn avro_value_ordered_map_encoding_schema() -> Result<&'static Schema> {
     }
 }
 
-#[derive(Clone, Debug)]
+/// A Server client.
+///
+/// `Debug` output never contains a credential: the shared, control and worker
+/// tokens appear only as `"<redacted>"` when set, and URL user information,
+/// query and fragment in the base URL are redacted.
+#[derive(Clone)]
 pub struct Client {
     metrics: metrics::Metrics,
     // Managed-worker dispatch recording is separate from client HTTP recording.
@@ -3651,6 +3656,79 @@ pub struct Client {
     execution_telemetry: Option<telemetry::ExecutionTelemetry>,
     #[cfg(feature = "telemetry")]
     observability_context_supported: Arc<AtomicBool>,
+}
+
+/// Debug stand-in for a credential: shows whether it is set, never its value.
+struct RedactedCredential<'a>(&'a Option<String>);
+
+impl std::fmt::Debug for RedactedCredential<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self.0 {
+            Some(_) => formatter.write_str("Some(\"<redacted>\")"),
+            None => formatter.write_str("None"),
+        }
+    }
+}
+
+/// Debug stand-in for a base URL. User information (which reqwest would send
+/// as Basic credentials), the query and the fragment can carry secrets, so
+/// only their presence is shown.
+struct RedactedBaseUrl<'a>(&'a str);
+
+impl std::fmt::Debug for RedactedBaseUrl<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let Ok(mut url) = reqwest::Url::parse(self.0) else {
+            return formatter.write_str("\"<unparseable base URL>\"");
+        };
+        let had_user_info = !url.username().is_empty() || url.password().is_some();
+        let had_query = url.query().is_some();
+        let had_fragment = url.fragment().is_some();
+        if had_user_info && (url.set_username("").is_err() || url.set_password(None).is_err()) {
+            return formatter.write_str("\"<redacted base URL>\"");
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        let mut shown = url.to_string();
+        if had_user_info {
+            if let Some(scheme_end) = shown.find("://") {
+                shown.insert_str(scheme_end + 3, "<redacted>@");
+            }
+        }
+        if had_query {
+            shown.push_str("?<redacted>");
+        }
+        if had_fragment {
+            shown.push_str("#<redacted>");
+        }
+        std::fmt::Debug::fmt(&shown, formatter)
+    }
+}
+
+impl std::fmt::Debug for Client {
+    /// Shows connection settings with every credential redacted. Fields not
+    /// listed are internal worker state.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("Client");
+        debug
+            .field("base_url", &RedactedBaseUrl(&self.base_url))
+            .field("namespace", &self.namespace)
+            .field("token", &RedactedCredential(&self.token))
+            .field("control_token", &RedactedCredential(&self.control_token))
+            .field("worker_token", &RedactedCredential(&self.worker_token))
+            .field("timeout", &self.hydration_timeout)
+            .field(
+                "max_external_payload_bytes",
+                &self.max_external_payload_bytes,
+            )
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("worker_protocol_version", &self.worker_protocol_version)
+            .field("worker_build_id", &self.worker_build_id)
+            .field("local_activities_enabled", &self.local_activities_enabled)
+            .field("worker_sessions_enabled", &self.worker_sessions_enabled);
+        #[cfg(feature = "payload-protection")]
+        debug.field("payload_protection", &self.payload_protection);
+        debug.finish_non_exhaustive()
+    }
 }
 
 impl Client {
@@ -7449,7 +7527,8 @@ pub(crate) async fn read_capped_body(
     Ok(body)
 }
 
-#[derive(Debug)]
+/// Builds a [`Client`]. Like the client, its `Debug` output redacts every
+/// credential.
 pub struct ClientBuilder {
     metrics: metrics::Metrics,
     base_url: String,
@@ -7465,6 +7544,36 @@ pub struct ClientBuilder {
     worker_protocol_version: WorkerProtocolVersion,
     additional_root_certificates: Vec<reqwest::Certificate>,
     danger_accept_invalid_certs: bool,
+}
+
+impl std::fmt::Debug for ClientBuilder {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut debug = formatter.debug_struct("ClientBuilder");
+        debug
+            .field("base_url", &RedactedBaseUrl(&self.base_url))
+            .field("namespace", &self.namespace)
+            .field("token", &RedactedCredential(&self.token))
+            .field("control_token", &RedactedCredential(&self.control_token))
+            .field("worker_token", &RedactedCredential(&self.worker_token))
+            .field("timeout", &self.timeout)
+            .field(
+                "max_external_payload_bytes",
+                &self.max_external_payload_bytes,
+            )
+            .field("max_response_bytes", &self.max_response_bytes)
+            .field("worker_protocol_version", &self.worker_protocol_version)
+            .field(
+                "additional_root_certificates",
+                &self.additional_root_certificates.len(),
+            )
+            .field(
+                "danger_accept_invalid_certs",
+                &self.danger_accept_invalid_certs,
+            );
+        #[cfg(feature = "payload-protection")]
+        debug.field("payload_protection", &self.payload_protection);
+        debug.finish_non_exhaustive()
+    }
 }
 
 fn validate_static_credential(option: &'static str, value: Option<&str>) -> Result<()> {

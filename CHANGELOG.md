@@ -13,6 +13,16 @@
   timeouts, the value is unchanged. Query snapshot rules are unchanged.
   (durable-workflow/.github#215)
 
+### Security
+
+- `Debug` output of `Client` and `ClientBuilder`, and of every type that
+  contains a `Client` such as `WorkflowHandle`, no longer includes the shared,
+  control or worker token. Earlier releases printed them in plain text, so
+  `{:?}` in logs, panics or error reports could expose credentials. Tokens now
+  appear as `"<redacted>"` when set, and user information, query and fragment
+  in the base URL are redacted too. Rotate any token that may have been logged
+  this way. (durable-workflow/sdk-rust#351)
+
 ### Upgrade note
 
 - In-flight runs that read `replay_now()` after a satisfied condition wait now

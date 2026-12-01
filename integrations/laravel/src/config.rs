@@ -1,0 +1,313 @@
+use std::fmt;
+use std::time::Duration;
+
+use durable_workflow::{Client, ClientBuilder};
+use laravel::config::Env;
+
+use crate::{Error, Result};
+
+/// The default Server origin, for a local Server started with its defaults.
+pub const DEFAULT_RUNTIME_URL: &str = "http://localhost:8080";
+/// The default namespace.
+pub const DEFAULT_NAMESPACE: &str = "default";
+/// The default task queue for workflows started and polled through the integration.
+pub const DEFAULT_TASK_QUEUE: &str = "rust-workers";
+/// The default worker long-poll timeout. It bounds how long a stopping worker waits for its
+/// current poll to return.
+pub const DEFAULT_POLL_TIMEOUT_SECONDS: u64 = 5;
+/// The largest worker long-poll timeout the integration accepts.
+pub const MAX_POLL_TIMEOUT_SECONDS: u64 = 60;
+
+/// The `durable_workflow` config section.
+///
+/// [`DurableWorkflowServiceProvider`](crate::DurableWorkflowServiceProvider) sets it from the
+/// environment. An application changes it in a config callback, which runs after the provider:
+///
+/// ```no_run
+/// use durable_workflow_laravel::DurableWorkflowConfig;
+///
+/// laravel::Application::configure().with_config(|config, _env| {
+///     config.section_mut::<DurableWorkflowConfig>().task_queue = "orders".to_owned();
+/// });
+/// ```
+///
+/// | Field | Variable | Default |
+/// | --- | --- | --- |
+/// | `runtime_url` | `DURABLE_WORKFLOW_RUNTIME_URL`, then `DURABLE_WORKFLOW_SERVER_URL` | `http://localhost:8080` |
+/// | `namespace` | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
+/// | `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `rust-workers` |
+/// | `token` | `DURABLE_WORKFLOW_TOKEN` | none |
+/// | `control_token` | `DURABLE_WORKFLOW_CLIENT_TOKEN` | none |
+/// | `worker_token` | `DURABLE_WORKFLOW_WORKER_TOKEN` | none |
+/// | `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5` (at most 60) |
+/// | `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
+/// | `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | an SDK-generated ID |
+///
+/// `runtime_url` is the Server origin or the complete Cloud namespace runtime URL, without
+/// `/api`. `token` is a credential shared by both roles. Only `durable-workflow:work` receives
+/// `worker_token`, so a web process can run without the worker credential; the worker uses
+/// `worker_token` (or `token`) for task polling and `control_token` (or `token`) for control-plane
+/// requests. The section's `Debug` output redacts every credential.
+#[derive(Clone, PartialEq, Eq)]
+pub struct DurableWorkflowConfig {
+    /// The Server origin or complete Cloud namespace runtime URL.
+    pub runtime_url: String,
+    /// The namespace that workflows run in.
+    pub namespace: String,
+    /// The task queue that `start` uses and `durable-workflow:work` polls by default.
+    pub task_queue: String,
+    /// A credential shared by the application client and the worker.
+    pub token: Option<String>,
+    /// The application client's control-plane credential.
+    pub control_token: Option<String>,
+    /// The worker's credential.
+    pub worker_token: Option<String>,
+    /// The worker's long-poll timeout, from 0 to 60 seconds.
+    pub poll_timeout_seconds: u64,
+    /// The per-request timeout of SDK requests, or `None` for the SDK default.
+    pub request_timeout_seconds: Option<u64>,
+    /// The worker ID reported to the Server, or `None` for an SDK-generated ID.
+    pub worker_id: Option<String>,
+}
+
+impl Default for DurableWorkflowConfig {
+    fn default() -> Self {
+        Self {
+            runtime_url: DEFAULT_RUNTIME_URL.to_owned(),
+            namespace: DEFAULT_NAMESPACE.to_owned(),
+            task_queue: DEFAULT_TASK_QUEUE.to_owned(),
+            token: None,
+            control_token: None,
+            worker_token: None,
+            poll_timeout_seconds: DEFAULT_POLL_TIMEOUT_SECONDS,
+            request_timeout_seconds: None,
+            worker_id: None,
+        }
+    }
+}
+
+impl DurableWorkflowConfig {
+    /// Read the section from the environment, starting from the defaults.
+    ///
+    /// A variable set to a value that doesn't parse keeps the default, and Laravel refuses to
+    /// start with an error that names the variable.
+    #[must_use]
+    pub fn from_env(env: &Env) -> Self {
+        let defaults = Self::default();
+        Self {
+            runtime_url: env
+                .get("DURABLE_WORKFLOW_RUNTIME_URL")
+                .or_else(|| env.get("DURABLE_WORKFLOW_SERVER_URL"))
+                .unwrap_or(defaults.runtime_url),
+            namespace: env
+                .get("DURABLE_WORKFLOW_NAMESPACE")
+                .or_else(|| env.get("DURABLE_WORKFLOW_RUNTIME_NAMESPACE"))
+                .unwrap_or(defaults.namespace),
+            task_queue: env
+                .get("DURABLE_WORKFLOW_TASK_QUEUE")
+                .unwrap_or(defaults.task_queue),
+            token: env.get("DURABLE_WORKFLOW_TOKEN"),
+            control_token: env.get("DURABLE_WORKFLOW_CLIENT_TOKEN"),
+            worker_token: env.get("DURABLE_WORKFLOW_WORKER_TOKEN"),
+            poll_timeout_seconds: env
+                .get("DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS")
+                .unwrap_or(defaults.poll_timeout_seconds),
+            request_timeout_seconds: env.get("DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS"),
+            worker_id: env.get("DURABLE_WORKFLOW_WORKER_ID"),
+        }
+    }
+
+    /// Check the settings that the SDK doesn't check when it builds a client.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the runtime URL, namespace or task queue is empty, when the runtime URL isn't
+    /// an `http` or `https` URL, when the poll timeout is above 60 seconds, or when the request
+    /// timeout is zero.
+    pub fn validate(&self) -> Result<()> {
+        let runtime_url = self.runtime_url.trim();
+        if !(runtime_url.starts_with("http://") || runtime_url.starts_with("https://")) {
+            return Err(Error::Config(
+                "runtime_url must be an http or https URL; set DURABLE_WORKFLOW_RUNTIME_URL to the Server origin or complete Cloud namespace runtime URL".to_owned(),
+            ));
+        }
+        for (name, value) in [
+            ("namespace", &self.namespace),
+            ("task_queue", &self.task_queue),
+        ] {
+            if value.trim().is_empty() {
+                return Err(Error::Config(format!("{name} must not be empty")));
+            }
+        }
+        validate_poll_timeout(self.poll_timeout_seconds)?;
+        if self.request_timeout_seconds == Some(0) {
+            return Err(Error::Config(
+                "request_timeout_seconds must be at least 1".to_owned(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Build the application's client: the shared token and the control token, never the worker
+    /// token.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configuration is invalid, or when the SDK refuses the URL or a credential.
+    pub fn client(&self) -> Result<Client> {
+        Ok(self.builder()?.build()?)
+    }
+
+    /// Build the worker's client: the shared token, the worker token and the control token.
+    ///
+    /// # Errors
+    ///
+    /// Fails when the configuration is invalid, or when the SDK refuses the URL or a credential.
+    pub fn worker_client(&self) -> Result<Client> {
+        Ok(self
+            .builder()?
+            .worker_token(self.worker_token.clone())
+            .build()?)
+    }
+
+    fn builder(&self) -> Result<ClientBuilder> {
+        self.validate()?;
+        let builder = Client::builder(self.runtime_url.trim())
+            .namespace(self.namespace.clone())
+            .token(self.token.clone())
+            .control_token(self.control_token.clone());
+        Ok(match self.request_timeout_seconds {
+            Some(seconds) => builder.timeout(Duration::from_secs(seconds)),
+            None => builder,
+        })
+    }
+}
+
+pub(crate) fn validate_poll_timeout(seconds: u64) -> Result<()> {
+    if seconds > MAX_POLL_TIMEOUT_SECONDS {
+        return Err(Error::Config(format!(
+            "poll_timeout_seconds must be between 0 and {MAX_POLL_TIMEOUT_SECONDS}"
+        )));
+    }
+    Ok(())
+}
+
+fn redacted(value: Option<&String>) -> Option<&'static str> {
+    value.map(|_| "<redacted>")
+}
+
+impl fmt::Debug for DurableWorkflowConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("DurableWorkflowConfig")
+            .field("runtime_url", &self.runtime_url)
+            .field("namespace", &self.namespace)
+            .field("task_queue", &self.task_queue)
+            .field("token", &redacted(self.token.as_ref()))
+            .field("control_token", &redacted(self.control_token.as_ref()))
+            .field("worker_token", &redacted(self.worker_token.as_ref()))
+            .field("poll_timeout_seconds", &self.poll_timeout_seconds)
+            .field("request_timeout_seconds", &self.request_timeout_seconds)
+            .field("worker_id", &self.worker_id)
+            .finish()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reads_the_environment_with_fallbacks_and_defaults() {
+        let config = DurableWorkflowConfig::from_env(&Env::from_iter([
+            ("DURABLE_WORKFLOW_SERVER_URL", "https://runtime.example"),
+            ("DURABLE_WORKFLOW_RUNTIME_NAMESPACE", "orders"),
+            ("DURABLE_WORKFLOW_CLIENT_TOKEN", "control-secret"),
+            ("DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS", "2"),
+        ]));
+        assert_eq!(config.runtime_url, "https://runtime.example");
+        assert_eq!(config.namespace, "orders");
+        assert_eq!(config.task_queue, DEFAULT_TASK_QUEUE);
+        assert_eq!(config.control_token.as_deref(), Some("control-secret"));
+        assert_eq!(config.token, None);
+        assert_eq!(config.poll_timeout_seconds, 2);
+
+        let preferred = DurableWorkflowConfig::from_env(&Env::from_iter([
+            ("DURABLE_WORKFLOW_RUNTIME_URL", "http://127.0.0.1:9000"),
+            ("DURABLE_WORKFLOW_SERVER_URL", "https://ignored.example"),
+        ]));
+        assert_eq!(preferred.runtime_url, "http://127.0.0.1:9000");
+        assert_eq!(
+            DurableWorkflowConfig::from_env(&Env::default()),
+            DurableWorkflowConfig::default()
+        );
+    }
+
+    #[test]
+    fn debug_output_redacts_every_credential() {
+        let config = DurableWorkflowConfig {
+            token: Some("shared-secret".to_owned()),
+            control_token: Some("control-secret".to_owned()),
+            worker_token: Some("worker-secret".to_owned()),
+            ..DurableWorkflowConfig::default()
+        };
+        let debug = format!("{config:?}");
+        assert!(!debug.contains("secret"), "{debug}");
+        assert_eq!(debug.matches("<redacted>").count(), 3, "{debug}");
+    }
+
+    #[test]
+    fn validation_refuses_unusable_settings() {
+        let valid = DurableWorkflowConfig::default();
+        valid.validate().unwrap();
+        for (config, message) in [
+            (
+                DurableWorkflowConfig {
+                    runtime_url: "localhost:8080".into(),
+                    ..valid.clone()
+                },
+                "http or https",
+            ),
+            (
+                DurableWorkflowConfig {
+                    task_queue: " ".into(),
+                    ..valid.clone()
+                },
+                "task_queue",
+            ),
+            (
+                DurableWorkflowConfig {
+                    namespace: String::new(),
+                    ..valid.clone()
+                },
+                "namespace",
+            ),
+            (
+                DurableWorkflowConfig {
+                    poll_timeout_seconds: 61,
+                    ..valid.clone()
+                },
+                "between 0 and 60",
+            ),
+            (
+                DurableWorkflowConfig {
+                    request_timeout_seconds: Some(0),
+                    ..valid.clone()
+                },
+                "at least 1",
+            ),
+        ] {
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains(message), "{error}");
+        }
+    }
+
+    #[test]
+    fn clients_refuse_invalid_credentials_before_any_request() {
+        let config = DurableWorkflowConfig {
+            token: Some("line\nbreak".to_owned()),
+            ..DurableWorkflowConfig::default()
+        };
+        assert!(matches!(config.client(), Err(Error::Sdk(_))));
+        assert!(matches!(config.worker_client(), Err(Error::Sdk(_))));
+    }
+}
