@@ -613,6 +613,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.activity-lease-loss"
             | "corpus.signal-external-applied-value"
             | "corpus.next-signal"
+            | "corpus.condition-immediate"
     ) {
         return Err(format!(
             "replay fixture {fixture_id} has no registered Rust workflow {workflow_type:?}"
@@ -1394,6 +1395,27 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     )
                     .await?;
                 Ok(json!(outcome == ConditionWaitResult::Satisfied))
+            });
+        }
+        "corpus.condition-immediate" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let wait = |key: &'static str, signal: &'static str| {
+                    let reads = ctx.clone();
+                    ctx.wait_condition(
+                        ConditionWaitOptions::new(key, format!("sha256:corpus-{key}-v1")),
+                        move || Ok(!reads.signals(signal)?.is_empty()),
+                    )
+                };
+                let approved = wait("approved", "approve").await?;
+                let captured: String = ctx.side_effect(|| "fresh".to_string())?;
+                let ready = wait("ready", "approve").await?;
+                let shipped = wait("shipped", "ship").await?;
+                Ok(json!({
+                    "approved": approved,
+                    "captured": captured,
+                    "ready": ready,
+                    "shipped": shipped,
+                }))
             });
         }
         "corpus.next-signal" => {

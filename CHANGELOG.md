@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Fixed
+
+- A `wait_condition` that is satisfied when first evaluated records no
+  command. Replay now accepts that. Earlier releases replayed such a wait
+  against the next recorded command and failed the workflow task, with
+  `condition_wait_occurrence_mismatch` when the next command was a later
+  condition wait, or with a command mismatch when it was an activity, timer,
+  side effect or other command. Because every workflow task replays from the
+  start, an affected run failed on its next task, not only after a worker
+  restart. This affected the documented pattern of `wait_condition!` over
+  `ctx.signals(..)` when the signal arrived first. (#369)
+- If history records no wait for a condition but its predicate is false on
+  replay, the task fails with `condition_wait_unrecorded_but_unsatisfied`.
+  Opening a wait at that point would contradict the recorded history.
+
+### Upgrade note
+
+- Runs that earlier releases could not replay for this reason continue once
+  their workers run this release. No history change or reset is needed. This
+  was checked by recording a run with 4.33.0, confirming that a 4.33.0 worker
+  fails it, and completing it with this release. Only those failing paths
+  changed, so every history that replayed before replays the same way.
+
 ## 4.33.0
 
 ### Added

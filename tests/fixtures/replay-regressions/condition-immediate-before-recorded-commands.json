@@ -1,0 +1,104 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-condition-immediate-before-recorded-commands",
+  "protocol_version": "1.9",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.condition-immediate",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "corpus.condition-immediate"
+      },
+      "recorded_at": "2026-01-01T00:00:00Z",
+      "sequence": 1
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "approve",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgZBZGEA"
+        }
+      },
+      "recorded_at": "2026-01-01T00:00:00Z",
+      "sequence": 2
+    },
+    {
+      "event_type": "SideEffectRecorded",
+      "payload": {
+        "sequence": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoaY2FwdHVyZWQtb25jZQ=="
+        }
+      },
+      "recorded_at": "2026-01-01T00:00:01Z",
+      "sequence": 3
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "condition:2",
+        "condition_wait_occurrence_id": "rust:condition-wait:2",
+        "condition_key": "shipped",
+        "condition_definition_fingerprint": "sha256:corpus-shipped-v1"
+      },
+      "recorded_at": "2026-01-01T00:00:01Z",
+      "sequence": 4
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_name": "ship",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgZub3cA"
+        }
+      },
+      "recorded_at": "2026-01-01T00:00:02Z",
+      "sequence": 5
+    },
+    {
+      "event_type": "ConditionWaitSatisfied",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "condition:2",
+        "condition_wait_occurrence_id": "rust:condition-wait:2",
+        "condition_key": "shipped",
+        "condition_definition_fingerprint": "sha256:corpus-shipped-v1"
+      },
+      "recorded_at": "2026-01-01T00:00:03Z",
+      "sequence": 6
+    }
+  ],
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": {
+        "approved": "satisfied",
+        "captured": "captured-once",
+        "ready": "satisfied",
+        "shipped": "satisfied"
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": {
+      "approved": "satisfied",
+      "captured": "captured-once",
+      "ready": "satisfied",
+      "shipped": "satisfied"
+    }
+  }
+}
