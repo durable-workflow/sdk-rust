@@ -118,12 +118,18 @@ impl SignalWithStartOptions {
 pub(super) struct AtomicStart {
     workflow_type: String,
     task_queue: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
     execution_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     run_timeout_seconds: u64,
     duplicate_policy: OpenRunPolicy,
     closed_run_policy: ClosedRunPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     business_key: Option<String>,
+}
+
+fn is_zero(seconds: &u64) -> bool {
+    *seconds == 0
 }
 
 impl AtomicStart {

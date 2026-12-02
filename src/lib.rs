@@ -1388,23 +1388,19 @@ pub struct WorkflowCommandOptions {
 
 /// Server-enforced timeout policy for a workflow start.
 ///
+/// Each timeout defaults to zero, which omits it from the request. Server may
+/// apply a namespace limit. Without a limit, an omitted timeout is unbounded.
+///
 /// These deadlines are distinct from [`WorkflowResultOptions::timeout`], which
 /// only bounds how long the caller waits. A server deadline produces a terminal
 /// [`Error::WorkflowTimedOut`] outcome whose reason is `execution_timeout` or
 /// `run_timeout`.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct WorkflowStartOptions {
+    /// Time allowed across runs in the same execution, or zero to omit.
     pub execution_timeout_seconds: u64,
+    /// Time allowed for each run, or zero to omit.
     pub run_timeout_seconds: u64,
-}
-
-impl Default for WorkflowStartOptions {
-    fn default() -> Self {
-        Self {
-            execution_timeout_seconds: 3600,
-            run_timeout_seconds: 600,
-        }
-    }
 }
 
 impl WorkflowStartOptions {
@@ -1412,28 +1408,22 @@ impl WorkflowStartOptions {
         Self::default()
     }
 
+    /// Set the execution timeout, or pass zero to omit it.
     pub fn execution_timeout_seconds(mut self, seconds: u64) -> Self {
         self.execution_timeout_seconds = seconds;
         self
     }
 
+    /// Set the run timeout, or pass zero to omit it.
     pub fn run_timeout_seconds(mut self, seconds: u64) -> Self {
         self.run_timeout_seconds = seconds;
         self
     }
 
     fn validate(&self) -> Result<()> {
-        if self.execution_timeout_seconds == 0 {
-            return Err(Error::Codec(
-                "execution_timeout_seconds must be at least 1".to_string(),
-            ));
-        }
-        if self.run_timeout_seconds == 0 {
-            return Err(Error::Codec(
-                "run_timeout_seconds must be at least 1".to_string(),
-            ));
-        }
-        if self.run_timeout_seconds > self.execution_timeout_seconds {
+        if self.execution_timeout_seconds != 0
+            && self.run_timeout_seconds > self.execution_timeout_seconds
+        {
             return Err(Error::Codec(
                 "run_timeout_seconds cannot exceed execution_timeout_seconds".to_string(),
             ));
@@ -3915,8 +3905,7 @@ impl Client {
         .await
     }
 
-    /// Start a workflow with explicit server-enforced execution and run
-    /// deadlines.
+    /// Start a workflow with optional Server-enforced execution and run deadlines.
     pub async fn start_workflow_with_options<T: Serialize>(
         &self,
         workflow_type: &str,
@@ -3928,14 +3917,19 @@ impl Client {
         options.validate()?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let input_envelope = self.encode_client_payload(&input, Boundary::WorkflowInput)?;
-        let body = self.with_observability_context(json!({
+        let mut body = json!({
             "workflow_id": workflow_id,
             "workflow_type": workflow_type,
             "task_queue": task_queue,
             "input": input_envelope,
-            "execution_timeout_seconds": options.execution_timeout_seconds,
-            "run_timeout_seconds": options.run_timeout_seconds
-        }));
+        });
+        if options.execution_timeout_seconds != 0 {
+            body["execution_timeout_seconds"] = json!(options.execution_timeout_seconds);
+        }
+        if options.run_timeout_seconds != 0 {
+            body["run_timeout_seconds"] = json!(options.run_timeout_seconds);
+        }
+        let body = self.with_observability_context(body);
 
         let data: Value = self
             .request_json(
@@ -35416,12 +35410,39 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn workflow_start_options_send_server_enforced_deadlines() {
+    async fn workflow_start_options_send_only_configured_deadlines() {
         let server = MockWorkerServer::start();
         let client = Client::builder(server.base_url())
             .timeout(Duration::from_secs(2))
             .build()
             .expect("client");
+
+        client
+            .start_workflow("rust.timeout", "rust-timeouts", "wf-default", ())
+            .await
+            .expect("workflow start with defaults");
+
+        client
+            .start_workflow_with_options(
+                "rust.timeout",
+                "rust-timeouts",
+                "wf-execution-timeout",
+                WorkflowStartOptions::new().execution_timeout_seconds(30),
+                (),
+            )
+            .await
+            .expect("workflow start with an execution timeout");
+
+        client
+            .start_workflow_with_options(
+                "rust.timeout",
+                "rust-timeouts",
+                "wf-run-timeout",
+                WorkflowStartOptions::new().run_timeout_seconds(1),
+                (),
+            )
+            .await
+            .expect("workflow start with a run timeout");
 
         let handle = client
             .start_workflow_with_options(
@@ -35437,9 +35458,16 @@ mod tests {
             .expect("workflow start");
 
         assert_eq!(handle.run_id.as_deref(), Some("run-start-options"));
-        let body = server.request_body("/api/workflows");
-        assert_eq!(body["execution_timeout_seconds"], 30);
-        assert_eq!(body["run_timeout_seconds"], 1);
+        let bodies = server.request_bodies("/api/workflows");
+        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies[0].get("execution_timeout_seconds"), None);
+        assert_eq!(bodies[0].get("run_timeout_seconds"), None);
+        assert_eq!(bodies[1]["execution_timeout_seconds"], 30);
+        assert_eq!(bodies[1].get("run_timeout_seconds"), None);
+        assert_eq!(bodies[2].get("execution_timeout_seconds"), None);
+        assert_eq!(bodies[2]["run_timeout_seconds"], 1);
+        assert_eq!(bodies[3]["execution_timeout_seconds"], 30);
+        assert_eq!(bodies[3]["run_timeout_seconds"], 1);
 
         let invalid = client
             .start_workflow_with_options(
@@ -35456,6 +35484,7 @@ mod tests {
         assert!(invalid
             .to_string()
             .contains("run_timeout_seconds cannot exceed execution_timeout_seconds"));
+        assert_eq!(server.request_count("/api/workflows"), 4);
     }
 
     async fn terminal_error(client: &Client, workflow_id: &str, run_id: Option<&str>) -> Error {

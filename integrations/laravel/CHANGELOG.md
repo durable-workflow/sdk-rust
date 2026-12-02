@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- Laravel starts leave run and execution timeouts to Server policy by default.
+  To retain the previous cutoffs, pass
+  `StartOptions::new().run_timeout_seconds(600).execution_timeout_seconds(3600)`
+  to `DurableWorkflow::start_with`. (#404)
+
 ## 0.3.2
 
 ### Fixed
