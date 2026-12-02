@@ -9,7 +9,7 @@ for PHP Laravel:
 | Service provider | `DurableWorkflowServiceProvider` builds the client and the worker from config and registers them in the container |
 | Config | The `DurableWorkflowConfig` section, read from `DURABLE_WORKFLOW_*` variables |
 | Facade | `DurableWorkflow`, injected as `Inject<DurableWorkflow>` or resolved with `durable_workflow_laravel::workflows()` |
-| Worker command | `cargo run -- durable-workflow:work` |
+| Worker command | `laravel durable-workflow:work` |
 | Test fake | `DurableWorkflow::fake(&app)`, with `assert_workflow_started`, `assert_signal_sent` and more |
 
 Coming from Laravel's own workflows? Read
@@ -31,10 +31,8 @@ Laravel for Rust does. Laravel for Rust is 0.1.x and its
 API may change in any minor release, so this crate pins `laravel-rust` 0.1.4 exactly. The core
 `durable-workflow` crate does not depend on Laravel.
 
-Laravel's application scaffold uses the Cargo package name `app`. Keep that
-name if you use automatic discovery of your application's `#[command]`
-functions. The Durable Workflow service provider registers its worker command
-when the application starts.
+The examples use `serde` with `derive` for request and result structs. The
+testing example imports `serde_json` directly.
 
 ## Register the provider
 
@@ -180,15 +178,22 @@ before the workflow reached the read.
 
 ## Run a worker
 
-In development, run `laravel durable-workflow:work` with the Laravel CLI installed.
-You can also start it through Cargo.
+Run the worker with the `laravel` CLI during development using
+`laravel durable-workflow:work`. Without the CLI, run it through Cargo.
 
 ```sh
 cargo run -- durable-workflow:work
 cargo run -- durable-workflow:work --queue orders --poll-timeout 10 --worker-id web-1
 ```
 
-In production, pass `durable-workflow:work` to the compiled application binary.
+In production, pass the command to your release binary, for example
+`./example-app durable-workflow:work`.
+
+The service provider registers `durable-workflow:work` itself. Laravel for Rust
+discovers your application's own `#[command]` functions in the library crate
+named `app`. The `laravel new` scaffold already uses that library name. For a
+custom Cargo layout, set `name = "app"` under `[lib]` in `Cargo.toml` or
+register command structs with `commands.add`.
 
 The command builds a worker with the worker credential, runs the `worker` callbacks, and polls
 until Ctrl+C or SIGTERM. It then finishes its current tasks and exits with status 0. It refuses

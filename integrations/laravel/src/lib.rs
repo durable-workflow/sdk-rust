@@ -36,15 +36,17 @@
 //! }
 //! ```
 //!
-//! Run a worker with `cargo run -- durable-workflow:work`. Ctrl+C or SIGTERM stops it after its
-//! current tasks.
+//! Run the worker with `laravel durable-workflow:work` during development or
+//! use `cargo run -- durable-workflow:work` without the CLI. In production,
+//! pass `durable-workflow:work` to your release binary. Ctrl+C or SIGTERM stops
+//! the worker after its current tasks.
 //!
 //! | Laravel piece | Here |
 //! | --- | --- |
 //! | Service provider | [`DurableWorkflowServiceProvider`] |
 //! | Config section | [`DurableWorkflowConfig`], from `DURABLE_WORKFLOW_*` variables |
 //! | Facade | [`DurableWorkflow`], injected with `Inject<DurableWorkflow>` or resolved with [`workflows()`] |
-//! | Artisan command | `durable-workflow:work` |
+//! | Worker command | `durable-workflow:work` |
 //! | Test fake | [`DurableWorkflow::fake`] and [`testing::DurableWorkflowFake`] |
 //!
 //! The crate pins one exact `laravel-rust` release, named in its README. Laravel for Rust is

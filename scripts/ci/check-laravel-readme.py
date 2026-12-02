@@ -30,7 +30,26 @@ def main() -> None:
     readme = (LARAVEL / "README.md").read_text(encoding="utf-8")
     with tempfile.TemporaryDirectory(prefix="sdk-rust-laravel-readme-") as tmp:
         app = Path(tmp)
-        run(["cargo", "init", "--name", "app", "--edition", "2024", "--bin", "--vcs", "none"], app)
+        run(
+            ["cargo", "init", "--name", "onboarding-smoke", "--edition", "2024", "--bin", "--vcs", "none"],
+            app,
+        )
+        with (app / "Cargo.toml").open("a", encoding="utf-8") as manifest:
+            manifest.write('\n[lib]\nname = "app"\n')
+        (app / "src/lib.rs").write_text(
+            "use laravel::console::{Console, command};\n"
+            '#[command("onboarding:verify")]\n'
+            "async fn verify(console: &mut Console) -> laravel::Result<()> {\n"
+            '    console.line("Discovered an app library command.");\n'
+            "    Ok(())\n"
+            "}\n"
+            "pub mod testing {\n"
+            "    pub fn create() -> laravel::Application {\n"
+            "        laravel::Application::configure().create()\n"
+            "    }\n"
+            "}\n",
+            encoding="utf-8",
+        )
         candidate = {"durable-workflow": ROOT, "durable-workflow-laravel": LARAVEL}
         for line in code_block(readme, "Install", "sh").splitlines():
             command = shlex.split(line)
@@ -42,7 +61,7 @@ def main() -> None:
                 command[2:3] = ["--path", str(candidate[command[2]])]
             run(command, app)
 
-        source = code_block(readme, "Register the provider", "rust")
+        source = "use app as _;\n" + code_block(readme, "Register the provider", "rust")
         config = code_block(readme, "Configure", "rust").rstrip().removesuffix(";")
         source += (
             "\n#[allow(dead_code)]\nfn configure_queue() -> laravel::foundation::ApplicationBuilder {\n"
@@ -58,14 +77,6 @@ def main() -> None:
         fake = code_block(readme, "Test with the fake", "rust")
         source += f"\n#[cfg(test)]\nmod tests {{\n{fake}\n}}\n"
         (app / "src/main.rs").write_text(source, encoding="utf-8")
-        (app / "src/lib.rs").write_text(
-            "pub mod testing {\n"
-            "    pub fn create() -> laravel::Application {\n"
-            "        laravel::Application::configure().create()\n"
-            "    }\n"
-            "}\n",
-            encoding="utf-8",
-        )
         # Share the dependency build with the existing Laravel tests in CI.
         os.environ.setdefault("CARGO_TARGET_DIR", str(LARAVEL / "target"))
         run(["cargo", "check", "--locked", "--tests"], app)
@@ -73,6 +84,13 @@ def main() -> None:
         output = run([*worker, "--help"], app, stdout=subprocess.PIPE).stdout
         if "durable-workflow:work" not in output or "--poll-timeout" not in output:
             raise AssertionError(f"worker help did not list its options:\n{output}")
+        output = run(
+            ["cargo", "run", "--locked", "--", "onboarding:verify"],
+            app,
+            stdout=subprocess.PIPE,
+        ).stdout
+        if "Discovered an app library command." not in output:
+            raise AssertionError(f"Laravel did not discover the app library command:\n{output}")
 
 
 if __name__ == "__main__":
