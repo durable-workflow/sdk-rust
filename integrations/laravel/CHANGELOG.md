@@ -6,6 +6,15 @@
   Set `DURABLE_WORKFLOW_TASK_QUEUE=rust-workers` to keep the previous default.
   (#396)
 
+## 0.3.2
+
+### Fixed
+
+- Corrected the worker command and added the Serde dependencies required by the
+  Laravel for Rust examples. Explained command discovery in the `app` library
+  crate. (#388)
+- Included the support module needed to build the packaged Laravel example.
+
 ## 0.3.1
 
 ### Fixed
@@ -50,7 +59,7 @@
 - `DurableWorkflowServiceProvider` reads the `DurableWorkflowConfig` section
   from `DURABLE_WORKFLOW_*` variables and registers the SDK client, the
   `DurableWorkflow` entry point and the worker in the container.
-- `cargo artisan durable-workflow:work` runs a worker until Ctrl+C or SIGTERM.
+- `cargo run -- durable-workflow:work` runs a worker until Ctrl+C or SIGTERM.
 - `DurableWorkflow`, injected as `Inject<DurableWorkflow>` or resolved with
   `workflows()`, starts, signals, queries, updates and cancels workflows and
   waits for typed results, including for workflows addressed by ID.
