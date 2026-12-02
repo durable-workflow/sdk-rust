@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Added
+
+- `DurableWorkflow::signal_url` builds a link, signed with Laravel's URL signing, that sends
+  one signal with fixed arguments to one workflow run until it expires.
+  `signal_url::routes` serves it: `GET` shows a confirmation page and sends nothing, and
+  `POST` sends the signal with a fixed request ID, so repeated posts record one signal. `POST`
+  is refused with `501 Not Implemented` unless the Server advertises
+  `capabilities.command_request_keys`. `DurableWorkflow::signal_urls_supported` reports it.
+
 ## 0.1.1
 
 ### Changed

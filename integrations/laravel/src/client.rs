@@ -1,5 +1,6 @@
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use durable_workflow::{
     Client, Uuid, Value, WorkflowCommandOptions, WorkflowHandle, WorkflowResultOptions,
@@ -44,7 +45,12 @@ use crate::testing::DurableWorkflowFake;
 pub struct DurableWorkflow {
     backend: Backend,
     task_queue: String,
+    /// When the Server last confirmed that it deduplicates request IDs.
+    request_keys_confirmed: Arc<Mutex<Option<Instant>>>,
 }
+
+/// How long a positive `command_request_keys` answer is reused.
+const REQUEST_KEYS_CONFIRMATION: Duration = Duration::from_secs(60);
 
 // The service lives in the container behind an `Arc`, so the size difference costs nothing.
 #[allow(clippy::large_enum_variant)]
@@ -60,6 +66,7 @@ impl DurableWorkflow {
         Self {
             backend: Backend::Client(client),
             task_queue: task_queue.into(),
+            request_keys_confirmed: Arc::default(),
         }
     }
 
@@ -71,6 +78,7 @@ impl DurableWorkflow {
         Self {
             backend: Backend::Fake(fake),
             task_queue: task_queue.into(),
+            request_keys_confirmed: Arc::default(),
         }
     }
 
@@ -180,6 +188,60 @@ impl DurableWorkflow {
         input: T,
     ) -> Result<()> {
         self.workflow(workflow_id).signal(name, input).await
+    }
+
+    /// Whether the Server deduplicates caller command keys. The fake always does.
+    pub(crate) async fn deduplicates_signal_request_ids(&self) -> Result<bool> {
+        match &self.backend {
+            Backend::Client(client) => {
+                let confirmed = |state: &Mutex<Option<Instant>>| {
+                    state
+                        .lock()
+                        .ok()
+                        .and_then(|at| *at)
+                        .is_some_and(|at| at.elapsed() < REQUEST_KEYS_CONFIRMATION)
+                };
+                if confirmed(&self.request_keys_confirmed) {
+                    return Ok(true);
+                }
+                let info = client.cluster_info().await?;
+                let supported = info["capabilities"]["command_request_keys"] == true;
+                // Only a positive answer is reused, so a Server that gains the
+                // capability is noticed on the next request.
+                if supported && let Ok(mut at) = self.request_keys_confirmed.lock() {
+                    *at = Some(Instant::now());
+                }
+                Ok(supported)
+            }
+            Backend::Fake(_) => Ok(true),
+        }
+    }
+
+    /// Send the signal `name` with `input` to exactly the run `run_id`, with the caller command
+    /// key `request_id`, as a signal URL does.
+    pub(crate) async fn signal_run_with_request_id(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        name: &str,
+        input: Value,
+        request_id: &str,
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::Client(client) => {
+                client
+                    .signal_workflow_run_with_request_id(
+                        workflow_id,
+                        run_id,
+                        name,
+                        input,
+                        request_id,
+                    )
+                    .await?;
+            }
+            Backend::Fake(fake) => fake.record_signal(workflow_id, name, &input)?,
+        }
+        Ok(())
     }
 
     /// Run the query `name` with `input` against the workflow with `workflow_id`.

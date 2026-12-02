@@ -805,12 +805,19 @@ jobs:
           LARAVEL_APP_BIN="$PWD/target/debug/examples/laravel_app" \
             cargo test --locked --test server -- --ignored --nocapture --test-threads=1 2>&1 | tee laravel-server-results.log
           grep -F 'PASS: Laravel app' laravel-server-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Post a signal URL twice and record one signal
+        run: |
+          set -euo pipefail
+          cargo test --locked --test signal_url_server -- --ignored --nocapture 2>&1 | tee laravel-signal-url-results.log
+          grep -F 'PASS: Laravel signal URL' laravel-signal-url-results.log >> "$GITHUB_STEP_SUMMARY"
       - name: Retain bounded scenario evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
           name: laravel-integration-${{ github.sha }}
-          path: integrations/laravel/laravel-server-results.log
+          path: |
+            integrations/laravel/laravel-server-results.log
+            integrations/laravel/laravel-signal-url-results.log
           retention-days: 30
           if-no-files-found: warn
       - name: Emit failure diagnostics
