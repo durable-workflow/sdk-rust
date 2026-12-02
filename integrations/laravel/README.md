@@ -145,10 +145,16 @@ fn approve_link(workflows: &DurableWorkflow, workflow: &WorkflowInstance) -> lar
   (`capabilities.command_request_keys`, native Server 3.9.0 and later). Against any other
   Server, `POST` is refused with `501 Not Implemented` and sends nothing.
   `workflows.signal_urls_supported()` reports which case applies.
-- Once the run has finished or continued as new, the link answers `410 Gone`.
+- A link that was already used keeps answering `202 Accepted`, even after the run closes,
+  because the Server returns the stored receipt for its request ID. An unused link answers
+  `410 Gone` once the run has finished or continued as new.
 - Anyone with the link can send the signal until it expires and can read its arguments. Choose
   a short expiry, and put no secrets in the arguments, which are limited to 2 KiB of JSON.
-- The routes allow 30 requests a minute per client.
+- The link's `signature` query parameter is the credential. Redact it in reverse-proxy and
+  load-balancer access logs. The integration never logs it.
+- The routes allow 30 requests a minute per client IP address (per user for signed-in users).
+  Behind a load balancer or proxy, configure Laravel's trusted proxies
+  (`MiddlewareConfig::trust_proxies`) so the limit counts each client, not the proxy.
 
 Read the signal in the workflow with `ctx.next_signal(name)`, which also returns a signal sent
 before the workflow reached the read.

@@ -85,11 +85,18 @@ async fn a_signal_url_confirms_on_get_sends_on_post_and_refuses_changes() {
         assert!(url.contains(part), "{url} lacks {part}");
     }
 
-    // A link scanner's GET sends nothing.
-    app.get(&url)
-        .await
-        .assert_ok()
-        .assert_see("<form method=\"post\"");
+    // A link scanner's GET sends nothing. The page sets its own framing and content policy,
+    // and its form posts to the signed path on this origin.
+    let page = app.get(&url).await;
+    page.assert_ok()
+        .assert_see("<form method=\"post\" action=\"/api/durable-workflow/signal?");
+    assert_eq!(page.header("x-frame-options"), Some("DENY"));
+    assert_eq!(
+        page.header("content-security-policy"),
+        Some("default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'")
+    );
+    assert_eq!(page.header("cache-control"), Some("no-store"));
+    assert_eq!(page.header("referrer-policy"), Some("no-referrer"));
     workflows.assert_signal_not_sent("expense-7", "decide");
 
     // A changed parameter or a missing signature is refused before anything is sent.

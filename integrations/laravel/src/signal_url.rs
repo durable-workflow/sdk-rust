@@ -220,12 +220,31 @@ fn signed(request: &Request) -> laravel::Result<Signed> {
     })
 }
 
+/// Headers the confirmation page sets itself, so it doesn't depend on the application's
+/// global security headers.
+const CONFIRMATION_HEADERS: [(&str, &str); 5] = [
+    ("cache-control", "no-store"),
+    ("referrer-policy", "no-referrer"),
+    ("x-robots-tag", "noindex"),
+    ("x-frame-options", "DENY"),
+    (
+        "content-security-policy",
+        "default-src 'none'; form-action 'self'; frame-ancestors 'none'; base-uri 'none'",
+    ),
+];
+
 async fn confirm(
     request: Request,
-) -> laravel::Result<(StatusCode, [(&'static str, &'static str); 3], Html)> {
+) -> laravel::Result<(StatusCode, [(&'static str, &'static str); 5], Html)> {
     let signed = signed(&request)?;
-    // The form posts back to the exact signed URL. Every interpolated value is escaped.
-    let action = escape(&request.uri().to_string());
+    // The form posts back to the exact signed path and query, on this origin. Every
+    // interpolated value is escaped.
+    let action = escape(
+        request
+            .uri()
+            .path_and_query()
+            .map_or("", |path_and_query| path_and_query.as_str()),
+    );
     let page = format!(
         "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
          <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
@@ -235,15 +254,7 @@ async fn confirm(
          </main></body></html>",
         signal = escape(&signed.signal),
     );
-    Ok((
-        StatusCode::OK,
-        [
-            ("cache-control", "no-store"),
-            ("referrer-policy", "no-referrer"),
-            ("x-robots-tag", "noindex"),
-        ],
-        Html::raw(page),
-    ))
+    Ok((StatusCode::OK, CONFIRMATION_HEADERS, Html::raw(page)))
 }
 
 async fn deliver(
@@ -261,7 +272,14 @@ async fn deliver(
                 "Signal URLs need a Server that deduplicates signal request IDs.",
             ));
         }
-        Err(_) => {
+        Err(error) => {
+            tracing::warn!(
+                workflow_id = %signed.workflow_id,
+                run_id = %signed.run_id,
+                signal = %signed.signal,
+                reason = %log_reason(&error),
+                "signal URL refused: the Server's capabilities could not be read"
+            );
             return Err(laravel::abort_with(
                 StatusCode::BAD_GATEWAY,
                 "The signal wasn't sent.",
@@ -280,7 +298,6 @@ async fn deliver(
     {
         Ok(()) => Ok(StatusCode::ACCEPTED),
         Err(error) => {
-            // `error` stays server-side; the caller is unauthenticated.
             let status = match error.sdk() {
                 Some(sdk) if sdk.is_request_id_conflict() => StatusCode::CONFLICT,
                 Some(durable_workflow::Error::Http { status, .. })
@@ -292,9 +309,32 @@ async fn deliver(
                 }
                 _ => StatusCode::BAD_GATEWAY,
             };
-            // The response never echoes Server errors to an unauthenticated caller.
+            // The log names the target and the failure, never the arguments or the signature.
+            // The caller is unauthenticated, so the response never echoes the Server's error.
+            tracing::warn!(
+                workflow_id = %signed.workflow_id,
+                run_id = %signed.run_id,
+                signal = %signed.signal,
+                %status,
+                reason = %log_reason(&error),
+                "signal URL delivery failed"
+            );
             Err(laravel::abort_with(status, "The signal wasn't sent."))
         }
+    }
+}
+
+/// A failure description that leaves out response bodies and codec messages, which can
+/// echo the signal's arguments.
+fn log_reason(error: &Error) -> String {
+    match error.sdk() {
+        Some(sdk) if sdk.is_request_id_conflict() => "request_id_conflict".to_owned(),
+        Some(durable_workflow::Error::Http { status, .. }) => format!("http {}", status.as_u16()),
+        Some(durable_workflow::Error::Codec(_) | durable_workflow::Error::Json(_)) => {
+            "payload encoding".to_owned()
+        }
+        Some(sdk) => sdk.to_string(),
+        None => "unexpected integration error".to_owned(),
     }
 }
 
