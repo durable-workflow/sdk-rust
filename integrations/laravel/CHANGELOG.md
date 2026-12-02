@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.1.1
+
+### Changed
+
+- Built for `laravel-rust` 0.1.4, pinned exactly. The integration's API and
+  behavior are unchanged; applications on `laravel-rust` 0.1.4 can now use it.
+  The daily Laravel for Rust canary tests each newer release.
+
 ## 0.1.0
 
 ### Added
