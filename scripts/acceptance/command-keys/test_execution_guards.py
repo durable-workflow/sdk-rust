@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import socket
 import subprocess
 import tempfile
 import threading
@@ -42,6 +43,27 @@ def response_server(*, status=200, body=b'{"ready":true}', headers=None):
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
+
+
+@contextmanager
+def closing_listener(reply):
+    """Accept one connection, read the request, send `reply` and close."""
+    listener = socket.create_server(("127.0.0.1", 0))
+
+    def serve():
+        connection, _address = listener.accept()
+        with connection:
+            connection.recv(65536)
+            if reply:
+                connection.sendall(reply)
+
+    thread = threading.Thread(target=serve, daemon=True)
+    thread.start()
+    try:
+        yield "http://127.0.0.1:" + str(listener.getsockname()[1])
+    finally:
+        thread.join(timeout=2)
+        listener.close()
 
 
 class ProbeTest(unittest.TestCase):
@@ -84,6 +106,20 @@ class ProbeTest(unittest.TestCase):
                 guards.probe_json("http://127.0.0.1:80", "/api/ready", "synthetic")
         connection.request.assert_not_called()
         connection.close.assert_called_once()
+
+    def test_close_before_status_line_stays_retryable_transport_error(self):
+        # A published port that accepts and closes before the Server listens
+        # (docker-proxy at boot) must reach the readiness loop as OSError.
+        with closing_listener(b"") as origin:
+            with self.assertRaises(ConnectionResetError) as raised:
+                guards.probe_json(origin, "/api/ready", "synthetic")
+            self.assertNotIsInstance(raised.exception, ValueError)
+
+    def test_malformed_or_truncated_status_line_still_refuses(self):
+        for reply in (b"garbage\r\n\r\n", b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\n\r\n{}"):
+            with self.subTest(reply=reply), closing_listener(reply) as origin:
+                with self.assertRaisesRegex(ValueError, "framing|incomplete"):
+                    guards.probe_json(origin, "/api/ready", "synthetic")
 
     def test_oversized_incomplete_conflicting_and_nonobject_bodies_refuse(self):
         cases = [(b'{"long":"0123456789"}', [("Content-Length", "21")], 8),

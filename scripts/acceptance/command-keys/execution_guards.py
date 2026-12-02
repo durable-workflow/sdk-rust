@@ -189,6 +189,14 @@ def probe_json(origin, path, token, *, limit=1024 * 1024):
         if not isinstance(value, dict):
             raise ValueError("probe JSON is not an object")
         return value
+    except http.client.RemoteDisconnected:
+        # The listener closed before sending any status line. While the Server
+        # boots, docker-proxy accepts on the published port and then drops the
+        # connection, sometimes as a reset (ConnectionResetError) and sometimes
+        # as a clean close (RemoteDisconnected, itself a ConnectionResetError).
+        # No response byte was accepted, so keep it the retryable OSError the
+        # readiness loops expect instead of a framing refusal.
+        raise
     except (http.client.HTTPException, json.JSONDecodeError) as error:
         raise ValueError("probe transport or JSON framing refused") from error
     finally:
