@@ -19,8 +19,8 @@ pub enum Error {
     Runtime {
         /// A configuration diagnostic for the application or worker.
         message: String,
-        /// The original SDK error.
-        source: durable_workflow::Error,
+        /// The original SDK error, available for programmatic inspection.
+        sdk_error: durable_workflow::Error,
     },
     /// The Durable Workflow configuration is invalid.
     Config(String),
@@ -38,7 +38,10 @@ impl Error {
     #[must_use]
     pub fn sdk(&self) -> Option<&durable_workflow::Error> {
         match self {
-            Self::Sdk(error) | Self::Runtime { source: error, .. } => Some(error),
+            Self::Sdk(error)
+            | Self::Runtime {
+                sdk_error: error, ..
+            } => Some(error),
             _ => None,
         }
     }
@@ -73,9 +76,11 @@ impl fmt::Debug for Error {
 impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::Sdk(error) | Self::Runtime { source: error, .. } => Some(error),
+            Self::Sdk(error) => Some(error),
             Self::Json(error) => Some(error),
-            Self::Config(_) | Self::Fake(_) => None,
+            // Laravel includes this chain in logs and debug responses. The
+            // SDK error can contain the entire remote response or request URL.
+            Self::Runtime { .. } | Self::Config(_) | Self::Fake(_) => None,
         }
     }
 }
@@ -152,7 +157,10 @@ impl RuntimeContext {
             }
             _ => return Error::Sdk(source),
         };
-        Error::Runtime { message, source }
+        Error::Runtime {
+            message,
+            sdk_error: source,
+        }
     }
 }
 
@@ -199,5 +207,10 @@ mod tests {
             assert!(!format!("{error:?}").contains(sensitive));
         }
         assert!(error.sdk().is_some());
+        let report: laravel::Error = error.into();
+        assert_eq!(
+            report.chain().map(ToString::to_string).collect::<Vec<_>>(),
+            [message]
+        );
     }
 }

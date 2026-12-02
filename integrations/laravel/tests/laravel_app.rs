@@ -432,11 +432,23 @@ async fn connection_diagnostic_suggests_the_development_server_and_runtime_setti
         .await
         .start(ORDER_WORKFLOW, ())
         .await
-        .unwrap_err()
-        .to_string();
+        .unwrap_err();
+    let Some(durable_workflow::Error::Transport(transport)) = error.sdk() else {
+        panic!("expected the original SDK transport error");
+    };
+    assert!(transport.is_connect());
+    let request_path = transport.url().unwrap().path();
+    assert!(request_path.starts_with("/api/"));
+    let message = error.to_string();
+    assert!(!message.contains(request_path));
     for expected in [url, "dw server:start-dev", "DURABLE_WORKFLOW_RUNTIME_URL"] {
-        assert!(error.contains(expected), "{error}");
+        assert!(message.contains(expected), "{message}");
     }
+    let report: laravel::Error = error.into();
+    assert_eq!(
+        report.chain().map(ToString::to_string).collect::<Vec<_>>(),
+        [message]
+    );
 }
 
 #[laravel::test]
@@ -563,6 +575,8 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     } else {
         result
             .assert_exit_code(1)
-            .assert_error_output_contains("/api/worker/register");
+            .assert_error_output_contains("Cannot connect to Durable Workflow runtime")
+            .assert_error_output_contains("DURABLE_WORKFLOW_RUNTIME_URL");
+        assert!(!result.error_output().contains("/api/worker/register"));
     }
 }
