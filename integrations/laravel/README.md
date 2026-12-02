@@ -166,6 +166,14 @@ cargo artisan durable-workflow:work
 cargo artisan durable-workflow:work --queue orders --poll-timeout 10 --worker-id web-1
 ```
 
+At startup the worker prints the effective namespace and task queue, followed
+by the sorted workflow and activity types. For example, the provider above
+started with `--queue orders` prints:
+
+```text
+Starting Durable Workflow worker. namespace="default" queue="orders" workflows=["orders.checkout"] activities=["orders.charge"]
+```
+
 The command builds a worker with the worker credential, runs the `worker` callbacks, and polls
 until Ctrl+C or SIGTERM. It then finishes its current tasks and exits with status 0. It refuses
 to start without registered workflows or activities, or with a handler name registered twice.

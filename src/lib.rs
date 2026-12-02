@@ -10311,6 +10311,34 @@ impl Worker {
         Ok(self.requested_parallel_policies.intersect(offered))
     }
 
+    /// Namespace this worker uses for registration and polling.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.client.namespace
+    }
+
+    /// Task queue this worker polls.
+    #[must_use]
+    pub fn task_queue(&self) -> &str {
+        &self.task_queue
+    }
+
+    /// Names of the registered workflow handlers, in sorted order.
+    #[must_use]
+    pub fn workflow_types(&self) -> Vec<&str> {
+        let mut types: Vec<_> = self.workflows.keys().map(String::as_str).collect();
+        types.sort_unstable();
+        types
+    }
+
+    /// Names of the registered activity handlers, in sorted order.
+    #[must_use]
+    pub fn activity_types(&self) -> Vec<&str> {
+        let mut types: Vec<_> = self.activities.keys().map(String::as_str).collect();
+        types.sort_unstable();
+        types
+    }
+
     pub async fn register(&self) -> Result<RegisterWorkerResponse> {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;

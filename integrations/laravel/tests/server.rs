@@ -182,7 +182,7 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
     let mut worker = WorkerProcess::spawn(&env);
     worker
         .wait_for_output(&format!(
-            "Starting Durable Workflow worker on task queue {queue}."
+            "Starting Durable Workflow worker. namespace=\"default\" queue={queue:?}"
         ))
         .await;
 

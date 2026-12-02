@@ -41,8 +41,11 @@ impl WorkCommand {
         let worker = workers.make(app, &options)?;
         let shutdown = console.trap_shutdown()?;
         console.info(format!(
-            "Starting Durable Workflow worker on task queue {}.",
-            workers.task_queue(&options)
+            "Starting Durable Workflow worker. namespace={:?} queue={:?} workflows={:?} activities={:?}",
+            worker.namespace(),
+            worker.task_queue(),
+            worker.workflow_types(),
+            worker.activity_types(),
         ));
         worker
             .run_until(async move { shutdown.wait().await })
