@@ -623,3 +623,51 @@ async fn local_registration_requires_acknowledged_capability_and_actual_worker()
         1
     );
 }
+
+/// .github#525: the first task past a marked wait keeps its confirmation
+/// while it resolves inline local work on the same claim.
+#[tokio::test]
+async fn marked_wait_confirmation_survives_inline_local_work() {
+    let (_server, mut worker, mut task) = setup("clock");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        let reads = ctx.clone();
+        ctx.wait_condition(
+            ConditionWaitOptions::new("ready", "sha256:ready"),
+            move || Ok(!reads.signals("ready")?.is_empty()),
+        )
+        .await?;
+        ctx.local_activity("echo", json!(["after"])).await
+    });
+    worker.register_activity("echo", |_ctx, args| async move { Ok(args) });
+    worker.ordered_condition_claim = condition_input_order::read_claim(
+        &json!({"condition_wait_resolution_clock_authoring":true}),
+    )
+    .unwrap();
+    let mut opened = history_event(
+        "ConditionWaitOpened",
+        json!({"sequence":1,"condition_wait_id":"wait-0",
+            "condition_wait_occurrence_id":"rust:condition-wait:0","condition_key":"ready",
+            "condition_definition_fingerprint":"sha256:ready",
+            "condition_wait_resolution_clock_policy":"task_start_v1"}),
+    );
+    opened.raw.insert("sequence".into(), json!(1));
+    opened
+        .raw
+        .insert("workflow_task_id".into(), json!("earlier-task"));
+    let mut signal = history_event(
+        "SignalReceived",
+        json!({"signal_name":"ready","arguments":fixture_envelope(json!([]))}),
+    );
+    signal.raw.insert("sequence".into(), json!(2));
+    task.history_events = vec![opened, signal];
+    let decision = worker
+        .execute_workflow_with_local_activities(task)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        decision.condition_resolution_confirmation.as_deref(),
+        Some("wait-0")
+    );
+    assert_eq!(decision.commands[0]["type"], "record_local_activity");
+}

@@ -109,7 +109,7 @@ pub use cooperative_cancellation::{
 
 use std::{
     any::{type_name, Any, TypeId},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     io::{self, Read},
     panic::Location,
@@ -3242,6 +3242,26 @@ fn invalid_payload_envelope() -> Error {
     )
 }
 
+/// Whether the Server refused a completion only because it carried no
+/// command (.github#525): Native's request validation answers 422
+/// `validation_failed` with `errors.commands`, before any write. Rule 6 of
+/// server#1424 makes Native accept a bare confirmation instead.
+fn refuses_empty_completion(error: &Error) -> bool {
+    let Error::Http { status, body } = error else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        && (body["reason"] == "invalid_commands"
+            || (body["reason"] == "validation_failed"
+                && body
+                    .get("errors")
+                    .and_then(|errors| errors.get("commands"))
+                    .is_some()))
+}
+
 fn validate_workflow_task_commands(commands: &[Value]) -> Result<()> {
     for command in commands {
         let Some(command) = command.as_object() else {
@@ -5517,6 +5537,7 @@ impl Client {
             lease_owner,
             workflow_task_attempt,
             commands,
+            None,
             Vec::new(),
             Vec::new(),
             None,
@@ -5531,6 +5552,7 @@ impl Client {
         lease_owner: &str,
         workflow_task_attempt: u64,
         mut commands: Vec<Value>,
+        condition_resolution_confirmation: Option<String>,
         message_stream_cursors: Vec<Value>,
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
@@ -5613,6 +5635,10 @@ impl Client {
         }
         if let Some(claim) = sticky_cache {
             body["sticky_cache"] = claim;
+        }
+        // .github#525: the marked condition wait this task resolved satisfied.
+        if let Some(wait) = condition_resolution_confirmation {
+            body[replay_clock::resolution::WAIT_ID] = json!(wait);
         }
         let path = format!("/worker/workflow-tasks/{task_id}/complete");
         self.request_json(
@@ -9060,6 +9086,8 @@ fn argument_vector_contracts(names: &[String]) -> Vec<Value> {
 #[derive(Debug)]
 struct WorkflowTaskDecision {
     commands: Vec<Value>,
+    /// The marked condition wait this task confirmed satisfied (.github#525).
+    condition_resolution_confirmation: Option<String>,
     message_stream_cursors: Vec<Value>,
     message_stream_waits: Vec<Value>,
     cancellation_delivery: Option<CancellationDelivery>,
@@ -9077,9 +9105,25 @@ enum PreparedWorkflowTask {
 }
 
 impl WorkflowTaskDecision {
+    /// .github#525: a task that confirmed a marked wait and has no command
+    /// before its next mid-claim boundary (a scope opening, a scope delivery
+    /// or a cancellation delivery) settles the wait first with a bare
+    /// confirmation. The engines refuse that boundary while the wait is open,
+    /// and the follow-up claim replays the settled wait before it.
+    fn confirm_before_claim_boundary(&mut self) -> bool {
+        if self.condition_resolution_confirmation.is_none() || !self.commands.is_empty() {
+            return false;
+        }
+        self.cancellation_delivery = None;
+        self.cancellation_scope_opening = None;
+        self.cancellation_scope_delivery = None;
+        true
+    }
+
     fn without_message_streams(commands: Vec<Value>) -> Self {
         Self {
             commands,
+            condition_resolution_confirmation: None,
             message_stream_cursors: Vec::new(),
             message_stream_waits: Vec::new(),
             cancellation_delivery: None,
@@ -10447,6 +10491,7 @@ impl Worker {
                     self.worker_uses_protected_signals()
                         .then(|| worker_payload::PROTECTED_SIGNAL_VALIDATION.to_string()),
                     Some(condition_input_order::CAPABILITY.to_string()),
+                    Some(replay_clock::resolution::CAPABILITY.to_string()),
                     (!group_policies.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
                     (!self.client.protection_enabled()
                         && worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION))
@@ -11004,20 +11049,50 @@ impl Worker {
                     .await
             }
             Ok(decision) if decision.commands.is_empty() => {
-                // A replay can consume a recorded pending durable command
-                // without producing a new command. The standalone protocol
-                // acknowledges that state through the typed waiting outcome;
-                // an empty completion is rejected by servers that require at
-                // least one executable command.
-                self.client
-                    .fail_workflow_task_with_type(
-                        task_id,
-                        lease_owner,
-                        attempt,
-                        WORKFLOW_TASK_WAITING_FOR_HISTORY_MESSAGE,
-                        WORKFLOW_TASK_WAITING_FOR_HISTORY_TYPE,
-                    )
-                    .await
+                // .github#525 (server#1424 rules 1, 6 and 10): the engines record
+                // a bare confirmation, so the next claim replays the settled
+                // wait. A Server that still requires a command refuses it with
+                // 422 `validation_failed` before any write; that task then
+                // waits like any other empty decision.
+                let bare = match decision.condition_resolution_confirmation {
+                    Some(wait) => match self
+                        .client
+                        .complete_workflow_task_with_message_streams(
+                            task_id,
+                            lease_owner,
+                            attempt,
+                            Vec::new(),
+                            Some(wait),
+                            Vec::new(),
+                            Vec::new(),
+                            None,
+                        )
+                        .await
+                    {
+                        Err(error) if refuses_empty_completion(&error) => None,
+                        result => Some(result),
+                    },
+                    None => None,
+                };
+                match bare {
+                    Some(result) => result,
+                    // A replay can consume a recorded pending durable command
+                    // without producing a new command. The standalone protocol
+                    // acknowledges that state through the typed waiting outcome;
+                    // an empty completion is rejected by servers that require at
+                    // least one executable command.
+                    None => {
+                        self.client
+                            .fail_workflow_task_with_type(
+                                task_id,
+                                lease_owner,
+                                attempt,
+                                WORKFLOW_TASK_WAITING_FOR_HISTORY_MESSAGE,
+                                WORKFLOW_TASK_WAITING_FOR_HISTORY_TYPE,
+                            )
+                            .await
+                    }
+                }
             }
             Ok(decision) => {
                 let promoting = decision.commands.iter().any(|command| {
@@ -11035,6 +11110,7 @@ impl Worker {
                         lease_owner,
                         attempt,
                         decision.commands,
+                        decision.condition_resolution_confirmation,
                         decision.message_stream_cursors,
                         decision.message_stream_waits,
                         sticky_claim,
@@ -11132,6 +11208,21 @@ impl Worker {
         // task's non-recorded receipt.
         if let Err(error) = reported {
             self.discard_sticky_snapshot(snapshot.as_ref())?;
+            if let Some(reason) = replay_clock::resolution::refusal(&error) {
+                // .github#525: a resolution clock refusal concerns this one
+                // task. Abandon its claim, whose lease expires into a retry,
+                // and keep polling instead of stopping the worker.
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    task_id,
+                    workflow_task_attempt = attempt,
+                    run_id,
+                    reason,
+                    error = %error,
+                    "the Server refused the workflow task's condition wait resolution clock; abandoning the claim"
+                );
+                return Ok(ManagedPollOutcome::Handled);
+            }
             if !workflow_task_report_is_settled(&error, task_id, attempt, run_id) {
                 return Err(error);
             }
@@ -12313,6 +12404,14 @@ impl Worker {
         }
         self.client.project_workflow_claim(&mut task)?;
         validate_workflow_task_payloads(&task)?;
+        self.prepare_projected_workflow_task_execution(task, observation)
+    }
+
+    fn prepare_projected_workflow_task_execution(
+        &self,
+        task: WorkflowTask,
+        observation: Option<&CancellationRequest>,
+    ) -> Result<PreparedWorkflowTask> {
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
             self.allow_cancellation_scope_authoring,
@@ -12358,6 +12457,7 @@ impl Worker {
             .workflows
             .get(&task.workflow_type)
             .ok_or_else(|| Error::WorkflowNotRegistered(task.workflow_type.clone()))?;
+        let passed_marked_waits = self.passed_marked_waits(&task, observation);
         let input = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
         let resume_signal = decode_resume_signal(&task)?;
         let history_budget = WorkflowHistoryBudget {
@@ -12404,6 +12504,9 @@ impl Worker {
             self.ordered_condition_claim.pending_input;
         workflow_state.condition_wait_input_order_authoring =
             self.ordered_condition_claim.authoring;
+        workflow_state.condition_resolution_claim =
+            self.ordered_condition_claim.resolution_clock.clone();
+        workflow_state.condition_resolution_passed = passed_marked_waits;
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -12427,6 +12530,99 @@ impl Worker {
             context: ctx,
             future,
         })
+    }
+
+    /// .github#525 (server#1424 rule 4): the open marked waits that already
+    /// completed in an earlier task. Replay the history visible to that task
+    /// at lease time together with its committed output. A wait that completes
+    /// only with newly visible inputs can still confirm in the current task.
+    ///
+    /// The probe must reproduce committed work: if it would author anything
+    /// but a reopen of a recorded occurrence, it saw history no earlier task
+    /// ran on, and no wait is treated as passed. Its errors are ignored the
+    /// same way; the real replay reports them.
+    fn passed_marked_waits(
+        &self,
+        task: &WorkflowTask,
+        observation: Option<&CancellationRequest>,
+    ) -> HashSet<String> {
+        let claim = &self.ordered_condition_claim.resolution_clock;
+        if !claim.authoring || claim.probe || observation.is_some() {
+            return HashSet::new();
+        }
+        let Some(probe) = replay_clock::resolution::probe(&task.history_events, &task.task_id)
+        else {
+            return HashSet::new();
+        };
+        let mut prefix = task.clone();
+        prefix.history_events.truncate(probe.through + 1);
+        prefix.history_events.retain(|event| probe.includes(event));
+        prefix.total_history_events = None;
+        prefix.history_size_bytes = None;
+        prefix.continue_as_new_recommended = None;
+        prefix.history_budget_pressure = None;
+        prefix.next_history_page_token = None;
+        prefix.cancel_requested = false;
+        prefix.workflow_signal_id = None;
+        prefix.signal_name = None;
+        prefix.signal_arguments = None;
+        let mut probing = self.clone();
+        probing.ordered_condition_claim.pending_input = None;
+        probing.ordered_condition_claim.resolution_clock.probe = true;
+        let _observations = workflow_logging::ReconstructionGuard::enter();
+        let Ok(PreparedWorkflowTask::Execution {
+            context,
+            mut future,
+            ..
+        }) = probing.prepare_projected_workflow_task_execution(prefix, None)
+        else {
+            return HashSet::new();
+        };
+        if !matches!(
+            Self::poll_workflow_future(&context, &mut future),
+            Ok(Poll::Pending)
+        ) || context.ensure_history_consumed().is_err()
+        {
+            return HashSet::new();
+        }
+        let Ok(state) = context.state.lock() else {
+            return HashSet::new();
+        };
+        if !state.local_activity_requests.is_empty()
+            || state.cancellation_delivery_intent.is_some()
+            || state.cancellation_scope_opening.is_some()
+            || state
+                .scope_delivery
+                .as_ref()
+                .is_some_and(|replay| replay.intent.is_some())
+        {
+            return HashSet::new();
+        }
+        let recorded_occurrences: HashSet<&str> = state
+            .history_events
+            .iter()
+            .filter(|event| event.event_type == "ConditionWaitOpened")
+            .filter_map(|event| {
+                event
+                    .payload
+                    .get("condition_wait_occurrence_id")
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        let faithful = state.commands.iter().all(|command| {
+            command["type"] == "open_condition_wait"
+                && command["condition_wait_occurrence_id"]
+                    .as_str()
+                    .is_some_and(|occurrence| recorded_occurrences.contains(occurrence))
+        });
+        if !faithful {
+            return HashSet::new();
+        }
+        state
+            .condition_resolution_passed
+            .intersection(&probe.waits)
+            .cloned()
+            .collect()
     }
 
     fn poll_workflow_future(
@@ -12608,6 +12804,7 @@ impl Worker {
         }
         Ok(WorkflowTaskDecision {
             commands,
+            condition_resolution_confirmation: state.condition_resolution_confirmation.clone(),
             message_stream_cursors,
             message_stream_waits,
             cancellation_delivery: state.cancellation_delivery_intent.clone(),
@@ -14000,6 +14197,7 @@ impl WorkflowContext {
                     other => Err(command_mismatch(&other, "side effect")),
                 };
             }
+            state.reject_unrecorded_probe_side_effect()?;
         }
 
         let value = callback();
@@ -14037,6 +14235,7 @@ impl WorkflowContext {
                     other => Err(command_mismatch(&other, "side effect")),
                 };
             }
+            state.reject_unrecorded_probe_side_effect()?;
         }
 
         let value = callback();
@@ -14757,6 +14956,13 @@ struct WorkflowState {
     authored_parallel_policies: HashMap<String, ParallelFailurePolicy>,
     condition_wait_pending_input_sequence: condition_input_order::PendingInput,
     condition_input_view: Option<condition_input_order::View>,
+    /// This claim's condition wait resolution clock evidence (.github#525).
+    condition_resolution_claim: replay_clock::resolution::Claim,
+    /// The marked physical wait this execution confirmed satisfied.
+    condition_resolution_confirmation: Option<String>,
+    /// Open marked waits that already completed in history earlier tasks
+    /// committed; a probe replay records them here instead.
+    condition_resolution_passed: HashSet<String>,
 }
 
 /// `cancellation_reason` of an `ActivityCancelled` that the run's own close
@@ -15149,6 +15355,9 @@ impl WorkflowState {
             authored_parallel_policies: HashMap::new(),
             condition_wait_pending_input_sequence: None,
             condition_input_view: None,
+            condition_resolution_claim: replay_clock::resolution::Claim::default(),
+            condition_resolution_confirmation: None,
+            condition_resolution_passed: HashSet::new(),
         })
     }
 }
@@ -18800,7 +19009,7 @@ impl Future for ConditionWaitCall {
             }
         };
 
-        let (recorded_result, ordered_wait) = {
+        let (recorded_result, ordered_wait, recorded_sequence) = {
             let mut state = match ctx.state.lock() {
                 Ok(state) => state,
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
@@ -18990,7 +19199,7 @@ impl Future for ConditionWaitCall {
                 }
                 (result, _) => result,
             };
-            (result, ordered_wait)
+            (result, ordered_wait, previous_sequence)
         };
 
         if let Some(result) = recorded_result {
@@ -18998,10 +19207,10 @@ impl Future for ConditionWaitCall {
         }
 
         if let Some(wait) = ordered_wait {
-            return self.poll_ordered_condition(wait);
+            return self.poll_ordered_condition(wait, recorded_sequence);
         }
 
-        self.poll_open_condition(options, true)
+        self.poll_open_condition(options, recorded_sequence)
     }
 }
 
@@ -19301,6 +19510,7 @@ impl ConditionWaitCall {
     fn poll_ordered_condition(
         mut self: Pin<&mut Self>,
         wait: condition_input_order::Wait,
+        recorded_sequence: Option<u64>,
     ) -> Poll<Result<ConditionWaitResult>> {
         let ctx = self.ctx.clone();
         let selection = self
@@ -19339,6 +19549,10 @@ impl ConditionWaitCall {
             let satisfied = decision["satisfied"] == true;
             state.commands.push(decision);
             if selection.is_none() {
+                if let Some(sequence) = recorded_sequence.filter(|_| satisfied) {
+                    // The explicit positive resolution of a marked wait.
+                    state.resolve_marked_condition(sequence, false);
+                }
                 let result = if satisfied {
                     ConditionWaitResult::Satisfied
                 } else {
@@ -19357,7 +19571,7 @@ impl ConditionWaitCall {
         self: Pin<&mut Self>,
         options: ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
-        self.poll_open_condition(options, false)
+        self.poll_open_condition(options, None)
     }
 
     /// Take a cancellation delivered at this wait's cursor, which every scalar
@@ -19419,11 +19633,14 @@ impl ConditionWaitCall {
         }
     }
 
+    /// Evaluate a new wait, or the latest physical wait of a recorded one
+    /// (`recorded_sequence`), and open or reopen it while its predicate is false.
     fn poll_open_condition(
         mut self: Pin<&mut Self>,
         options: ValidatedConditionWaitOptions,
-        recorded_wait: bool,
+        recorded_sequence: Option<u64>,
     ) -> Poll<Result<ConditionWaitResult>> {
+        let recorded_wait = recorded_sequence.is_some();
         if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
             return poll;
         }
@@ -19455,7 +19672,17 @@ impl ConditionWaitCall {
         };
         match predicate_result {
             Ok(true) if !selection_member || recorded_wait => {
-                return Poll::Ready(Ok(ConditionWaitResult::Satisfied))
+                if let Some(sequence) = recorded_sequence.filter(|_| !selection_member) {
+                    // A wake that satisfies a marked wait confirms it (.github#525).
+                    let mut state = match self.ctx.state.lock() {
+                        Ok(state) => state,
+                        Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
+                    };
+                    if self.parallel_group_path.is_empty() {
+                        state.resolve_marked_condition(sequence, true);
+                    }
+                }
+                return Poll::Ready(Ok(ConditionWaitResult::Satisfied));
             }
             Ok(_) => {}
             Err(error) => return Poll::Ready(Err(error)),
@@ -19483,6 +19710,23 @@ impl ConditionWaitCall {
                 json!(options.predicate_identity),
             ),
         ]);
+        // .github#525: a lease that may author v1 marks a new root wait. A
+        // reopen keeps the policy its recorded occurrence chose.
+        let marked = match recorded_sequence {
+            Some(sequence) => replay_clock::resolution::opening(&state.history_events, sequence)
+                .is_some_and(|opening| replay_clock::resolution::marked(&opening.payload)),
+            None => {
+                state.condition_resolution_claim.authoring
+                    && self.parallel_group_path.is_empty()
+                    && self.ctx.cancellation_scope_id == "root"
+            }
+        };
+        if marked {
+            command.insert(
+                replay_clock::resolution::POLICY_FIELD.into(),
+                json!(replay_clock::resolution::POLICY),
+            );
+        }
         if let Some(timeout_seconds) = options.timeout_seconds {
             command.insert("timeout_seconds".to_string(), json!(timeout_seconds));
             if !recorded_wait
@@ -22987,6 +23231,7 @@ mod tests {
     mod child_workflow_policies;
     mod completion_limits;
     mod condition_fingerprint;
+    mod condition_resolution_clock;
     mod continue_as_new_target;
     mod cooperative_cancellation;
     mod external_signal;
@@ -38567,6 +38812,7 @@ mod tests {
                 QUERY_TASKS_CAPABILITY,
                 WORKFLOW_UPDATES_CAPABILITY,
                 condition_input_order::CAPABILITY,
+                replay_clock::resolution::CAPABILITY,
                 MESSAGE_STREAMS_CAPABILITY
             ])
         );

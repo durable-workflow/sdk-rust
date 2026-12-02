@@ -862,6 +862,7 @@ mod tests {
                 "worker",
                 7,
                 commands,
+                None,
                 Vec::new(),
                 Vec::new(),
                 claim,
