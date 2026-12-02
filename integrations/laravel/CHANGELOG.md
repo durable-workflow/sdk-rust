@@ -7,6 +7,9 @@
 - Re-exported the core Rust SDK and added a prelude for workflow, activity and
   Laravel handler code. Applications can add just `durable-workflow-laravel`
   for Durable Workflow. (#405)
+- Laravel applications in their local environment can connect to the loopback
+  development Server with its default credential. Connection and authentication
+  errors name the affected runtime and the configuration to check. (#406)
 
 ### Changed
 
