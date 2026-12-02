@@ -447,7 +447,7 @@ impl NexusServiceCall {
         }
         if let Some(original) = &call.request {
             let arguments = self.arguments.take().unwrap_or(Ok(AvroValue::Null))?;
-            if &arguments != original {
+            if !crate::avro_json_numbers::matches_recorded(original, &arguments) {
                 return Err(history_error(sequence, "original service request changed"));
             }
         }

@@ -519,7 +519,7 @@ impl Future for ExternalSignalCall {
                 );
             }
             if let Some(recorded_args) = request.arguments {
-                if recorded_args != args {
+                if !crate::avro_json_numbers::matches_recorded(&recorded_args, &args) {
                     return self.mismatch(
                         sequence,
                         "arguments",
