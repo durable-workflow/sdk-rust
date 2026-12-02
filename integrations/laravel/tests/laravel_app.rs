@@ -232,6 +232,10 @@ impl Captured {
 
 /// A loopback stub that answers a workflow start and accepts everything else.
 async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
+    stub_server_with_auth_refusals(false).await
+}
+
+async fn stub_server_with_auth_refusals(refuse: bool) -> (String, Arc<Mutex<Vec<Captured>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -275,14 +279,32 @@ async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
             }
             let body: Value = serde_json::from_slice(&raw[header_end..header_end + length])
                 .unwrap_or(Value::Null);
-            let reply = if line.starts_with("POST ") && line.contains("/workflows ") {
-                json!({
-                    "workflow_id": body["workflow_id"],
-                    "run_id": "run-1",
-                    "workflow_type": body["workflow_type"],
-                })
-            } else {
-                json!({ "request_id": body["request_id"] })
+            let (status, reply) = match line.split_ascii_whitespace().nth(1) {
+                Some("/api/workflows") if refuse => (
+                    "401 Unauthorized",
+                    json!({"message":"untrusted response body"}),
+                ),
+                Some("/api/worker/register") if refuse => (
+                    "403 Forbidden",
+                    json!({"message":"untrusted response body"}),
+                ),
+                Some("/api/workflows") => (
+                    "200 OK",
+                    json!({
+                        "workflow_id": body["workflow_id"],
+                        "run_id": "run-1",
+                        "workflow_type": body["workflow_type"],
+                    }),
+                ),
+                Some("/api/worker/register") => (
+                    "200 OK",
+                    json!({
+                        "registered":true,"namespace":"default","worker_id":body["worker_id"],
+                        "task_queue":body["task_queue"],"protocol_version":"1.20",
+                        "capability_manifest":body["capability_manifest"],
+                    }),
+                ),
+                _ => ("200 OK", json!({ "request_id": body["request_id"] })),
             };
             observed.lock().unwrap().push(Captured {
                 line,
@@ -291,7 +313,7 @@ async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
             });
             let reply = reply.to_string();
             let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
                 reply.len()
             );
             stream.write_all(response.as_bytes()).await.unwrap();
@@ -299,6 +321,134 @@ async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
         }
     });
     (url, requests)
+}
+
+#[laravel::test]
+async fn local_app_and_worker_share_the_development_credential() {
+    let (url, requests) = stub_server().await;
+    let app = app(&[("APP_ENV", "local"), ("DURABLE_WORKFLOW_RUNTIME_URL", &url)]);
+    let workflows = app.resolve::<DurableWorkflow>().await;
+    workflows.start(ORDER_WORKFLOW, ()).await.unwrap();
+    let workers = app.resolve::<DurableWorkflowWorkers>().await;
+    let worker = workers.make(&app, &WorkerOptions::default()).unwrap();
+    assert!(worker.register().await.unwrap().registered);
+
+    let requests = requests.lock().unwrap();
+    for path in ["POST /api/workflows ", "POST /api/worker/register "] {
+        let request = requests
+            .iter()
+            .find(|request| request.line.starts_with(path))
+            .unwrap();
+        assert!(request.header("authorization") == Some("Bearer dev-token"));
+    }
+}
+
+#[laravel::test]
+async fn production_and_explicit_role_credentials_disable_the_development_default() {
+    let (url, requests) = stub_server().await;
+    for env in [
+        vec![
+            ("APP_ENV", "production"),
+            ("DURABLE_WORKFLOW_RUNTIME_URL", url.as_str()),
+        ],
+        vec![
+            ("APP_ENV", "local"),
+            ("DURABLE_WORKFLOW_RUNTIME_URL", url.as_str()),
+            ("DURABLE_WORKFLOW_WORKER_TOKEN", "test-worker-credential"),
+        ],
+    ] {
+        let app = app(&env);
+        app.resolve::<DurableWorkflow>()
+            .await
+            .start(ORDER_WORKFLOW, ())
+            .await
+            .unwrap();
+    }
+    let requests = requests.lock().unwrap();
+    let starts = requests
+        .iter()
+        .filter(|request| request.line.starts_with("POST /api/workflows "));
+    assert_eq!(starts.count(), 2);
+    assert!(
+        requests
+            .iter()
+            .all(|request| request.header("authorization").is_none())
+    );
+}
+
+#[laravel::test]
+async fn authentication_diagnostics_name_the_runtime_namespace_and_expected_role() {
+    let (url, requests) = stub_server_with_auth_refusals(true).await;
+    let app = app(&[
+        ("DURABLE_WORKFLOW_RUNTIME_URL", &url),
+        ("DURABLE_WORKFLOW_NAMESPACE", "onboarding"),
+    ]);
+    let error = app
+        .resolve::<DurableWorkflow>()
+        .await
+        .start(ORDER_WORKFLOW, ())
+        .await
+        .unwrap_err();
+    assert!(error.sdk().is_some());
+    let start_message = error.to_string();
+    for expected in [
+        url.as_str(),
+        "onboarding",
+        "HTTP 401",
+        "DURABLE_WORKFLOW_CLIENT_TOKEN",
+        "dw server:start-dev",
+    ] {
+        assert!(start_message.contains(expected), "{start_message}");
+    }
+    assert!(!start_message.contains("untrusted response body"));
+    assert!(!format!("{error:?}").contains("untrusted response body"));
+
+    let worker = app.command("durable-workflow:work").await;
+    worker.assert_exit_code(1);
+    for expected in [
+        url.as_str(),
+        "onboarding",
+        "HTTP 403",
+        "DURABLE_WORKFLOW_WORKER_TOKEN",
+        "dw server:start-dev",
+    ] {
+        worker.assert_error_output_contains(expected);
+    }
+    assert!(
+        requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| request.line.starts_with("POST /api/worker/register "))
+    );
+}
+
+#[laravel::test]
+async fn connection_diagnostic_suggests_the_development_server_and_runtime_setting() {
+    let url = "http://127.0.0.1:9";
+    let app = app(&[("DURABLE_WORKFLOW_RUNTIME_URL", url)]);
+    let error = app
+        .resolve::<DurableWorkflow>()
+        .await
+        .start(ORDER_WORKFLOW, ())
+        .await
+        .unwrap_err();
+    let Some(durable_workflow::Error::Transport(transport)) = error.sdk() else {
+        panic!("expected the original SDK transport error");
+    };
+    assert!(transport.is_connect());
+    let request_path = transport.url().unwrap().path();
+    assert!(request_path.starts_with("/api/"));
+    let message = error.to_string();
+    assert!(!message.contains(request_path));
+    for expected in [url, "dw server:start-dev", "DURABLE_WORKFLOW_RUNTIME_URL"] {
+        assert!(message.contains(expected), "{message}");
+    }
+    let report: laravel::Error = error.into();
+    assert_eq!(
+        report.chain().map(ToString::to_string).collect::<Vec<_>>(),
+        [message]
+    );
 }
 
 #[laravel::test]
@@ -425,6 +575,8 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     } else {
         result
             .assert_exit_code(1)
-            .assert_error_output_contains("/api/worker/register");
+            .assert_error_output_contains("Cannot connect to Durable Workflow runtime")
+            .assert_error_output_contains("DURABLE_WORKFLOW_RUNTIME_URL");
+        assert!(!result.error_output().contains("/api/worker/register"));
     }
 }

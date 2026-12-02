@@ -3,6 +3,7 @@ use std::time::Duration;
 
 use durable_workflow::{Client, ClientBuilder};
 use laravel::config::Env;
+use url::{Host, Url};
 
 use crate::{Error, Result};
 
@@ -17,6 +18,7 @@ pub const DEFAULT_TASK_QUEUE: &str = "default";
 pub const DEFAULT_POLL_TIMEOUT_SECONDS: u64 = 5;
 /// The largest worker long-poll timeout the integration accepts.
 pub const MAX_POLL_TIMEOUT_SECONDS: u64 = 60;
+pub(crate) const DEVELOPMENT_TOKEN: &str = "dev-token";
 
 /// The `durable_workflow` config section.
 ///
@@ -48,6 +50,8 @@ pub const MAX_POLL_TIMEOUT_SECONDS: u64 = 60;
 /// `worker_token`, so a web process can run without the worker credential; the worker uses
 /// `worker_token` (or `token`) for task polling and `control_token` (or `token`) for control-plane
 /// requests. The section's `Debug` output redacts every credential.
+/// The application provider supplies the development credential in Laravel's
+/// local environment for a loopback runtime when no credential is configured.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DurableWorkflowConfig {
     /// The Server origin or complete Cloud namespace runtime URL.
@@ -87,6 +91,21 @@ impl Default for DurableWorkflowConfig {
 }
 
 impl DurableWorkflowConfig {
+    pub(crate) fn has_credentials(&self) -> bool {
+        self.token.is_some() || self.control_token.is_some() || self.worker_token.is_some()
+    }
+
+    pub(crate) fn parsed_runtime_url(&self) -> Option<Url> {
+        Url::parse(self.runtime_url.trim()).ok()
+    }
+
+    pub(crate) fn allows_development_credential(&self) -> bool {
+        !self.has_credentials()
+            && self.parsed_runtime_url().is_some_and(|url| {
+                is_loopback(&url) && url.username().is_empty() && url.password().is_none()
+            })
+    }
+
     /// Read the section from the environment, starting from the defaults.
     ///
     /// A variable set to a value that doesn't parse keeps the default, and Laravel refuses to
@@ -183,6 +202,15 @@ impl DurableWorkflowConfig {
     }
 }
 
+pub(crate) fn is_loopback(url: &Url) -> bool {
+    match url.host() {
+        Some(Host::Domain("localhost")) => true,
+        Some(Host::Ipv4(host)) => host == std::net::Ipv4Addr::LOCALHOST,
+        Some(Host::Ipv6(host)) => host == std::net::Ipv6Addr::LOCALHOST,
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_poll_timeout(seconds: u64) -> Result<()> {
     if seconds > MAX_POLL_TIMEOUT_SECONDS {
         return Err(Error::Config(format!(
@@ -215,6 +243,36 @@ impl fmt::Debug for DurableWorkflowConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn development_default_requires_a_loopback_runtime_and_no_explicit_credential() {
+        for runtime_url in [
+            "http://localhost:8080",
+            "http://127.0.0.1:8080",
+            "http://[::1]:8080",
+        ] {
+            let mut config = DurableWorkflowConfig {
+                runtime_url: runtime_url.to_owned(),
+                ..DurableWorkflowConfig::default()
+            };
+            assert!(config.allows_development_credential());
+            config.control_token = Some("configured".to_owned());
+            assert!(!config.allows_development_credential());
+        }
+        for runtime_url in [
+            "https://example.com",
+            "http://localhost.example.com",
+            "http://localhost@example.com",
+            "http://127.0.0.2:8080",
+            "http://someone@localhost",
+        ] {
+            let config = DurableWorkflowConfig {
+                runtime_url: runtime_url.to_owned(),
+                ..DurableWorkflowConfig::default()
+            };
+            assert!(!config.allows_development_credential());
+        }
+    }
 
     #[test]
     fn reads_the_environment_with_fallbacks_and_defaults() {
