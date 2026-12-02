@@ -27,10 +27,13 @@ The default text form changes from `2026-11-18 09:15:42.123400 UTC` to
 `replay_now()` into durable values, choose an explicit format and verify
 its bytes against recorded histories before replacing workers.
 
-For application input, Jiff's `text.parse::<Timestamp>()` reads `:60` as
-`:59`. It also accepts short offsets such as `+05`, comma fractions such as
-`,5`, times without seconds, and bracketed zone annotations. The SDK wire
-parser applies its own timestamp rules to workflow data.
+For canonical Server timestamps (`YYYY-MM-DDTHH:MM:SS.ffffffZ`),
+`text.parse::<Timestamp>()` gives the same instant as the SDK. Leap seconds
+and non-canonical spellings can differ. Jiff reads `:60` as `:59` and also
+accepts short offsets such as `+05`, comma fractions such as `,5`, times
+without seconds, and bracketed zone annotations. Jiff rejects more than nine
+fractional digits and the Unicode minus sign U+2212 in offsets. The SDK
+wire parser accepts both.
 
 Remove `chrono` from your manifest if your application only used it for
 these SDK APIs.
