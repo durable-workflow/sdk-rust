@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 pub const ORDER_WORKFLOW: &str = "laravel.order";
 pub const CHARGE_ACTIVITY: &str = "laravel.charge";
+pub const NUMBERS_WORKFLOW: &str = "laravel.numbers";
+const NUMBERS_ACTIVITY: &str = "laravel.json_numbers";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, laravel::validation::Validate)]
 pub struct Order {
@@ -128,6 +130,13 @@ fn register(mut worker: Worker, app: &Application) -> durable_workflow::Result<W
         Ok(json!(if approved { "approved" } else { "waiting" }))
     });
     worker.register_update(ORDER_WORKFLOW, "note", |_ctx, note| async move { Ok(note) });
+
+    worker.register_typed_workflow(NUMBERS_WORKFLOW, |ctx, (): ()| async move {
+        ctx.activity_typed::<_, Value>(NUMBERS_ACTIVITY, ()).await
+    });
+    worker.register_typed_activity(NUMBERS_ACTIVITY, |_ctx, (): ()| async move {
+        Ok(json!({"n": 0, "x": 1.5}))
+    });
 
     let app = app.clone();
     worker.register_typed_activity(CHARGE_ACTIVITY, move |_ctx, order: Order| {

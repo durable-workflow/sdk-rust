@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.1.0
+
 ### Added
 
 - Workers register `condition_wait_resolution_clock`
@@ -21,6 +23,13 @@
   (another wait, a duplicate opening, an instant before the opening, an
   unmarked ordered wait), makes the clock unavailable. A receipt-ordered wait
   reads the candidate bound to its explicit positive resolution.
+
+### Fixed
+
+- `serde_json` numbers retain their Avro long or double representation when
+  `arbitrary_precision` is enabled, including in Laravel integrations. Payloads
+  already stored as maps containing `$serde_json::private::Number` stay in that
+  form in history and in other SDKs that read them. (#389)
 
 ## 5.0.0
 
