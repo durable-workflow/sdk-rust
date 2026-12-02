@@ -478,12 +478,16 @@ fn receipt_ordered_marked_wait_reads_the_candidate_of_its_explicit_resolution() 
 fn execute_with_continuation(
     history: Vec<HistoryEvent>,
     claim: resolution::Claim,
+    passed: bool,
 ) -> (Option<String>, Option<String>, Vec<Value>) {
     let ctx = context(history);
     {
         let mut state = ctx.state.lock().unwrap();
         state.adopt_replay_entry(entry(&signal_task(None)));
         state.condition_resolution_claim = claim;
+        if passed {
+            state.condition_resolution_passed.insert(WAIT.into());
+        }
     }
     let inner = ctx.clone();
     let predicate = ctx.clone();
@@ -514,37 +518,33 @@ fn execute_with_continuation(
 }
 
 #[test]
-fn a_wait_whose_continuation_already_committed_is_never_confirmed_late() {
+fn a_passed_wait_is_never_confirmed_unless_this_claim_confirmed_it() {
     let task = signal_task(Some(clock(RESOLVED)));
     // The first task past the wait authors its continuation and confirms.
-    let (after, confirmation, commands) = execute_with_continuation(live(true), read_claim(&task));
+    let (after, confirmation, commands) =
+        execute_with_continuation(live(true), read_claim(&task), false);
     assert_eq!(after.as_deref(), Some(RESOLVED));
     assert_eq!(confirmation.as_deref(), Some(WAIT));
     assert_eq!(commands[0]["type"], "start_timer");
 
-    // An earlier task already ran past the still-open wait and committed its
-    // timer, reading the prior value. A later task keeps that value and
-    // sends no confirmation (server#1424 rule 3).
-    let mut stranded = live(true);
-    stranded.push(sequenced(
-        "TimerScheduled",
-        json!({"sequence":2,"timer_id":"timer-2","delay_seconds":1}),
-        "2026-01-01T00:00:04.5Z",
-        4,
-    ));
-    let (after, confirmation, commands) =
-        execute_with_continuation(stranded.clone(), read_claim(&task));
+    // The claim's probe found that an earlier task already completed it.
+    let (after, confirmation, _) = execute_with_continuation(live(true), read_claim(&task), true);
     assert_eq!(after.as_deref(), Some(ENTRY));
     assert_eq!(confirmation, None);
-    assert!(commands.is_empty());
 
-    // Work this same claim committed after confirming (a scope opening
-    // between replay passes) is the wait's own continuation.
+    // Work this same claim committed after confirming is its own continuation.
     let claim = read_claim(&task);
     claim.remember_confirmation(WAIT);
-    let (after, confirmation, _) = execute_with_continuation(stranded, claim);
+    let (after, confirmation, _) = execute_with_continuation(live(true), claim, true);
     assert_eq!(after.as_deref(), Some(RESOLVED));
     assert_eq!(confirmation.as_deref(), Some(WAIT));
+
+    // A probe replay records the wait instead of confirming it.
+    let mut probe = read_claim(&task);
+    probe.probe = true;
+    let (after, confirmation, _) = execute_with_continuation(live(true), probe, false);
+    assert_eq!(after.as_deref(), Some(ENTRY));
+    assert_eq!(confirmation, None);
 }
 
 #[test]
@@ -558,7 +558,7 @@ fn a_reopen_of_the_same_occurrence_is_not_continuation() {
     history[3].raw.insert("sequence".into(), json!(4));
     let mut task = signal_task(Some(clock(RESOLVED)));
     task[WAIT_ID] = json!("wait-2");
-    let (after, confirmation, _) = execute_with_continuation(history, read_claim(&task));
+    let (after, confirmation, _) = execute_with_continuation(history, read_claim(&task), false);
     assert_eq!(confirmation.as_deref(), Some("wait-2"));
     assert_eq!(after.as_deref(), Some(RESOLVED));
 }

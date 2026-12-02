@@ -175,14 +175,20 @@ offered no candidate, so the Server can record the satisfaction. If the task's
 the wait is the task's `condition_wait_resolution_clock` instant. Otherwise the
 previous value is kept.
 
-A wait is never confirmed late. If history already holds a recorded command
-after the wait, other than another physical wait of the same occurrence, an
-earlier task ran its continuation and read the previous value. The worker keeps
-that value and sends no confirmation. Only the root future authors durable
-calls while it waits on a marked wait, so such a command can only be this
-wait's continuation. Work that the same claim committed after confirming in an
-earlier replay pass, such as a cancellation scope opening, still counts as
-that claim's own continuation.
+A wait is never confirmed late. A wait has already passed when it completes
+while replaying only the history that earlier workflow tasks committed. That
+history runs through the latest completion written by another workflow task,
+identified by its events' `workflow_task_id`. Before it runs the workflow, an
+authoring claim with an open marked wait that an earlier task did not open
+replays that prefix once and records each such wait that completes there. That
+task ran its continuation and read the previous value, so the worker keeps that
+value and sends no confirmation. A wait completed only by this task's new
+events is confirmed, even when another branch's later steps are already
+recorded, as with two concurrent waits. The probe must reproduce committed
+work. If it would author anything other than a reopen of a recorded
+occurrence, it saw history no earlier task ran on, and no wait counts as
+passed. Work that the same claim committed after confirming in an earlier
+replay pass still counts as that claim's own continuation.
 
 A confirming task with no new command sends the confirmation with an empty
 command list (rule 1). Workflow Core records it. A Server that has not yet

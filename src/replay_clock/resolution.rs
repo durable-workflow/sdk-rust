@@ -32,6 +32,9 @@ pub(crate) struct Claim {
     /// claim committed after it (a scope opening or delivery between passes)
     /// is that wait's own continuation, not an earlier task's.
     confirmed: Arc<Mutex<Option<String>>>,
+    /// A probe replay of earlier-committed history records the marked waits
+    /// it passes instead of confirming them.
+    pub(crate) probe: bool,
 }
 
 impl Claim {
@@ -61,6 +64,7 @@ pub(crate) fn read_claim(task: &Value) -> Claim {
             .zip(task.get(CLOCK))
             .map(|(wait, clock)| (wait.to_owned(), clock.clone())),
         confirmed: Arc::default(),
+        probe: false,
     }
 }
 
@@ -201,4 +205,63 @@ pub(crate) fn refusal(error: &crate::Error) -> Option<String> {
         .and_then(Value::as_str)
         .filter(|reason| reason.starts_with("condition_wait_resolution_clock_"))
         .map(str::to_owned)
+}
+
+/// A probe of history that earlier workflow tasks committed (server#1424
+/// rule 4): the prefix through the latest earlier completion, and the open
+/// marked waits whose latest opening that completion did not write.
+pub(crate) struct Probe {
+    pub(crate) through: usize,
+    pub(crate) waits: std::collections::HashSet<String>,
+}
+
+fn committing_task(event: &HistoryEvent) -> Option<&str> {
+    event
+        .raw
+        .get("workflow_task_id")
+        .and_then(Value::as_str)
+        .filter(|task| !task.is_empty())
+}
+
+/// What an authoring claim must replay to learn which open marked waits
+/// already passed in an earlier task, or `None` when none can have.
+pub(crate) fn probe(history: &[HistoryEvent], current_task: &str) -> Option<Probe> {
+    let mut openings: HashMap<u64, &HistoryEvent> = HashMap::new();
+    let mut settled = std::collections::HashSet::new();
+    for event in history {
+        let Some(sequence) = durable_event_sequence(event) else {
+            continue;
+        };
+        match event.event_type.as_str() {
+            "ConditionWaitOpened" if marked(&event.payload) => {
+                openings.insert(sequence, event);
+            }
+            "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
+                settled.insert(sequence);
+            }
+            _ => {}
+        }
+    }
+    openings.retain(|sequence, _| !settled.contains(sequence));
+    if openings.is_empty() {
+        return None;
+    }
+    // The latest earlier completion: its events are the last ones a workflow
+    // task wrote before this claim's new events.
+    let (through, last) = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(index, event)| {
+            committing_task(event)
+                .filter(|task| *task != current_task)
+                .map(|task| (index, task))
+        })?;
+    let waits: std::collections::HashSet<String> = openings
+        .values()
+        // A wait that completion opened was false there, so it has not passed.
+        .filter(|opening| committing_task(opening) != Some(last))
+        .filter_map(|opening| wait_id(opening).map(str::to_owned))
+        .collect();
+    (!waits.is_empty()).then_some(Probe { through, waits })
 }

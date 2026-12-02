@@ -754,8 +754,12 @@ impl WorkflowState {
     /// replay will read the recorded object; without one the prior value is
     /// kept.
     ///
-    /// A wait whose continuation already committed in an earlier task is
-    /// never confirmed late: that code read the prior value, so it is kept.
+    /// A wait whose continuation already ran in an earlier task is never
+    /// confirmed late: that code read the prior value, so it is kept. Such a
+    /// wait completes when this claim replays only the history earlier tasks
+    /// committed (`condition_resolution_passed`, from the claim's probe). A
+    /// wait completed by this task's new events is confirmed, even when
+    /// another branch's later steps are already recorded.
     pub(super) fn resolve_marked_condition(&mut self, sequence: u64, implicit: bool) {
         let history = Arc::clone(&self.history_events);
         let Some(opening) = resolution::opening(&history, sequence)
@@ -773,10 +777,14 @@ impl WorkflowState {
                 return;
             };
             let claim = &self.condition_resolution_claim;
-            if !claim.authoring
-                || crate::condition_input_order::marked(&opening.payload)
-                || (!claim.confirmed_on_claim(wait) && self.marked_continuation_committed(opening))
-            {
+            if !claim.authoring || crate::condition_input_order::marked(&opening.payload) {
+                return;
+            }
+            if claim.probe {
+                self.condition_resolution_passed.insert(wait.to_owned());
+                return;
+            }
+            if !claim.confirmed_on_claim(wait) && self.condition_resolution_passed.contains(wait) {
                 return;
             }
             claim.remember_confirmation(wait);
@@ -786,30 +794,6 @@ impl WorkflowState {
             self.replay_clock.at_entry = false;
             self.replay_clock.time = time;
         }
-    }
-
-    /// Whether the code after this wait already committed durable work in an
-    /// earlier task. A marked wait is a root wait outside every parallel group
-    /// and selection, and Rust authors durable calls only from that root
-    /// future (untracked concurrent calls are unsupported; groups and
-    /// selections resolve before the root continues). So while the root
-    /// waits here no other branch authors a step, and replay has consumed
-    /// every step authored before it, including its own reopen chain. Any
-    /// recorded command still ahead of the cursor, other than another
-    /// physical wait of this same occurrence, is this wait's continuation.
-    fn marked_continuation_committed(&self, opening: &HistoryEvent) -> bool {
-        let occurrence = opening
-            .payload
-            .get("condition_wait_occurrence_id")
-            .and_then(Value::as_str);
-        self.recorded_commands
-            .get(self.command_cursor..)
-            .unwrap_or_default()
-            .iter()
-            .any(|command| {
-                !matches!(command, RecordedCommand::ConditionWait { occurrence_id, .. }
-                    if Some(occurrence_id.as_str()) == occurrence)
-            })
     }
 
     /// The clock after a scalar signal wait returns its delivery (.github#215).

@@ -108,7 +108,7 @@ pub use cooperative_cancellation::{
 
 use std::{
     any::{type_name, Any, TypeId},
-    collections::{BTreeMap, BTreeSet, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     io::{self, Read},
     panic::Location,
@@ -12446,6 +12446,7 @@ impl Worker {
             .workflows
             .get(&task.workflow_type)
             .ok_or_else(|| Error::WorkflowNotRegistered(task.workflow_type.clone()))?;
+        let passed_marked_waits = self.passed_marked_waits(&task, observation);
         let input = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
         let resume_signal = decode_resume_signal(&task)?;
         let history_budget = WorkflowHistoryBudget {
@@ -12494,6 +12495,7 @@ impl Worker {
             self.ordered_condition_claim.authoring;
         workflow_state.condition_resolution_claim =
             self.ordered_condition_claim.resolution_clock.clone();
+        workflow_state.condition_resolution_passed = passed_marked_waits;
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -12517,6 +12519,80 @@ impl Worker {
             context: ctx,
             future,
         })
+    }
+
+    /// .github#525 (server#1424 rule 4): the open marked waits that already
+    /// completed in an earlier task. Replay only the history that earlier
+    /// workflow tasks committed, through the latest earlier completion, and
+    /// record each such wait that completes there. That earlier task ran its
+    /// continuation and read the prior value, so it is never confirmed late.
+    /// A wait that completes only with this task's new events, or one in
+    /// another branch whose steps are already recorded, still confirms here.
+    ///
+    /// The probe must reproduce committed work: if it would author anything
+    /// but a reopen of a recorded occurrence, it saw history no earlier task
+    /// ran on, and no wait is treated as passed. Its errors are ignored the
+    /// same way; the real replay reports them.
+    fn passed_marked_waits(
+        &self,
+        task: &WorkflowTask,
+        observation: Option<&CancellationRequest>,
+    ) -> HashSet<String> {
+        let claim = &self.ordered_condition_claim.resolution_clock;
+        if !claim.authoring || claim.probe || observation.is_some() {
+            return HashSet::new();
+        }
+        let Some(probe) = replay_clock::resolution::probe(&task.history_events, &task.task_id)
+        else {
+            return HashSet::new();
+        };
+        let mut prefix = task.clone();
+        prefix.history_events.truncate(probe.through + 1);
+        prefix.total_history_events = None;
+        prefix.history_size_bytes = None;
+        prefix.next_history_page_token = None;
+        let mut probing = self.clone();
+        probing.ordered_condition_claim.resolution_clock.probe = true;
+        let _observations = workflow_logging::ReconstructionGuard::enter();
+        let Ok(PreparedWorkflowTask::Execution {
+            context,
+            mut future,
+            ..
+        }) = probing.prepare_workflow_task_execution(prefix, None)
+        else {
+            return HashSet::new();
+        };
+        if Self::poll_workflow_future(&context, &mut future).is_err() {
+            return HashSet::new();
+        }
+        let Ok(state) = context.state.lock() else {
+            return HashSet::new();
+        };
+        let recorded_occurrences: HashSet<&str> = state
+            .history_events
+            .iter()
+            .filter(|event| event.event_type == "ConditionWaitOpened")
+            .filter_map(|event| {
+                event
+                    .payload
+                    .get("condition_wait_occurrence_id")
+                    .and_then(Value::as_str)
+            })
+            .collect();
+        let faithful = state.commands.iter().all(|command| {
+            command["type"] == "open_condition_wait"
+                && command["condition_wait_occurrence_id"]
+                    .as_str()
+                    .is_some_and(|occurrence| recorded_occurrences.contains(occurrence))
+        });
+        if !faithful {
+            return HashSet::new();
+        }
+        state
+            .condition_resolution_passed
+            .intersection(&probe.waits)
+            .cloned()
+            .collect()
     }
 
     fn poll_workflow_future(
@@ -14852,6 +14928,9 @@ struct WorkflowState {
     condition_resolution_claim: replay_clock::resolution::Claim,
     /// The marked physical wait this execution confirmed satisfied.
     condition_resolution_confirmation: Option<String>,
+    /// Open marked waits that already completed in history earlier tasks
+    /// committed; a probe replay records them here instead.
+    condition_resolution_passed: HashSet<String>,
 }
 
 /// `cancellation_reason` of an `ActivityCancelled` that the run's own close
@@ -15246,6 +15325,7 @@ impl WorkflowState {
             condition_input_view: None,
             condition_resolution_claim: replay_clock::resolution::Claim::default(),
             condition_resolution_confirmation: None,
+            condition_resolution_passed: HashSet::new(),
         })
     }
 }
