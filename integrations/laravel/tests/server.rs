@@ -1,7 +1,7 @@
 //! Qualifies the integration against a real Durable Workflow Server.
 //!
 //! The example Laravel application runs `durable-workflow:work` in its own process, as
-//! `cargo artisan durable-workflow:work` would. The test drives the same application in process:
+//! `cargo run -- durable-workflow:work` would. The test drives the same application in process:
 //! its HTTP handlers start, signal and query a workflow through `Inject<DurableWorkflow>`, and
 //! the worker's activity resolves a Laravel service. SIGTERM then stops the worker cleanly.
 //!

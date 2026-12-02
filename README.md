@@ -559,6 +559,12 @@ nulls, booleans, signed 64-bit integers, finite doubles, bytes, UTF-8 strings,
 lists, and string-keyed maps across official SDKs without customer-managed
 schemas or a registry.
 
+On typed reads, an Avro empty list can fill a Rust map such as
+`HashMap<String, T>` or `BTreeMap<String, T>`. This also applies to fields and
+nested maps. PHP callers can pass `[]` to represent an empty map for those
+inputs. Non-empty lists need a list target. Rust writes an empty map as an Avro
+map, and untyped reads retain the wire type.
+
 Large payloads are uploaded automatically when the namespace advertises runtime
 storage. The SDK follows its inline threshold and upload limit, including batches
 that exceed the ordinary request limit. Uploads and downloads use the same
