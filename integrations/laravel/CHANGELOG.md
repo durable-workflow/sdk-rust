@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## 0.3.0
+
+### Changed
+
+- Uses Durable Workflow Rust SDK 5. Applications that use the core SDK
+  directly must use the same major version when sharing worker and error
+  types with this integration.
+
 ## 0.2.0
 
 ### Added

@@ -140,44 +140,20 @@ class AdvisoryCheckTest(unittest.TestCase):
         with self.assertRaises(urllib.error.URLError):
             CHECKER.check({"Cargo.lock": CLEAN_LOCK}, post)
 
-    def test_accepted_informational_advisory_warns_without_failing(self) -> None:
-        warnings: list[str] = []
-        pinned = "tests/nexus/Cargo.lock"
-        locks = {pinned: lock(("chrono", "0.4.45"))}
-        failures = CHECKER.check(locks, osv({("chrono", "0.4.45"): ["RUSTSEC-2026-0543"]}), warnings)
-        self.assertEqual([], failures)
-        self.assertEqual(1, len(warnings))
-        self.assertIn("RUSTSEC-2026-0543", warnings[0])
-
-    def test_acceptance_is_bound_to_the_exact_lock_crate_and_advisory(self) -> None:
+    def test_previously_accepted_chrono_advisory_fails(self) -> None:
         pinned = "scripts/acceptance/command-keys/consumer/Cargo.lock"
-        locks = {
-            pinned: lock(("chrono", "0.4.45"), ("other", "1.0.0")),
-            "Cargo.lock": lock(("chrono", "0.4.45")),
-        }
-        failures = CHECKER.check(
-            locks,
-            osv({("chrono", "0.4.45"): ["RUSTSEC-2026-0543", ADVISORY], ("other", "1.0.0"): ["RUSTSEC-2026-0543"]}),
-            [],
-        )
+        locks = {pinned: lock(("chrono", "0.4.45"))}
+        failures = CHECKER.check(locks, osv({("chrono", "0.4.45"): ["RUSTSEC-2026-0543"]}))
         self.assertEqual(
-            [
-                f"{pinned}: chrono 0.4.45 is affected by {ADVISORY}",
-                f"{pinned}: other 1.0.0 is affected by RUSTSEC-2026-0543",
-                f"Cargo.lock: chrono 0.4.45 is affected by RUSTSEC-2026-0543, {ADVISORY}",
-            ],
+            [f"{pinned}: chrono 0.4.45 is affected by RUSTSEC-2026-0543"],
             failures,
         )
 
-    def test_sdk_and_source_consumer_locks_have_no_chrono(self) -> None:
+    def test_current_locks_have_no_chrono(self) -> None:
         root = Path(__file__).resolve().parents[2]
-        for path in ("Cargo.lock", "tests/fixtures/grouped-condition-worker-consumer/Cargo.lock"):
+        for path in CHECKER.LOCKS:
             names = {name for name, _ in CHECKER.crates_io_packages((root / path).read_text())}
             self.assertNotIn("chrono", names, path)
-        self.assertEqual(
-            {lock for lock, _, _ in CHECKER.ACCEPTED},
-            {"scripts/acceptance/command-keys/consumer/Cargo.lock", "tests/nexus/Cargo.lock"},
-        )
 
     def test_checks_every_committed_lock(self) -> None:
         root = Path(__file__).resolve().parents[2]
