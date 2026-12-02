@@ -42,9 +42,9 @@ pub struct StartedWorkflow {
     pub task_queue: String,
     /// The input, as JSON.
     pub input: Value,
-    /// The execution timeout, in seconds.
+    /// The requested execution timeout, in seconds, or zero when omitted.
     pub execution_timeout_seconds: u64,
-    /// The run timeout, in seconds.
+    /// The requested run timeout, in seconds, or zero when omitted.
     pub run_timeout_seconds: u64,
 }
 

@@ -11,7 +11,7 @@ pub const DEFAULT_RUNTIME_URL: &str = "http://localhost:8080";
 /// The default namespace.
 pub const DEFAULT_NAMESPACE: &str = "default";
 /// The default task queue for workflows started and polled through the integration.
-pub const DEFAULT_TASK_QUEUE: &str = "rust-workers";
+pub const DEFAULT_TASK_QUEUE: &str = "default";
 /// The default worker long-poll timeout. It bounds how long a stopping worker waits for its
 /// current poll to return.
 pub const DEFAULT_POLL_TIMEOUT_SECONDS: u64 = 5;
@@ -35,7 +35,7 @@ pub const MAX_POLL_TIMEOUT_SECONDS: u64 = 60;
 /// | --- | --- | --- |
 /// | `runtime_url` | `DURABLE_WORKFLOW_RUNTIME_URL`, then `DURABLE_WORKFLOW_SERVER_URL` | `http://localhost:8080` |
 /// | `namespace` | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
-/// | `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `rust-workers` |
+/// | `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `default` |
 /// | `token` | `DURABLE_WORKFLOW_TOKEN` | none |
 /// | `control_token` | `DURABLE_WORKFLOW_CLIENT_TOKEN` | none |
 /// | `worker_token` | `DURABLE_WORKFLOW_WORKER_TOKEN` | none |

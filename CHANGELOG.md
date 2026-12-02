@@ -19,6 +19,16 @@
 - Argument encoding errors name the local operation and retain the codec cause.
   Typed result conversion reports the requested Rust type. (#391)
 
+### Changed
+
+- Workflow starts omit the run and execution timeouts unless configured.
+  Server can apply namespace limits, and an omitted timeout is unbounded
+  without a limit. To retain the previous defaults, set
+  `WorkflowStartOptions::new().run_timeout_seconds(600).execution_timeout_seconds(3600)`.
+  This also applies to signal-with-start. Send or discard prepared
+  signal-with-start records with either timeout omitted before rolling back to
+  5.1.0 or earlier. Those versions reject the record during restore. (#404)
+
 ## 5.1.0
 
 ### Added

@@ -757,7 +757,7 @@ impl ActivityCall {
         let activity_type = self.activity_type.clone();
         let result =
             std::future::poll_fn(|cx| std::pin::Pin::new(&mut self).poll_avro_value(cx)).await?;
-        crate::decode_handler_result(result, HandlerKind::Activity, &activity_type)
+        crate::decode_caller_result(result, HandlerKind::Activity, &activity_type)
     }
 
     /// Return the lossless Avro result of this activity call.

@@ -118,12 +118,18 @@ impl SignalWithStartOptions {
 pub(super) struct AtomicStart {
     workflow_type: String,
     task_queue: String,
+    #[serde(default, skip_serializing_if = "is_zero")]
     execution_timeout_seconds: u64,
+    #[serde(default, skip_serializing_if = "is_zero")]
     run_timeout_seconds: u64,
     duplicate_policy: OpenRunPolicy,
     closed_run_policy: ClosedRunPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
     business_key: Option<String>,
+}
+
+fn is_zero(seconds: &u64) -> bool {
+    *seconds == 0
 }
 
 impl AtomicStart {
@@ -238,7 +244,11 @@ impl Client {
         validate_request_id(&request_id)?;
         let path = atomic_signal_path(workflow_id, signal_name)?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
-        let signal_input = normalize_avro_arguments(AvroValue::from_serialize(&signal_input)?);
+        let signal_input = normalize_avro_arguments(crate::encode_caller_arguments(
+            &signal_input,
+            "signal",
+            signal_name,
+        )?);
         let body = start.body(
             &self.encode_client_payload(&input, Boundary::WorkflowInput)?,
             &self.encode_client_payload(&signal_input, Boundary::SignalInput)?,
