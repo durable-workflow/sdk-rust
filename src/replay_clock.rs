@@ -18,6 +18,7 @@ mod parallel;
 mod parallel_activity;
 mod parallel_child;
 mod parallel_timer;
+pub(super) mod resolution;
 
 #[derive(Clone, Copy)]
 pub(super) enum GroupFailure {
@@ -255,6 +256,10 @@ pub(super) struct Clock {
     /// `Some(index)` reads that event, `None` keeps the prior value, and a
     /// missing sequence is unavailable. Snapshot queries keep `boundaries`.
     condition_timeouts: HashMap<u64, Option<usize>>,
+    /// The recorded resolution clock of a satisfied scalar condition
+    /// (.github#525): `Some(time)` reads it, `None` is invalid evidence, and
+    /// a sequence without the field keeps the prior value.
+    resolution_clocks: HashMap<u64, Option<Timestamp>>,
     selections: HashMap<String, Option<usize>>,
     fresh_selection_start: Option<u64>,
     parallel_activities: parallel::Members,
@@ -601,6 +606,7 @@ impl Clock {
             time,
             boundaries,
             condition_timeouts,
+            resolution_clocks: resolution::index(history),
             selections,
             fresh_selection_start,
             parallel_activities: parallel_activity::members(history, commands),
@@ -701,11 +707,13 @@ impl WorkflowState {
     }
 
     /// The clock after a consumed condition result (.github#215). A satisfied
-    /// scalar wait keeps the value readable before the wait, as do ordered
-    /// input timeouts and Core timeouts whose resolution time differs from the
-    /// condition-timeout fire. Other scalar timeouts read that fire. Grouped
-    /// conditions keep their unavailable clock. The cancellation sequence is
-    /// advanced separately for each consumed physical wait.
+    /// scalar wait reads its recorded resolution clock (.github#525), is
+    /// unavailable when that evidence is invalid, and otherwise keeps the value
+    /// readable before the wait, as do ordered input timeouts and Core
+    /// timeouts whose resolution time differs from the condition-timeout fire.
+    /// Other scalar timeouts read that fire. Grouped conditions keep their
+    /// unavailable clock. The cancellation sequence is advanced separately
+    /// for each consumed physical wait.
     pub(super) fn consume_condition_result(
         &mut self,
         sequence: u64,
@@ -718,6 +726,10 @@ impl WorkflowState {
         }
         self.observation_pending = false;
         if satisfied {
+            if let Some(time) = self.replay_clock.resolution_clocks.get(&sequence).copied() {
+                self.replay_clock.at_entry = false;
+                self.replay_clock.time = time;
+            }
             return;
         }
         match self.replay_clock.condition_timeouts.get(&sequence).copied() {
@@ -731,6 +743,71 @@ impl WorkflowState {
             }
             None => self.replay_clock.unavailable(),
         }
+    }
+
+    /// A recorded marked wait that this execution resolves satisfied
+    /// (.github#525, server#1424 rules 2-4). The first task that runs past an
+    /// implicitly resolved wait confirms the exact physical wait on a lease
+    /// that may author the policy, whatever resumed the run. A
+    /// receipt-ordered wait's explicit `resolve_condition_wait` is its own
+    /// decision. A candidate bound to that wait then sets the clock exactly as
+    /// replay will read the recorded object; without one the prior value is
+    /// kept.
+    ///
+    /// A wait whose continuation already ran in an earlier task is never
+    /// confirmed late: that code read the prior value, so it is kept. Such a
+    /// wait completes when this claim replays only the history earlier tasks
+    /// committed (`condition_resolution_passed`, from the claim's probe). A
+    /// wait completed by this task's new events is confirmed, even when
+    /// another branch's later steps are already recorded.
+    pub(super) fn resolve_marked_condition(&mut self, sequence: u64, implicit: bool) {
+        let history = Arc::clone(&self.history_events);
+        let Some(opening) = resolution::opening(&history, sequence)
+            .filter(|opening| resolution::marked(&opening.payload))
+        else {
+            return;
+        };
+        if implicit {
+            let Some(wait) = opening
+                .payload
+                .get("condition_wait_id")
+                .and_then(Value::as_str)
+                .filter(|wait| !wait.is_empty())
+            else {
+                return;
+            };
+            let claim = &self.condition_resolution_claim;
+            if !claim.authoring || crate::condition_input_order::marked(&opening.payload) {
+                return;
+            }
+            if claim.probe {
+                self.condition_resolution_passed.insert(wait.to_owned());
+                return;
+            }
+            if !claim.confirmed_on_claim(wait) && self.condition_resolution_passed.contains(wait) {
+                return;
+            }
+            claim.remember_confirmation(wait);
+            self.condition_resolution_confirmation = Some(wait.to_owned());
+        }
+        if self.condition_resolution_claim.probe {
+            return;
+        }
+        if let Some(time) = resolution::first_execution(&self.condition_resolution_claim, opening) {
+            self.replay_clock.at_entry = false;
+            self.replay_clock.time = time;
+        }
+    }
+
+    pub(super) fn reject_unrecorded_probe_side_effect(&mut self) -> Result<()> {
+        if self.condition_resolution_claim.probe {
+            // Mark the speculative replay unfaithful even if workflow code
+            // handles the error and yields again. No callback runs twice.
+            self.commands
+                .push(crate::json!({"type": "record_side_effect"}));
+            return Err(Error::WorkflowYieldedWithoutCommand);
+        }
+        Ok(())
     }
 
     /// The clock after a scalar signal wait returns its delivery (.github#215).
@@ -877,8 +954,12 @@ impl WorkflowContext {
     ///
     /// A scalar condition wait that returns
     /// [`ConditionWaitResult::Satisfied`](crate::ConditionWaitResult::Satisfied)
-    /// leaves the clock unchanged: the read after the wait equals the read just
-    /// before it, including an unavailable one. This holds whether the
+    /// with a resolution clock (`condition_wait_resolution_clock`, .github#525)
+    /// reads that instant: the task's candidate for the confirmed wait on the
+    /// first execution, and the object recorded on `ConditionWaitSatisfied` on
+    /// replay. Invalid recorded evidence is unavailable. Otherwise a satisfied
+    /// wait leaves the clock unchanged: the read after the wait equals the read
+    /// just before it, including an unavailable one. This holds whether the
     /// predicate was already true, became true in this task, or the Server
     /// recorded `ConditionWaitSatisfied`, whose time is never read. That record
     /// is written when the resuming task completes, so a first execution could

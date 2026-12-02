@@ -2137,7 +2137,7 @@ impl Worker {
         claim: &CooperativeWorkflowTask,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let mut claimed_worker = self.clone();
-        claimed_worker.ordered_condition_claim = claim.ordered_condition_claim;
+        claimed_worker.ordered_condition_claim = claim.ordered_condition_claim.clone();
         let mut verified_payloads = claim.verified_payloads.clone();
         let (owner, run_id) = cancellation_claim(&claim.task)?;
         if owner != self.worker_id {
@@ -2155,6 +2155,9 @@ impl Worker {
             }
             for _ in 0..1000 {
                 let mut decision = claimed_worker.execute_workflow_task_decision(task.clone())?;
+                if decision.confirm_before_claim_boundary() {
+                    return Ok(Some(decision));
+                }
                 if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
                     if !decision.commands.is_empty() {
                         decision.cancellation_scope_delivery = None;
@@ -2222,6 +2225,9 @@ impl Worker {
                 task.clone(),
                 Some(observation),
             )?;
+            if decision.confirm_before_claim_boundary() {
+                return Ok(Some(decision));
+            }
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
                 if !decision.commands.is_empty() {
                     decision.cancellation_scope_delivery = None;
