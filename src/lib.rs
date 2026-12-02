@@ -492,10 +492,11 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
-    #[error("could not decode the result from {operation} {name:?} ({source})")]
+    #[error("could not decode the result from {operation} {name:?} as {rust_type} ({source})")]
     ResultDecoding {
         operation: HandlerKind,
         name: String,
+        rust_type: &'static str,
         #[source]
         source: Box<Error>,
     },
@@ -2409,10 +2410,12 @@ impl ParallelOperation {
         options: ActivityOptions,
         args: T,
     ) -> Self {
+        let activity_type = activity_type.into();
+        let arguments = encode_caller_arguments(&args, "activity", &activity_type);
         Self::Activity {
-            activity_type: activity_type.into(),
+            activity_type,
             options,
-            arguments: AvroValue::from_serialize(&args),
+            arguments,
         }
     }
 
@@ -2421,10 +2424,12 @@ impl ParallelOperation {
         options: ChildWorkflowOptions,
         args: T,
     ) -> Self {
+        let workflow_type = workflow_type.into();
+        let arguments = encode_caller_arguments(&args, "child workflow", &workflow_type);
         Self::ChildWorkflow {
-            workflow_type: workflow_type.into(),
+            workflow_type,
             options,
-            arguments: AvroValue::from_serialize(&args),
+            arguments,
         }
     }
 
@@ -3138,7 +3143,7 @@ fn encode_handler_result<T: Serialize>(
     })
 }
 
-fn decode_handler_result<T: DeserializeOwned>(
+fn decode_caller_result<T: DeserializeOwned>(
     result: AvroValue,
     handler_kind: HandlerKind,
     handler_name: &str,
@@ -3148,6 +3153,7 @@ fn decode_handler_result<T: DeserializeOwned>(
         .map_err(|source| Error::ResultDecoding {
             operation: handler_kind,
             name: handler_name.to_owned(),
+            rust_type: std::any::type_name::<T>(),
             source: Box::new(source),
         })
 }
@@ -8076,7 +8082,7 @@ impl WorkflowHandle {
         options: WorkflowResultOptions,
     ) -> Result<T> {
         let result = self.result_avro_value(options).await?;
-        decode_handler_result(result, HandlerKind::Workflow, &self.workflow_type)
+        decode_caller_result(result, HandlerKind::Workflow, &self.workflow_type)
     }
 
     /// Await only the run identity originally selected by this handle.
@@ -8104,7 +8110,7 @@ impl WorkflowHandle {
         options: WorkflowResultOptions,
     ) -> Result<T> {
         let result = self.result_selected_run_avro_value(options).await?;
-        decode_handler_result(result, HandlerKind::Workflow, &self.workflow_type)
+        decode_caller_result(result, HandlerKind::Workflow, &self.workflow_type)
     }
 
     async fn result_avro_value_target(
@@ -13805,7 +13811,7 @@ impl WorkflowContext {
             parallel_group_path: Vec::new(),
         };
         let result = std::future::poll_fn(|cx| Pin::new(&mut call).poll_avro_value(cx)).await?;
-        decode_handler_result(result, HandlerKind::Activity, &activity_type)
+        decode_caller_result(result, HandlerKind::Activity, &activity_type)
     }
 
     /// Schedule and join a deterministic activity/child/timer group.
@@ -18454,7 +18460,7 @@ impl Saga {
             ));
         }
         options.validate().map_err(Error::InvalidActivityOptions)?;
-        let arguments = AvroValue::from_serialize(&args)?;
+        let arguments = encode_caller_arguments(&args, "activity", &activity_type)?;
         let registration_order = self.compensations.len() + 1;
         self.compensations.push(SagaCompensation {
             activity_type,

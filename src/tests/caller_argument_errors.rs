@@ -32,6 +32,13 @@ fn workflow_callers_own_activity_and_child_argument_overflow() {
             "orders.charge",
         );
         assert_argument_error(
+            ctx.local_activity_typed::<_, Value>("orders.local_charge", u64::MAX)
+                .await
+                .unwrap_err(),
+            "activity",
+            "orders.local_charge",
+        );
+        assert_argument_error(
             ctx.start_child_workflow("child", ChildWorkflowOptions::new("orders"), u64::MAX)
                 .await
                 .unwrap_err(),
@@ -44,6 +51,45 @@ fn workflow_callers_own_activity_and_child_argument_overflow() {
     let commands = worker.execute_workflow_task(task).unwrap();
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0]["type"], "complete_workflow");
+}
+
+#[test]
+fn grouped_activity_and_child_serialize_arguments_at_the_call_site() {
+    let ParallelOperation::Activity { arguments, .. } =
+        ParallelOperation::activity("orders.charge", u64::MAX)
+    else {
+        panic!("expected an activity operation");
+    };
+    assert_argument_error(arguments.unwrap_err(), "activity", "orders.charge");
+
+    let ParallelOperation::ChildWorkflow { arguments, .. } =
+        ParallelOperation::child_workflow("child", ChildWorkflowOptions::new("orders"), u64::MAX)
+    else {
+        panic!("expected a child workflow operation");
+    };
+    assert_argument_error(arguments.unwrap_err(), "child workflow", "child");
+}
+
+#[test]
+fn typed_result_errors_name_the_requested_type() {
+    let error = decode_caller_result::<u64>(
+        AvroValue::String("result".into()),
+        HandlerKind::Activity,
+        "orders.charge",
+    )
+    .unwrap_err();
+    assert!(matches!(
+        &error,
+        Error::ResultDecoding {
+            operation: HandlerKind::Activity,
+            name,
+            rust_type: "u64",
+            source,
+        } if name == "orders.charge" && matches!(source.as_ref(), Error::Codec(_))
+    ));
+    assert!(error
+        .to_string()
+        .contains("could not decode the result from activity \"orders.charge\" as u64"));
 }
 
 #[tokio::test]
