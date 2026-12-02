@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+## 4.33.0
+
+### Added
+
+- `WorkflowContext::next_signal(name)` returns the earliest signal with that
+  name that no earlier `next_signal` call in the run has returned, including
+  signals delivered before the call, and waits durably when none is available.
+  `.timeout(duration)` returns `None` when the deadline passes and consumes
+  nothing. Which signal each call returns is derived from the run's history and
+  the order of calls, so replay is deterministic. `wait_signal` is unchanged.
+  `next_signal_avro_value` is the lossless Avro form.
+
 ## 4.32.0
 
 ### Changed
