@@ -185,3 +185,20 @@ pub(crate) fn first_execution(claim: &Claim, opening: &HistoryEvent) -> Option<O
     let (claimed, clock) = claim.candidate.as_ref()?;
     (wait_id(opening) == Some(claimed.as_str())).then(|| evidence(opening, None, clock))
 }
+
+/// The reason of a Server refusal that names this contract
+/// (`condition_wait_resolution_clock_*`), such as a missing confirmation, a
+/// wait mismatch or a required completion. It concerns one task only.
+pub(crate) fn refusal(error: &crate::Error) -> Option<String> {
+    let crate::Error::Http { status, body } = error else {
+        return None;
+    };
+    if !status.is_client_error() {
+        return None;
+    }
+    let body: Value = serde_json::from_str(body).ok()?;
+    body.get("reason")
+        .and_then(Value::as_str)
+        .filter(|reason| reason.starts_with("condition_wait_resolution_clock_"))
+        .map(str::to_owned)
+}

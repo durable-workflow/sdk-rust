@@ -188,8 +188,13 @@ A confirming task with no new command sends the confirmation with an empty
 command list (rule 1). Workflow Core records it. A Server that has not yet
 adopted rule 6 refuses the empty completion with 422 `validation_failed` and
 `errors.commands`. The worker then reports the typed waiting-for-history
-failure, as for any empty decision, and keeps polling. A false wake reopens the
-same occurrence without confirmation. Without confirmation, the Server refuses `complete_workflow`,
+failure, as for any empty decision, and keeps polling. A confirming task with
+no command before a mid-claim boundary sends the bare confirmation first:
+a cancellation scope opening or delivery, or a cancellation delivery. The
+follow-up claim replays the settled wait before it reaches that boundary. A
+false wake reopens the same occurrence without confirmation. Any other
+`condition_wait_resolution_clock_*` refusal of a completion concerns only that
+task. The worker logs it, abandons the claim and keeps polling. Without confirmation, the Server refuses `complete_workflow`,
 `continue_as_new` and every other advancing command, but accepts a terminal
 `fail_workflow` that records no satisfaction. A receipt-ordered wait sends no
 confirmation. Its `resolve_condition_wait` with `satisfied: true` is the

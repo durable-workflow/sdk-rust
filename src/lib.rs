@@ -9102,6 +9102,21 @@ enum PreparedWorkflowTask {
 }
 
 impl WorkflowTaskDecision {
+    /// .github#525: a task that confirmed a marked wait and has no command
+    /// before its next mid-claim boundary (a scope opening, a scope delivery
+    /// or a cancellation delivery) settles the wait first with a bare
+    /// confirmation. The engines refuse that boundary while the wait is open,
+    /// and the follow-up claim replays the settled wait before it.
+    fn confirm_before_claim_boundary(&mut self) -> bool {
+        if self.condition_resolution_confirmation.is_none() || !self.commands.is_empty() {
+            return false;
+        }
+        self.cancellation_delivery = None;
+        self.cancellation_scope_opening = None;
+        self.cancellation_scope_delivery = None;
+        true
+    }
+
     fn without_message_streams(commands: Vec<Value>) -> Self {
         Self {
             commands,
@@ -11190,6 +11205,21 @@ impl Worker {
         // task's non-recorded receipt.
         if let Err(error) = reported {
             self.discard_sticky_snapshot(snapshot.as_ref())?;
+            if let Some(reason) = replay_clock::resolution::refusal(&error) {
+                // .github#525: a resolution clock refusal concerns this one
+                // task. Abandon its claim, whose lease expires into a retry,
+                // and keep polling instead of stopping the worker.
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    task_id,
+                    workflow_task_attempt = attempt,
+                    run_id,
+                    reason,
+                    error = %error,
+                    "the Server refused the workflow task's condition wait resolution clock; abandoning the claim"
+                );
+                return Ok(ManagedPollOutcome::Handled);
+            }
             if !workflow_task_report_is_settled(&error, task_id, attempt, run_id) {
                 return Err(error);
             }

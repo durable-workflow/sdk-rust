@@ -12,6 +12,8 @@
   satisfied wait confirms it with `condition_wait_resolution_clock_wait_id`,
   even with no new command. That holds whatever resumed the run. A wait whose
   continuation already committed in an earlier task is never confirmed late.
+  A `condition_wait_resolution_clock_*` refusal of a completion abandons only
+  that claim; the worker keeps polling.
   `replay_now()` after the wait then reads the instant the Server fixed for that
   task. It reads the same instant on replay, from `ConditionWaitSatisfied`. A
   satisfaction recorded without the clock keeps the previous value, as before.

@@ -225,3 +225,85 @@ fn only_an_empty_commands_refusal_falls_back() {
         json!({"reason":"condition_wait_resolution_clock_wait_mismatch"})
     )));
 }
+
+fn refuses_clock(path: &str, _body: &str, _request: usize) -> Option<(&'static str, String)> {
+    let reason = if path.contains("task-mismatch") {
+        "condition_wait_resolution_clock_wait_mismatch"
+    } else {
+        "condition_wait_resolution_clock_confirmation_required"
+    };
+    path.ends_with("/complete").then(|| {
+        (
+            "409 Conflict",
+            json!({"reason":reason,"recorded":false}).to_string(),
+        )
+    })
+}
+
+/// A resolution clock refusal concerns one task: the worker abandons that
+/// claim and keeps polling rather than ending `run_until`.
+#[tokio::test]
+async fn resolution_clock_refusals_abandon_only_the_claim() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(refuses_clock),
+        ..MockWorkerBehavior::default()
+    });
+    let client = Client::builder(server.base_url()).build().unwrap();
+    let worker = Worker::new(client, "clock-queue");
+    for (task, confirmation) in [("task-required", None), ("task-mismatch", Some(WAIT))] {
+        let mut decision = WorkflowTaskDecision::without_message_streams(vec![
+            json!({"type":"start_timer","delay_seconds":1}),
+        ]);
+        decision.condition_resolution_confirmation = confirmation.map(str::to_owned);
+        let outcome = worker
+            .settle_workflow_task_decision(task, "owner", 1, None, Ok(decision), false, None)
+            .await
+            .unwrap();
+        assert!(matches!(outcome, ManagedPollOutcome::Handled), "{task}");
+        assert_eq!(
+            server.request_count(&format!("/api/worker/workflow-tasks/{task}/fail")),
+            0
+        );
+    }
+    let refusal = |status: u16, reason: &str| {
+        replay_clock::resolution::refusal(&Error::Http {
+            status: reqwest::StatusCode::from_u16(status).unwrap(),
+            body: json!({"reason":reason}).to_string(),
+        })
+    };
+    assert_eq!(
+        refusal(409, "condition_wait_resolution_clock_requires_completion").as_deref(),
+        Some("condition_wait_resolution_clock_requires_completion")
+    );
+    assert_eq!(refusal(409, "signal_already_applied"), None);
+    assert_eq!(
+        refusal(503, "condition_wait_resolution_clock_wait_mismatch"),
+        None
+    );
+}
+
+#[test]
+fn a_confirmation_with_no_command_settles_before_a_claim_boundary() {
+    let decision = |confirmation: Option<&str>, commands: Vec<Value>| {
+        let mut decision = WorkflowTaskDecision::without_message_streams(commands);
+        decision.condition_resolution_confirmation = confirmation.map(str::to_owned);
+        decision.cancellation_scope_opening = Some(cancellation_scope::CancellationScopeOpening {
+            sequence: 2,
+            parent_scope_id: "root".into(),
+            shield_parent: false,
+            command_count: 0,
+        });
+        decision
+    };
+    assert!(!decision(None, Vec::new()).confirm_before_claim_boundary());
+    let mut bare = decision(Some(WAIT), Vec::new());
+    assert!(bare.confirm_before_claim_boundary());
+    assert!(bare.cancellation_scope_opening.is_none() && bare.commands.is_empty());
+    // A task with commands commits them first, as before.
+    let mut committed = decision(
+        Some(WAIT),
+        vec![json!({"type":"start_timer","delay_seconds":1})],
+    );
+    assert!(!committed.confirm_before_claim_boundary());
+    assert!(committed.cancellation_scope_opening.is_some());
+}
