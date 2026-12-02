@@ -413,6 +413,43 @@ fn check_encoder_authority(fixture: &Value) {
     }
 }
 
+fn check_json_number_encoding(fixture: &Value) {
+    if fixture["value"]["serde_input"] != "serde_json/arbitrary_precision" {
+        return;
+    }
+
+    // Reproduce serde_json::Number's Serialize representation without
+    // changing the feature set used for the rest of the corpus.
+    struct JsonNumber<'a>(&'a str);
+    impl Serialize for JsonNumber<'_> {
+        fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            use serde::ser::SerializeStruct;
+            const NUMBER: &str = "$serde_json::private::Number";
+            let mut number = serializer.serialize_struct(NUMBER, 1)?;
+            number.serialize_field(NUMBER, self.0)?;
+            number.end()
+        }
+    }
+
+    let input: BTreeMap<_, _> = fixture["value"]["entries"]
+        .as_array()
+        .expect("JSON number map entries")
+        .iter()
+        .map(|entry| {
+            let key = entry["key"].as_str().expect("JSON number map key");
+            let text = entry["value"]["value"].as_str().expect("JSON number text");
+            (key, JsonNumber(text))
+        })
+        .collect();
+    assert_eq!(
+        encode_payload(&input, DEFAULT_CODEC)
+            .expect("encode JSON numbers")
+            .blob,
+        fixture["framing"]["wire_base64"],
+        "arbitrary-precision serde_json numbers must reach the Avro wire as numbers",
+    );
+}
+
 fn check_corpus() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIRECTORY);
     let mut manifest = FIXTURE_MANIFEST
@@ -498,6 +535,7 @@ fn check_corpus() {
             other => panic!("unsupported failure policy {other}"),
         }
 
+        check_json_number_encoding(&fixture);
         check_task_boundary(&fixture);
         check_workflow_stream_encoding(&fixture);
         check_message_stream_delivery_encoding(&fixture);
