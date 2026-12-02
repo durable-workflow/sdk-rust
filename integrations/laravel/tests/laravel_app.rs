@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use durable_workflow::{Value, json};
 use durable_workflow_laravel::{
     DEFAULT_TASK_QUEUE, DurableWorkflow, DurableWorkflowConfig, DurableWorkflowServiceProvider,
-    DurableWorkflowWorkers, StartOptions,
+    DurableWorkflowWorkers, StartOptions, WorkerOptions,
 };
 use laravel::Application;
 use laravel::config::Env;
@@ -74,6 +74,22 @@ async fn config_callbacks_override_the_environment() {
         app.config().section::<DurableWorkflowConfig>().runtime_url,
         durable_workflow_laravel::DEFAULT_RUNTIME_URL
     );
+}
+
+#[laravel::test]
+async fn the_client_and_worker_share_the_default_queue_and_keep_overrides() {
+    for (explicit, expected) in [(None, "default"), (Some("rust-workers"), "rust-workers")] {
+        let env = explicit.map(|queue| ("DURABLE_WORKFLOW_TASK_QUEUE", queue));
+        let app = app(env.as_slice());
+        let client = app.resolve::<DurableWorkflow>().await;
+        let workers = app.resolve::<DurableWorkflowWorkers>().await;
+        let mut options = WorkerOptions::default();
+        assert_eq!(client.task_queue(), expected);
+        assert_eq!(workers.task_queue(&options), expected);
+
+        options.queue = Some("explicit-poll-queue".to_owned());
+        assert_eq!(workers.task_queue(&options), "explicit-poll-queue");
+    }
 }
 
 #[laravel::test]
@@ -386,6 +402,7 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     let app = app(&[
         ("DURABLE_WORKFLOW_RUNTIME_URL", "http://127.0.0.1:9"),
         ("DURABLE_WORKFLOW_TASK_QUEUE", "unreachable"),
+        ("DURABLE_WORKFLOW_NAMESPACE", "orders"),
     ]);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -395,9 +412,11 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     )
     .await
     .expect("the worker stops after the interrupt");
-    result.assert_error_output_contains(
-        "Starting Durable Workflow worker on task queue unreachable.",
-    );
+    result.assert_error_output_contains(concat!(
+        "Starting Durable Workflow worker. namespace=\"orders\" queue=\"unreachable\" ",
+        "workflows=[\"laravel.numbers\", \"laravel.order\"] ",
+        "activities=[\"laravel.charge\", \"laravel.json_numbers\"]",
+    ));
     if result
         .error_output()
         .contains("Durable Workflow worker stopped.")

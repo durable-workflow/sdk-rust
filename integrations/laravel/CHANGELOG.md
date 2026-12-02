@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The integration uses `default` as its task queue when no queue is configured.
+  Set `DURABLE_WORKFLOW_TASK_QUEUE=rust-workers` to keep the previous default.
+  (#396)
 - Laravel starts leave run and execution timeouts to Server policy by default.
   To retain the previous cutoffs, pass
   `StartOptions::new().run_timeout_seconds(600).execution_timeout_seconds(3600)`
