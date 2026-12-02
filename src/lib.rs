@@ -13787,6 +13787,60 @@ impl WorkflowContext {
             .collect()
     }
 
+    /// Return the earliest signal named `signal_name` that no earlier
+    /// `next_signal` call in this run has returned, waiting until one arrives.
+    ///
+    /// Signals delivered before the call count, including ones that arrived
+    /// while an activity, timer or another wait was running. Each awaited call
+    /// returns the next signal in the order the run received them, so a loop
+    /// reads every signal of that name exactly once:
+    ///
+    /// ```no_run
+    /// # async fn votes(ctx: durable_workflow::WorkflowContext) -> durable_workflow::Result<()> {
+    /// let mut approvals = 0;
+    /// while approvals < 2 {
+    ///     let vote = ctx.next_signal("vote").await?;
+    ///     if vote.first().and_then(|value| value.as_bool()) == Some(true) {
+    ///         approvals += 1;
+    ///     }
+    /// }
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// The returned value is the signal's argument list, as from
+    /// [`wait_signal`](Self::wait_signal). Which signal a call returns depends
+    /// only on the run's history and the order of `next_signal` calls, so
+    /// replay returns the same values. When a matching signal is already in
+    /// history, the call returns it without a durable command. Otherwise it
+    /// opens a durable condition wait keyed `next_signal:<name>` and resumes
+    /// when the signal arrives. Add a deadline with
+    /// [`NextSignalCall::timeout`].
+    ///
+    /// [`wait_signal`](Self::wait_signal) keeps its own behavior: it waits
+    /// only for a signal delivered after its wait opens. Read one signal name
+    /// with either `next_signal` or `wait_signal`, not both. Await one
+    /// `next_signal` call per name at a time.
+    pub fn next_signal(&self, signal_name: impl Into<String>) -> NextSignalCall {
+        NextSignalCall {
+            ctx: self.clone(),
+            signal_name: signal_name.into(),
+            timeout: None,
+            position: None,
+            wait: None,
+        }
+    }
+
+    /// Lossless fixed Avro Value form of [`WorkflowContext::next_signal`].
+    pub async fn next_signal_avro_value(
+        &self,
+        signal_name: impl Into<String>,
+    ) -> Result<Vec<AvroValue>> {
+        let mut call = self.next_signal(signal_name);
+        std::future::poll_fn(|cx| call.poll_avro_value(cx))
+            .await?
+            .ok_or_else(|| Error::WorkerLoop("an untimed next_signal timed out".to_string()))
+    }
+
     /// Return every committed update argument list with the given name.
     ///
     /// Accepted and applied records for the same update ID are de-duplicated.
@@ -14675,6 +14729,8 @@ struct WorkflowState {
     continue_as_new_target_supported: bool,
     command_cursor: usize,
     condition_wait_occurrence_counter: u64,
+    /// How many signals of each name `next_signal` has returned in this replay.
+    next_signal_positions: HashMap<String, usize>,
     matched_recorded_pending: bool,
     version_markers: HashMap<String, (i32, u64)>,
     workflow_command_identity: String,
@@ -15070,6 +15126,7 @@ impl WorkflowState {
             continue_as_new_target_supported: false,
             command_cursor: 0,
             condition_wait_occurrence_counter: 0,
+            next_signal_positions: HashMap::new(),
             matched_recorded_pending: false,
             version_markers: HashMap::new(),
             commands: Vec::new(),
@@ -18930,6 +18987,203 @@ impl Future for ConditionWaitCall {
         }
 
         self.poll_open_condition(options, true)
+    }
+}
+
+const NEXT_SIGNAL_CONDITION_KEY: &str = "next_signal";
+// The Server stores timed condition keys in a 191-character column.
+const MAX_CONDITION_KEY_CHARACTERS: usize = 191;
+
+/// Future returned by [`WorkflowContext::next_signal`].
+///
+/// Resolves to the signal's argument list.
+pub struct NextSignalCall {
+    ctx: WorkflowContext,
+    signal_name: String,
+    timeout: Option<Duration>,
+    position: Option<usize>,
+    wait: Option<Pin<Box<ConditionWaitCall>>>,
+}
+
+/// Future returned by [`NextSignalCall::timeout`].
+///
+/// Resolves to `None` when the deadline passes before a signal arrives.
+pub struct NextSignalTimeoutCall {
+    call: NextSignalCall,
+}
+
+impl NextSignalCall {
+    /// Stop waiting after `timeout` and return `None`.
+    ///
+    /// The deadline starts when the durable wait opens, so a signal that is
+    /// already in history is returned without one. A call that times out
+    /// consumes nothing: the next `next_signal` call for the name returns the
+    /// signal that arrives later.
+    pub fn timeout(mut self, timeout: Duration) -> NextSignalTimeoutCall {
+        self.timeout = Some(timeout);
+        NextSignalTimeoutCall { call: self }
+    }
+
+    fn condition_options(&self, position: usize) -> ConditionWaitOptions {
+        let keyed = format!("{NEXT_SIGNAL_CONDITION_KEY}:{}", self.signal_name);
+        let key = if keyed.chars().count() <= MAX_CONDITION_KEY_CHARACTERS {
+            keyed
+        } else {
+            NEXT_SIGNAL_CONDITION_KEY.to_string()
+        };
+        // The identity names the exact position, so a recorded wait can only
+        // belong to the call that claimed that position.
+        let mut digest = Sha256::new();
+        digest.update(b"durable-workflow-rust.next-signal.v1\0");
+        digest.update(self.signal_name.as_bytes());
+        digest.update(b"\0");
+        digest.update(position.to_string().as_bytes());
+        let options = ConditionWaitOptions::new(key, format!("sha256:{:x}", digest.finalize()));
+        match self.timeout {
+            Some(timeout) => options.timeout(timeout),
+            None => options,
+        }
+    }
+
+    /// Whether the recorded command at the replay cursor is the wait this call
+    /// opened when it first ran. A call that found its signal in history
+    /// recorded nothing, and the next recorded wait belongs to a later call.
+    fn recorded_wait_is_this_call(state: &WorkflowState, options: &ConditionWaitOptions) -> bool {
+        let occurrence_id = format!(
+            "{CONDITION_WAIT_OCCURRENCE_PREFIX}{}",
+            state.condition_wait_occurrence_counter
+        );
+        matches!(
+            state.recorded_commands.get(state.command_cursor),
+            Some(RecordedCommand::ConditionWait {
+                occurrence_id: recorded_occurrence_id,
+                condition_key: Some(condition_key),
+                predicate_identity,
+                ..
+            }) if *recorded_occurrence_id == occurrence_id
+                && *condition_key == options.condition_key
+                && *predicate_identity == options.predicate_identity
+        )
+    }
+
+    fn signal_at(&self, position: usize) -> Result<Option<Vec<AvroValue>>> {
+        Ok(self
+            .ctx
+            .signals_avro_value(&self.signal_name)?
+            .into_iter()
+            .nth(position))
+    }
+
+    fn poll_avro_value(
+        &mut self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Option<Vec<AvroValue>>>> {
+        let position = match self.position {
+            Some(position) => position,
+            None => {
+                if let Err(error) = validate_user_signal_name(&self.signal_name) {
+                    return Poll::Ready(Err(error));
+                }
+                let mut state = match self.ctx.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
+                };
+                let next = state
+                    .next_signal_positions
+                    .entry(self.signal_name.clone())
+                    .or_insert(0);
+                let position = *next;
+                *next += 1;
+                let options = self.condition_options(position);
+                let waited = Self::recorded_wait_is_this_call(&state, &options);
+                drop(state);
+                self.position = Some(position);
+                if !waited {
+                    match self.signal_at(position) {
+                        Ok(Some(arguments)) => return Poll::Ready(Ok(Some(arguments))),
+                        Ok(None) => {}
+                        Err(error) => return Poll::Ready(Err(error)),
+                    }
+                }
+                let reads = self.ctx.clone();
+                let signal_name = self.signal_name.clone();
+                self.wait = Some(Box::pin(self.ctx.wait_condition(options, move || {
+                    Ok(reads.signals_avro_value(&signal_name)?.len() > position)
+                })));
+                position
+            }
+        };
+        let Some(wait) = self.wait.as_mut() else {
+            return Poll::Ready(Err(Error::WorkerLoop(
+                "next_signal was polled after it completed".to_string(),
+            )));
+        };
+        match wait.as_mut().poll(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Ready(Ok(ConditionWaitResult::TimedOut)) => {
+                self.wait = None;
+                // Release the position so the next call returns the signal
+                // this one did not.
+                if let Ok(mut state) = self.ctx.state.lock() {
+                    if let Some(next) = state.next_signal_positions.get_mut(&self.signal_name) {
+                        if *next == position + 1 {
+                            *next = position;
+                        }
+                    }
+                }
+                Poll::Ready(Ok(None))
+            }
+            Poll::Ready(Ok(ConditionWaitResult::Satisfied)) => {
+                self.wait = None;
+                match self.signal_at(position) {
+                    Ok(Some(arguments)) => Poll::Ready(Ok(Some(arguments))),
+                    Ok(None) => {
+                        Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
+                            "next_signal_missing_delivery",
+                            None,
+                            Some(format!("signal {} #{}", self.signal_name, position + 1)),
+                            None,
+                            "a satisfied next_signal wait has no matching signal in history",
+                        ))))
+                    }
+                    Err(error) => Poll::Ready(Err(error)),
+                }
+            }
+        }
+    }
+}
+
+fn arguments_into_json(arguments: Vec<AvroValue>) -> Result<Vec<Value>> {
+    arguments.into_iter().map(AvroValue::into_json).collect()
+}
+
+impl Future for NextSignalCall {
+    type Output = Result<Vec<Value>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        match self.get_mut().poll_avro_value(cx) {
+            Poll::Ready(Ok(Some(arguments))) => Poll::Ready(arguments_into_json(arguments)),
+            Poll::Ready(Ok(None)) => Poll::Ready(Err(Error::WorkerLoop(
+                "an untimed next_signal timed out".to_string(),
+            ))),
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Future for NextSignalTimeoutCall {
+    type Output = Result<Option<Vec<Value>>>;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        match self.get_mut().call.poll_avro_value(cx) {
+            Poll::Ready(Ok(arguments)) => {
+                Poll::Ready(arguments.map(arguments_into_json).transpose())
+            }
+            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
@@ -30202,6 +30456,260 @@ mod tests {
                 "type": "open_signal_wait",
                 "signal_name": "finish",
             })]
+        );
+    }
+
+    fn next_signal_received(sequence: u64, name: &str, value: &str) -> HistoryEvent {
+        let mut event = history_event(
+            "SignalReceived",
+            json!({
+                "signal_name": name,
+                "arguments": fixture_envelope(json!([value])),
+            }),
+        );
+        event.raw.insert("sequence".into(), json!(sequence));
+        event
+    }
+
+    fn next_signal_wait_opened(
+        ctx_for_identity: &WorkflowContext,
+        sequence: u64,
+        occurrence: u64,
+        name: &str,
+        position: usize,
+        timeout_seconds: Option<u64>,
+    ) -> HistoryEvent {
+        let options = ctx_for_identity
+            .next_signal(name)
+            .condition_options(position)
+            .validate()
+            .expect("valid next_signal options");
+        let mut payload = json!({
+            "sequence": sequence,
+            "condition_wait_id": format!("condition:{sequence}"),
+            "condition_wait_occurrence_id": format!("rust:condition-wait:{occurrence}"),
+            "condition_key": options.condition_key,
+            "condition_definition_fingerprint": options.predicate_identity,
+        });
+        if let Some(timeout_seconds) = timeout_seconds {
+            payload["timeout_seconds"] = json!(timeout_seconds);
+        }
+        history_event("ConditionWaitOpened", payload)
+    }
+
+    fn poll_next_signals(
+        history: Vec<HistoryEvent>,
+        name: &str,
+        calls: usize,
+    ) -> (Vec<Result<Vec<Value>>>, bool, Vec<Value>) {
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut values = Vec::new();
+        let mut pending = false;
+        for _ in 0..calls {
+            let mut call = Box::pin(ctx.next_signal(name));
+            match call.as_mut().poll(&mut task_context) {
+                Poll::Ready(value) => values.push(value),
+                Poll::Pending => {
+                    pending = true;
+                    break;
+                }
+            }
+        }
+        if !pending && values.iter().all(Result::is_ok) {
+            ctx.ensure_history_consumed()
+                .expect("every recorded wait is consumed");
+        }
+        (values, pending, ctx.take_commands().expect("commands"))
+    }
+
+    #[test]
+    fn next_signal_returns_signals_delivered_before_the_call_in_order() {
+        let history = vec![
+            next_signal_received(1, "vote", "first"),
+            next_signal_received(2, "other", "ignored"),
+            next_signal_received(3, "vote", "second"),
+        ];
+        let (values, pending, commands) = poll_next_signals(history, "vote", 3);
+
+        let values: Vec<_> = values.into_iter().map(|value| value.unwrap()).collect();
+        assert_eq!(values, vec![vec![json!("first")], vec![json!("second")]]);
+        assert!(pending, "the third call waits for a third vote");
+        let shadow = workflow_context(Vec::new());
+        let options = shadow
+            .next_signal("vote")
+            .condition_options(2)
+            .validate()
+            .unwrap();
+        assert_eq!(
+            commands,
+            vec![json!({
+                "type": "open_condition_wait",
+                "condition_wait_occurrence_id": "rust:condition-wait:0",
+                "condition_key": "next_signal:vote",
+                "condition_definition_fingerprint": options.predicate_identity,
+            })]
+        );
+    }
+
+    #[test]
+    fn next_signal_replays_an_immediate_read_before_a_recorded_wait() {
+        let shadow = workflow_context(Vec::new());
+        // First execution: one vote was already in history, so the first call
+        // returned it without a command, and the second call opened a wait.
+        let mut history = vec![
+            next_signal_received(1, "vote", "early"),
+            // The immediate read recorded no command, so this is command 1.
+            next_signal_wait_opened(&shadow, 1, 0, "vote", 1, None),
+        ];
+        let (values, pending, commands) = poll_next_signals(history.clone(), "vote", 2);
+        assert_eq!(
+            values
+                .into_iter()
+                .map(|value| value.unwrap())
+                .collect::<Vec<_>>(),
+            vec![vec![json!("early")]]
+        );
+        assert!(pending);
+        // The second call matched the recorded wait for position 1 and keeps
+        // it open, as any pending recorded condition does. Position 0 opened
+        // nothing.
+        let options = shadow
+            .next_signal("vote")
+            .condition_options(1)
+            .validate()
+            .unwrap();
+        assert_eq!(
+            commands,
+            vec![json!({
+                "type": "open_condition_wait",
+                "condition_wait_occurrence_id": "rust:condition-wait:0",
+                "condition_key": "next_signal:vote",
+                "condition_definition_fingerprint": options.predicate_identity,
+            })]
+        );
+
+        history.push(next_signal_received(3, "vote", "late"));
+        let (values, pending, commands) = poll_next_signals(history, "vote", 2);
+        assert_eq!(
+            values
+                .into_iter()
+                .map(|value| value.unwrap())
+                .collect::<Vec<_>>(),
+            vec![vec![json!("early")], vec![json!("late")]]
+        );
+        assert!(!pending);
+        assert!(commands.is_empty(), "{commands:?}");
+    }
+
+    #[test]
+    fn next_signal_replays_a_recorded_wait_after_later_signals_arrive() {
+        let shadow = workflow_context(Vec::new());
+        // First execution: no vote yet, so the first call opened a wait. Two
+        // votes arrived later. Replay must match that wait, not skip it.
+        let history = vec![
+            next_signal_wait_opened(&shadow, 1, 0, "vote", 0, None),
+            next_signal_received(2, "vote", "one"),
+            next_signal_received(3, "vote", "two"),
+        ];
+        let (values, pending, commands) = poll_next_signals(history, "vote", 2);
+        assert_eq!(
+            values
+                .into_iter()
+                .map(|value| value.unwrap())
+                .collect::<Vec<_>>(),
+            vec![vec![json!("one")], vec![json!("two")]]
+        );
+        assert!(!pending);
+        assert!(commands.is_empty(), "{commands:?}");
+    }
+
+    #[test]
+    fn next_signal_rejects_a_changed_recorded_wait() {
+        let shadow = workflow_context(Vec::new());
+        // History recorded a wait for another signal name at this position.
+        let history = vec![next_signal_wait_opened(&shadow, 1, 0, "approve", 0, None)];
+        let (values, _, _) = poll_next_signals(history, "vote", 1);
+        assert!(
+            matches!(&values[..], [Err(Error::NonDeterministicReplay(failure))] if failure.reason == "condition_wait_key_mismatch"),
+            "{values:?}"
+        );
+    }
+
+    #[test]
+    fn timed_out_next_signal_consumes_nothing() {
+        let shadow = workflow_context(Vec::new());
+        let options = shadow
+            .next_signal("vote")
+            .condition_options(0)
+            .validate()
+            .unwrap();
+        let history = vec![
+            next_signal_wait_opened(&shadow, 1, 0, "vote", 0, Some(5)),
+            history_event(
+                "ConditionWaitTimedOut",
+                json!({
+                    "sequence": 1,
+                    "condition_wait_id": "condition:1",
+                    "condition_wait_occurrence_id": "rust:condition-wait:0",
+                    "condition_key": options.condition_key,
+                    "condition_definition_fingerprint": options.predicate_identity,
+                }),
+            ),
+            next_signal_received(2, "vote", "after the deadline"),
+        ];
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut timed = Box::pin(ctx.next_signal("vote").timeout(Duration::from_secs(5)));
+        assert!(matches!(
+            timed.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(None))
+        ));
+        let mut next = Box::pin(ctx.next_signal("vote"));
+        let Poll::Ready(Ok(value)) = next.as_mut().poll(&mut task_context) else {
+            panic!("the later vote is still unread");
+        };
+        assert_eq!(value, vec![json!("after the deadline")]);
+        assert!(ctx.take_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn next_signal_timeout_returns_an_available_signal_without_a_wait() {
+        let ctx = workflow_context(vec![next_signal_received(1, "vote", "ready")]);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut call = Box::pin(ctx.next_signal("vote").timeout(Duration::from_secs(5)));
+        let Poll::Ready(Ok(Some(value))) = call.as_mut().poll(&mut task_context) else {
+            panic!("an available vote returns immediately");
+        };
+        assert_eq!(value, vec![json!("ready")]);
+        assert!(ctx.take_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn next_signal_rejects_the_runtime_message_stream_name() {
+        let ctx = workflow_context(Vec::new());
+        let mut call = Box::pin(ctx.next_signal(MESSAGE_STREAM_SIGNAL));
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        assert!(matches!(
+            call.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(Error::Codec(_)))
+        ));
+        assert!(ctx.take_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn next_signal_does_not_change_wait_signal() {
+        // A signal delivered before wait_signal opens is still not returned by it.
+        let ctx = workflow_context(vec![next_signal_received(1, "finish", "early")]);
+        let mut wait = Box::pin(ctx.wait_signal("finish"));
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        assert!(matches!(
+            wait.as_mut().poll(&mut task_context),
+            Poll::Pending
+        ));
+        assert_eq!(
+            ctx.take_commands().unwrap(),
+            vec![json!({"type": "open_signal_wait", "signal_name": "finish"})]
         );
     }
 

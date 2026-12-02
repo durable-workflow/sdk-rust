@@ -331,6 +331,47 @@ match client
 # }
 ```
 
+### Read signals in arrival order
+
+`ctx.next_signal(name)` returns the earliest signal with that name that no
+earlier `next_signal` call in the run has returned. Signals delivered before
+the call count, including ones that arrived while an activity or timer ran. If
+none is waiting, the call opens a durable condition wait keyed
+`next_signal:<name>` and resumes when one arrives. Each awaited call returns
+one signal's argument list, so a loop reads every signal of that name once, in
+the order the run received them:
+
+```rust,no_run
+# use std::time::Duration;
+# use durable_workflow::{json, Worker};
+# fn configure(worker: &mut Worker) -> durable_workflow::Result<()> {
+worker.register_workflow("expenses.approve", |ctx, _input| async move {
+    let mut approvals = 0;
+    while approvals < 2 {
+        match ctx
+            .next_signal("vote")
+            .timeout(Duration::from_secs(5 * 86_400))
+            .await?
+        {
+            Some(vote) if vote.first() == Some(&json!(true)) => approvals += 1,
+            Some(_) => return Ok(json!("rejected")),
+            None => return Ok(json!("expired")),
+        }
+    }
+    Ok(json!("approved"))
+});
+worker.declare_workflow_signals("expenses.approve", &["vote"])?;
+# Ok(())
+# }
+```
+
+Which signal a call returns depends only on the run's history and the order of
+its `next_signal` calls, so replay returns the same values. A call whose
+`timeout` passes returns `None` and consumes nothing. `ctx.wait_signal` keeps
+its behavior: it waits for a signal delivered after the wait opens. Read each
+signal name with either `next_signal` or `wait_signal`, and await one
+`next_signal` call per name at a time.
+
 ### Condition predicate identities
 
 `wait_condition!` derives the recorded predicate identity from the call site's
@@ -496,7 +537,7 @@ Construct a new Worker to correct an invalid configuration. Choose the desired
 handler before registration instead of relying on replacement order.
 
 After registering a workflow, declare every signal name it reads through
-`wait_signal` or `signals` before starting the worker:
+`wait_signal`, `next_signal` or `signals` before starting the worker:
 
 ```rust,no_run
 # fn declare_signals(worker: &mut durable_workflow::Worker) -> durable_workflow::Result<()> {
