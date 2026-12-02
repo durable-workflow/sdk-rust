@@ -20,10 +20,10 @@ Both kinds of workflow can live side by side while you move them over one at a t
 | `run.step("charge card", work)` | `ctx.activity_typed("orders.charge", input)` | An activity runs on any worker polling its task queue, with its own retry policy and timeouts (`ActivityOptions`). |
 | `Step::tries` / `Step::backoff` / `Step::timeout` | `ActivityOptions::retry_policy`, `start_to_close_timeout`, `schedule_to_close_timeout`, `heartbeat_timeout` | Activities can heartbeat progress and resume from a checkpoint. |
 | `run.sleep(3.days())` | `ctx.sleep(Duration::from_secs(3 * 86_400))` | A durable timer kept by the Server. |
-| `run.wait_for::<T>(token)` and `workflow::resume(token, value)` | A signal: `workflows.signal(id, "approve", value)` and, in the workflow, `wait_condition!` on `ctx.signals("approve")` | Signals are addressed by workflow ID and name, not by a token. |
-| `run.inbox_for::<T>(token)` and `Inbox::next` | Repeated signals read with `ctx.signals(name)`, or a message stream (`ctx.message_stream(name)`) | Both keep every value in arrival order. |
+| `run.wait_for::<T>(token)` and `workflow::resume(token, value)` | A signal: `workflows.signal(id, "approve", value)` and, in the workflow, `ctx.next_signal("approve")` | Signals are addressed by workflow ID and name, not by a token. |
+| `run.inbox_for::<T>(token)` and `Inbox::next` | `ctx.next_signal(name)` in a loop, or a message stream (`ctx.message_stream(name)`) | Each call returns the next signal in arrival order, including signals sent before the workflow reached it. |
 | `Wait::resume_url` / `webhook_url` | A route in your application that calls `DurableWorkflow::signal` or `update` | You choose the URL, its authentication and its validation. |
-| `Wait::timeout(5.days())` | `wait_condition!(ctx, "approved", timeout: Duration::from_secs(5 * 86_400), ...)` | Returns `ConditionWaitResult::TimedOut` instead of `None`. |
+| `Wait::timeout(5.days())` | `ctx.next_signal("approve").timeout(Duration::from_secs(5 * 86_400))` | Returns `None` when the deadline passes, as Laravel does. |
 | `workflow::cancel(run_id)` | `workflows.cancel(id, Some("reason"))` | Cooperative cancellation scopes are available too. |
 | `workflow::find(run_id)` / `RunInfo` | `client.describe_workflow(id)`, run history and Waterline | |
 | `OnboardUser { .. }.start().await` | `workflows.start("users.onboard", input).await` | Starts on the configured task queue with a generated ID, unless `StartOptions` say otherwise. |
@@ -47,16 +47,12 @@ In Durable Workflow the workflow waits for a signal, and an ordinary route sends
 worker.register_typed_workflow("expenses.approve", |ctx, expense: Expense| async move {
     ctx.activity_typed::<_, ()>("expenses.email_manager", expense.clone()).await?;
 
-    let signals = ctx.clone();
-    let outcome = wait_condition!(
-        ctx,
-        "decision",
-        timeout: Duration::from_secs(3 * 86_400),
-        move || Ok(!signals.signals("decide")?.is_empty()),
-    )
-    .await?;
+    let decision = ctx
+        .next_signal("decide")
+        .timeout(Duration::from_secs(3 * 86_400))
+        .await?;
 
-    Ok(outcome.is_timed_out())
+    Ok(decision.is_none())
 });
 worker.declare_workflow_signals("expenses.approve", &["decide"])?;
 ```
@@ -73,9 +69,12 @@ async fn decide(
 }
 ```
 
-Wait on `ctx.signals(..)` with `wait_condition!` when a signal can arrive before the workflow
-reaches the wait, as an approval can while an earlier activity still runs. `ctx.wait_signal`
-waits for a signal delivered after the wait opens.
+`ctx.next_signal` also returns a signal that arrived before the workflow reached the call, as an
+approval can while the email activity still runs. Like a Laravel inbox, each call returns the next
+signal with that name in arrival order, and a timed-out call consumes nothing. A Laravel token
+keeps values only once a run has claimed it. A Durable Workflow run keeps every signal sent to it
+while it is open. `ctx.wait_signal` is different: it waits only for a signal delivered after the
+wait opens.
 
 ## What you gain
 
