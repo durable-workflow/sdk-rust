@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow"
-version = "5.0.0"
+version = "5.1.0"
 edition = "2021"
 description = "Rust client and worker SDK for Durable Workflow Cloud and self-hosted Server"
 license = "MIT"
