@@ -7,6 +7,9 @@
 - Re-exported the core Rust SDK and added a prelude for workflow, activity and
   Laravel handler code. Applications can add just `durable-workflow-laravel`
   for Durable Workflow. (#405)
+- `LaravelWorkerExt` registers activities that can resolve Laravel services on
+  each attempt. Framework errors become retryable activity failures with a
+  fixed message. Explicit `ActivityError` values retain their metadata. (#408)
 
 ### Changed
 

@@ -49,16 +49,18 @@ struct Order {
     id: u64,
 }
 
+async fn charge(_ctx: ActivityContext, order: Order) -> laravel::Result<String> {
+    Ok(format!("charged order {}", order.id))
+}
+
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()
         .with_providers(|providers| {
-            providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, _app| {
+            providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, app| {
                 worker.register_typed_workflow("orders.checkout", |ctx: WorkflowContext, order: Order| async move {
                     ctx.activity_typed::<_, String>("orders.charge", order).await
                 });
-                worker.register_typed_activity("orders.charge", |_ctx, order: Order| async move {
-                    Ok(format!("charged order {}", order.id))
-                });
+                worker.register_typed_laravel_activity("orders.charge", app, charge);
                 Ok(worker)
             }));
         })
@@ -67,9 +69,13 @@ fn main() -> std::process::ExitCode {
 ```
 
 The `worker` callback receives the `durable_workflow::Worker` that `durable-workflow:work` runs,
-so it can register workflows, activities, queries and updates and set any worker option. It also
-receives the `Application`. SDK tasks run outside Laravel's request context, so an activity
-that needs a Laravel service runs its body in `app.scope(async || ...)`.
+so it can register workflows, activities, queries and updates and set any worker option.
+`register_typed_laravel_activity` runs each attempt in a Laravel application scope, where
+`laravel::resolve`, database and config helpers are available. Use `register_laravel_activity`
+for a dynamic JSON handler. An ordinary `laravel::Error` becomes a retryable
+`LaravelActivityError` with the fixed message `Laravel activity failed`. Return an
+`ActivityError` directly or through `laravel::Result` to set the public type, message and retry
+marker yourself.
 
 ## Configure
 

@@ -61,26 +61,18 @@ impl DurableWorkflowServiceProvider {
     /// Configure the worker that `durable-workflow:work` runs: register workflows, activities,
     /// queries and updates, and set worker options.
     ///
-    /// The callback receives the worker, built from the configuration, and the application. SDK
-    /// tasks run outside the application's context, so an activity that needs Laravel services
-    /// runs its body in [`Application::scope`], which gives each call a fresh context:
+    /// The callback receives the configured worker and the application. Use
+    /// [`crate::LaravelWorkerExt`] to give each activity attempt a Laravel application scope.
     ///
     /// ```no_run
-    /// # use durable_workflow_laravel::DurableWorkflowServiceProvider;
+    /// # use durable_workflow_laravel::prelude::*;
     /// # pub struct Mailer;
     /// # impl Mailer { async fn welcome(&self, email: &str) -> laravel::Result<()> { Ok(()) } }
+    /// async fn welcome(_ctx: ActivityContext, email: String) -> laravel::Result<()> {
+    ///     laravel::resolve::<Mailer>().await?.welcome(&email).await
+    /// }
     /// DurableWorkflowServiceProvider::new().worker(|mut worker, app| {
-    ///     let app = app.clone();
-    ///     worker.register_typed_activity("users.welcome", move |_ctx, email: String| {
-    ///         let app = app.clone();
-    ///         async move {
-    ///             app.scope(async || laravel::resolve::<Mailer>().await?.welcome(&email).await)
-    ///                 .await
-    ///                 .map_err(|error: laravel::Error| {
-    ///                     durable_workflow::ActivityError::new("laravel", error.to_string()).into()
-    ///                 })
-    ///         }
-    ///     });
+    ///     worker.register_typed_laravel_activity("users.welcome", app, welcome);
     ///     Ok(worker.max_concurrent_activity_tasks(4))
     /// });
     /// ```
