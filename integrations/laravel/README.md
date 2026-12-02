@@ -20,13 +20,13 @@ Coming from Laravel's own workflows? Read
 ```sh
 cargo add durable-workflow-laravel
 cargo add durable-workflow --no-default-features
-cargo add laravel-rust@=0.1.2 --rename laravel
+cargo add laravel-rust@=0.1.4 --rename laravel
 ```
 
 Workflow and activity code uses the core `durable-workflow` crate too. Its default feature pins
 a dependency for Rust 1.86, which this crate doesn't need: it requires Rust 1.99 or newer, as
 Laravel for Rust does. Laravel for Rust is 0.1.x and its
-API may change in any minor release, so this crate pins `laravel-rust` 0.1.2 exactly. The core
+API may change in any minor release, so this crate pins `laravel-rust` 0.1.4 exactly. The core
 `durable-workflow` crate does not depend on Laravel.
 
 ## Register the provider
