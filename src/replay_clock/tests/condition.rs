@@ -47,16 +47,15 @@ fn observe(history: Vec<HistoryEvent>, timed_out: bool) -> Value {
     let inner = ctx.clone();
     let result = ready(&ctx, Box::pin(async move {
         let result = inner.wait_condition(options(timed_out), || panic!("persisted outcome must not evaluate a predicate")).await?;
-        AvroValue::from_serialize(&json!({"result":format!("{result:?}"),"time":inner.replay_now().ok().map(|t|t.to_rfc3339_opts(chrono::SecondsFormat::Micros,true))}))
+        AvroValue::from_serialize(&json!({"result":format!("{result:?}"),"time":inner.replay_now().ok().map(|t|t.to_rfc3339_micros())}))
     })).into_json().unwrap();
     assert!(ctx.take_commands().unwrap().is_empty());
     assert!(ctx.replay_now().is_err());
     result
 }
 
-fn text(time: Result<DateTime<Utc>>) -> Option<String> {
-    time.ok()
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+fn text(time: Result<Timestamp>) -> Option<String> {
+    time.ok().map(|time| time.to_rfc3339_micros())
 }
 
 /// The durable step, if any, whose value the wait must keep.
@@ -485,18 +484,12 @@ async fn replay_now_condition_queries_keep_snapshot_rules_and_rebuild_the_prior_
         },
     );
     worker.register_query("condition-clock", "snapshot", |ctx, _| async move {
-        Ok(json!(ctx
-            .replay_now()?
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+        Ok(json!(ctx.replay_now()?.to_rfc3339_micros()))
     });
     worker.register_replayed_query::<u64, _, _>(
         "condition-clock",
         "reconstructed",
-        |ctx, _, _| async move {
-            Ok(json!(ctx
-                .replay_now()?
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
-        },
+        |ctx, _, _| async move { Ok(json!(ctx.replay_now()?.to_rfc3339_micros())) },
     );
     let mut history = vec![start()];
     history.extend(timer(1, STEP));

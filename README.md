@@ -63,7 +63,12 @@ cargo run --example hello_world
 
 The namespace runtime URL is already complete. Do not append another `/api`.
 
-## Migrate from Rust SDK 3
+## Upgrade the Rust SDK
+
+See [Migrate from Rust SDK 4 to 5](docs/migrate-4-to-5.md) for the changes
+to replay clock, heartbeat, and cancellation timestamp types.
+
+### Migrate from Rust SDK 3 to 4
 
 Nexus calls add `Error::NexusOperationFailed` and
 `CancellationCallKind::ServiceOperation`. Both enums are now `non_exhaustive`.
@@ -1339,7 +1344,7 @@ they do not invent an empty checkpoint.
 
 `last_heartbeat_details()` and `last_heartbeat_at()` expose the same snapshot.
 `checkpoint.details_as::<T>()` deserializes application JSON, while
-`checkpoint.acknowledged_at()` retains a typed UTC timestamp and its fractional
+`checkpoint.acknowledged_at()` retains a typed `jiff::Timestamp` and its fractional
 precision. `heartbeat_resume_version()` and `checkpoint.contract_version()` refer
 to the negotiated protocol; v1 supplies no checkpoint write-sequence number.
 
