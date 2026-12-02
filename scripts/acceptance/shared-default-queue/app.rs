@@ -38,24 +38,20 @@ async fn verify(workflows: Inject<DurableWorkflow>, console: &mut Console) -> la
         .into());
     }
 
-    for (workflow_type, expected) in [
-        ("shared-default.php-workflow", "rust"),
-        ("shared-default.rust-workflow", "php"),
-    ] {
-        let workflow = workflows.start(workflow_type, ()).await?;
-        let result: String = workflow
-            .result_with(WorkflowResultOptions {
-                timeout: Duration::from_secs(30),
-                poll_interval: Duration::from_millis(200),
-            })
-            .await?;
-        if result != expected {
-            return Err(Error::Config(format!(
-                "{workflow_type} returned {result:?}, expected {expected:?}"
-            ))
-            .into());
-        }
-        console.line(format!("{workflow_type} returned {result}"));
+    let workflow_type = "shared-default.rust-workflow";
+    let workflow = workflows.start(workflow_type, ()).await?;
+    let result: String = workflow
+        .result_with(WorkflowResultOptions {
+            timeout: Duration::from_secs(30),
+            poll_interval: Duration::from_millis(200),
+        })
+        .await?;
+    if result != "php" {
+        return Err(Error::Config(format!(
+            "{workflow_type} returned {result:?}, expected \"php\""
+        ))
+        .into());
     }
+    console.line(format!("{workflow_type} returned {result}"));
     Ok(())
 }

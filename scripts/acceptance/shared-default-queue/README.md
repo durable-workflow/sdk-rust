@@ -22,7 +22,9 @@ fixture and start the Rust worker from the Rust application directory.
 cargo run --locked -j 2 -- durable-workflow:work
 ```
 
-Start both workflows through the Rust Laravel client without supplying a queue.
+Start the PHP workflow with its fixture's `start-php.php` and start the Rust
+workflow through the Rust Laravel client. Each start uses the framework's
+default queue.
 
 ```sh
 cargo run --locked -j 2 -- shared-default:verify
