@@ -47,8 +47,8 @@
 //! | Artisan command | `durable-workflow:work` |
 //! | Test fake | [`DurableWorkflow::fake`] and [`testing::DurableWorkflowFake`] |
 //!
-//! The crate pins `laravel-rust` 0.1.2. Laravel for Rust is 0.1.x, so each new Laravel release
-//! gets a matching release of this crate.
+//! The crate pins one exact `laravel-rust` release, named in its README. Laravel for Rust is
+//! 0.1.x, so each new Laravel release gets a matching release of this crate.
 
 #![warn(missing_docs)]
 
