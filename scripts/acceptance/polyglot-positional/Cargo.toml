@@ -1,0 +1,11 @@
+[package]
+name = "durable-workflow-positional-acceptance"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+durable-workflow = { path = "../../.." }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
