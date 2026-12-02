@@ -19,9 +19,7 @@ fn signal(sequence: u64, time: &str) -> Vec<HistoryEvent> {
 }
 
 fn time(ctx: &WorkflowContext) -> Option<String> {
-    ctx.replay_now()
-        .ok()
-        .map(|time| time.to_rfc3339_opts(chrono::SecondsFormat::Micros, true))
+    ctx.replay_now().ok().map(|time| time.to_rfc3339_micros())
 }
 
 /// Replay one signal wait after a redrive entry whose start is `START`.
@@ -202,9 +200,7 @@ fn replay_now_signal_never_reads_applied_time_or_reuse() {
     assert_eq!(observe(history.clone())["time"], json!(START));
     // Snapshot queries keep their existing rule for the final boundary.
     assert_eq!(
-        snapshot_time(&history, DEFAULT_CODEC)
-            .unwrap()
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true),
+        crate::wire_time::format_micros(snapshot_time(&history, DEFAULT_CODEC).unwrap()),
         "2025-12-01T00:00:00.123456Z"
     );
     let output = observe(signal(1, SIGNAL_TIME));
@@ -385,18 +381,12 @@ async fn replay_now_signal_queries_keep_snapshot_rules_and_rebuild_the_prior_val
         },
     );
     worker.register_query("signal-clock", "snapshot", |ctx, _| async move {
-        Ok(json!(ctx
-            .replay_now()?
-            .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
+        Ok(json!(ctx.replay_now()?.to_rfc3339_micros()))
     });
     worker.register_replayed_query::<u64, _, _>(
         "signal-clock",
         "reconstructed",
-        |ctx, _, _| async move {
-            Ok(json!(ctx
-                .replay_now()?
-                .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)))
-        },
+        |ctx, _, _| async move { Ok(json!(ctx.replay_now()?.to_rfc3339_micros())) },
     );
     const PRIOR: &str = "2026-01-01T00:00:01.250001Z";
     let mut history = vec![start()];

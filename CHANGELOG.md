@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+## 5.0.0
+
+### Breaking changes
+
+- Public timestamp APIs now use `jiff::Timestamp`. Import it from
+  `durable_workflow::jiff`. This affects the workflow and query replay
+  clocks, activity heartbeat timestamps, and cancellation deadlines.
+  See the [Rust SDK 5 migration guide](docs/migrate-4-to-5.md). (#283)
+
 ## 4.33.1
 
 ### Fixed

@@ -212,10 +212,7 @@ const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
 const COMPLETE: &str = "/api/worker/activity-tasks/retry-task/complete";
 
 fn stamp(after: Duration) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + after;
-    DateTime::from_timestamp(now.as_secs() as i64, now.subsec_nanos())
-        .unwrap()
-        .to_rfc3339_opts(chrono::SecondsFormat::Micros, true)
+    wire_time::format_micros(jiff::Timestamp::try_from(SystemTime::now() + after).unwrap())
 }
 
 fn activity_delivery(lease: Duration) -> String {
@@ -905,12 +902,11 @@ async fn plain_500s_then_retry_after_never_stop_polling_or_heartbeats() {
 
 /// `Retry-After` as an HTTP-date about two seconds from now.
 fn unavailable_until_two_seconds_from_now() -> &'static str {
-    let at = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + Duration::from_secs(2);
-    let at = DateTime::from_timestamp(at.as_secs() as i64, 0).unwrap();
-    let status = format!(
-        "503 Service Unavailable\r\nretry-after: {}",
-        at.format("%a, %d %b %Y %H:%M:%S GMT")
-    );
+    let at = jiff::Timestamp::try_from(SystemTime::now() + Duration::from_secs(2)).unwrap();
+    let date = jiff::fmt::rfc2822::DateTimePrinter::new()
+        .timestamp_to_rfc9110_string(&at)
+        .unwrap();
+    let status = format!("503 Service Unavailable\r\nretry-after: {date}");
     Box::leak(status.into_boxed_str())
 }
 

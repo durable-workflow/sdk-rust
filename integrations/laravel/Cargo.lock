@@ -467,15 +467,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "chrono"
-version = "0.4.45"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1aa79e62e7697b8e29b513a68abacf485adcd1fe8284a4316c5ae868e6633327"
-dependencies = [
- "num-traits",
-]
-
-[[package]]
 name = "cipher"
 version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -857,17 +848,17 @@ checksum = "1aaf95b3e5c8f23aa320147307562d361db0ae0d51242340f558153b4eb2439b"
 
 [[package]]
 name = "durable-workflow"
-version = "4.33.1"
+version = "5.0.0"
 dependencies = [
  "apache-avro",
  "base64 0.22.1",
- "chrono",
  "futures-util",
  "icu_collections",
  "icu_locale_core",
  "icu_normalizer",
  "icu_properties",
  "icu_provider",
+ "jiff 1.0.3",
  "reqwest 0.12.28",
  "rustls-webpki",
  "serde",

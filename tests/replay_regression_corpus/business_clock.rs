@@ -1,13 +1,46 @@
 use super::*;
-use chrono::{DateTime, SecondsFormat, Utc};
+use std::{fmt::Debug, str::FromStr, time::SystemTime};
+
+/// Both SDK timestamp types have UTC RFC 3339 Debug output. Pad or truncate
+/// the fraction without losing the :60 spelling from the 4.x control.
+pub(super) fn format_micros(time: impl Debug) -> String {
+    let text = format!("{time:?}");
+    let utc = text.strip_suffix('Z').expect("UTC timestamp");
+    let (whole, fraction) = utc.split_once('.').unwrap_or((utc, ""));
+    let fraction = &fraction[..fraction.len().min(6)];
+    format!("{whole}.{fraction:0<6}Z")
+}
+
+fn elapsed_nanos(start: impl TryInto<SystemTime>, end: impl TryInto<SystemTime>) -> i128 {
+    let start = start
+        .try_into()
+        .ok()
+        .expect("start timestamp fits SystemTime");
+    let end = end.try_into().ok().expect("end timestamp fits SystemTime");
+    match end.duration_since(start) {
+        Ok(duration) => duration.as_nanos() as i128,
+        Err(error) => -(error.duration().as_nanos() as i128),
+    }
+}
+
+pub(super) fn instant(value: &Value) -> Option<SystemTime> {
+    // Infer the parser's timestamp type from the SDK used for this control.
+    fn parse<T: FromStr + TryInto<SystemTime>>(
+        _: fn(&WorkflowContext) -> Result<T, Error>,
+        text: &str,
+    ) -> Option<SystemTime> {
+        text.parse::<T>().ok()?.try_into().ok()
+    }
+    parse(WorkflowContext::replay_now, value.as_str()?)
+}
 
 // The same official consumer must compile against the pre-accessor SDK.
 // Inherent methods win over this explicit unavailable baseline shim.
 trait LegacyReplayClock {
-    fn replay_now(&self) -> Result<DateTime<Utc>, Error>;
+    fn replay_now(&self) -> Result<SystemTime, Error>;
 }
 impl LegacyReplayClock for WorkflowContext {
-    fn replay_now(&self) -> Result<DateTime<Utc>, Error> {
+    fn replay_now(&self) -> Result<SystemTime, Error> {
         Err(Error::WorkerLoop(
             "baseline SDK has no replay_now accessor".into(),
         ))
@@ -23,11 +56,11 @@ pub(super) fn register(worker: &mut Worker, workflow_type: &str) {
         let result = ctx.activity("clock-activity", json!([])).await?;
         let activity = ctx.replay_now().ok();
         Ok(json!({
-            "start":start.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "timer":timer.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "activity":activity.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "start":start.map(format_micros),
+            "timer":timer.map(format_micros),
+            "activity":activity.map(format_micros),
             "unchanged_prefix":activity.is_some() && activity==ctx.replay_now().ok(),
-            "elapsed_seconds":start.zip(activity).map(|(start,end)| (end-start).num_seconds()),
+            "elapsed_seconds":start.zip(activity).map(|(start,end)| elapsed_nanos(start, end) / 1_000_000_000),
             "result":result,
         }))
     });
@@ -41,10 +74,10 @@ pub(super) fn register_entry(worker: &mut Worker, workflow_type: &str) {
         ctx.sleep(Duration::from_secs(5)).await?;
         let timer = ctx.replay_now().ok();
         Ok(json!({
-            "entry":entry.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "entry":entry.map(format_micros),
             "repeated_entry_reads_equal":repeated,
-            "timer":timer.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "elapsed_milliseconds":entry.zip(timer).map(|(start,end)| (end-start).num_milliseconds()),
+            "timer":timer.map(format_micros),
+            "elapsed_milliseconds":entry.zip(timer).map(|(start,end)| elapsed_nanos(start, end) / 1_000_000),
         }))
     });
 }
@@ -75,8 +108,8 @@ pub(super) fn register_child(worker: &mut Worker, workflow_type: &str) {
         let failed = ctx.replay_now().ok();
         Ok(json!({
             "entry_unavailable":entry_unavailable,
-            "completed":completed.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "failed":failed.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "completed":completed.map(format_micros),
+            "failed":failed.map(format_micros),
             "unchanged_prefix":failed.is_some() && failed==ctx.replay_now().ok(),
             "result":child.result,
             "failure_reason":failure.reason,
@@ -93,8 +126,8 @@ pub(super) fn register_signal(worker: &mut Worker, workflow_type: &str) {
         let second_time = ctx.replay_now().ok();
         Ok(json!({
             "entry_unavailable":entry_unavailable,
-            "first_time":first_time.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "second_time":second_time.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "first_time":first_time.map(format_micros),
+            "second_time":second_time.map(format_micros),
             "unchanged_prefix":second_time.is_some() && second_time==ctx.replay_now().ok(),
             "arguments":[first_arguments,second_arguments],
         }))
@@ -122,8 +155,8 @@ pub(super) fn register_condition(worker: &mut Worker, workflow_type: &str) {
         Ok(json!({
             "entry_unavailable":entry_unavailable,
             "results":[format!("{first:?}"),format!("{second:?}")],
-            "first_time":first_time.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "second_time":second_time.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "first_time":first_time.map(format_micros),
+            "second_time":second_time.map(format_micros),
             "unchanged_prefix":second_time.is_some() && second_time==ctx.replay_now().ok(),
         }))
     });
@@ -148,8 +181,8 @@ pub(super) fn register_parallel_activity(worker: &mut Worker, workflow_type: &st
         let failed = ctx.replay_now().ok();
         Ok(json!({
             "entry_unavailable":entry_unavailable,
-            "success_time":success.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "failure_time":failed.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "success_time":success.map(format_micros),
+            "failure_time":failed.map(format_micros),
             "failure_member":failure.member_path,
             "unchanged_prefix":failed.is_some() && failed==ctx.replay_now().ok(),
         }))
@@ -170,7 +203,7 @@ pub(super) fn register_condition_timeout(worker: &mut Worker, workflow_type: &st
         Ok(json!({
             "entry_unavailable":entry_unavailable,
             "result":format!("{result:?}"),
-            "time":time.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "time":time.map(format_micros),
             "unchanged_prefix":time.is_some() && time==ctx.replay_now().ok(),
         }))
     });
@@ -181,7 +214,7 @@ pub(super) fn register_parallel_timer(worker: &mut Worker, workflow_type: &str) 
         let entry_unavailable=ctx.replay_now().is_err();
         let values=ctx.parallel(vec![ParallelOperation::timer(Duration::from_secs(1)),ParallelOperation::timer(Duration::from_secs(1))]).await?;
         let time=ctx.replay_now().ok();
-        Ok(json!({"entry_unavailable":entry_unavailable,"members":values.len(),"time":time.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),"unchanged_prefix":time.is_some() && time==ctx.replay_now().ok()}))
+        Ok(json!({"entry_unavailable":entry_unavailable,"members":values.len(),"time":time.map(format_micros),"unchanged_prefix":time.is_some() && time==ctx.replay_now().ok()}))
     });
 }
 
@@ -196,7 +229,7 @@ pub(super) fn register_parallel_mixed(worker: &mut Worker, workflow_type: &str) 
         let time = ctx.replay_now().ok();
         Ok(json!({
             "members": values.len(),
-            "time": time.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            "time": time.map(format_micros),
             "unchanged_prefix": time.is_some() && time == ctx.replay_now().ok(),
         }))
     });
@@ -220,7 +253,7 @@ pub(super) fn register_selection(worker: &mut Worker, workflow_type: &str) {
         let unchanged_prefix = time.is_some() && time == ctx.replay_now().ok();
         Ok(json!({
             "winner": selection.key,
-            "time": time.map(|time| time.to_rfc3339_opts(SecondsFormat::Micros, true)),
+            "time": time.map(format_micros),
             "unchanged_prefix": unchanged_prefix,
         }))
     });
@@ -253,8 +286,8 @@ pub(super) fn register_parallel_child(worker: &mut Worker, workflow_type: &str) 
         let failed = ctx.replay_now().ok();
         Ok(json!({
             "entry_unavailable":entry_unavailable,
-            "success_time":success.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
-            "failure_time":failed.map(|time|time.to_rfc3339_opts(SecondsFormat::Micros,true)),
+            "success_time":success.map(format_micros),
+            "failure_time":failed.map(format_micros),
             "failure_member":failure.member_path,
             "unchanged_prefix":failed.is_some() && failed==ctx.replay_now().ok(),
         }))

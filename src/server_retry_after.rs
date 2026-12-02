@@ -9,7 +9,7 @@
 use std::sync::Mutex;
 use std::time::{Duration, SystemTime};
 
-use chrono::{DateTime, Utc};
+use jiff::{fmt::rfc2822::DateTimeParser, Timestamp};
 
 /// The longest `Retry-After` a worker honors.
 pub(crate) const CAP: Duration = Duration::from_secs(30);
@@ -22,13 +22,14 @@ pub(crate) fn parse(value: &str, now: SystemTime) -> Option<Duration> {
         // An overlong number is still a valid, very long delay.
         return Some(value.parse().map_or(CAP, Duration::from_secs).min(CAP));
     }
-    let at = DateTime::parse_from_rfc2822(value)
-        .ok()?
-        .with_timezone(&Utc);
-    let now = now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    let now =
-        DateTime::<Utc>::from_timestamp(i64::try_from(now.as_secs()).ok()?, now.subsec_nanos())?;
-    Some((at - now).to_std().unwrap_or(Duration::ZERO).min(CAP))
+    let at = DateTimeParser::new().parse_timestamp(value).ok()?;
+    now.duration_since(SystemTime::UNIX_EPOCH).ok()?;
+    let now = Timestamp::try_from(now).ok()?;
+    Some(
+        crate::wire_time::until(at, now)
+            .unwrap_or(Duration::ZERO)
+            .min(CAP),
+    )
 }
 
 /// The newest `Retry-After` deadline the Server advised.
@@ -121,6 +122,13 @@ mod tests {
         assert_eq!(
             parse("Wed, 21 Oct 2015 07:28:05 GMT", now),
             Some(Duration::from_secs(5))
+        );
+        assert_eq!(
+            parse(
+                "Wed, 21 Oct 2015 08:28:05 +0100",
+                now + Duration::from_millis(250)
+            ),
+            Some(Duration::from_millis(4_750))
         );
         assert_eq!(
             parse("Wed, 21 Oct 2015 08:28:00 GMT", now),
