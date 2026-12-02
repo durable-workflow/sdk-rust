@@ -1,3 +1,4 @@
+avro-value-v1-empty-collections.json
 avro-value-v1-long-zero.json
 condition-update-arguments-avro.json
 malformed-task-payload-codecs-rejected.json

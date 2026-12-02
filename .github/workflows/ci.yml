@@ -789,6 +789,8 @@ jobs:
         run: cargo test --locked
       - name: Build the example Laravel application
         run: cargo build --locked --example laravel_app
+      - name: Exercise the Laravel README install and worker command
+        run: python3 ../../scripts/ci/check-laravel-readme.py
       - name: Start the published native Server
         run: |
           docker pull "$SERVER_IMAGE"
