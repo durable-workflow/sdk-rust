@@ -18812,6 +18812,14 @@ impl Future for ConditionWaitCall {
                 drop(state);
                 return self.poll_new_condition(options);
             };
+            if self.parallel_group_path.is_empty()
+                && recorded_command_follows_unrecorded_condition(&recorded, &occurrence_id)
+            {
+                // A wait that was satisfied when first evaluated recorded no
+                // command, so the command at the cursor belongs to later code.
+                drop(state);
+                return self.poll_unrecorded_condition(options);
+            }
             if !matches!(recorded, RecordedCommand::ConditionWait { .. }) {
                 return Poll::Ready(Err(command_mismatch(&recorded, "condition wait")));
             }
@@ -19346,30 +19354,79 @@ impl ConditionWaitCall {
         self.poll_open_condition(options, false)
     }
 
+    /// Take a cancellation delivered at this wait's cursor, which every scalar
+    /// condition does before it evaluates its predicate. `None` means none was.
+    fn poll_scalar_cancellation(
+        mut self: Pin<&mut Self>,
+    ) -> Option<Poll<Result<ConditionWaitResult>>> {
+        let ctx = self.ctx.clone();
+        let mut state = match ctx.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Some(Poll::Ready(Err(Error::WorkflowStatePoisoned))),
+        };
+        let cursor = state.command_cursor;
+        match state.prepare_scalar_cancellation(
+            cursor,
+            CancellationCallKind::Condition,
+            &self.parallel_group_path,
+        ) {
+            Ok(true) => {
+                self.opened_wait = true;
+                Some(Poll::Pending)
+            }
+            Ok(false) => None,
+            Err(error) => Some(Poll::Ready(Err(error))),
+        }
+    }
+
+    /// Replay a scalar wait that recorded no command when it first ran, which
+    /// happens only when it resolved at once: satisfied, or timed out with a
+    /// zero timeout. It must resolve the same way now, because opening a wait
+    /// here would contradict the recorded command at the cursor.
+    fn poll_unrecorded_condition(
+        mut self: Pin<&mut Self>,
+        options: ValidatedConditionWaitOptions,
+    ) -> Poll<Result<ConditionWaitResult>> {
+        if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
+            return poll;
+        }
+        let predicate_result = {
+            let _clock = replay_clock::Guard::unavailable();
+            (self.predicate)()
+        };
+        match predicate_result {
+            Ok(true) => Poll::Ready(Ok(ConditionWaitResult::Satisfied)),
+            Ok(false) if options.timeout_seconds == Some(0) => {
+                Poll::Ready(Ok(ConditionWaitResult::TimedOut))
+            }
+            Ok(false) => Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
+                "condition_wait_unrecorded_but_unsatisfied",
+                None,
+                Some("a condition satisfied when first evaluated".to_string()),
+                Some(format!(
+                    "condition {} is false on replay",
+                    options.condition_key
+                )),
+                "history records no wait for this condition, but its predicate is false on replay",
+            )))),
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
     fn poll_open_condition(
         mut self: Pin<&mut Self>,
         options: ValidatedConditionWaitOptions,
         recorded_wait: bool,
     ) -> Poll<Result<ConditionWaitResult>> {
+        if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
+            return poll;
+        }
         let initial_group_condition = {
             let ctx = self.ctx.clone();
-            let mut state = match ctx.state.lock() {
+            let state = match ctx.state.lock() {
                 Ok(state) => state,
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
             };
-            let cursor = state.command_cursor;
-            match state.prepare_scalar_cancellation(
-                cursor,
-                CancellationCallKind::Condition,
-                &self.parallel_group_path,
-            ) {
-                Ok(true) => {
-                    self.opened_wait = true;
-                    return Poll::Pending;
-                }
-                Ok(false) => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
             !recorded_wait
                 && self.parallel_group_path.first().is_some_and(|root| {
                     state
@@ -19443,6 +19500,37 @@ impl ConditionWaitCall {
         drop(state);
         self.opened_wait = true;
         Poll::Pending
+    }
+}
+
+/// Whether the recorded command at a scalar condition's replay cursor belongs
+/// to code after that condition, so the condition itself recorded nothing.
+///
+/// Every scalar condition takes the next occurrence number when first polled,
+/// including one that resolves at once without a command. A recorded wait with
+/// a later occurrence, or a recorded non-condition command, therefore follows
+/// an unrecorded condition. A recorded wait with an earlier or unparseable
+/// occurrence, and cancellation bookkeeping, keep their existing checks.
+fn recorded_command_follows_unrecorded_condition(
+    recorded: &RecordedCommand,
+    occurrence_id: &str,
+) -> bool {
+    let ordinal = |id: &str| {
+        id.strip_prefix(CONDITION_WAIT_OCCURRENCE_PREFIX)
+            .and_then(|ordinal| ordinal.parse::<u64>().ok())
+    };
+    match recorded {
+        RecordedCommand::ConditionWait {
+            occurrence_id: recorded_occurrence_id,
+            ..
+        } => matches!(
+            (ordinal(recorded_occurrence_id), ordinal(occurrence_id)),
+            (Some(recorded), Some(current)) if recorded > current
+        ),
+        RecordedCommand::CancellationScope { .. }
+        | RecordedCommand::CancellationGroup { .. }
+        | RecordedCommand::CancellationBoundary { .. } => false,
+        _ => true,
     }
 }
 
@@ -30711,6 +30799,131 @@ mod tests {
             ctx.take_commands().unwrap(),
             vec![json!({"type": "open_signal_wait", "signal_name": "finish"})]
         );
+    }
+
+    fn approve_received() -> HistoryEvent {
+        history_event(
+            "SignalReceived",
+            json!({"signal_name": "approve", "arguments": fixture_envelope(json!(["Ada"]))}),
+        )
+    }
+
+    fn condition_opened(sequence: u64, occurrence: u64, key: &str) -> HistoryEvent {
+        history_event(
+            "ConditionWaitOpened",
+            json!({
+                "sequence": sequence,
+                "condition_wait_id": format!("condition:{sequence}"),
+                "condition_wait_occurrence_id": format!("rust:condition-wait:{occurrence}"),
+                "condition_key": key,
+                "condition_definition_fingerprint": format!("sha256:{key}-v1"),
+            }),
+        )
+    }
+
+    fn approved_condition(ctx: &WorkflowContext, key: &str) -> Pin<Box<ConditionWaitCall>> {
+        let reads = ctx.clone();
+        Box::pin(ctx.wait_condition(
+            ConditionWaitOptions::new(key, format!("sha256:{key}-v1")),
+            move || Ok(!reads.signals("approve")?.is_empty()),
+        ))
+    }
+
+    #[test]
+    fn immediately_satisfied_condition_replays_before_a_later_recorded_wait() {
+        // First execution: the approval was in history, so `first` was satisfied
+        // without a command, and `second` opened occurrence 1 as command 1.
+        let history = vec![approve_received(), condition_opened(1, 1, "second")];
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut first = approved_condition(&ctx, "first");
+        assert!(matches!(
+            first.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
+        ));
+        let mut second = approved_condition(&ctx, "second");
+        assert!(matches!(
+            second.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
+        ));
+        assert!(ctx.take_commands().unwrap().is_empty());
+        ctx.ensure_history_consumed()
+            .expect("the recorded wait is consumed by `second`");
+    }
+
+    #[test]
+    fn immediately_satisfied_condition_replays_before_another_recorded_command() {
+        let history = vec![
+            approve_received(),
+            history_event(
+                "SideEffectRecorded",
+                json!({"sequence": 1, "result": fixture_envelope(json!(7))}),
+            ),
+        ];
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut first = approved_condition(&ctx, "first");
+        assert!(matches!(
+            first.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
+        ));
+        let recorded: i64 = ctx
+            .side_effect(|| -> i64 { panic!("the recorded side effect replays") })
+            .unwrap();
+        assert_eq!(recorded, 7);
+        assert!(ctx.take_commands().unwrap().is_empty());
+        ctx.ensure_history_consumed()
+            .expect("the side effect is consumed");
+    }
+
+    #[test]
+    fn unrecorded_condition_that_is_false_on_replay_is_nondeterministic() {
+        // History recorded a later wait, so this condition recorded nothing, yet
+        // its predicate is false now. Opening a wait would contradict history.
+        let history = vec![condition_opened(1, 1, "second")];
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut first = approved_condition(&ctx, "first");
+        assert!(matches!(
+            first.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(Error::NonDeterministicReplay(ref failure)))
+                if failure.reason == "condition_wait_unrecorded_but_unsatisfied"
+        ));
+        assert!(ctx.take_commands().unwrap().is_empty());
+    }
+
+    #[test]
+    fn unrecorded_zero_timeout_condition_replays_as_timed_out() {
+        let history = vec![condition_opened(1, 1, "second")];
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let mut first = Box::pin(ctx.wait_condition(
+            ConditionWaitOptions::new("first", "sha256:first-v1").timeout(Duration::ZERO),
+            || Ok(false),
+        ));
+        assert!(matches!(
+            first.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(ConditionWaitResult::TimedOut))
+        ));
+    }
+
+    #[test]
+    fn a_recorded_wait_with_an_earlier_occurrence_still_mismatches() {
+        // The recorded occurrence is earlier than the current position, so it
+        // cannot follow an unrecorded condition.
+        let history = vec![condition_opened(1, 0, "first")];
+        let ctx = workflow_context(history);
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let _ = ctx
+            .state
+            .lock()
+            .map(|mut state| state.condition_wait_occurrence_counter = 1);
+        let mut later = approved_condition(&ctx, "first");
+        assert!(matches!(
+            later.as_mut().poll(&mut task_context),
+            Poll::Ready(Err(Error::NonDeterministicReplay(ref failure)))
+                if failure.reason == "condition_wait_occurrence_mismatch"
+        ));
     }
 
     #[test]
