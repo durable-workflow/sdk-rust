@@ -12401,6 +12401,14 @@ impl Worker {
         }
         self.client.project_workflow_claim(&mut task)?;
         validate_workflow_task_payloads(&task)?;
+        self.prepare_projected_workflow_task_execution(task, observation)
+    }
+
+    fn prepare_projected_workflow_task_execution(
+        &self,
+        task: WorkflowTask,
+        observation: Option<&CancellationRequest>,
+    ) -> Result<PreparedWorkflowTask> {
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
             self.allow_cancellation_scope_authoring,
@@ -12522,12 +12530,9 @@ impl Worker {
     }
 
     /// .github#525 (server#1424 rule 4): the open marked waits that already
-    /// completed in an earlier task. Replay only the history that earlier
-    /// workflow tasks committed, through the latest earlier completion, and
-    /// record each such wait that completes there. That earlier task ran its
-    /// continuation and read the prior value, so it is never confirmed late.
-    /// A wait that completes only with this task's new events, or one in
-    /// another branch whose steps are already recorded, still confirms here.
+    /// completed in an earlier task. Replay the history visible to that task
+    /// at lease time together with its committed output. A wait that completes
+    /// only with newly visible inputs can still confirm in the current task.
     ///
     /// The probe must reproduce committed work: if it would author anything
     /// but a reopen of a recorded occurrence, it saw history no earlier task
@@ -12548,26 +12553,48 @@ impl Worker {
         };
         let mut prefix = task.clone();
         prefix.history_events.truncate(probe.through + 1);
+        prefix.history_events.retain(|event| probe.includes(event));
         prefix.total_history_events = None;
         prefix.history_size_bytes = None;
+        prefix.continue_as_new_recommended = None;
+        prefix.history_budget_pressure = None;
         prefix.next_history_page_token = None;
+        prefix.cancel_requested = false;
+        prefix.workflow_signal_id = None;
+        prefix.signal_name = None;
+        prefix.signal_arguments = None;
         let mut probing = self.clone();
+        probing.ordered_condition_claim.pending_input = None;
         probing.ordered_condition_claim.resolution_clock.probe = true;
         let _observations = workflow_logging::ReconstructionGuard::enter();
         let Ok(PreparedWorkflowTask::Execution {
             context,
             mut future,
             ..
-        }) = probing.prepare_workflow_task_execution(prefix, None)
+        }) = probing.prepare_projected_workflow_task_execution(prefix, None)
         else {
             return HashSet::new();
         };
-        if Self::poll_workflow_future(&context, &mut future).is_err() {
+        if !matches!(
+            Self::poll_workflow_future(&context, &mut future),
+            Ok(Poll::Pending)
+        ) || context.ensure_history_consumed().is_err()
+        {
             return HashSet::new();
         }
         let Ok(state) = context.state.lock() else {
             return HashSet::new();
         };
+        if !state.local_activity_requests.is_empty()
+            || state.cancellation_delivery_intent.is_some()
+            || state.cancellation_scope_opening.is_some()
+            || state
+                .scope_delivery
+                .as_ref()
+                .is_some_and(|replay| replay.intent.is_some())
+        {
+            return HashSet::new();
+        }
         let recorded_occurrences: HashSet<&str> = state
             .history_events
             .iter()
@@ -14167,6 +14194,7 @@ impl WorkflowContext {
                     other => Err(command_mismatch(&other, "side effect")),
                 };
             }
+            state.reject_unrecorded_probe_side_effect()?;
         }
 
         let value = callback();
@@ -14204,6 +14232,7 @@ impl WorkflowContext {
                     other => Err(command_mismatch(&other, "side effect")),
                 };
             }
+            state.reject_unrecorded_probe_side_effect()?;
         }
 
         let value = callback();

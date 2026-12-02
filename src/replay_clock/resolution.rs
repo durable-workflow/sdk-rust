@@ -5,7 +5,9 @@
 //! confirms it and reads the candidate; the Server records the same object on
 //! `ConditionWaitSatisfied`, which replay reads. Evidence is cross-checked as
 //! Workflow Core does (`WorkflowFiberRunner::satisfiedConditionReplayClock`).
-use super::{durable_event_sequence, parse, recorded_time_field, HashMap, HistoryEvent, Value};
+use super::{
+    durable_event_sequence, parse, recorded_time, recorded_time_field, HashMap, HistoryEvent, Value,
+};
 use crate::wire_time::{self, Timestamp};
 use std::sync::{Arc, Mutex};
 
@@ -207,12 +209,22 @@ pub(crate) fn refusal(error: &crate::Error) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// A probe of history that earlier workflow tasks committed (server#1424
-/// rule 4): the prefix through the latest earlier completion, and the open
-/// marked waits whose latest opening that completion did not write.
-pub(crate) struct Probe {
+/// The last earlier workflow task's committed output and the inputs it had
+/// when leased (server#1424 rule 4).
+pub(crate) struct Probe<'a> {
     pub(crate) through: usize,
     pub(crate) waits: std::collections::HashSet<String>,
+    task_id: &'a str,
+    leased_at: Timestamp,
+}
+
+impl Probe<'_> {
+    pub(crate) fn includes(&self, event: &HistoryEvent) -> bool {
+        // An input with the same timestamp as the lease cannot prove it was
+        // visible before that lease at the stored clock's precision.
+        committing_task(event) == Some(self.task_id)
+            || recorded_time(event, false).is_some_and(|time| time < self.leased_at)
+    }
 }
 
 fn committing_task(event: &HistoryEvent) -> Option<&str> {
@@ -225,7 +237,7 @@ fn committing_task(event: &HistoryEvent) -> Option<&str> {
 
 /// What an authoring claim must replay to learn which open marked waits
 /// already passed in an earlier task, or `None` when none can have.
-pub(crate) fn probe(history: &[HistoryEvent], current_task: &str) -> Option<Probe> {
+pub(crate) fn probe<'a>(history: &'a [HistoryEvent], current_task: &str) -> Option<Probe<'a>> {
     let mut openings: HashMap<u64, &HistoryEvent> = HashMap::new();
     let mut settled = std::collections::HashSet::new();
     for event in history {
@@ -236,7 +248,7 @@ pub(crate) fn probe(history: &[HistoryEvent], current_task: &str) -> Option<Prob
             "ConditionWaitOpened" if marked(&event.payload) => {
                 openings.insert(sequence, event);
             }
-            "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
+            "ConditionWaitSatisfied" | "ConditionWaitTimedOut" | "ConditionWaitCancelled" => {
                 settled.insert(sequence);
             }
             _ => {}
@@ -246,22 +258,31 @@ pub(crate) fn probe(history: &[HistoryEvent], current_task: &str) -> Option<Prob
     if openings.is_empty() {
         return None;
     }
-    // The latest earlier completion: its events are the last ones a workflow
-    // task wrote before this claim's new events.
-    let (through, last) = history
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, event)| {
-            committing_task(event)
-                .filter(|task| *task != current_task)
-                .map(|task| (index, task))
-        })?;
+    // Timer and activity tasks stamp their own task ID too. Only a workflow
+    // task's snapshot identifies output committed by a workflow executor.
+    let (through, task_id, leased_at) =
+        history
+            .iter()
+            .enumerate()
+            .rev()
+            .find_map(|(index, event)| {
+                let task_id = committing_task(event).filter(|task| *task != current_task)?;
+                let snapshot = event.payload.get("task")?;
+                if snapshot["type"] != "workflow" || snapshot["id"].as_str() != Some(task_id) {
+                    return None;
+                }
+                Some((index, task_id, parse(snapshot.get("leased_at"))?))
+            })?;
     let waits: std::collections::HashSet<String> = openings
         .values()
         // A wait that completion opened was false there, so it has not passed.
-        .filter(|opening| committing_task(opening) != Some(last))
+        .filter(|opening| committing_task(opening) != Some(task_id))
         .filter_map(|opening| wait_id(opening).map(str::to_owned))
         .collect();
-    (!waits.is_empty()).then_some(Probe { through, waits })
+    (!waits.is_empty()).then_some(Probe {
+        through,
+        waits,
+        task_id,
+        leased_at,
+    })
 }

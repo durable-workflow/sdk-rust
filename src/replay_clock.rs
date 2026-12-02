@@ -790,10 +790,24 @@ impl WorkflowState {
             claim.remember_confirmation(wait);
             self.condition_resolution_confirmation = Some(wait.to_owned());
         }
+        if self.condition_resolution_claim.probe {
+            return;
+        }
         if let Some(time) = resolution::first_execution(&self.condition_resolution_claim, opening) {
             self.replay_clock.at_entry = false;
             self.replay_clock.time = time;
         }
+    }
+
+    pub(super) fn reject_unrecorded_probe_side_effect(&mut self) -> Result<()> {
+        if self.condition_resolution_claim.probe {
+            // Mark the speculative replay unfaithful even if workflow code
+            // handles the error and yields again. No callback runs twice.
+            self.commands
+                .push(crate::json!({"type": "record_side_effect"}));
+            return Err(Error::WorkflowYieldedWithoutCommand);
+        }
+        Ok(())
     }
 
     /// The clock after a scalar signal wait returns its delivery (.github#215).

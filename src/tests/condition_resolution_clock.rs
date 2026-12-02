@@ -311,14 +311,26 @@ fn a_confirmation_with_no_command_settles_before_a_claim_boundary() {
 const ENTRY: &str = "2026-01-01T00:00:00.5Z";
 const CANDIDATE: &str = "2026-01-01T00:00:30.654321Z";
 
-/// One history row as the Server delivers it; `task` names the workflow
-/// task whose completion wrote it.
+/// One history row as the Server delivers it.
 fn row(sequence: u64, kind: &str, payload: Value, task: Option<&str>) -> HistoryEvent {
     serde_json::from_value(
         json!({"event_type":kind,"payload":payload,"sequence":sequence,
         "recorded_at":format!("2026-01-01T00:00:{sequence:02}.000000Z"),"workflow_task_id":task}),
     )
     .unwrap()
+}
+
+fn task_row(
+    sequence: u64,
+    kind: &str,
+    mut payload: Value,
+    task: &str,
+    task_type: &str,
+    leased_after: u64,
+) -> HistoryEvent {
+    payload["task"] = json!({"id":task,"type":task_type,"status":"leased",
+        "leased_at":format!("2026-01-01T00:00:{leased_after:02}.500000Z")});
+    row(sequence, kind, payload, Some(task))
 }
 
 fn marked_opening(sequence: u64, ordinal: u64, key: &str) -> Value {
@@ -363,12 +375,18 @@ fn decide(
     let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "clock-queue");
     register(&mut worker);
     worker.ordered_condition_claim = condition_input_order::read_claim(wire).unwrap();
+    worker
+        .execute_workflow_task_decision(replay_task(workflow, task_id, history))
+        .unwrap()
+}
+
+fn replay_task(workflow: &str, task_id: &str, history: Vec<HistoryEvent>) -> WorkflowTask {
     let mut task: WorkflowTask = serde_json::from_value(json!({"task_id":task_id,
         "workflow_type":workflow,"run_id":"run-clock","payload_codec":"avro"}))
     .unwrap();
     task.history_events = history;
     task.arguments = Some(encode_value_envelope(&json!([]), DEFAULT_CODEC).unwrap());
-    worker.execute_workflow_task_decision(task).unwrap()
+    task
 }
 
 fn instant(value: &Value) -> Option<jiff::Timestamp> {
@@ -416,17 +434,21 @@ fn concurrent_marked_waits_are_each_confirmed_by_the_task_that_completes_them() 
             json!({"workflow_run_id":"run-clock"}),
             None,
         ),
-        row(
+        task_row(
             2,
             "ConditionWaitOpened",
             marked_opening(1, 0, "first"),
-            Some("task-1"),
+            "task-1",
+            "workflow",
+            1,
         ),
-        row(
+        task_row(
             3,
             "ConditionWaitOpened",
             marked_opening(2, 1, "second"),
-            Some("task-1"),
+            "task-1",
+            "workflow",
+            1,
         ),
     ];
     // Two marked waits are open, so Native offers no candidate.
@@ -458,7 +480,14 @@ fn concurrent_marked_waits_are_each_confirmed_by_the_task_that_completes_them() 
         .as_object_mut()
         .unwrap()
         .remove("condition_wait_resolution_clock_policy");
-    second.push(row(5, "ConditionWaitSatisfied", satisfied, Some("task-2")));
+    second.push(task_row(
+        5,
+        "ConditionWaitSatisfied",
+        satisfied,
+        "task-2",
+        "workflow",
+        4,
+    ));
     second.push(received(6, "approve-second"));
     let decision = decide(
         register_two_waits,
@@ -481,18 +510,29 @@ fn concurrent_marked_waits_are_each_confirmed_by_the_task_that_completes_them() 
         .remove("condition_wait_resolution_clock_policy");
     settled["condition_wait_resolution_clock"] = json!({
         "schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":CANDIDATE});
-    second.push(row(7, "ConditionWaitSatisfied", settled, Some("task-3")));
-    second.push(row(
+    second.push(task_row(
+        7,
+        "ConditionWaitSatisfied",
+        settled,
+        "task-3",
+        "workflow",
+        6,
+    ));
+    second.push(task_row(
         8,
         "TimerScheduled",
         json!({"sequence":3,"timer_id":"t","delay_seconds":1}),
-        Some("task-3"),
+        "task-3",
+        "workflow",
+        6,
     ));
-    second.push(row(
+    second.push(task_row(
         9,
         "TimerFired",
         json!({"sequence":3,"timer_id":"t","delay_seconds":1}),
-        None,
+        "timer-task-1",
+        "timer",
+        8,
     ));
     let decision = decide(
         register_two_waits,
@@ -544,32 +584,7 @@ fn register_pass(worker: &mut Worker) {
 /// later signal task, which keeps the value that code read.
 #[test]
 fn a_wait_an_earlier_task_passed_is_never_confirmed_later() {
-    let mut fired = vec![
-        row(
-            1,
-            "WorkflowStarted",
-            json!({"workflow_run_id":"run-clock"}),
-            None,
-        ),
-        row(
-            2,
-            "TimerScheduled",
-            json!({"sequence":1,"timer_id":"pass","delay_seconds":1}),
-            Some("task-1"),
-        ),
-        row(
-            3,
-            "ConditionWaitOpened",
-            marked_opening(2, 0, "passed"),
-            Some("task-1"),
-        ),
-        row(
-            4,
-            "TimerFired",
-            json!({"sequence":1,"timer_id":"pass","delay_seconds":1}),
-            None,
-        ),
-    ];
+    let mut fired = timer_pass_history();
     let mut timer = claim("task-2", Some("wait-0"));
     timer["resume_source_kind"] = json!("timer");
     let decision = decide(register_pass, "pass", "task-2", &timer, fired.clone());
@@ -580,12 +595,7 @@ fn a_wait_an_earlier_task_passed_is_never_confirmed_later() {
     assert_eq!(decision.commands[0]["delay_seconds"], 2);
 
     // The timer task committed the continuation without confirming.
-    fired.push(row(
-        5,
-        "TimerScheduled",
-        json!({"sequence":3,"timer_id":"after","delay_seconds":2}),
-        Some("task-2"),
-    ));
+    fired.push(timer_continuation());
     fired.push(received(6, "noise"));
     let decision = decide(
         register_pass,
@@ -596,4 +606,288 @@ fn a_wait_an_earlier_task_passed_is_never_confirmed_later() {
     );
     assert_eq!(decision.condition_resolution_confirmation, None);
     assert!(decision.commands.is_empty(), "{:?}", decision.commands);
+}
+
+fn timer_pass_history() -> Vec<HistoryEvent> {
+    vec![
+        row(
+            1,
+            "WorkflowStarted",
+            json!({"workflow_run_id":"run-clock"}),
+            None,
+        ),
+        task_row(
+            2,
+            "TimerScheduled",
+            json!({"sequence":1,"timer_id":"pass","delay_seconds":1}),
+            "task-1",
+            "workflow",
+            1,
+        ),
+        task_row(
+            3,
+            "ConditionWaitOpened",
+            marked_opening(2, 0, "passed"),
+            "task-1",
+            "workflow",
+            1,
+        ),
+        task_row(
+            4,
+            "TimerFired",
+            json!({"sequence":1,"timer_id":"pass","delay_seconds":1}),
+            "timer-task-1",
+            "timer",
+            3,
+        ),
+    ]
+}
+
+fn timer_continuation() -> HistoryEvent {
+    task_row(
+        5,
+        "TimerScheduled",
+        json!({"sequence":3,"timer_id":"after","delay_seconds":2}),
+        "task-2",
+        "workflow",
+        4,
+    )
+}
+
+#[test]
+fn activity_and_timer_task_rows_do_not_extend_the_previous_workflow_task() {
+    let mut history = timer_pass_history();
+    history.push(timer_continuation());
+    for kind in ["ActivityCompleted", "ActivityFailed"] {
+        history.push(task_row(6, kind, json!({}), "activity-task", "activity", 5));
+    }
+    let probe = replay_clock::resolution::probe(&history, "task-3").unwrap();
+    assert_eq!(probe.through, 4);
+    assert!(probe.includes(&history[3]));
+    assert!(probe.includes(&history[4]));
+    assert!(!probe.includes(&history[5]));
+    assert!(!probe.includes(&history[6]));
+}
+
+#[test]
+fn three_waits_distinguish_signals_seen_before_and_during_the_prior_lease() {
+    let mut history = vec![row(
+        1,
+        "WorkflowStarted",
+        json!({"workflow_run_id":"run-clock"}),
+        None,
+    )];
+    for (index, key) in ["first", "second", "third"].into_iter().enumerate() {
+        let index = index as u64;
+        history.push(task_row(
+            index + 2,
+            "ConditionWaitOpened",
+            marked_opening(index + 1, index, key),
+            "task-1",
+            "workflow",
+            1,
+        ));
+    }
+    history.extend([
+        task_row(
+            5,
+            "TimerScheduled",
+            json!({"sequence":4,"timer_id":"begin","delay_seconds":1}),
+            "task-1",
+            "workflow",
+            1,
+        ),
+        received(6, "first"),
+        task_row(
+            7,
+            "TimerFired",
+            json!({"sequence":4,"timer_id":"begin","delay_seconds":1}),
+            "timer-task",
+            "timer",
+            6,
+        ),
+        received(8, "second"),
+        task_row(
+            9,
+            "TimerScheduled",
+            json!({"sequence":5,"timer_id":"after","delay_seconds":2}),
+            "task-2",
+            "workflow",
+            7,
+        ),
+    ]);
+    let decision = decide(
+        |worker| {
+            worker.register_workflow("three-waits", |ctx, _| async move {
+                let branch = |key: &'static str| {
+                    let ctx = ctx.clone();
+                    async move {
+                        let reads = ctx.clone();
+                        ctx.wait_condition(
+                            ConditionWaitOptions::new(key, format!("sha256:{key}")),
+                            move || Ok(!reads.signals(key)?.is_empty()),
+                        )
+                        .await
+                    }
+                };
+                let waits =
+                    futures_util::future::join3(branch("first"), branch("second"), branch("third"));
+                let timers = async {
+                    ctx.sleep(Duration::from_secs(1)).await?;
+                    ctx.sleep(Duration::from_secs(2)).await
+                };
+                let ((first, second, third), timer) =
+                    futures_util::future::join(waits, timers).await;
+                (first?, second?, third?, timer?);
+                Ok(Value::Null)
+            });
+        },
+        "three-waits",
+        "task-3",
+        &claim("task-3", None),
+        history,
+    );
+    assert_eq!(
+        decision.condition_resolution_confirmation.as_deref(),
+        Some("wait-1")
+    );
+}
+
+#[cfg(feature = "payload-protection")]
+#[test]
+fn prior_task_probe_reuses_the_authenticated_claim_projection() {
+    use crate::payload_protection::PayloadProtection;
+
+    let protection = Arc::new(
+        PayloadProtection::new([("fixture".into(), [17; 32])], Some("fixture".into())).unwrap(),
+    );
+    let client = Client::builder("http://127.0.0.1:9")
+        .payload_protection(protection)
+        .build()
+        .unwrap();
+    let mut worker = Worker::new(client, "clock-queue");
+    register_pass(&mut worker);
+    worker.ordered_condition_claim =
+        condition_input_order::read_claim(&claim("task-3", Some("wait-0"))).unwrap();
+    let mut history = timer_pass_history();
+    history.push(timer_continuation());
+    let mut task = replay_task("pass", "task-3", history);
+    task.arguments = Some(
+        worker
+            .client
+            .encode_client_payload(&AvroValue::Array(Vec::new()), Boundary::WorkflowInput)
+            .unwrap(),
+    );
+    let decision = worker.execute_workflow_task_decision(task).unwrap();
+    assert_eq!(decision.condition_resolution_confirmation, None);
+}
+
+fn unfaithful_task() -> WorkflowTask {
+    replay_task(
+        "unfaithful",
+        "task-3",
+        vec![
+            row(
+                1,
+                "WorkflowStarted",
+                json!({"workflow_run_id":"run-clock"}),
+                None,
+            ),
+            task_row(
+                2,
+                "ConditionWaitOpened",
+                marked_opening(1, 0, "ready"),
+                "task-1",
+                "workflow",
+                1,
+            ),
+            received(3, "ready"),
+            task_row(
+                4,
+                "MessageCursorAdvanced",
+                json!({"previous_position":0,"new_position":1}),
+                "task-2",
+                "workflow",
+                3,
+            ),
+        ],
+    )
+}
+
+async fn wait_until_ready(ctx: &WorkflowContext) -> Result<()> {
+    let reads = ctx.clone();
+    ctx.wait_condition(
+        ConditionWaitOptions::new("ready", "sha256:ready"),
+        move || Ok(!reads.signals("ready")?.is_empty()),
+    )
+    .await?;
+    Ok(())
+}
+
+#[test]
+fn a_probe_that_would_finish_the_workflow_has_not_reproduced_committed_work() {
+    let mut worker = worker(&claim("task-3", None));
+    worker.register_workflow("unfaithful", |ctx, _| async move {
+        wait_until_ready(&ctx).await?;
+        Ok(Value::Null)
+    });
+    let decision = worker
+        .execute_workflow_task_decision(unfaithful_task())
+        .unwrap();
+    assert_eq!(
+        decision.condition_resolution_confirmation.as_deref(),
+        Some("wait-0")
+    );
+    assert_eq!(decision.commands[0]["type"], "complete_workflow");
+}
+
+#[test]
+fn a_probe_leaves_unrecorded_local_activity_for_live_execution() {
+    let mut worker = worker(&claim("task-3", None)).local_activities(true);
+    worker.register_workflow("unfaithful", |ctx, _| async move {
+        wait_until_ready(&ctx).await?;
+        ctx.local_activity("work", json!([])).await
+    });
+    let PreparedWorkflowTask::Execution {
+        context,
+        mut future,
+        ..
+    } = worker
+        .prepare_workflow_task_execution(unfaithful_task(), None)
+        .unwrap()
+    else {
+        panic!("expected the live workflow future");
+    };
+    assert!(Worker::poll_workflow_future(&context, &mut future)
+        .unwrap()
+        .is_pending());
+    let state = context.state.lock().unwrap();
+    assert_eq!(
+        state.condition_resolution_confirmation.as_deref(),
+        Some("wait-0")
+    );
+    assert_eq!(state.local_activity_requests.len(), 1);
+}
+
+#[test]
+fn a_probe_does_not_run_an_unrecorded_side_effect_callback() {
+    let mut worker = worker(&claim("task-3", None));
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    worker.register_workflow("unfaithful", move |ctx, _| {
+        let observed = observed.clone();
+        async move {
+            wait_until_ready(&ctx).await?;
+            ctx.side_effect(|| observed.fetch_add(1, Ordering::SeqCst))?;
+            Ok(Value::Null)
+        }
+    });
+    let decision = worker
+        .execute_workflow_task_decision(unfaithful_task())
+        .unwrap();
+    assert_eq!(
+        decision.condition_resolution_confirmation.as_deref(),
+        Some("wait-0")
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
