@@ -486,6 +486,21 @@ pub enum Error {
         rust_type: &'static str,
         message: String,
     },
+    #[error("could not encode arguments for {operation} {name:?} ({source})")]
+    ArgumentEncoding {
+        operation: &'static str,
+        name: String,
+        #[source]
+        source: Box<Error>,
+    },
+    #[error("could not decode the result from {operation} {name:?} as {rust_type} ({source})")]
+    ResultDecoding {
+        operation: HandlerKind,
+        name: String,
+        rust_type: &'static str,
+        #[source]
+        source: Box<Error>,
+    },
     #[error("workflow future yielded without emitting a durable command")]
     WorkflowYieldedWithoutCommand,
     #[error(
@@ -2396,10 +2411,12 @@ impl ParallelOperation {
         options: ActivityOptions,
         args: T,
     ) -> Self {
+        let activity_type = activity_type.into();
+        let arguments = encode_caller_arguments(&args, "activity", &activity_type);
         Self::Activity {
-            activity_type: activity_type.into(),
+            activity_type,
             options,
-            arguments: AvroValue::from_serialize(&args),
+            arguments,
         }
     }
 
@@ -2408,10 +2425,12 @@ impl ParallelOperation {
         options: ChildWorkflowOptions,
         args: T,
     ) -> Self {
+        let workflow_type = workflow_type.into();
+        let arguments = encode_caller_arguments(&args, "child workflow", &workflow_type);
         Self::ChildWorkflow {
-            workflow_type: workflow_type.into(),
+            workflow_type,
             options,
-            arguments: AvroValue::from_serialize(&args),
+            arguments,
         }
     }
 
@@ -3011,6 +3030,18 @@ pub fn decode_payload<T: DeserializeOwned>(envelope: &PayloadEnvelope) -> Result
     }
 }
 
+fn encode_caller_arguments<T: Serialize>(
+    value: &T,
+    operation: &'static str,
+    name: &str,
+) -> Result<AvroValue> {
+    AvroValue::from_serialize(value).map_err(|source| Error::ArgumentEncoding {
+        operation,
+        name: name.to_owned(),
+        source: Box::new(source),
+    })
+}
+
 fn handler_type_error<T>(
     handler_kind: HandlerKind,
     handler_name: &str,
@@ -3099,19 +3130,19 @@ fn encode_handler_result<T: Serialize>(
     })
 }
 
-fn decode_handler_result<T: DeserializeOwned>(
+fn decode_caller_result<T: DeserializeOwned>(
     result: AvroValue,
     handler_kind: HandlerKind,
     handler_name: &str,
 ) -> Result<T> {
-    result.deserialize().map_err(|error| {
-        handler_type_error::<T>(
-            handler_kind,
-            handler_name,
-            HandlerValueKind::Result,
-            error.to_string(),
-        )
-    })
+    result
+        .deserialize()
+        .map_err(|source| Error::ResultDecoding {
+            operation: handler_kind,
+            name: handler_name.to_owned(),
+            rust_type: std::any::type_name::<T>(),
+            source: Box::new(source),
+        })
 }
 
 #[cfg(test)]
@@ -4089,7 +4120,8 @@ impl Client {
     ) -> Result<Value> {
         validate_user_signal_name(signal_name)?;
         validate_request_id(request_id)?;
-        let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
+        let input =
+            normalize_avro_arguments(encode_caller_arguments(&input, "signal", signal_name)?);
         let input_envelope = self.encode_client_payload(&input, Boundary::SignalInput)?;
         let body = self.with_observability_context(json!({
             "input": input_envelope,
@@ -4508,7 +4540,8 @@ impl Client {
             }
             None => Self::generate_update_request_id(),
         };
-        let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
+        let input =
+            normalize_avro_arguments(encode_caller_arguments(&input, "update", update_name)?);
         let body = self.with_observability_context(json!({
             "input": self.encode_client_payload(&input, Boundary::UpdateInput)?,
             "wait_for": "completed",
@@ -8036,7 +8069,7 @@ impl WorkflowHandle {
         options: WorkflowResultOptions,
     ) -> Result<T> {
         let result = self.result_avro_value(options).await?;
-        decode_handler_result(result, HandlerKind::Workflow, &self.workflow_type)
+        decode_caller_result(result, HandlerKind::Workflow, &self.workflow_type)
     }
 
     /// Await only the run identity originally selected by this handle.
@@ -8064,7 +8097,7 @@ impl WorkflowHandle {
         options: WorkflowResultOptions,
     ) -> Result<T> {
         let result = self.result_selected_run_avro_value(options).await?;
-        decode_handler_result(result, HandlerKind::Workflow, &self.workflow_type)
+        decode_caller_result(result, HandlerKind::Workflow, &self.workflow_type)
     }
 
     async fn result_avro_value_target(
@@ -10340,6 +10373,34 @@ impl Worker {
             .transpose()?
             .unwrap_or_default();
         Ok(self.requested_parallel_policies.intersect(offered))
+    }
+
+    /// Namespace this worker uses for registration and polling.
+    #[must_use]
+    pub fn namespace(&self) -> &str {
+        &self.client.namespace
+    }
+
+    /// Task queue this worker polls.
+    #[must_use]
+    pub fn task_queue(&self) -> &str {
+        &self.task_queue
+    }
+
+    /// Names of the registered workflow handlers, in sorted order.
+    #[must_use]
+    pub fn workflow_types(&self) -> Vec<&str> {
+        let mut types: Vec<_> = self.workflows.keys().map(String::as_str).collect();
+        types.sort_unstable();
+        types
+    }
+
+    /// Names of the registered activity handlers, in sorted order.
+    #[must_use]
+    pub fn activity_types(&self) -> Vec<&str> {
+        let mut types: Vec<_> = self.activities.keys().map(String::as_str).collect();
+        types.sort_unstable();
+        types
     }
 
     pub async fn register(&self) -> Result<RegisterWorkerResponse> {
@@ -13733,13 +13794,15 @@ impl WorkflowContext {
         args: T,
         source: Option<&'static Location<'static>>,
     ) -> ActivityCall {
+        let activity_type = activity_type.into();
+        let args = encode_caller_arguments(&args, "activity", &activity_type);
         ActivityCall {
             source,
             ctx: self.clone(),
-            activity_type: activity_type.into(),
+            activity_type,
             options,
             worker_session: None,
-            args: Some(AvroValue::from_serialize(&args)),
+            args: Some(args),
             scheduled: false,
             local: false,
             local_result: None,
@@ -13798,14 +13861,7 @@ impl WorkflowContext {
         O: DeserializeOwned,
     {
         let activity_type = activity_type.into();
-        let encoded = AvroValue::from_serialize(&args).map_err(|error| {
-            handler_type_error::<I>(
-                HandlerKind::Activity,
-                &activity_type,
-                HandlerValueKind::Input,
-                error.to_string(),
-            )
-        });
+        let encoded = encode_caller_arguments(&args, "activity", &activity_type);
         let mut call = ActivityCall {
             source: None,
             ctx: self.clone(),
@@ -13819,7 +13875,7 @@ impl WorkflowContext {
             parallel_group_path: Vec::new(),
         };
         let result = std::future::poll_fn(|cx| Pin::new(&mut call).poll_avro_value(cx)).await?;
-        decode_handler_result(result, HandlerKind::Activity, &activity_type)
+        decode_caller_result(result, HandlerKind::Activity, &activity_type)
     }
 
     /// Schedule and join a deterministic activity/child/timer group.
@@ -14751,11 +14807,13 @@ impl WorkflowContext {
         options: ChildWorkflowOptions,
         args: T,
     ) -> ChildWorkflowCall {
+        let workflow_type = workflow_type.into();
+        let args = encode_caller_arguments(&args, "child workflow", &workflow_type);
         ChildWorkflowCall {
             ctx: self.clone(),
-            workflow_type: workflow_type.into(),
+            workflow_type,
             options,
-            args: Some(AvroValue::from_serialize(&args)),
+            args: Some(args),
             scheduled: false,
             matched_pending: false,
             parallel_group_path: Vec::new(),
@@ -18466,7 +18524,7 @@ impl Saga {
             ));
         }
         options.validate().map_err(Error::InvalidActivityOptions)?;
-        let arguments = AvroValue::from_serialize(&args)?;
+        let arguments = encode_caller_arguments(&args, "activity", &activity_type)?;
         let registration_order = self.compensations.len() + 1;
         self.compensations.push(SagaCompensation {
             activity_type,
@@ -23259,6 +23317,7 @@ mod tests {
         tokio::sync::Mutex::const_new(());
     mod activity_cancellation_policies;
     mod activity_lease_worker;
+    mod caller_argument_errors;
     mod cancellation_scope_admission;
     mod cancellation_scope_authoring;
     mod cancellation_scope_history;

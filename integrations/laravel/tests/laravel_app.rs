@@ -373,6 +373,7 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     let app = app(&[
         ("DURABLE_WORKFLOW_RUNTIME_URL", "http://127.0.0.1:9"),
         ("DURABLE_WORKFLOW_TASK_QUEUE", "unreachable"),
+        ("DURABLE_WORKFLOW_NAMESPACE", "orders"),
     ]);
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(30),
@@ -382,9 +383,11 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     )
     .await
     .expect("the worker stops after the interrupt");
-    result.assert_error_output_contains(
-        "Starting Durable Workflow worker on task queue unreachable.",
-    );
+    result.assert_error_output_contains(concat!(
+        "Starting Durable Workflow worker. namespace=\"orders\" queue=\"unreachable\" ",
+        "workflows=[\"laravel.numbers\", \"laravel.order\"] ",
+        "activities=[\"laravel.charge\", \"laravel.json_numbers\"]",
+    ));
     if result
         .error_output()
         .contains("Durable Workflow worker stopped.")
