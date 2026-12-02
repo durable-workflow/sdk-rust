@@ -135,6 +135,51 @@ fn caught_result_binding_mismatch_faults_the_task_without_commands() {
 }
 
 #[test]
+fn unusable_result_sequences_still_fault_without_a_sequence() {
+    let mut worker = worker();
+    worker.register_workflow("incompatible", |ctx, _| async move {
+        Ok(json!(ctx
+            .activity_typed::<_, i64>(ACTIVITY, ())
+            .await
+            .unwrap_or_default()))
+    });
+    // The failure route accepts only an integer in 1..=i64::MAX.
+    for sequence in [
+        json!(0),
+        json!("5"),
+        json!(u64::MAX),
+        json!(i64::MAX as u64 + 1),
+    ] {
+        let mut history = history_through_result();
+        history[4]
+            .raw
+            .insert("sequence".to_string(), sequence.clone());
+        let error = worker
+            .execute_workflow_task_decision(task("incompatible", history))
+            .expect_err("the task still faults");
+        let Error::PayloadTypeMismatch(mismatch) = error else {
+            panic!("expected a payload type mismatch for sequence {sequence}, got {error}");
+        };
+        assert_eq!(mismatch.sequence, None, "sequence {sequence}");
+        let failure = mismatch.task_failure();
+        assert_eq!(failure["reason"], "payload_type_mismatch");
+        assert!(failure.get("sequence").is_none(), "sequence {sequence}");
+    }
+
+    let mut history = history_through_result();
+    history[4]
+        .raw
+        .insert("sequence".to_string(), json!(i64::MAX as u64));
+    let Err(Error::PayloadTypeMismatch(mismatch)) =
+        worker.execute_workflow_task_decision(task("incompatible", history))
+    else {
+        panic!("expected a payload type mismatch");
+    };
+    assert_eq!(mismatch.sequence, Some(i64::MAX as u64));
+    assert_eq!(mismatch.task_failure()["sequence"], json!(i64::MAX));
+}
+
+#[test]
 fn caught_mismatch_still_faults_when_the_workflow_keeps_going() {
     let mut worker = worker();
     worker.register_workflow("keeps-going", |ctx, _| async move {

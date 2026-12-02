@@ -1299,7 +1299,8 @@ let receipt: String = ctx
 
 If the recorded result cannot bind to the declared type (`String` here), the
 call returns `Error::ResultDecoding`. The worker then fails the workflow task
-with `payload_type_mismatch`, even if the workflow handles that error. The run
+with `payload_type_mismatch`, and an integer `sequence` when history records
+one, even if the workflow handles that error. The run
 stays open until a worker whose declared type accepts the result processes the
 task again. To accept optional or variant results, declare a type that accepts
 them, such as an `Option`, an enum or `AvroValue`.

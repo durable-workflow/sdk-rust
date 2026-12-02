@@ -14,8 +14,9 @@
   `ActivityCall::typed`. Workflow code still receives
   `Error::ResultDecoding`. Whatever it does next, the worker sends no
   completion or commands for that task. It reports the fenced workflow-task
-  failure with `reason` `payload_type_mismatch` and an integer `sequence`, the
-  history sequence of the `ActivityCompleted` event. The run stays open. A
+  failure with `reason` `payload_type_mismatch` and an integer `sequence` when
+  history records one, the history sequence of the `ActivityCompleted` event.
+  The run stays open. A
   worker whose declared type accepts the recorded value then processes the
   redelivered task and completes the same run without running the activity
   again. Before this change, an uncaught binding error failed the run; it now

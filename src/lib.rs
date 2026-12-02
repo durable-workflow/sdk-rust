@@ -2657,16 +2657,17 @@ const PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE: &str = "RustWorkflowPayloadTypeMismatc
 ///
 /// Workflow code still receives [`Error::ResultDecoding`] from the typed call.
 /// Whether or not the workflow handles that error, the worker then fails the
-/// workflow task with `reason` [`PAYLOAD_TYPE_MISMATCH`] and `sequence` set to
-/// the history sequence of the recorded result, and sends no command for that
-/// task. The run stays open, so a worker whose declared type accepts the
+/// workflow task with `reason` [`PAYLOAD_TYPE_MISMATCH`] and, when history
+/// records one, `sequence` set to the history sequence of the recorded result,
+/// and sends no command for that task. The run stays open, so a worker whose declared type accepts the
 /// recorded value can process the redelivered task and finish the same run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct PayloadTypeMismatch {
     /// History event that recorded the value, such as `ActivityCompleted`.
     pub event: String,
-    /// History sequence of that event, when the Server supplied one.
+    /// History sequence of that event, when history records a positive integer
+    /// one no larger than `i64::MAX`.
     pub sequence: Option<u64>,
     /// Activity whose result failed to bind.
     pub activity_type: String,
@@ -21420,7 +21421,9 @@ fn recorded_commands(
                     .first()
                     .filter(|event| event.event_type == "ActivityCompleted")
                     .and_then(|event| event.raw.get("sequence"))
-                    .and_then(value_as_u64);
+                    // The failure route accepts only a positive JSON integer.
+                    .and_then(Value::as_u64)
+                    .filter(|sequence| (1..=i64::MAX as u64).contains(sequence));
                 let execution_mode = recorded_activity_execution_mode(&activity_events, sequence)?;
                 let activity_snapshot = activity_events
                     .iter()
