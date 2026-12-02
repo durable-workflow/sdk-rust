@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `Client::start_workflow_with_duplicate_policy` selects how to handle an
+  existing workflow ID and returns the exact run and start outcome. (#407)
+
 ### Changed
 
 - Workflow starts omit the run and execution timeouts unless configured.

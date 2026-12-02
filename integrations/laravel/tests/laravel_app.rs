@@ -155,6 +155,41 @@ async fn the_fake_records_what_http_handlers_do() {
 }
 
 #[laravel::test]
+async fn start_once_fake_records_new_and_existing_runs() {
+    let app = app(&[]);
+    let fake = DurableWorkflow::fake(&app);
+    fake.set_open_run("seeded", ORDER_WORKFLOW, "seeded-run");
+    let workflows = app.resolve::<DurableWorkflow>().await;
+
+    let (first, started) = workflows
+        .start_once("deduplicated", ORDER_WORKFLOW, 1)
+        .await
+        .unwrap();
+    assert!(started);
+    let (second, started) = workflows
+        .start_once("deduplicated", ORDER_WORKFLOW, 2)
+        .await
+        .unwrap();
+    assert!(!started);
+    assert_eq!(first.run_id(), second.run_id());
+    let (seeded, started) = workflows
+        .start_once("seeded", ORDER_WORKFLOW, ())
+        .await
+        .unwrap();
+    assert!(!started);
+    assert_eq!(seeded.run_id(), Some("seeded-run"));
+    assert!(workflows.start_once(" ", ORDER_WORKFLOW, ()).await.is_err());
+
+    fake.assert_start_once("deduplicated", true)
+        .assert_start_once("deduplicated", false)
+        .assert_start_once("seeded", false);
+    assert_eq!(fake.started().len(), 1);
+    assert_eq!(fake.started()[0].input, 1);
+    assert_eq!(fake.start_once_calls().len(), 3);
+    assert_eq!(fake.start_once_calls()[1].input, 2);
+}
+
+#[laravel::test]
 async fn the_fake_is_resolved_from_anywhere_in_the_application() {
     let app = app(&[("DURABLE_WORKFLOW_TASK_QUEUE", "jobs")]);
     let workflows = DurableWorkflow::fake(&app);

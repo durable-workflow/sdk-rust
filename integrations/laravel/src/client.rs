@@ -3,14 +3,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use durable_workflow::{
-    Client, Uuid, Value, WorkflowCommandOptions, WorkflowHandle, WorkflowResultOptions,
-    WorkflowStartOptions,
+    Client, OpenRunPolicy, Uuid, Value, WorkflowCommandOptions, WorkflowHandle,
+    WorkflowResultOptions, WorkflowStartOptions, WorkflowStartOutcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
-use crate::Result;
 use crate::testing::DurableWorkflowFake;
+use crate::{Error, Result};
 
 /// Start and interact with workflows from a Laravel application.
 ///
@@ -153,6 +153,56 @@ impl DurableWorkflow {
                     workflow_type: Some(started.workflow_type),
                     target: Target::Fake(Arc::clone(fake)),
                 })
+            }
+        }
+    }
+
+    /// Start a workflow with a stable ID or return its active run.
+    ///
+    /// The boolean is true when the Server creates a run. On reuse the
+    /// original input remains in effect. The Server refuses an ID whose run
+    /// has already closed.
+    ///
+    /// # Errors
+    /// Returns an error for an empty ID, a closed run, or a failed request.
+    pub async fn start_once<T: Serialize>(
+        &self,
+        workflow_id: &str,
+        workflow_type: &str,
+        input: T,
+    ) -> Result<(WorkflowInstance, bool)> {
+        if workflow_id.trim().is_empty() {
+            return Err(Error::Config("start_once requires a workflow ID".into()));
+        }
+        match &self.backend {
+            Backend::Client(client) => {
+                let receipt = client
+                    .start_workflow_with_duplicate_policy(
+                        workflow_type,
+                        &self.task_queue,
+                        workflow_id,
+                        WorkflowStartOptions::default(),
+                        OpenRunPolicy::UseExisting,
+                        input,
+                    )
+                    .await?;
+                Ok((
+                    WorkflowInstance::started(receipt.workflow),
+                    receipt.outcome == WorkflowStartOutcome::StartedNew,
+                ))
+            }
+            Backend::Fake(fake) => {
+                let (run, newly_started) =
+                    fake.record_start_once(workflow_type, workflow_id, &self.task_queue, &input)?;
+                Ok((
+                    WorkflowInstance {
+                        id: workflow_id.to_owned(),
+                        run_id: Some(run.run_id),
+                        workflow_type: Some(run.workflow_type),
+                        target: Target::Fake(Arc::clone(fake)),
+                    },
+                    newly_started,
+                ))
             }
         }
     }

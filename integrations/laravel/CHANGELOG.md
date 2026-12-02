@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `DurableWorkflow::start_once` returns the active run for a duplicate stable
+  ID and reports whether this call created a run. The test fake records both
+  outcomes. (#407)
+
 ### Changed
 
 - The integration uses `default` as its task queue when no queue is configured.

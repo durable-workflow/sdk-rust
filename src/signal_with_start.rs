@@ -21,7 +21,7 @@ use crate::{
 /// `POST /workflows/{workflow_id}/signal-with-start/{signal_name}`.
 pub(crate) const SIGNAL_WITH_START_CAPABILITY: &str = "signal_with_start";
 
-/// What an open run means for the intake (the start's `duplicate_policy`).
+/// How a workflow start handles an open run for the same workflow ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 #[non_exhaustive]

@@ -103,7 +103,7 @@ laravel::Application::configure().with_config(|config, _env| {
 ## Start and interact with workflows
 
 ```rust
-use durable_workflow_laravel::{DurableWorkflow, StartOptions};
+use durable_workflow_laravel::DurableWorkflow;
 use laravel::prelude::*;
 use serde::Serialize;
 
@@ -113,8 +113,8 @@ struct Order {
 }
 
 async fn checkout(workflows: Inject<DurableWorkflow>, Params(order_id): Params<u64>) -> laravel::Result<String> {
-    let workflow = workflows
-        .start_with("orders.checkout", Order { id: order_id }, StartOptions::new().id(format!("order-{order_id}")))
+    let (workflow, _newly_started) = workflows
+        .start_once(&format!("order-{order_id}"), "orders.checkout", Order { id: order_id })
         .await?;
 
     Ok(workflow.id().to_owned())
@@ -134,6 +134,11 @@ async fn approve(workflows: Inject<DurableWorkflow>, Params(id): Params<String>)
 waits for the typed result (`result::<T>()`). `workflows.workflow(id)` returns the same kind of
 instance for a workflow started elsewhere, such as in an earlier request. `DurableWorkflow::client()`
 returns the SDK client for everything else.
+
+Use a stable ID with `start_once` for a form or webhook that may arrive twice.
+A duplicate returns the active run with `newly_started=false`. Its original
+input stays in effect. An already closed run returns a duplicate start error.
+Use `start_with` with `StartOptions` when the caller needs routing or deadlines.
 
 ## Send a signal from a link
 
