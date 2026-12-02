@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.1.0
+
 ### Added
 
 - Workers register `condition_wait_resolution_clock`
