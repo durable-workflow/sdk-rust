@@ -13790,9 +13790,10 @@ impl WorkflowContext {
 
     /// Schedule an activity with a Serde request and decode its Serde result.
     ///
-    /// Arrays and tuples supply the positional arguments. Wrap a list in a
-    /// one-element tuple `(list,)` to send it as one argument. Other values,
-    /// including unit `()`, are sent as one argument.
+    /// Sequences and tuples supply the positional arguments. Wrap a list in a
+    /// one-element tuple `(list,)` to send it as one argument. A value that
+    /// serializes to null, such as `()`, sends no arguments. Use `((),)` to
+    /// send one explicit null argument.
     pub async fn activity_typed<I, O>(&self, activity_type: impl Into<String>, args: I) -> Result<O>
     where
         I: Serialize,

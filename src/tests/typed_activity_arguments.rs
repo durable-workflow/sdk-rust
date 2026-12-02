@@ -59,10 +59,18 @@ fn positional_activity_calls_replay_the_original_argument_vector() {
         ctx.activity_typed::<_, u64>("orders.total", (vec![12_u64, 34],))
             .await
     });
+    worker.register_typed_workflow("no_args", |ctx, (): ()| async move {
+        ctx.activity_typed::<_, Value>("orders.total", ()).await
+    });
+    worker.register_typed_workflow("one_null", |ctx, (): ()| async move {
+        ctx.activity_typed::<_, Value>("orders.total", ((),)).await
+    });
 
     for (workflow, activity, expected) in [
         ("checkout", "orders.charge", json!(["order-42", 500])),
         ("total", "orders.total", json!([[12, 34]])),
+        ("no_args", "orders.total", json!([])),
+        ("one_null", "orders.total", json!([null])),
     ] {
         let commands = worker
             .execute_workflow_task(workflow_task(workflow, Vec::new(), DEFAULT_CODEC))
