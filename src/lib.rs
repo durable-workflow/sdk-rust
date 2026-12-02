@@ -3068,7 +3068,15 @@ fn decode_handler_input<T: DeserializeOwned>(
         argument => argument,
     };
 
-    argument.deserialize().map_err(|error| {
+    decode_handler_arguments(argument, handler_kind, handler_name)
+}
+
+fn decode_handler_arguments<T: DeserializeOwned>(
+    arguments: AvroValue,
+    handler_kind: HandlerKind,
+    handler_name: &str,
+) -> Result<T> {
+    arguments.deserialize().map_err(|error| {
         handler_type_error::<T>(
             handler_kind,
             handler_name,
@@ -10004,12 +10012,57 @@ impl Worker {
         F: Fn(ActivityContext, I) -> Fut + Send + Sync + 'static,
         Fut: Future<Output = Result<O>> + Send + 'static,
     {
+        self.register_serde_activity(
+            activity_type,
+            handler,
+            "register_typed_activity",
+            decode_handler_input::<I>,
+        );
+    }
+
+    /// Register an activity that deserializes the complete positional argument list.
+    ///
+    /// Use a tuple to describe the argument positions, such as `(String, u64)`
+    /// for two arguments. Use `(Vec<T>,)` for one argument whose value is a list.
+    /// A `Vec<T>` handler receives the arguments themselves as a vector.
+    #[track_caller]
+    pub fn register_typed_activity_args<I, O, F, Fut>(
+        &mut self,
+        activity_type: impl Into<String>,
+        handler: F,
+    ) where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+        F: Fn(ActivityContext, I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O>> + Send + 'static,
+    {
+        self.register_serde_activity(
+            activity_type,
+            handler,
+            "register_typed_activity_args",
+            decode_handler_arguments::<I>,
+        );
+    }
+
+    #[track_caller]
+    fn register_serde_activity<I, O, F, Fut>(
+        &mut self,
+        activity_type: impl Into<String>,
+        handler: F,
+        registration_method: &'static str,
+        decode_input: fn(AvroValue, HandlerKind, &str) -> Result<I>,
+    ) where
+        I: DeserializeOwned + Send + 'static,
+        O: Serialize + Send + 'static,
+        F: Fn(ActivityContext, I) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<O>> + Send + 'static,
+    {
         let activity_type = activity_type.into();
         if !self.admit_registration::<F>(
             RegistrationKind::Activity,
             None,
             &activity_type,
-            "register_typed_activity",
+            registration_method,
         ) {
             return;
         }
@@ -10021,8 +10074,7 @@ impl Worker {
                 let handler = Arc::clone(&handler);
                 let handler_name = handler_name.clone();
                 Box::pin(async move {
-                    let input =
-                        decode_handler_input::<I>(input, HandlerKind::Activity, &handler_name)?;
+                    let input = decode_input(input, HandlerKind::Activity, &handler_name)?;
                     let result = handler(ctx, input).await?;
                     encode_handler_result(&result, HandlerKind::Activity, &handler_name)
                 })
@@ -13734,6 +13786,10 @@ impl WorkflowContext {
     }
 
     /// Schedule an activity with a Serde request and decode its Serde result.
+    ///
+    /// Arrays and tuples supply the positional arguments. Wrap a list in a
+    /// one-element tuple `(list,)` to send it as one argument. Other values,
+    /// including unit `()`, are sent as one argument.
     pub async fn activity_typed<I, O>(&self, activity_type: impl Into<String>, args: I) -> Result<O>
     where
         I: Serialize,
@@ -23243,6 +23299,7 @@ mod tests {
     mod runtime_payloads;
     mod runtime_uploads;
     mod static_credentials;
+    mod typed_activity_arguments;
     mod update_validation;
     mod version_marker_contract;
     mod worker_capacity;

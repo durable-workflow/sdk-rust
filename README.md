@@ -1274,6 +1274,50 @@ isolation while runs change concurrently. See the read-only
 
 ## Examples
 
+### Typed positional activity arguments
+
+Activities receive a positional argument list. In Rust, pass a tuple to
+`activity_typed` or `activity_typed_with_options` to set those positions. A PHP
+activity with parameters `$orderId` and `$cents` receives the same values as
+this call:
+
+```rust,no_run
+# async fn charge(ctx: &durable_workflow::WorkflowContext) -> durable_workflow::Result<()> {
+let receipt: String = ctx
+    .activity_typed("orders.charge", ("order-42", 500_u64))
+    .await?;
+# let _ = receipt;
+# Ok(())
+# }
+```
+
+Register the Rust activity with `register_typed_activity_args` to decode the
+entire argument list. This is the corresponding call from a PHP service
+workflow.
+
+```php
+$receipt = $context->activity('orders.charge', ['order-42', 500]);
+```
+
+The Rust activity reads the same positions:
+
+```rust,no_run
+# fn register(worker: &mut durable_workflow::Worker) {
+worker.register_typed_activity_args(
+    "orders.charge",
+    |_ctx, (order_id, cents): (String, u64)| async move {
+        Ok(format!("charged {cents} cents for {order_id}"))
+    },
+);
+# }
+```
+
+For one argument whose value is a list, use `(vec![12_u64, 34],)` in Rust or
+`[[12, 34]]` in PHP. A Rust activity registered with `register_typed_activity`
+can receive this as `Vec<u64>`. With `register_typed_activity_args`, receive it
+as `(Vec<u64>,)`. Rust workflow starts, child workflows and continue-as-new
+also accept a one-element tuple for one list argument.
+
 ### Activity retry policies
 
 `ActivityRetryPolicy::new(max_attempts).backoff_intervals(...)` preserves the
