@@ -148,8 +148,7 @@ fn check_activity_numbers_with_python(payload: &str) {
     let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut python = Command::new(required("OFFICIAL_AVRO_PYTHON"))
         .arg(root.join("scripts/ci/official-avro-consumers/consume.py"))
-        .args(["--laravel-numbers", "-"])
-        .arg(root.join("schema/durable_workflow.protocol.Value.v1.avsc"))
+        .arg("--laravel-numbers")
         .stdin(Stdio::piped())
         .spawn()
         .expect("start the official Apache Avro Python consumer");

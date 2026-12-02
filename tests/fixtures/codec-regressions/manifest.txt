@@ -8,6 +8,7 @@ protected-value-needs-keyring.json
 raw-json-null-payload-rejected.json
 raw-json-payload-rejected.json
 runtime-external-activity-result.json
+serde-json-arbitrary-precision-numbers.json
 typed-handler-avro-request.json
 workflow-memo-signed-zero-envelope.json
 workflow-stream-typed-payload-reference.json

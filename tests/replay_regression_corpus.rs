@@ -605,6 +605,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.business-replay-clock-selection"
             | "corpus.business-replay-clock-entry"
             | "corpus.nexus-result"
+            | "corpus.nexus-legacy-json-number"
             | "corpus.schedule-origin-window"
             | "corpus.nexus-cancellation"
             | "corpus.run-closed-selection"
@@ -880,6 +881,14 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "corpus.nexus-result" => {
             worker.register_workflow(workflow_type, |ctx, _| async move {
                 ctx.call_nexus_service("endpoint", "service", "operation", json!(["world"]))
+                    .await?
+                    .result
+                    .deserialize::<Value>()
+            });
+        }
+        "corpus.nexus-legacy-json-number" => {
+            worker.register_workflow(workflow_type, |ctx, _| async move {
+                ctx.call_nexus_service("endpoint", "service", "operation", json!([0]))
                     .await?
                     .result
                     .deserialize::<Value>()
