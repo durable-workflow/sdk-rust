@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Laravel applications in their local environment can connect to the loopback
+  development Server with its default credential. Connection and authentication
+  errors name the affected runtime and the configuration to check. (#406)
+
 ### Changed
 
 - The integration uses `default` as its task queue when no queue is configured.

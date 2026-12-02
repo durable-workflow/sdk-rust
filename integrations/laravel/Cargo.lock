@@ -885,6 +885,7 @@ dependencies = [
  "serde_urlencoded",
  "tokio",
  "tracing",
+ "url",
 ]
 
 [[package]]

@@ -9,11 +9,15 @@ use laravel::container::{Container, Registrar};
 use laravel::foundation::ServiceProvider;
 
 use crate::command::WorkCommand;
-use crate::config::validate_poll_timeout;
+use crate::config::{DEVELOPMENT_TOKEN, validate_poll_timeout};
+use crate::error::RuntimeContext;
 use crate::{DurableWorkflow, DurableWorkflowConfig, Error, Result};
 
 type Registration =
     Arc<dyn Fn(Worker, &Application) -> durable_workflow::Result<Worker> + Send + Sync>;
+
+struct EnvironmentHasCredentials(bool);
+struct RuntimeConfig(DurableWorkflowConfig);
 
 /// Registers Durable Workflow in a Laravel for Rust application.
 ///
@@ -106,25 +110,45 @@ impl fmt::Debug for DurableWorkflowServiceProvider {
 
 impl ServiceProvider for DurableWorkflowServiceProvider {
     fn config(&self, config: &mut Config, env: &Env) {
-        config.set(DurableWorkflowConfig::from_env(env));
+        let settings = DurableWorkflowConfig::from_env(env);
+        config.set(EnvironmentHasCredentials(settings.has_credentials()));
+        config.set(settings);
     }
 
     fn register(&self, app: &mut Registrar) {
-        app.singleton(|app: Container| async move { Ok(section(&app).client()?) });
+        app.singleton(|app: Container| async move {
+            let mut config = section(&app).clone();
+            if app.config().app.env.is_local()
+                && !app.config().section::<EnvironmentHasCredentials>().0
+                && config.allows_development_credential()
+            {
+                config.token = Some(DEVELOPMENT_TOKEN.to_owned());
+                tracing::info!(
+                    "Using the Durable Workflow development credential for the local runtime."
+                );
+            }
+            Ok(RuntimeConfig(config))
+        });
+        app.singleton(|app: Container| async move {
+            Ok(app.resolve::<RuntimeConfig>().await?.0.client()?)
+        });
         app.singleton(|app: Container| async move {
             let client = app.resolve::<Client>().await?;
-            Ok(DurableWorkflow::new(
-                Client::clone(&client),
-                section(&app).task_queue.clone(),
-            ))
+            Ok(
+                DurableWorkflow::new(Client::clone(&client), section(&app).task_queue.clone())
+                    .with_runtime_context(RuntimeContext::client(section(&app))),
+            )
         });
         let registrations = self.registrations.clone();
         app.singleton(move |app: Container| {
-            let workers = DurableWorkflowWorkers {
-                config: section(&app).clone(),
-                registrations: registrations.clone(),
-            };
-            async move { Ok(workers) }
+            let registrations = registrations.clone();
+            async move {
+                let config = app.resolve::<RuntimeConfig>().await?.0.clone();
+                Ok(DurableWorkflowWorkers {
+                    config,
+                    registrations,
+                })
+            }
         });
         app.commands().add::<WorkCommand>();
     }
@@ -160,6 +184,10 @@ pub struct DurableWorkflowWorkers {
 }
 
 impl DurableWorkflowWorkers {
+    pub(crate) fn runtime_error(&self, error: durable_workflow::Error) -> Error {
+        RuntimeContext::worker(&self.config).report(error)
+    }
+
     /// The task queue a worker polls with `options`.
     #[must_use]
     pub fn task_queue(&self, options: &WorkerOptions) -> String {
