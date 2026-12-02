@@ -9,6 +9,7 @@ use durable_workflow::{
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 
+use crate::error::RuntimeContext;
 use crate::testing::DurableWorkflowFake;
 use crate::{Error, Result};
 
@@ -45,6 +46,7 @@ use crate::{Error, Result};
 pub struct DurableWorkflow {
     backend: Backend,
     task_queue: String,
+    runtime: Option<Arc<RuntimeContext>>,
     /// When the Server last confirmed that it deduplicates request IDs.
     request_keys_confirmed: Arc<Mutex<Option<Instant>>>,
 }
@@ -66,8 +68,14 @@ impl DurableWorkflow {
         Self {
             backend: Backend::Client(client),
             task_queue: task_queue.into(),
+            runtime: None,
             request_keys_confirmed: Arc::default(),
         }
+    }
+
+    pub(crate) fn with_runtime_context(mut self, runtime: RuntimeContext) -> Self {
+        self.runtime = Some(Arc::new(runtime));
+        self
     }
 
     /// Record calls in `fake` instead of sending them, starting workflows on `task_queue` by
@@ -78,6 +86,7 @@ impl DurableWorkflow {
         Self {
             backend: Backend::Fake(fake),
             task_queue: task_queue.into(),
+            runtime: None,
             request_keys_confirmed: Arc::default(),
         }
     }
@@ -141,8 +150,9 @@ impl DurableWorkflow {
                         timeouts,
                         input,
                     )
-                    .await?;
-                Ok(WorkflowInstance::started(handle))
+                    .await
+                    .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
+                Ok(WorkflowInstance::started(handle, self.runtime.clone()))
             }
             Backend::Fake(fake) => {
                 let started =
@@ -152,6 +162,7 @@ impl DurableWorkflow {
                     run_id: started.run_id,
                     workflow_type: Some(started.workflow_type),
                     target: Target::Fake(Arc::clone(fake)),
+                    runtime: None,
                 })
             }
         }
@@ -185,9 +196,10 @@ impl DurableWorkflow {
                         OpenRunPolicy::UseExisting,
                         input,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
                 Ok((
-                    WorkflowInstance::started(receipt.workflow),
+                    WorkflowInstance::started(receipt.workflow, self.runtime.clone()),
                     receipt.outcome == WorkflowStartOutcome::StartedNew,
                 ))
             }
@@ -200,6 +212,7 @@ impl DurableWorkflow {
                         run_id: Some(run.run_id),
                         workflow_type: Some(run.workflow_type),
                         target: Target::Fake(Arc::clone(fake)),
+                        runtime: None,
                     },
                     newly_started,
                 ))
@@ -223,6 +236,7 @@ impl DurableWorkflow {
             run_id: None,
             workflow_type: None,
             target,
+            runtime: self.runtime.clone(),
         }
     }
 
@@ -254,7 +268,10 @@ impl DurableWorkflow {
                 if confirmed(&self.request_keys_confirmed) {
                     return Ok(true);
                 }
-                let info = client.cluster_info().await?;
+                let info = client
+                    .cluster_info()
+                    .await
+                    .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
                 let supported = info["capabilities"]["command_request_keys"] == true;
                 // Only a positive answer is reused, so a Server that gains the
                 // capability is noticed on the next request.
@@ -287,7 +304,8 @@ impl DurableWorkflow {
                         input,
                         request_id,
                     )
-                    .await?;
+                    .await
+                    .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
             }
             Backend::Fake(fake) => fake.record_signal(workflow_id, name, &input)?,
         }
@@ -410,6 +428,7 @@ pub struct WorkflowInstance {
     run_id: Option<String>,
     workflow_type: Option<String>,
     target: Target,
+    runtime: Option<Arc<RuntimeContext>>,
 }
 
 #[allow(clippy::large_enum_variant)]
@@ -420,12 +439,13 @@ enum Target {
 }
 
 impl WorkflowInstance {
-    fn started(handle: WorkflowHandle) -> Self {
+    fn started(handle: WorkflowHandle, runtime: Option<Arc<RuntimeContext>>) -> Self {
         Self {
             id: handle.workflow_id.clone(),
             run_id: handle.run_id.clone(),
             workflow_type: Some(handle.workflow_type.clone()),
             target: Target::Server(handle),
+            runtime,
         }
     }
 
@@ -464,7 +484,10 @@ impl WorkflowInstance {
     pub async fn signal<T: Serialize>(&self, name: &str, input: T) -> Result<()> {
         match &self.target {
             Target::Server(handle) => {
-                handle.signal(name, input).await?;
+                handle
+                    .signal(name, input)
+                    .await
+                    .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
             }
             Target::Fake(fake) => fake.record_signal(&self.id, name, &input)?,
         }
@@ -483,7 +506,10 @@ impl WorkflowInstance {
         input: T,
     ) -> Result<R> {
         let value = match &self.target {
-            Target::Server(handle) => handle.query(name, input).await?,
+            Target::Server(handle) => handle
+                .query(name, input)
+                .await
+                .map_err(|error| runtime_error(self.runtime.as_deref(), error))?,
             Target::Fake(fake) => fake.record_query(&self.id, name, &input)?,
         };
         Ok(serde_json::from_value(value)?)
@@ -501,7 +527,10 @@ impl WorkflowInstance {
         input: T,
     ) -> Result<R> {
         let value = match &self.target {
-            Target::Server(handle) => handle.update(name, input, None).await?,
+            Target::Server(handle) => handle
+                .update(name, input, None)
+                .await
+                .map_err(|error| runtime_error(self.runtime.as_deref(), error))?,
             Target::Fake(fake) => fake.record_update(&self.id, name, &input)?,
         };
         Ok(serde_json::from_value(value)?)
@@ -527,7 +556,10 @@ impl WorkflowInstance {
         options: WorkflowResultOptions,
     ) -> Result<R> {
         match &self.target {
-            Target::Server(handle) => Ok(handle.result_typed(options).await?),
+            Target::Server(handle) => handle
+                .result_typed(options)
+                .await
+                .map_err(|error| runtime_error(self.runtime.as_deref(), error)),
             Target::Fake(fake) => Ok(serde_json::from_value(fake.record_result(&self.id)?)?),
         }
     }
@@ -544,11 +576,21 @@ impl WorkflowInstance {
         };
         match &self.target {
             Target::Server(handle) => {
-                handle.cancel(options).await?;
+                handle
+                    .cancel(options)
+                    .await
+                    .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
             }
             Target::Fake(fake) => fake.record_cancel(&self.id, reason),
         }
         Ok(())
+    }
+}
+
+fn runtime_error(runtime: Option<&RuntimeContext>, error: durable_workflow::Error) -> Error {
+    match runtime {
+        Some(runtime) => runtime.report(error),
+        None => error.into(),
     }
 }
 
