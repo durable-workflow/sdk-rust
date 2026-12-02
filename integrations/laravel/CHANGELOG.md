@@ -5,6 +5,14 @@
 - Corrected the worker command and added the Serde dependencies required by the
   Laravel for Rust examples. (#388)
 
+## 0.3.1
+
+### Fixed
+
+- Requires Durable Workflow Rust SDK 5.1.0 or later in the 5.x series. JSON
+  numbers supplied through Laravel for Rust keep their numeric wire types when
+  `serde_json` has `arbitrary_precision` enabled.
+
 ## 0.3.0
 
 ### Changed
