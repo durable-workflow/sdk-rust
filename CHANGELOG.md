@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- `serde_json` numbers retain their Avro long or double representation when
+  `arbitrary_precision` is enabled, including in Laravel integrations. Payloads
+  already stored as maps containing `$serde_json::private::Number` stay in that
+  form in history and in other SDKs that read them. (#389)
+
 ## 5.0.0
 
 ### Breaking changes

@@ -8,13 +8,14 @@
 //! ```sh
 //! cargo build --example laravel_app
 //! DURABLE_WORKFLOW_RUNTIME_URL=http://127.0.0.1:8080 DURABLE_WORKFLOW_TOKEN=... \
-//!   LARAVEL_APP_BIN=target/debug/examples/laravel_app \
+//!   LARAVEL_APP_BIN=target/debug/examples/laravel_app OFFICIAL_AVRO_PYTHON=python3 \
 //!   cargo test --test server -- --ignored --nocapture
 //! ```
 
 mod support;
 
-use std::io::{BufRead, BufReader};
+use std::io::{BufRead, BufReader, Write};
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -24,7 +25,7 @@ use durable_workflow_laravel::{DurableWorkflow, StartOptions};
 use laravel::config::Env;
 use laravel::testing::MakesHttpRequests;
 
-use support::app::{Approval, ORDER_WORKFLOW, Order, Receipt, order_workflow_id};
+use support::app::{Approval, NUMBERS_WORKFLOW, ORDER_WORKFLOW, Order, Receipt, order_workflow_id};
 
 fn required(name: &str) -> String {
     std::env::var(name).unwrap_or_else(|_| panic!("set {name}"))
@@ -143,6 +144,27 @@ async fn wait_for_status(app: &laravel::Application, workflow_id: &str, expected
     }
 }
 
+fn check_activity_numbers_with_python(payload: &str) {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut python = Command::new(required("OFFICIAL_AVRO_PYTHON"))
+        .arg(root.join("scripts/ci/official-avro-consumers/consume.py"))
+        .args(["--laravel-numbers", "-"])
+        .arg(root.join("schema/durable_workflow.protocol.Value.v1.avsc"))
+        .stdin(Stdio::piped())
+        .spawn()
+        .expect("start the official Apache Avro Python consumer");
+    python
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(payload.as_bytes())
+        .unwrap();
+    assert!(
+        python.wait().unwrap().success(),
+        "Python decodes an Avro long and double from the Laravel activity"
+    );
+}
+
 #[laravel::test]
 #[ignore = "requires a Durable Workflow Server and the built laravel_app example"]
 async fn a_laravel_app_runs_workflows_on_a_real_server() {
@@ -242,6 +264,31 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
         json!(receipt.approval).to_string().contains("otwell"),
         "{receipt:?}"
     );
+
+    let numbers = workflows.start(NUMBERS_WORKFLOW, ()).await.unwrap();
+    numbers
+        .result_with::<Value>(WorkflowResultOptions {
+            poll_interval: Duration::from_millis(250),
+            timeout: Duration::from_secs(60),
+        })
+        .await
+        .unwrap();
+    let history = workflows
+        .client()
+        .unwrap()
+        .export_workflow_history(numbers.id(), numbers.run_id().unwrap())
+        .await
+        .unwrap();
+    let result = history["history_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|event| {
+            event["type"] == "ActivityCompleted" || event["event_type"] == "ActivityCompleted"
+        })
+        .and_then(|event| event["payload"]["result"]["blob"].as_str())
+        .expect("the remote activity recorded a result envelope");
+    check_activity_numbers_with_python(result);
 
     let (status, stderr) = worker.terminate().await;
     assert!(

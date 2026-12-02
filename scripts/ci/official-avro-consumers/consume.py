@@ -4,9 +4,11 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import io
 from pathlib import Path
 import struct
+import sys
 
 import avro
 from avro import io as avro_io
@@ -19,7 +21,8 @@ EXPECTED_AVRO_VERSION = "1.12.2"
 
 def main() -> int:
     parser = argparse.ArgumentParser()
-    parser.add_argument("payload", type=Path)
+    parser.add_argument("--laravel-numbers", action="store_true")
+    parser.add_argument("payload", type=Path, help="payload file, or - for base64 on stdin")
     parser.add_argument("schema", type=Path)
     arguments = parser.parse_args()
 
@@ -28,7 +31,11 @@ def main() -> int:
             f"expected official Python avro {EXPECTED_AVRO_VERSION}, got {avro.__version__}"
         )
 
-    frame = arguments.payload.read_bytes()
+    frame = (
+        base64.b64decode(sys.stdin.buffer.read(), validate=True)
+        if arguments.payload == Path("-")
+        else arguments.payload.read_bytes()
+    )
     if frame[:10] != MAGIC_AND_FINGERPRINT:
         raise AssertionError("Rust payload has the wrong single-object header")
 
@@ -39,6 +46,15 @@ def main() -> int:
         raise AssertionError("official Python consumer left trailing datum bytes")
 
     entries = datum["value"]["entries"]
+    if arguments.laravel_numbers:
+        if {key: entry["value"] for key, entry in entries.items()} != {
+            "n": {"long": 0},
+            "x": {"double": 1.5},
+        }:
+            raise AssertionError("the Laravel activity must record an Avro long and double")
+        print(f"official Python avro {avro.__version__} decoded Laravel activity numbers")
+        return 0
+
     if entries["empty_array"]["value"]["items"] != []:
         raise AssertionError("official Python consumer lost the nested empty array")
     if entries["empty_map"]["value"]["entries"] != {}:
