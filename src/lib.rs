@@ -6,6 +6,7 @@ mod activity_hydration;
 mod activity_lease;
 mod activity_retry;
 mod avro_json_numbers;
+mod avro_value_de;
 mod cancellation_context;
 mod cancellation_replay_clock;
 mod cancellation_scope;
@@ -2950,30 +2951,8 @@ impl AvroValue {
         }
     }
 
-    fn into_serde_value(self) -> serde_value::Value {
-        use serde_value::Value as SerdeValue;
-
-        match self {
-            Self::Null => SerdeValue::Unit,
-            Self::Boolean(value) => SerdeValue::Bool(value),
-            Self::Long(value) => SerdeValue::I64(value),
-            Self::Double(value) => SerdeValue::F64(value),
-            Self::Bytes(value) => SerdeValue::Bytes(value),
-            Self::String(value) => SerdeValue::String(value),
-            Self::Array(values) => {
-                SerdeValue::Seq(values.into_iter().map(Self::into_serde_value).collect())
-            }
-            Self::Map(values) => SerdeValue::Map(
-                values
-                    .into_iter()
-                    .map(|(key, value)| (SerdeValue::String(key), value.into_serde_value()))
-                    .collect(),
-            ),
-        }
-    }
-
     pub fn deserialize<T: DeserializeOwned>(self) -> Result<T> {
-        self.into_serde_value().deserialize_into().map_err(|error| {
+        T::deserialize(avro_value_de::Decode(self)).map_err(|error| {
             Error::Codec(format!(
                 "avro_value_type_mismatch: could not adapt decoded value: {error}"
             ))
