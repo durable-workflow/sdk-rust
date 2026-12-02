@@ -19354,6 +19354,31 @@ impl ConditionWaitCall {
         self.poll_open_condition(options, false)
     }
 
+    /// Take a cancellation delivered at this wait's cursor, which every scalar
+    /// condition does before it evaluates its predicate. `None` means none was.
+    fn poll_scalar_cancellation(
+        mut self: Pin<&mut Self>,
+    ) -> Option<Poll<Result<ConditionWaitResult>>> {
+        let ctx = self.ctx.clone();
+        let mut state = match ctx.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Some(Poll::Ready(Err(Error::WorkflowStatePoisoned))),
+        };
+        let cursor = state.command_cursor;
+        match state.prepare_scalar_cancellation(
+            cursor,
+            CancellationCallKind::Condition,
+            &self.parallel_group_path,
+        ) {
+            Ok(true) => {
+                self.opened_wait = true;
+                Some(Poll::Pending)
+            }
+            Ok(false) => None,
+            Err(error) => Some(Poll::Ready(Err(error))),
+        }
+    }
+
     /// Replay a scalar wait that recorded no command when it first ran, which
     /// happens only when it resolved at once: satisfied, or timed out with a
     /// zero timeout. It must resolve the same way now, because opening a wait
@@ -19362,25 +19387,8 @@ impl ConditionWaitCall {
         mut self: Pin<&mut Self>,
         options: ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
-        {
-            let ctx = self.ctx.clone();
-            let mut state = match ctx.state.lock() {
-                Ok(state) => state,
-                Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-            };
-            let cursor = state.command_cursor;
-            match state.prepare_scalar_cancellation(
-                cursor,
-                CancellationCallKind::Condition,
-                &self.parallel_group_path,
-            ) {
-                Ok(true) => {
-                    self.opened_wait = true;
-                    return Poll::Pending;
-                }
-                Ok(false) => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
+        if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
+            return poll;
         }
         let predicate_result = {
             let _clock = replay_clock::Guard::unavailable();
@@ -19410,25 +19418,15 @@ impl ConditionWaitCall {
         options: ValidatedConditionWaitOptions,
         recorded_wait: bool,
     ) -> Poll<Result<ConditionWaitResult>> {
+        if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
+            return poll;
+        }
         let initial_group_condition = {
             let ctx = self.ctx.clone();
-            let mut state = match ctx.state.lock() {
+            let state = match ctx.state.lock() {
                 Ok(state) => state,
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
             };
-            let cursor = state.command_cursor;
-            match state.prepare_scalar_cancellation(
-                cursor,
-                CancellationCallKind::Condition,
-                &self.parallel_group_path,
-            ) {
-                Ok(true) => {
-                    self.opened_wait = true;
-                    return Poll::Pending;
-                }
-                Ok(false) => {}
-                Err(error) => return Poll::Ready(Err(error)),
-            }
             !recorded_wait
                 && self.parallel_group_path.first().is_some_and(|root| {
                     state
