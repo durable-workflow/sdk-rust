@@ -2699,9 +2699,14 @@ impl std::error::Error for PayloadTypeMismatch {}
 
 impl PayloadTypeMismatch {
     /// The `failure` object of the fenced workflow-task failure request.
+    ///
+    /// Native treats a task failure message containing `replay failed` as
+    /// needing operator repair and stops redelivering the task. The fixed
+    /// wording never contains it, and an activity name, type name or decoder
+    /// diagnostic that does is rewritten so the task stays recoverable.
     fn task_failure(&self) -> Value {
         let mut failure = json!({
-            "message": self.to_string(),
+            "message": without_repair_marker(self.to_string()),
             "type": PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE,
             "reason": PAYLOAD_TYPE_MISMATCH,
         });
@@ -2710,6 +2715,18 @@ impl PayloadTypeMismatch {
         }
         failure
     }
+}
+
+/// Break every ASCII-case-insensitive `replay failed` in a task failure message.
+fn without_repair_marker(message: String) -> String {
+    const MARKER: &str = "replay failed";
+    let mut message = message;
+    // ASCII lowercasing keeps byte offsets, so a match maps back one to one.
+    while let Some(index) = message.to_ascii_lowercase().find(MARKER) {
+        let space = index + "replay".len();
+        message.replace_range(space..space + 1, "-");
+    }
+    message
 }
 
 impl ReplayFailure {

@@ -180,6 +180,53 @@ fn unusable_result_sequences_still_fault_without_a_sequence() {
 }
 
 #[test]
+fn task_fault_message_wording_is_pinned_and_never_requests_repair() {
+    let mut worker = worker();
+    worker.register_workflow("incompatible", |ctx, _| async move {
+        Ok(json!(ctx
+            .activity_typed::<_, i64>(ACTIVITY, ())
+            .await
+            .unwrap_or_default()))
+    });
+    let Err(Error::PayloadTypeMismatch(mismatch)) =
+        worker.execute_workflow_task_decision(task("incompatible", history_through_result()))
+    else {
+        panic!("expected a payload type mismatch");
+    };
+    let message = mismatch.task_failure()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(
+        message,
+        "payload_type_mismatch: the ActivityCompleted result of activity \
+         \"decode-recovery.map\" at history sequence 5 cannot bind to i64 \
+         (codec error: avro_value_type_mismatch: could not adapt decoded value: \
+         Invalid type map. Expected i64)"
+    );
+    // Native 3.33.2 stops redelivering a task whose failure message says this.
+    assert!(!message.to_ascii_lowercase().contains("replay failed"));
+
+    // Caller-supplied text cannot reintroduce the marker.
+    let hostile = PayloadTypeMismatch {
+        event: "ActivityCompleted".into(),
+        sequence: Some(5),
+        activity_type: "Replay Failed".into(),
+        rust_type: "replay failed".into(),
+        message: "REPLAY FAILED, replay failedreplay failed".into(),
+    };
+    let message = hostile.task_failure()["message"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(!message.to_ascii_lowercase().contains("replay failed"));
+    assert!(message.contains("\"Replay-Failed\""));
+    assert!(message.contains("cannot bind to replay-failed"));
+    assert!(message.contains("REPLAY-FAILED, replay-failedreplay-failed"));
+    assert_eq!(hostile.task_failure()["reason"], "payload_type_mismatch");
+}
+
+#[test]
 fn caught_mismatch_still_faults_when_the_workflow_keeps_going() {
     let mut worker = worker();
     worker.register_workflow("keeps-going", |ctx, _| async move {
