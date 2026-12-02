@@ -182,6 +182,17 @@ impl DurableWorkflow {
         self.workflow(workflow_id).signal(name, input).await
     }
 
+    /// Whether the Server deduplicates caller command keys. The fake always does.
+    pub(crate) async fn deduplicates_signal_request_ids(&self) -> Result<bool> {
+        match &self.backend {
+            Backend::Client(client) => {
+                let info = client.cluster_info().await?;
+                Ok(info["capabilities"]["command_request_keys"] == true)
+            }
+            Backend::Fake(_) => Ok(true),
+        }
+    }
+
     /// Send the signal `name` with `input` to exactly the run `run_id`, with the caller command
     /// key `request_id`, as a signal URL does.
     pub(crate) async fn signal_run_with_request_id(

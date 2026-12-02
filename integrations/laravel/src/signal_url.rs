@@ -8,8 +8,10 @@
 //! - `GET` shows a confirmation page and sends nothing, so mail scanners and link previews
 //!   that fetch the link don't deliver the signal. `HEAD` sends nothing either.
 //! - `POST`, from that page's button or from a client, sends the signal to exactly the minted
-//!   run with the minted request ID. A Server that keeps command request keys (native 3.9.0
-//!   and later) records one signal however many times the URL is posted.
+//!   run with the minted request ID. The Server must deduplicate request IDs
+//!   (`capabilities.command_request_keys`, native 3.9.0 and later), so it records one signal
+//!   however many times the URL is posted. Against any other Server, `POST` is refused with
+//!   `501 Not Implemented` and sends nothing.
 //!
 //! Every request needs a valid, unexpired signature. The routes also apply a per-client rate
 //! limit and a small body limit.
@@ -119,6 +121,21 @@ impl fmt::Debug for SignalUrl {
 }
 
 impl DurableWorkflow {
+    /// Whether the Server deduplicates signal request IDs
+    /// (`capabilities.command_request_keys`, native Server 3.9.0 and later).
+    ///
+    /// Signal URLs deliver only when it does: the [`routes`] refuse a `POST` with
+    /// `501 Not Implemented` otherwise, because each request would record another
+    /// signal. Check it when the application boots to find a mismatch early. The
+    /// fake always answers `true`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the SDK's error when the Server's cluster information can't be read.
+    pub async fn signal_urls_supported(&self) -> Result<bool> {
+        self.deduplicates_signal_request_ids().await
+    }
+
     /// A URL that sends the signal `name` with `input` to the run `run_id` of the workflow
     /// `workflow_id`, once, until `expires`: a span from now, such as `3.days()`, or a
     /// [`Moment`].
@@ -234,6 +251,23 @@ async fn deliver(
     request: Request,
 ) -> laravel::Result<StatusCode> {
     let signed = signed(&request)?;
+    // Without command request keys, every POST would record another signal, so
+    // the URL would not be single-use. Refuse rather than deliver.
+    match workflows.signal_urls_supported().await {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(laravel::abort_with(
+                StatusCode::NOT_IMPLEMENTED,
+                "Signal URLs need a Server that deduplicates signal request IDs.",
+            ));
+        }
+        Err(_) => {
+            return Err(laravel::abort_with(
+                StatusCode::BAD_GATEWAY,
+                "The signal wasn't sent.",
+            ));
+        }
+    }
     match workflows
         .signal_run_with_request_id(
             &signed.workflow_id,

@@ -22,7 +22,8 @@ Both kinds of workflow can live side by side while you move them over one at a t
 | `run.sleep(3.days())` | `ctx.sleep(Duration::from_secs(3 * 86_400))` | A durable timer kept by the Server. |
 | `run.wait_for::<T>(token)` and `workflow::resume(token, value)` | A signal: `workflows.signal(id, "approve", value)` and, in the workflow, `ctx.next_signal("approve")` | Signals are addressed by workflow ID and name, not by a token. |
 | `run.inbox_for::<T>(token)` and `Inbox::next` | `ctx.next_signal(name)` in a loop, or a message stream (`ctx.message_stream(name)`) | Each call returns the next signal in arrival order, including signals sent before the workflow reached it. |
-| `Wait::resume_url` / `webhook_url` | A route in your application that calls `DurableWorkflow::signal` or `update` | You choose the URL, its authentication and its validation. |
+| `Wait::resume_url` | `DurableWorkflow::signal_url(id, run_id, name, value, expires)` and `signal_url::routes` | A signed link for one signal to one run. `GET` asks for confirmation, and `POST` sends the signal once. |
+| `webhook_url` | A route in your application that calls `DurableWorkflow::signal` or `update` | You choose the URL, its authentication and its validation. |
 | `Wait::timeout(5.days())` | `ctx.next_signal("approve").timeout(Duration::from_secs(5 * 86_400))` | Returns `None` when the deadline passes, as Laravel does. |
 | `workflow::cancel(run_id)` | `workflows.cancel(id, Some("reason"))` | Cooperative cancellation scopes are available too. |
 | `workflow::find(run_id)` / `RunInfo` | `client.describe_workflow(id)`, run history and Waterline | |
@@ -75,6 +76,24 @@ signal with that name in arrival order, and a timed-out call consumes nothing. A
 keeps values only once a run has claimed it. A Durable Workflow run keeps every signal sent to it
 while it is open. `ctx.wait_signal` is different: it waits only for a signal delivered after the
 wait opens.
+
+### Sending the decision from an email link
+
+`DurableWorkflow::signal_url` takes the place of `resume_url`. It builds a signed link that sends
+one signal with fixed arguments to one run, until it expires:
+
+```rust
+let approve = workflows
+    .signal_url(workflow.id(), run_id, "decide", Decision::Approved, 3.days())?
+    .build()?;
+```
+
+Register `durable_workflow_laravel::signal_url::routes` to serve it. A `GET` of the link shows a
+confirmation page and sends nothing, so mail scanners that open links don't approve anything. The
+page's button posts the link, which sends the signal. Every post of one link carries the same
+request ID, so the Server records the signal once. Signal URLs therefore need a Server that
+deduplicates request IDs (native Server 3.9.0 and later), and refuse to send otherwise. See the
+[crate README](../integrations/laravel/README.md#send-a-signal-from-a-link) for the details.
 
 ## What you gain
 

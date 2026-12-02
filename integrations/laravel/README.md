@@ -114,6 +114,45 @@ waits for the typed result (`result::<T>()`). `workflows.workflow(id)` returns t
 instance for a workflow started elsewhere, such as in an earlier request. `DurableWorkflow::client()`
 returns the SDK client for everything else.
 
+## Send a signal from a link
+
+`signal_url` builds a signed link that sends one signal, with fixed arguments, to one workflow
+run, such as an "Approve" button in an email. Register the routes that serve it, outside groups
+that need a session or CSRF token, because the signature is the authorization:
+
+```rust
+use durable_workflow_laravel::{DurableWorkflow, WorkflowInstance};
+use laravel::time::ToSpan;
+
+fn approve_link(workflows: &DurableWorkflow, workflow: &WorkflowInstance) -> laravel::Result<String> {
+    let run_id = workflow.run_id().expect("the run that the link targets");
+    workflows
+        .signal_url(workflow.id(), run_id, "decide", "approved", 3.days())
+        .map_err(|error| laravel::abort_with(500, error.to_string()))?
+        .build()
+}
+
+// In the application's routing:
+// routing.api(durable_workflow_laravel::signal_url::routes);
+```
+
+- The link carries the workflow ID, run ID, signal name, arguments, a random request ID and the
+  expiry. Laravel signs all of them with `APP_KEY`, so a changed or expired link gets `403`.
+- `GET` shows a confirmation page and sends nothing, so mail scanners that open links don't send
+  the signal. The page's button sends a `POST`, which sends the signal to exactly that run.
+- Every `POST` of one link sends the same request ID, and the Server records the signal once.
+  Signal URLs therefore need a Server that deduplicates request IDs
+  (`capabilities.command_request_keys`, native Server 3.9.0 and later). Against any other
+  Server, `POST` is refused with `501 Not Implemented` and sends nothing.
+  `workflows.signal_urls_supported()` reports which case applies.
+- Once the run has finished or continued as new, the link answers `410 Gone`.
+- Anyone with the link can send the signal until it expires and can read its arguments. Choose
+  a short expiry, and put no secrets in the arguments, which are limited to 2 KiB of JSON.
+- The routes allow 30 requests a minute per client.
+
+Read the signal in the workflow with `ctx.next_signal(name)`, which also returns a signal sent
+before the workflow reached the read.
+
 ## Run a worker
 
 ```sh
