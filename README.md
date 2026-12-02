@@ -647,9 +647,8 @@ canonical cancellation refreshes retain their five-second budget.
 ### Workflow time and the replay clock
 
 `WorkflowContext::replay_now()` returns a replay-safe UTC
-`chrono::DateTime<Utc>` that advances with consumed history. Every replay of
-the same history returns the same values, so workflow code can use it for
-deadlines and elapsed time.
+`durable_workflow::jiff::Timestamp` that advances with consumed history.
+Workflow code can use it for replay-safe deadlines and elapsed time.
 
 - **At workflow entry**, before any durable step, it returns the run's start
   from the workflow task's `replay_clock` carrier (`WorkerReplayClock` v1, sent
@@ -675,10 +674,10 @@ between two reads taken after two durable steps is their recorded elapsed time:
 
 ```rust,no_run
 use std::time::Duration;
-use durable_workflow::{json, Worker};
+use durable_workflow::{jiff::SignedDuration, json, Worker};
 # fn configure(worker: &mut Worker) {
 worker.register_workflow("orders.wait-ready", |ctx, args| async move {
-    let deadline = ctx.replay_now()? + chrono::Duration::hours(1);
+    let deadline = ctx.replay_now()? + SignedDuration::from_hours(1);
     while ctx.replay_now()? < deadline {
         if ctx.activity("orders.poll", args.clone()).await? == json!(true) {
             return Ok(json!("ready"));
@@ -863,13 +862,15 @@ members keep running unless cancelled.
 
 Opt a worker into the explicit policies its workflows use:
 
-```rust
-use durable_workflow::{ParallelFailurePolicy, Worker};
+```rust,no_run
+use durable_workflow::{Client, ParallelFailurePolicy, Worker};
+# fn configure(client: Client) {
 
 let worker = Worker::new(client, "payments").parallel_group_policies([
     ParallelFailurePolicy::CancelRemaining,
     ParallelFailurePolicy::Settle,
 ]);
+# }
 ```
 
 - `ctx.parallel_cancel_remaining(operations).await` raises the first recorded
