@@ -5,6 +5,7 @@ mod activity_error;
 mod activity_hydration;
 mod activity_lease;
 mod activity_retry;
+mod avro_json_numbers;
 mod avro_value_de;
 mod cancellation_context;
 mod cancellation_replay_clock;
@@ -2834,8 +2835,13 @@ impl PartialEq for AvroValue {
 impl AvroValue {
     fn from_serialize<T: Serialize>(value: &T) -> Result<Self> {
         Self::from_serde_value(
-            serde_value::to_value(value).map_err(|error| {
-                Error::Codec(format!("could not adapt value for Avro: {error}"))
+            serde_value::to_value(avro_json_numbers::Preserve(value)).map_err(|error| {
+                let cause = error.to_string();
+                if cause == avro_json_numbers::INTEGER_OVERFLOW {
+                    Error::Codec(cause)
+                } else {
+                    Error::Codec(format!("could not adapt value for Avro: {error}"))
+                }
             })?,
         )
     }
@@ -2853,12 +2859,9 @@ impl AvroValue {
             SerdeValue::U8(value) => Ok(Self::Long(i64::from(value))),
             SerdeValue::U16(value) => Ok(Self::Long(i64::from(value))),
             SerdeValue::U32(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::U64(value) => i64::try_from(value).map(Self::Long).map_err(|_| {
-                Error::Codec(
-                    "integer_overflow: Avro Value long must be within signed 64-bit range"
-                        .to_string(),
-                )
-            }),
+            SerdeValue::U64(value) => i64::try_from(value)
+                .map(Self::Long)
+                .map_err(|_| Error::Codec(avro_json_numbers::INTEGER_OVERFLOW.to_string())),
             SerdeValue::F32(value) => Self::finite_double(f64::from(value)),
             SerdeValue::F64(value) => Self::finite_double(value),
             SerdeValue::Char(value) => Ok(Self::String(value.to_string())),

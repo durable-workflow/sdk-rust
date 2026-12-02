@@ -1,0 +1,42 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.codec-regression/v1",
+  "id": "serde-json-arbitrary-precision-numbers",
+  "protocol": {
+    "codec": "avro",
+    "schema": "durable_workflow.protocol.Value",
+    "version": "1",
+    "fingerprint": "e2a33dff55802237"
+  },
+  "bindings": [
+    "rust"
+  ],
+  "value": {
+    "type": "map",
+    "serde_input": "serde_json/arbitrary_precision",
+    "entries": [
+      {
+        "key": "n",
+        "value": {
+          "type": "long",
+          "value": "0"
+        }
+      },
+      {
+        "key": "x",
+        "value": {
+          "type": "double",
+          "value": "1.5"
+        }
+      }
+    ]
+  },
+  "framing": {
+    "encoding": "avro-single-object",
+    "wire_base64": "wwHioz3/VYAiNw4EAm4EAAJ4BgAAAAAAAPg/AA=="
+  },
+  "failure_policy": {
+    "operation": "round_trip",
+    "error": null
+  }
+}

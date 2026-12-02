@@ -234,6 +234,9 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo test --locked --all-targets --all-features
       - run: cargo test --locked --doc --all-features
+      - name: Check Avro numbers with serde_json arbitrary precision
+        if: ${{ matrix.rust == 'stable' }}
+        run: cargo test --locked --features serde_json/arbitrary_precision --lib avro_json_numbers::tests
       - name: Check explicit Rust 1.86 compatibility without default features
         if: ${{ matrix.rust == '1.86.0' }}
         run: cargo check --locked --no-default-features --features msrv-1-86
@@ -800,9 +803,14 @@ jobs:
             sleep 1
           done
           curl --fail --silent "$DURABLE_WORKFLOW_RUNTIME_URL/api/ready" > /dev/null
+      - name: Install the official Python Avro binding for Laravel wire verification
+        run: |
+          python3 -m venv --without-pip "${RUNNER_TEMP}/official-avro-python"
+          python3 -I -m pip --python "${RUNNER_TEMP}/official-avro-python/bin/python" install --requirement ../../scripts/ci/official-avro-consumers/requirements.txt
       - name: Run workflows through the Laravel application and its worker command
         run: |
           set -euo pipefail
+          OFFICIAL_AVRO_PYTHON="${RUNNER_TEMP}/official-avro-python/bin/python" \
           LARAVEL_APP_BIN="$PWD/target/debug/examples/laravel_app" \
             cargo test --locked --test server -- --ignored --nocapture --test-threads=1 2>&1 | tee laravel-server-results.log
           grep -F 'PASS: Laravel app' laravel-server-results.log >> "$GITHUB_STEP_SUMMARY"
