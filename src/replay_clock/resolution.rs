@@ -7,6 +7,7 @@
 //! Workflow Core does (`WorkflowFiberRunner::satisfiedConditionReplayClock`).
 use super::{durable_event_sequence, parse, recorded_time_field, HashMap, HistoryEvent, Value};
 use crate::wire_time::{self, Timestamp};
+use std::sync::{Arc, Mutex};
 
 /// The worker capability that receives candidates and authors the policy.
 pub(crate) const CAPABILITY: &str = "condition_wait_resolution_clock";
@@ -21,15 +22,30 @@ const AUTHORING: &str = "condition_wait_resolution_clock_authoring";
 const SCHEMA: &str = "durable-workflow.condition-wait-resolution-clock/v1";
 
 /// The resolution clock evidence one workflow task claim carries.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Claim {
     /// The lease may author `task_start_v1` and confirm a marked wait.
     pub(crate) authoring: bool,
-    /// The task resumes the run for a signal, so an implicit wake of a
-    /// marked wait needs the completion's confirmation.
-    pub(crate) signal_resume: bool,
     /// The candidate object and the one physical wait that may consume it.
     candidate: Option<(String, Value)>,
+    /// The wait an earlier replay pass on this same claim confirmed. Work the
+    /// claim committed after it (a scope opening or delivery between passes)
+    /// is that wait's own continuation, not an earlier task's.
+    confirmed: Arc<Mutex<Option<String>>>,
+}
+
+impl Claim {
+    pub(crate) fn confirmed_on_claim(&self, wait: &str) -> bool {
+        self.confirmed
+            .lock()
+            .is_ok_and(|confirmed| confirmed.as_deref() == Some(wait))
+    }
+
+    pub(crate) fn remember_confirmation(&self, wait: &str) {
+        if let Ok(mut confirmed) = self.confirmed.lock() {
+            *confirmed = Some(wait.to_owned());
+        }
+    }
 }
 
 /// Read the claim. A candidate without its wait, or a wait without its
@@ -39,21 +55,12 @@ pub(crate) fn read_claim(task: &Value) -> Claim {
         .get(WAIT_ID)
         .and_then(Value::as_str)
         .filter(|wait| !wait.is_empty());
-    let text = |field: &str| {
-        task.get(field)
-            .and_then(Value::as_str)
-            .filter(|text| !text.is_empty())
-    };
-    let signal_resume = match task.get("resume_source_kind") {
-        Some(kind) => kind == "workflow_signal",
-        None => text("workflow_signal_id").is_some() && text("signal_name").is_some(),
-    };
     Claim {
         authoring: task.get(AUTHORING) == Some(&Value::Bool(true)),
-        signal_resume,
         candidate: wait
             .zip(task.get(CLOCK))
             .map(|(wait, clock)| (wait.to_owned(), clock.clone())),
+        confirmed: Arc::default(),
     }
 }
 

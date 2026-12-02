@@ -746,11 +746,16 @@ impl WorkflowState {
     }
 
     /// A recorded marked wait that this execution resolves satisfied
-    /// (.github#525). An implicit signal wake confirms the exact physical wait
-    /// on a lease that may author the policy; a receipt-ordered wait's
-    /// explicit `resolve_condition_wait` is its own decision. A candidate
-    /// bound to that wait then sets the clock exactly as replay will read the
-    /// recorded object. Any other wait keeps the prior value.
+    /// (.github#525, server#1424 rules 2-4). The first task that runs past an
+    /// implicitly resolved wait confirms the exact physical wait on a lease
+    /// that may author the policy, whatever resumed the run. A
+    /// receipt-ordered wait's explicit `resolve_condition_wait` is its own
+    /// decision. A candidate bound to that wait then sets the clock exactly as
+    /// replay will read the recorded object; without one the prior value is
+    /// kept.
+    ///
+    /// A wait whose continuation already committed in an earlier task is
+    /// never confirmed late: that code read the prior value, so it is kept.
     pub(super) fn resolve_marked_condition(&mut self, sequence: u64, implicit: bool) {
         let history = Arc::clone(&self.history_events);
         let Some(opening) = resolution::opening(&history, sequence)
@@ -759,7 +764,6 @@ impl WorkflowState {
             return;
         };
         if implicit {
-            let claim = &self.condition_resolution_claim;
             let Some(wait) = opening
                 .payload
                 .get("condition_wait_id")
@@ -768,18 +772,44 @@ impl WorkflowState {
             else {
                 return;
             };
+            let claim = &self.condition_resolution_claim;
             if !claim.authoring
-                || !claim.signal_resume
                 || crate::condition_input_order::marked(&opening.payload)
+                || (!claim.confirmed_on_claim(wait) && self.marked_continuation_committed(opening))
             {
                 return;
             }
+            claim.remember_confirmation(wait);
             self.condition_resolution_confirmation = Some(wait.to_owned());
         }
         if let Some(time) = resolution::first_execution(&self.condition_resolution_claim, opening) {
             self.replay_clock.at_entry = false;
             self.replay_clock.time = time;
         }
+    }
+
+    /// Whether the code after this wait already committed durable work in an
+    /// earlier task. A marked wait is a root wait outside every parallel group
+    /// and selection, and Rust authors durable calls only from that root
+    /// future (untracked concurrent calls are unsupported; groups and
+    /// selections resolve before the root continues). So while the root
+    /// waits here no other branch authors a step, and replay has consumed
+    /// every step authored before it, including its own reopen chain. Any
+    /// recorded command still ahead of the cursor, other than another
+    /// physical wait of this same occurrence, is this wait's continuation.
+    fn marked_continuation_committed(&self, opening: &HistoryEvent) -> bool {
+        let occurrence = opening
+            .payload
+            .get("condition_wait_occurrence_id")
+            .and_then(Value::as_str);
+        self.recorded_commands
+            .get(self.command_cursor..)
+            .unwrap_or_default()
+            .iter()
+            .any(|command| {
+                !matches!(command, RecordedCommand::ConditionWait { occurrence_id, .. }
+                    if Some(occurrence_id.as_str()) == occurrence)
+            })
     }
 
     /// The clock after a scalar signal wait returns its delivery (.github#215).

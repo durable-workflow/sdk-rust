@@ -668,8 +668,9 @@ Workflow code can use it for replay-safe deadlines and elapsed time.
   returns that clock's instant. The worker registers
   `condition_wait_resolution_clock`, and on a lease that allows it, every new
   root condition wait outside a cancellation scope opts in. The Server fixes the
-  instant when it creates the resuming task. When a signal satisfies an opted-in
-  wait, the worker confirms that wait on the completion and reads the instant.
+  instant when it creates the resuming task. The first task that runs past a
+  satisfied opted-in wait confirms that wait on its completion and reads the
+  instant bound to it.
   Replay reads the same instant from `ConditionWaitSatisfied`, so the first
   execution and every replay agree. A satisfaction recorded without the clock
   keeps the previous value, as above. A recorded clock that is invalid makes the

@@ -138,9 +138,9 @@ fn text(time: Result<Timestamp>) -> Option<String> {
 }
 
 #[test]
-fn claim_reads_authoring_signal_resume_and_a_bound_candidate() {
+fn claim_reads_authoring_and_a_bound_candidate() {
     let claim = read_claim(&signal_task(Some(clock(RESOLVED))));
-    assert!(claim.authoring && claim.signal_resume);
+    assert!(claim.authoring);
     let opening = &live(true)[1];
     assert_eq!(
         resolution::first_execution(&claim, opening),
@@ -166,16 +166,6 @@ fn claim_reads_authoring_signal_resume_and_a_bound_candidate() {
         resolution::first_execution(&read_claim(&other), opening),
         None
     );
-    // A signal task without the kind is still a signal resume; others are not.
-    let mut implied = signal_task(None);
-    implied
-        .as_object_mut()
-        .unwrap()
-        .remove("resume_source_kind");
-    assert!(read_claim(&implied).signal_resume);
-    let mut update = signal_task(None);
-    update["resume_source_kind"] = json!("workflow_update");
-    assert!(!read_claim(&update).signal_resume);
     for authoring in [json!(false), json!("true"), Value::Null] {
         let mut task = signal_task(None);
         task["condition_wait_resolution_clock_authoring"] = authoring;
@@ -219,16 +209,25 @@ fn omitted_candidate_still_confirms_and_keeps_the_prior_value() {
 }
 
 #[test]
-fn only_a_signal_wake_on_an_authoring_lease_confirms_a_marked_wait() {
-    let mut update = signal_task(Some(clock(RESOLVED)));
-    update["resume_source_kind"] = json!("workflow_update");
+fn the_first_task_past_a_marked_wait_confirms_it_whatever_resumed_the_run() {
+    // server#1424 rule 2: a timer, update or activity task that first runs
+    // past the satisfied wait confirms it, and reads only a bound candidate.
+    for kind in ["timer", "workflow_update", "activity"] {
+        let mut task = signal_task(Some(clock(RESOLVED)));
+        task["resume_source_kind"] = json!(kind);
+        let first = execute(live(true), &task);
+        assert_eq!(first.confirmation.as_deref(), Some(WAIT), "{kind}");
+        assert_eq!(first.after.as_deref(), Some(RESOLVED), "{kind}");
+        task.as_object_mut().unwrap().remove(WAIT_ID);
+        let first = execute(live(true), &task);
+        assert_eq!(first.confirmation.as_deref(), Some(WAIT), "{kind}");
+        assert_eq!(first.after.as_deref(), Some(ENTRY), "{kind}");
+    }
     let mut unauthorized = signal_task(Some(clock(RESOLVED)));
     unauthorized["condition_wait_resolution_clock_authoring"] = json!(false);
-    for task in [update, unauthorized] {
-        let first = execute(live(true), &task);
-        assert_eq!(first.confirmation, None, "{task}");
-        assert_eq!(first.after.as_deref(), Some(ENTRY), "{task}");
-    }
+    let first = execute(live(true), &unauthorized);
+    assert_eq!(first.confirmation, None);
+    assert_eq!(first.after.as_deref(), Some(ENTRY));
     // An unmarked wait has no confirmation and keeps the prior value.
     let first = execute(live(false), &signal_task(Some(clock(RESOLVED))));
     assert_eq!(first.confirmation, None);
@@ -472,4 +471,94 @@ fn receipt_ordered_marked_wait_reads_the_candidate_of_its_explicit_resolution() 
     let (replay, commands) = run(history, &signal_task(None));
     assert_eq!(replay, first);
     assert!(commands.is_empty());
+}
+
+/// Run `wait_condition -> replay_now -> sleep(1s)` and return the read after
+/// the wait, the confirmation, and the new commands.
+fn execute_with_continuation(
+    history: Vec<HistoryEvent>,
+    claim: resolution::Claim,
+) -> (Option<String>, Option<String>, Vec<Value>) {
+    let ctx = context(history);
+    {
+        let mut state = ctx.state.lock().unwrap();
+        state.adopt_replay_entry(entry(&signal_task(None)));
+        state.condition_resolution_claim = claim;
+    }
+    let inner = ctx.clone();
+    let predicate = ctx.clone();
+    let after = Arc::new(Mutex::new(None));
+    let read = Arc::clone(&after);
+    let mut future: WorkflowFuture = Box::pin(async move {
+        inner
+            .wait_condition(
+                ConditionWaitOptions::new("ready", "sha256:ready-v1"),
+                move || Ok(!predicate.signals("ready")?.is_empty()),
+            )
+            .await?;
+        *read.lock().unwrap() = Some(text(inner.replay_now()));
+        inner.sleep(Duration::from_secs(1)).await?;
+        Ok(AvroValue::Null)
+    });
+    assert!(Worker::poll_workflow_future(&ctx, &mut future)
+        .unwrap()
+        .is_pending());
+    let after = after.lock().unwrap().clone().unwrap();
+    let confirmation = ctx
+        .state
+        .lock()
+        .unwrap()
+        .condition_resolution_confirmation
+        .clone();
+    (after, confirmation, ctx.take_commands().unwrap())
+}
+
+#[test]
+fn a_wait_whose_continuation_already_committed_is_never_confirmed_late() {
+    let task = signal_task(Some(clock(RESOLVED)));
+    // The first task past the wait authors its continuation and confirms.
+    let (after, confirmation, commands) = execute_with_continuation(live(true), read_claim(&task));
+    assert_eq!(after.as_deref(), Some(RESOLVED));
+    assert_eq!(confirmation.as_deref(), Some(WAIT));
+    assert_eq!(commands[0]["type"], "start_timer");
+
+    // An earlier task already ran past the still-open wait and committed its
+    // timer, reading the prior value. A later task keeps that value and
+    // sends no confirmation (server#1424 rule 3).
+    let mut stranded = live(true);
+    stranded.push(sequenced(
+        "TimerScheduled",
+        json!({"sequence":2,"timer_id":"timer-2","delay_seconds":1}),
+        "2026-01-01T00:00:04.5Z",
+        4,
+    ));
+    let (after, confirmation, commands) =
+        execute_with_continuation(stranded.clone(), read_claim(&task));
+    assert_eq!(after.as_deref(), Some(ENTRY));
+    assert_eq!(confirmation, None);
+    assert!(commands.is_empty());
+
+    // Work this same claim committed after confirming (a scope opening
+    // between replay passes) is the wait's own continuation.
+    let claim = read_claim(&task);
+    claim.remember_confirmation(WAIT);
+    let (after, confirmation, _) = execute_with_continuation(stranded, claim);
+    assert_eq!(after.as_deref(), Some(RESOLVED));
+    assert_eq!(confirmation.as_deref(), Some(WAIT));
+}
+
+#[test]
+fn a_reopen_of_the_same_occurrence_is_not_continuation() {
+    // Core records each reopen; the latest physical wait is the one confirmed.
+    let mut history = live(true);
+    let mut reopened = identity(true);
+    reopened["sequence"] = json!(2);
+    reopened["condition_wait_id"] = json!("wait-2");
+    history.insert(2, sequenced("ConditionWaitOpened", reopened, OPENED, 3));
+    history[3].raw.insert("sequence".into(), json!(4));
+    let mut task = signal_task(Some(clock(RESOLVED)));
+    task[WAIT_ID] = json!("wait-2");
+    let (after, confirmation, _) = execute_with_continuation(history, read_claim(&task));
+    assert_eq!(confirmation.as_deref(), Some("wait-2"));
+    assert_eq!(after.as_deref(), Some(RESOLVED));
 }

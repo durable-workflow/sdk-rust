@@ -3239,6 +3239,26 @@ fn invalid_payload_envelope() -> Error {
     )
 }
 
+/// Whether the Server refused a completion only because it carried no
+/// command (.github#525): Native's request validation answers 422
+/// `validation_failed` with `errors.commands`, before any write. Rule 6 of
+/// server#1424 makes Native accept a bare confirmation instead.
+fn refuses_empty_completion(error: &Error) -> bool {
+    let Error::Http { status, body } = error else {
+        return false;
+    };
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
+        return false;
+    };
+    *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        && (body["reason"] == "invalid_commands"
+            || (body["reason"] == "validation_failed"
+                && body
+                    .get("errors")
+                    .and_then(|errors| errors.get("commands"))
+                    .is_some()))
+}
+
 fn validate_workflow_task_commands(commands: &[Value]) -> Result<()> {
     for command in commands {
         let Some(command) = command.as_object() else {
@@ -11011,10 +11031,11 @@ impl Worker {
                     .await
             }
             Ok(decision) if decision.commands.is_empty() => {
-                // .github#525: Core records a bare confirmation, so the next
-                // claim replays the settled wait. A Server that requires a
-                // command refuses it as `invalid_commands`, before any write;
-                // that task then waits like any other empty decision.
+                // .github#525 (server#1424 rules 1, 6 and 10): the engines record
+                // a bare confirmation, so the next claim replays the settled
+                // wait. A Server that still requires a command refuses it with
+                // 422 `validation_failed` before any write; that task then
+                // waits like any other empty decision.
                 let bare = match decision.condition_resolution_confirmation {
                     Some(wait) => match self
                         .client
@@ -11030,12 +11051,7 @@ impl Worker {
                         )
                         .await
                     {
-                        Err(Error::Http { status, body })
-                            if status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
-                                && body.contains("invalid_commands") =>
-                        {
-                            None
-                        }
+                        Err(error) if refuses_empty_completion(&error) => None,
                         result => Some(result),
                     },
                     None => None,

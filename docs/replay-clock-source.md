@@ -164,19 +164,32 @@ with `condition_wait_resolution_clock_policy: "task_start_v1"`. A reopen of the
 same occurrence keeps the policy recorded on its opening, whatever the current
 lease allows.
 
-On a signal-resumed task (`resume_source_kind: "workflow_signal"`) on an
-authoring lease, when the latest physical opening of a recorded, opted-in,
-non-ordered wait has a true predicate, the completion sends that opening's
-`condition_wait_id` as `condition_wait_resolution_clock_wait_id`. This is the
-confirmation. It is sent even when the task offered no candidate, so the
-Server can record the satisfaction. If the task's
+The first task that runs past a satisfied opted-in, non-ordered wait confirms
+it, whatever resumed the run: a signal, a timer, an update or an activity
+result (server#1424 rules 2-4). On an authoring lease, when the latest
+physical opening of the recorded wait has a true predicate, the completion
+sends that opening's `condition_wait_id` as
+`condition_wait_resolution_clock_wait_id`. It is sent even when the task
+offered no candidate, so the Server can record the satisfaction. If the task's
 `condition_wait_resolution_clock_wait_id` names the same wait, the read after
 the wait is the task's `condition_wait_resolution_clock` instant. Otherwise the
-previous value is kept. A confirming task with no new command sends the
-confirmation with an empty command list, which Workflow Core records. A Server
-that refuses an empty completion as `invalid_commands` gets the typed
-waiting-for-history failure instead, as for any empty decision. A false wake
-reopens the same occurrence without confirmation. Without confirmation, the Server refuses `complete_workflow`,
+previous value is kept.
+
+A wait is never confirmed late. If history already holds a recorded command
+after the wait, other than another physical wait of the same occurrence, an
+earlier task ran its continuation and read the previous value. The worker keeps
+that value and sends no confirmation. Only the root future authors durable
+calls while it waits on a marked wait, so such a command can only be this
+wait's continuation. Work that the same claim committed after confirming in an
+earlier replay pass, such as a cancellation scope opening, still counts as
+that claim's own continuation.
+
+A confirming task with no new command sends the confirmation with an empty
+command list (rule 1). Workflow Core records it. A Server that has not yet
+adopted rule 6 refuses the empty completion with 422 `validation_failed` and
+`errors.commands`. The worker then reports the typed waiting-for-history
+failure, as for any empty decision, and keeps polling. A false wake reopens the
+same occurrence without confirmation. Without confirmation, the Server refuses `complete_workflow`,
 `continue_as_new` and every other advancing command, but accepts a terminal
 `fail_workflow` that records no satisfaction. A receipt-ordered wait sends no
 confirmation. Its `resolve_condition_wait` with `satisfied: true` is the

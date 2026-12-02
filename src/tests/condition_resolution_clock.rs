@@ -157,9 +157,14 @@ async fn completion_carries_the_confirmation_only_when_one_was_made() {
 
 fn refuses_empty(path: &str, _body: &str, _request: usize) -> Option<(&'static str, String)> {
     if path.ends_with("/complete") {
+        // Native 7fb06412's request validation, field for field.
         return Some((
             "422 Unprocessable Entity",
-            json!({"reason":"invalid_commands","message":"commands are required"}).to_string(),
+            json!({"message":"The commands field is required.","reason":"validation_failed",
+                "errors":{"commands":["The commands field is required."]},
+                "validation_errors":{"commands":["The commands field is required."]},
+                "protocol_version":"1.20"})
+            .to_string(),
         ));
     }
     path.ends_with("/fail").then(|| {
@@ -170,9 +175,9 @@ fn refuses_empty(path: &str, _body: &str, _request: usize) -> Option<(&'static s
     })
 }
 
-/// Edge case under review: a confirming task with no new command. Core
-/// records the bare confirmation; Native refuses an empty completion, and the
-/// task then reports the typed waiting outcome as before.
+/// server#1424 rules 1, 6 and 10: a confirming task with no new command sends
+/// a bare confirmation. Until Native accepts it, its 422 `validation_failed`
+/// refusal falls back to the typed waiting outcome without failing the loop.
 #[tokio::test]
 async fn bare_confirmation_completes_or_falls_back_to_waiting() {
     for (behavior, completed) in [(recorded as RequestOverride, true), (refuses_empty, false)] {
@@ -196,4 +201,27 @@ async fn bare_confirmation_completes_or_falls_back_to_waiting() {
             usize::from(!completed)
         );
     }
+}
+
+#[test]
+fn only_an_empty_commands_refusal_falls_back() {
+    let http = |status: u16, body: Value| Error::Http {
+        status: reqwest::StatusCode::from_u16(status).unwrap(),
+        body: body.to_string(),
+    };
+    let native = json!({"reason":"validation_failed","errors":{"commands":["The commands field is required."]}});
+    assert!(refuses_empty_completion(&http(422, native.clone())));
+    assert!(refuses_empty_completion(&http(
+        422,
+        json!({"reason":"invalid_commands"})
+    )));
+    assert!(!refuses_empty_completion(&http(409, native)));
+    assert!(!refuses_empty_completion(&http(
+        422,
+        json!({"reason":"validation_failed","errors":{"lease_owner":["required"]}})
+    )));
+    assert!(!refuses_empty_completion(&http(
+        409,
+        json!({"reason":"condition_wait_resolution_clock_wait_mismatch"})
+    )));
 }
