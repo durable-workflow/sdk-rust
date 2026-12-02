@@ -434,6 +434,11 @@ pub enum Error {
     WorkflowTaskHistoryLimitExceeded(WorkflowTaskHistoryLimitExceeded),
     #[error(transparent)]
     NonDeterministicReplay(ReplayFailure),
+    /// A recorded activity result could not bind to the workflow's declared
+    /// Rust type, so the worker failed the workflow task. See
+    /// [`PayloadTypeMismatch`].
+    #[error(transparent)]
+    PayloadTypeMismatch(PayloadTypeMismatch),
     #[error(transparent)]
     ChildWorkflowFailed(ChildWorkflowFailure),
     #[error(transparent)]
@@ -2649,6 +2654,71 @@ pub struct ReplayFailure {
     pub expected: Option<String>,
     pub actual: Option<String>,
     pub message: String,
+}
+
+/// Stable workflow-task failure reason for a valid recorded payload that cannot
+/// bind to the workflow's declared Rust type.
+pub const PAYLOAD_TYPE_MISMATCH: &str = "payload_type_mismatch";
+
+const PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE: &str = "RustWorkflowPayloadTypeMismatch";
+
+/// A valid recorded activity result that cannot bind to the Rust type the
+/// workflow declared for it.
+///
+/// Workflow code still receives [`Error::ResultDecoding`] from the typed call.
+/// Whether or not the workflow handles that error, the worker then fails the
+/// workflow task with `reason` [`PAYLOAD_TYPE_MISMATCH`] and `sequence` set to
+/// the history sequence of the recorded result, and sends no command for that
+/// task. The run stays open, so a worker whose declared type accepts the
+/// recorded value can process the redelivered task and finish the same run.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct PayloadTypeMismatch {
+    /// History event that recorded the value, such as `ActivityCompleted`.
+    pub event: String,
+    /// History sequence of that event, when the Server supplied one.
+    pub sequence: Option<u64>,
+    /// Activity whose result failed to bind.
+    pub activity_type: String,
+    /// Rust type the workflow declared for the result.
+    pub rust_type: String,
+    /// Decoder diagnostic.
+    pub message: String,
+}
+
+impl std::fmt::Display for PayloadTypeMismatch {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "{PAYLOAD_TYPE_MISMATCH}: the {} result of activity {:?}",
+            self.event, self.activity_type
+        )?;
+        if let Some(sequence) = self.sequence {
+            write!(formatter, " at history sequence {sequence}")?;
+        }
+        write!(
+            formatter,
+            " cannot bind to {} ({})",
+            self.rust_type, self.message
+        )
+    }
+}
+
+impl std::error::Error for PayloadTypeMismatch {}
+
+impl PayloadTypeMismatch {
+    /// The `failure` object of the fenced workflow-task failure request.
+    fn task_failure(&self) -> Value {
+        let mut failure = json!({
+            "message": self.to_string(),
+            "type": PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE,
+            "reason": PAYLOAD_TYPE_MISMATCH,
+        });
+        if let Some(sequence) = self.sequence {
+            failure["sequence"] = json!(sequence);
+        }
+        failure
+    }
 }
 
 impl ReplayFailure {
@@ -11267,7 +11337,16 @@ impl Worker {
             }
             Err(error) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
-                if matches!(
+                if let Error::PayloadTypeMismatch(mismatch) = &error {
+                    self.client
+                        .fail_workflow_task_with_failure(
+                            task_id,
+                            lease_owner,
+                            attempt,
+                            mismatch.task_failure(),
+                        )
+                        .await
+                } else if matches!(
                     error,
                     Error::HandlerType {
                         handler_kind: HandlerKind::Workflow,
@@ -12733,6 +12812,11 @@ impl Worker {
         ctx: &WorkflowContext,
         outcome: Poll<Result<AvroValue>>,
     ) -> Result<WorkflowTaskDecision> {
+        // A result that failed to bind faults the task before any command is
+        // published, even when workflow code handled the binding error.
+        if let Some(mismatch) = ctx.take_payload_type_mismatch()? {
+            return Err(Error::PayloadTypeMismatch(mismatch));
+        }
         if !ctx
             .state
             .lock()
@@ -13850,6 +13934,14 @@ impl WorkflowContext {
     /// Both directions use the fixed Avro Value codec. In particular, this
     /// method does not deserialize the JSON-safe inspection projection returned
     /// by the dynamic [`ActivityCall`] future.
+    ///
+    /// A recorded result that cannot bind to `O` returns
+    /// [`Error::ResultDecoding`]. It also fails the workflow task with
+    /// `payload_type_mismatch`, whether or not the workflow handles that error,
+    /// and the task sends no commands. The run stays open for a worker whose
+    /// declared type accepts the result; see [`PayloadTypeMismatch`]. To accept
+    /// optional or variant results, declare a type that accepts them, such as
+    /// an `Option`, an enum or [`AvroValue`].
     pub async fn activity_typed_with_options<I, O>(
         &self,
         activity_type: impl Into<String>,
@@ -13865,7 +13957,7 @@ impl WorkflowContext {
         let mut call = ActivityCall {
             source: None,
             ctx: self.clone(),
-            activity_type: activity_type.clone(),
+            activity_type,
             options,
             worker_session: None,
             args: Some(encoded),
@@ -13874,8 +13966,7 @@ impl WorkflowContext {
             local_result: None,
             parallel_group_path: Vec::new(),
         };
-        let result = std::future::poll_fn(|cx| Pin::new(&mut call).poll_avro_value(cx)).await?;
-        decode_caller_result(result, HandlerKind::Activity, &activity_type)
+        call.bound_result().await
     }
 
     /// Schedule and join a deterministic activity/child/timer group.
@@ -14882,6 +14973,23 @@ impl WorkflowContext {
         Ok(Some(Value::Object(command)))
     }
 
+    /// Keep the first result-binding mismatch of this workflow task.
+    fn record_payload_type_mismatch(&self, mismatch: PayloadTypeMismatch) {
+        // A poisoned state already fails the task with WorkflowStatePoisoned.
+        if let Ok(mut state) = self.state.lock() {
+            state.payload_type_mismatch.get_or_insert(mismatch);
+        }
+    }
+
+    fn take_payload_type_mismatch(&self) -> Result<Option<PayloadTypeMismatch>> {
+        Ok(self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .payload_type_mismatch
+            .take())
+    }
+
     fn matched_recorded_pending(&self) -> Result<bool> {
         let state = self
             .state
@@ -15057,6 +15165,9 @@ struct WorkflowState {
     /// Open marked waits that already completed in history earlier tasks
     /// committed; a probe replay records them here instead.
     condition_resolution_passed: HashSet<String>,
+    /// The first recorded result in this task that failed to bind to its
+    /// declared type. It fails the task however the workflow handled it.
+    payload_type_mismatch: Option<PayloadTypeMismatch>,
 }
 
 /// `cancellation_reason` of an `ActivityCancelled` that the run's own close
@@ -15452,6 +15563,7 @@ impl WorkflowState {
             condition_resolution_claim: replay_clock::resolution::Claim::default(),
             condition_resolution_confirmation: None,
             condition_resolution_passed: HashSet::new(),
+            payload_type_mismatch: None,
         })
     }
 }
@@ -15548,6 +15660,8 @@ enum RecordedCommand {
         cancellation_policy: String,
         options: Option<RecordedActivityOptions>,
         outcome: Option<ActivityOutcome>,
+        /// History sequence of the `ActivityCompleted` event that recorded the result.
+        result_history_sequence: Option<u64>,
         parallel_group_path: Option<Vec<ParallelGroupMetadata>>,
     },
     Timer {
@@ -18589,16 +18703,60 @@ pub struct ActivityCall {
 }
 
 impl ActivityCall {
+    /// Bind a recorded remote activity result to the workflow's declared type.
+    ///
+    /// The caller still receives [`Error::ResultDecoding`]. A remote result is
+    /// always recorded history, so a mismatch also fails the whole workflow
+    /// task, whether or not the workflow handles the returned error.
+    fn bind_result<O: DeserializeOwned>(
+        &self,
+        result: AvroValue,
+        sequence: Option<u64>,
+    ) -> Result<O> {
+        let bound = decode_caller_result(result, HandlerKind::Activity, &self.activity_type);
+        if let Err(Error::ResultDecoding {
+            rust_type, source, ..
+        }) = &bound
+        {
+            if !self.local {
+                self.ctx.record_payload_type_mismatch(PayloadTypeMismatch {
+                    event: "ActivityCompleted".to_string(),
+                    sequence,
+                    activity_type: self.activity_type.clone(),
+                    rust_type: (*rust_type).to_string(),
+                    message: source.to_string(),
+                });
+            }
+        }
+        bound
+    }
+
     fn poll_avro_value(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<AvroValue>> {
+        self.poll_recorded_result(cx)
+            .map(|result| result.map(|(value, _)| value))
+    }
+
+    /// The result and, for a recorded remote result, its history sequence.
+    fn poll_recorded_result(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
         let source = self.source;
         self.poll_history(cx)
             .map(|result| result.map_err(|error| replay_error_at(error, source)))
     }
 
+    /// Await the result and bind it to the declared type.
+    async fn bound_result<O: DeserializeOwned>(&mut self) -> Result<O> {
+        let (result, sequence) =
+            std::future::poll_fn(|cx| Pin::new(&mut *self).poll_recorded_result(cx)).await?;
+        self.bind_result(result, sequence)
+    }
+
     fn poll_history(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<AvroValue>> {
+    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
@@ -18609,7 +18767,11 @@ impl ActivityCall {
             return match result.lock() {
                 Ok(mut result) => result.take().map_or(Poll::Pending, |result| {
                     state.replay_clock.unavailable();
-                    Poll::Ready(result.map_err(Error::ActivityFailed))
+                    Poll::Ready(
+                        result
+                            .map(|value| (value, None))
+                            .map_err(Error::ActivityFailed),
+                    )
                 }),
                 Err(_) => Poll::Ready(Err(Error::WorkflowStatePoisoned)),
             };
@@ -18684,6 +18846,7 @@ impl ActivityCall {
                     cancellation_policy,
                     options: recorded_options,
                     outcome,
+                    result_history_sequence,
                     parallel_group_path,
                     ..
                 } => {
@@ -18802,7 +18965,11 @@ impl ActivityCall {
                         if self.local {
                             state.replay_clock.unavailable();
                         }
-                        return Poll::Ready(outcome.map_err(Error::ActivityFailed));
+                        return Poll::Ready(
+                            outcome
+                                .map(|value| (value, result_history_sequence))
+                                .map_err(Error::ActivityFailed),
+                        );
                     }
                     state.matched_recorded_pending = true;
                     state.observation_pending = true;
@@ -21255,6 +21422,11 @@ fn recorded_commands(
                     .first()
                     .map(|event| activity_outcome(event, fallback_codec, activity_type.clone()))
                     .transpose()?;
+                let result_history_sequence = terminal
+                    .first()
+                    .filter(|event| event.event_type == "ActivityCompleted")
+                    .and_then(|event| event.raw.get("sequence"))
+                    .and_then(value_as_u64);
                 let execution_mode = recorded_activity_execution_mode(&activity_events, sequence)?;
                 let activity_snapshot = activity_events
                     .iter()
@@ -21283,6 +21455,7 @@ fn recorded_commands(
                     cancellation_policy: recorded_activity_cancellation_policy(&activity_events, sequence)?,
                     options,
                     outcome,
+                    result_history_sequence,
                     parallel_group_path,
                 });
             }
@@ -23317,6 +23490,7 @@ mod tests {
         tokio::sync::Mutex::const_new(());
     mod activity_cancellation_policies;
     mod activity_lease_worker;
+    mod activity_result_binding;
     mod caller_argument_errors;
     mod cancellation_scope_admission;
     mod cancellation_scope_authoring;

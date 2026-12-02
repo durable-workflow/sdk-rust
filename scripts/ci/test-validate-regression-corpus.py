@@ -1021,6 +1021,50 @@ class EntryRefusalEvidenceTest(unittest.TestCase):
                     VALIDATOR._replay_fixture(fixture, "invalid.json", "rust")
 
 
+class ResultBindingRefusalEvidenceTest(unittest.TestCase):
+    def fixture(self) -> dict:
+        root = Path(__file__).resolve().parents[2]
+        return json.loads(
+            (root / "tests/fixtures/replay-regressions/activity-result-type-mismatch-caught.json").read_text()
+        )
+
+    def test_command_free_binding_refusal_is_executable_evidence(self) -> None:
+        evidence = VALIDATOR._replay_fixture(self.fixture(), "binding.json", "rust")
+        self.assertEqual(1, len(evidence))
+
+    def test_binding_refusal_keeps_the_failure_sequence_in_its_identity(self) -> None:
+        original = VALIDATOR._replay_fixture(self.fixture(), "binding.json", "rust")[0]
+        fixture = self.fixture()
+        fixture["expected"]["task_failure"]["failure"]["sequence"] = 4
+        moved = VALIDATOR._replay_fixture(fixture, "moved.json", "rust")[0]
+        self.assertNotEqual(original.semantic_digest, moved.semantic_digest)
+
+    def test_binding_refusal_cannot_hide_commands_or_lose_its_evidence(self) -> None:
+        for mutation in ("commands", "history", "sequence-string", "sequence-zero", "no-sequence",
+                         "extra-field", "owner", "attempt"):
+            with self.subTest(mutation=mutation):
+                fixture = self.fixture()
+                failure = fixture["expected"]["task_failure"]
+                if mutation == "commands":
+                    fixture["command_sequence"] = [{"type": "complete_workflow", "result": "caught"}]
+                elif mutation == "history":
+                    fixture["history"] = []
+                elif mutation == "sequence-string":
+                    failure["failure"]["sequence"] = "5"
+                elif mutation == "sequence-zero":
+                    failure["failure"]["sequence"] = 0
+                elif mutation == "no-sequence":
+                    del failure["failure"]["sequence"]
+                elif mutation == "extra-field":
+                    fixture["expected"]["handler_invocations"] = 0
+                elif mutation == "owner":
+                    failure["lease_owner"] = ""
+                else:
+                    failure["workflow_task_attempt"] = 0
+                with self.assertRaises(VALIDATOR.CorpusError):
+                    VALIDATOR._replay_fixture(fixture, "invalid.json", "rust")
+
+
 class ReplaySemanticIdentityTest(unittest.TestCase):
     def setUp(self) -> None:
         self.temporary = tempfile.TemporaryDirectory(prefix="regression-corpus-replay-")
