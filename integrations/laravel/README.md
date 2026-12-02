@@ -237,14 +237,17 @@ cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
 ```
 
-`tests/laravel_app.rs` runs a real Laravel application without a Server. `tests/server.rs`
+In a repository checkout, `tests/laravel_app.rs` runs a real Laravel application without a Server. `tests/server.rs`
 qualifies the integration against a real Server: the example application
 (`examples/laravel_app.rs`) runs `durable-workflow:work` as its own process while the test
 starts, queries, updates and signals workflows through the application's HTTP routes.
+Install the Apache Avro Python dependency with the repository's
+`scripts/ci/official-avro-consumers/requirements.txt`, then point
+`OFFICIAL_AVRO_PYTHON` at that Python interpreter.
 
 ```sh
 cargo build --locked --example laravel_app
 DURABLE_WORKFLOW_RUNTIME_URL=http://127.0.0.1:8080 DURABLE_WORKFLOW_TOKEN=... \
-  LARAVEL_APP_BIN=target/debug/examples/laravel_app \
+  LARAVEL_APP_BIN=target/debug/examples/laravel_app OFFICIAL_AVRO_PYTHON=python3 \
   cargo test --locked --test server -- --ignored --nocapture
 ```

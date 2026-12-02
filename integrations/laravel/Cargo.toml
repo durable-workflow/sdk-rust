@@ -13,7 +13,7 @@ documentation = "https://docs.rs/durable-workflow-laravel"
 readme = "README.md"
 keywords = ["durable", "workflow", "laravel", "worker", "sdk"]
 categories = ["api-bindings", "asynchronous"]
-include = ["/src/**", "/examples/**", "/Cargo.toml", "/README.md", "/CHANGELOG.md"]
+include = ["/src/**", "/examples/**", "/tests/support/app.rs", "/Cargo.toml", "/README.md", "/CHANGELOG.md"]
 # Published separately from the core SDK by .github/workflows/release-laravel.yml.
 publish = ["crates-io"]
 
