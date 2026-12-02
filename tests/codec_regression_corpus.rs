@@ -413,6 +413,30 @@ fn check_encoder_authority(fixture: &Value) {
     }
 }
 
+fn check_empty_collection_map_fields(fixture: &Value) {
+    if fixture["id"] != "avro-value-v1-empty-collections" {
+        return;
+    }
+
+    #[derive(Deserialize)]
+    struct MapFields {
+        php_list: BTreeMap<String, u8>,
+        rust_map: BTreeMap<String, u8>,
+    }
+
+    let envelope = PayloadEnvelope {
+        codec: DEFAULT_CODEC.to_string(),
+        blob: fixture["framing"]["wire_base64"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    };
+    let fields = durable_workflow::decode_payload::<MapFields>(&envelope)
+        .expect("a PHP empty list and a Rust empty map can both fill typed map fields");
+    assert!(fields.php_list.is_empty());
+    assert!(fields.rust_map.is_empty());
+}
+
 fn check_corpus() {
     let directory = Path::new(env!("CARGO_MANIFEST_DIR")).join(FIXTURE_DIRECTORY);
     let mut manifest = FIXTURE_MANIFEST
@@ -498,6 +522,7 @@ fn check_corpus() {
             other => panic!("unsupported failure policy {other}"),
         }
 
+        check_empty_collection_map_fields(&fixture);
         check_task_boundary(&fixture);
         check_workflow_stream_encoding(&fixture);
         check_message_stream_delivery_encoding(&fixture);
