@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 5.2.0
+
+### Added
+
+- `Worker::register_typed_activity_args` reads the complete positional activity
+  argument list into a tuple or vector. Wrap a single list argument in a
+  one-element tuple when calling an activity from Rust. (#386)
+- Workers expose their namespace, task queue, and sorted workflow and activity
+  type names. (#390)
+
+### Fixed
+
+- Typed Rust maps accept an empty Avro list, including in nested fields supplied
+  by a PHP caller. (#387)
+- Argument encoding errors name the local operation and retain the codec cause.
+  Typed result conversion reports the requested Rust type. (#391)
+
 ## 5.1.0
 
 ### Added
