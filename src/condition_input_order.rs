@@ -15,12 +15,14 @@ pub(super) type PendingInput = Option<Option<u64>>;
 
 /// Per-claim task evidence read from the poll's wire task, beside the public
 /// `WorkflowTask` model (whose stable 4.x struct literals stay unchanged).
-#[derive(Clone, Copy, Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub(super) struct Claim {
     pub(super) authoring: bool,
     pub(super) pending_input: PendingInput,
     /// The validated `replay_clock` entry carrier (.github#215).
     pub(super) replay_entry: Option<crate::replay_clock::Entry>,
+    /// The condition wait resolution clock evidence (.github#525).
+    pub(super) resolution_clock: crate::replay_clock::resolution::Claim,
 }
 
 pub(super) fn read_claim(task: &Value) -> Result<Claim> {
@@ -39,6 +41,7 @@ pub(super) fn read_claim(task: &Value) -> Result<Claim> {
         authoring: task[AUTHORING] == true,
         pending_input,
         replay_entry: crate::replay_clock::entry(task),
+        resolution_clock: crate::replay_clock::resolution::read_claim(task),
     })
 }
 

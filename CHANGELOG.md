@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+### Added
+
+- Workers register `condition_wait_resolution_clock`
+  (durable-workflow/.github#525, server#1424). On a lease that allows it, a new
+  root condition wait outside a cancellation scope opens with
+  `condition_wait_resolution_clock_policy: "task_start_v1"`, and a reopen keeps
+  the policy recorded for its occurrence. When a signal satisfies such a wait,
+  the completion confirms it with `condition_wait_resolution_clock_wait_id`.
+  `replay_now()` after the wait then reads the instant the Server fixed for that
+  task. It reads the same instant on replay, from `ConditionWaitSatisfied`. A
+  satisfaction recorded without the clock keeps the previous value, as before.
+  A recorded clock that is invalid, or that fails Workflow Core's cross-checks
+  (another wait, a duplicate opening, an instant before the opening, an
+  unmarked ordered wait), makes the clock unavailable. A receipt-ordered wait
+  reads the candidate bound to its explicit positive resolution.
+
 ## 5.0.0
 
 ### Breaking changes

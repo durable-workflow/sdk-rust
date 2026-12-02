@@ -2137,7 +2137,7 @@ impl Worker {
         claim: &CooperativeWorkflowTask,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let mut claimed_worker = self.clone();
-        claimed_worker.ordered_condition_claim = claim.ordered_condition_claim;
+        claimed_worker.ordered_condition_claim = claim.ordered_condition_claim.clone();
         let mut verified_payloads = claim.verified_payloads.clone();
         let (owner, run_id) = cancellation_claim(&claim.task)?;
         if owner != self.worker_id {

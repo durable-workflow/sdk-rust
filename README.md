@@ -664,6 +664,16 @@ Workflow code can use it for replay-safe deadlines and elapsed time.
   only when the task that resumed the workflow completes, after the code
   following the wait has already run, so the SDK never reads those times. An
   ordered-input condition timeout also keeps the previous value.
+- **After a satisfied condition wait that carries a resolution clock**, it
+  returns that clock's instant. The worker registers
+  `condition_wait_resolution_clock`, and on a lease that allows it, every new
+  root condition wait outside a cancellation scope opts in. The Server fixes the
+  instant when it creates the resuming task. When a signal satisfies an opted-in
+  wait, the worker confirms that wait on the completion and reads the instant.
+  Replay reads the same instant from `ConditionWaitSatisfied`, so the first
+  execution and every replay agree. A satisfaction recorded without the clock
+  keeps the previous value, as above. A recorded clock that is invalid makes the
+  clock unavailable. See [replay clock sources](docs/replay-clock-source.md).
 - **After `select()` or `select_keyed()`** returns the validated winner, it
   returns the recorded `SelectionResolved` decision time. A losing member that
   completes later does not change that read.

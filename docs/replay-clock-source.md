@@ -25,6 +25,7 @@ counter identity to order emitted events.
 | Scalar child result | One schedule, optional start and unique parent `ChildRunCompleted` / `ChildRunFailed` / `ChildRunCancelled` / `ChildRunTerminated`, with matching nonempty child call, instance, run and type identities | Parent resolution event time for both send and throw; child `closed_at` and `reused_recorded_at` are not this branch's clock authority |
 | Scalar signal delivery | A `wait_signal()` that returns a delivery: the task's own signal, or a replayed `SignalWaitOpened`/`SignalApplied` with the persisted value consumed | Unchanged: the value readable just before the wait, including unavailable and the entry-attestation state. `SignalApplied` time is never read; snapshot queries keep their existing rule |
 | Scalar satisfied condition | Any satisfied result: an immediately true predicate, live re-evaluation of an opened wait, a recorded `ConditionWaitSatisfied` (including ordered-input resolutions), or a reopen chain that ends satisfied | Unchanged: the value readable just before the wait, including unavailable and the entry-attestation state. `ConditionWaitSatisfied` time is never read |
+| Scalar satisfied condition with a resolution clock (.github#525) | On the first execution, a confirmed opted-in wait whose task offered a candidate bound to that physical wait. On replay, a `ConditionWaitSatisfied` that carries `condition_wait_resolution_clock` | The `resolved_at` instant when the evidence is valid (see below). Invalid evidence is unavailable. An absent field keeps the row above |
 | Scalar condition timeout with Core resolution | One canonical wait, its exact ordered condition-timeout schedule/fire pair as below, and a `ConditionWaitTimedOut` with matching identity, explicit counter and timeout definition | The fire's `recorded_at` when the resolution's time is exactly equal; otherwise unchanged. An ordered-input timeout is unchanged. Without timer evidence it is unavailable |
 | Persisted remote Activity all group | Exact authored group/path and each consumed member lifecycle/type/sequence/execution identity | Canonical v1 millisecond aggregate on success, full chosen precision; exact agreed failure at v1 millisecond precision |
 | Persisted scalar condition timeout without explicit resolution | One canonical wait and its exact ordered schedule/fire pair, with a complete wait definition, matching wait ID/counters/timer ID/delay on the timer rows and a unique physical timer | Executor uses the fired event’s own `recorded_at`, on the first execution and on replay; Core query has no corresponding resolution authority |
@@ -150,6 +151,55 @@ re-evaluation of an opened wait, through a recorded `ConditionWaitSatisfied`,
 or through a reopen chain that ends satisfied. The read after the wait equals the
 read just before it. An unavailable value stays unavailable, and an unattested
 entry stays unattested for query rebuilds.
+
+### Condition wait resolution clock
+
+[server#1424](https://github.com/durable-workflow/server/issues/1424) lets the
+Server fix a resolution instant before workflow code runs
+([.github#525](https://github.com/durable-workflow/.github/issues/525)). The
+worker registers `condition_wait_resolution_clock`. On a workflow task with
+`condition_wait_resolution_clock_authoring: true`, a new root condition wait
+outside a cancellation scope and outside a parallel group or selection opens
+with `condition_wait_resolution_clock_policy: "task_start_v1"`. A reopen of the
+same occurrence keeps the policy recorded on its opening, whatever the current
+lease allows.
+
+On a signal-resumed task (`resume_source_kind: "workflow_signal"`) on an
+authoring lease, when the latest physical opening of a recorded, opted-in,
+non-ordered wait has a true predicate, the completion sends that opening's
+`condition_wait_id` as `condition_wait_resolution_clock_wait_id`. This is the
+confirmation. It is sent even when the task offered no candidate, so the
+Server can record the satisfaction. If the task's
+`condition_wait_resolution_clock_wait_id` names the same wait, the read after
+the wait is the task's `condition_wait_resolution_clock` instant. Otherwise the
+previous value is kept. A confirming task with no new command sends the
+confirmation with an empty command list, which Workflow Core records. A Server
+that refuses an empty completion as `invalid_commands` gets the typed
+waiting-for-history failure instead, as for any empty decision. A false wake
+reopens the same occurrence without confirmation. Without confirmation, the Server refuses `complete_workflow`,
+`continue_as_new` and every other advancing command, but accepts a terminal
+`fail_workflow` that records no satisfaction. A receipt-ordered wait sends no
+confirmation. Its `resolve_condition_wait` with `satisfied: true` is the
+decision, and a candidate bound to it is read the same way.
+
+On replay, a `ConditionWaitSatisfied` without the field keeps the previous
+value, so older histories replay as before. When the field is present, it is
+valid evidence only if all of these hold, as in Workflow Core:
+
+- It is an object with `schema`
+  `durable-workflow.condition-wait-resolution-clock/v1`.
+- Its `resolved_at` is exactly the UTC microsecond spelling of its instant
+  (`YYYY-MM-DDTHH:MM:SS.ffffffZ`), parsed with the SDK's wire-time parser.
+- The sequence has exactly one `ConditionWaitOpened` and one settlement.
+- The opening and the resolution name the same nonempty `condition_wait_id`.
+- Both have integer history sequences, with the opening's first.
+- Neither carries redrive reuse provenance.
+- An ordered-input opening also carries the policy.
+- The instant is not earlier than the opening's recorded time.
+
+Anything else, including `null`, makes portable time unavailable from that
+point. The first execution applies the same checks to its candidate, so it
+reads what replay will read. Snapshot queries keep their existing rule.
 
 A non-ordered timeout reads the unique correlated `condition_timeout`
 `TimerFired` of the wait's final physical open, as described below. That fire
