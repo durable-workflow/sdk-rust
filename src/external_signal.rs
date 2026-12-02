@@ -415,12 +415,14 @@ impl WorkflowContext {
         signal_name: impl Into<String>,
         args: T,
     ) -> ExternalSignalCall {
+        let signal_name = signal_name.into();
+        let args = crate::encode_caller_arguments(&args, "signal", &signal_name);
         ExternalSignalCall {
             ctx: self.clone(),
             workflow_id: workflow_id.into(),
-            signal_name: signal_name.into(),
+            signal_name,
             run_id: None,
-            args: Some(AvroValue::from_serialize(&args)),
+            args: Some(args),
             submitted: false,
             matched_pending: false,
         }

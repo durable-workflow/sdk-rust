@@ -40,7 +40,10 @@ impl ActivityError {
             Error::ActivityNotRegistered(_) => {
                 Self::new("ActivityNotRegistered", error.to_string()).non_retryable(true)
             }
-            Error::Codec(_) | Error::HandlerType { .. } => {
+            Error::Codec(_)
+            | Error::HandlerType { .. }
+            | Error::ArgumentEncoding { .. }
+            | Error::ResultDecoding { .. } => {
                 Self::new("ActivityCodecError", error.to_string()).non_retryable(true)
             }
             _ => Self::new(fallback_type, error.to_string()),
