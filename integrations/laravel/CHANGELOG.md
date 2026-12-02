@@ -2,8 +2,14 @@
 
 ## Unreleased
 
+## 0.3.2
+
+### Fixed
+
 - Corrected the worker command and added the Serde dependencies required by the
-  Laravel for Rust examples. (#388)
+  Laravel for Rust examples. Explained command discovery in the `app` library
+  crate. (#388)
+- Included the support module needed to build the packaged Laravel example.
 
 ## 0.3.1
 
