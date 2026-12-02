@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 4.33.0
+
 ### Added
 
 - `WorkflowContext::next_signal(name)` returns the earliest signal with that
