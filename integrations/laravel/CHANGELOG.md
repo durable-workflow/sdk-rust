@@ -10,6 +10,9 @@
 - `LaravelWorkerExt` registers activities that can resolve Laravel services on
   each attempt. Framework errors become retryable activity failures with a
   fixed message. Explicit `ActivityError` values retain their metadata. (#408)
+- Laravel applications in their local environment can connect to the loopback
+  development Server with its default credential. Connection and authentication
+  errors name the affected runtime and the configuration to check. (#406)
 
 ### Changed
 

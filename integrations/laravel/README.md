@@ -77,6 +77,33 @@ for a dynamic JSON handler. An ordinary `laravel::Error` becomes a retryable
 `ActivityError` directly or through `laravel::Result` to set the public type, message and retry
 marker yourself.
 
+## Local development
+
+Start the development Server in one terminal.
+
+```sh
+dw server:start-dev
+```
+
+Run your Laravel application in a second terminal.
+
+```sh
+laravel serve
+```
+
+Start its worker in a third terminal.
+
+```sh
+laravel durable-workflow:work
+```
+
+With `APP_ENV=local` and a loopback runtime, the service provider uses the
+Server's development credential when all three Durable Workflow credential
+settings are absent. The application logs that it selected the development
+credential without printing the value. Use the configuration below for remote
+runtimes or other application environments. If the runtime rejects authentication,
+the integration names the credential setting for the client or worker.
+
 ## Configure
 
 | Setting | Variable | Default |

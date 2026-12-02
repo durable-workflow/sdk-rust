@@ -49,7 +49,8 @@ impl WorkCommand {
         ));
         worker
             .run_until(async move { shutdown.wait().await })
-            .await?;
+            .await
+            .map_err(|error| workers.runtime_error(error))?;
         console.info("Durable Workflow worker stopped.");
         Ok(())
     }
