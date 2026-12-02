@@ -6,6 +6,14 @@
   Set `DURABLE_WORKFLOW_TASK_QUEUE=rust-workers` to keep the previous default.
   (#396)
 
+## 0.3.1
+
+### Fixed
+
+- Requires Durable Workflow Rust SDK 5.1.0 or later in the 5.x series. JSON
+  numbers supplied through Laravel for Rust keep their numeric wire types when
+  `serde_json` has `arbitrary_precision` enabled.
+
 ## 0.3.0
 
 ### Changed
