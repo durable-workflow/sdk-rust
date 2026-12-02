@@ -23,6 +23,12 @@ must still match it. See `scripts/acceptance/installed-native/README.md`
 (pre-publication mode) for how a passing acceptance run produces the record. Ordinary pull requests run the product tests and package
 checks directly from `.github/workflows/ci.yml`.
 
+To qualify a published crate on a hosted runner, dispatch `Published Rust
+acceptance` with `crate_version`, the Native Server `server_index` digest,
+`server_version` and `server_revision`. The workflow runs the same installed
+lifecycle and deadline harness and retains its sanitized summary. Leave the
+inputs blank to run the published command-key cohort.
+
 GitHub release notes come from the exact versioned CHANGELOG section selected by
 `release_package.py --release-notes VERSION`. The existing CommonMark validator
 ignores apparent headings inside code blocks/quotes and refuses missing, empty

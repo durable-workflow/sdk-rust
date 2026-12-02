@@ -1,4 +1,4 @@
-name: Published Rust command keys
+name: Published Rust acceptance
 
 # Installed Rust part of durable-workflow/.github#216: the published crate
 # pinned in scripts/acceptance/command-keys/consumer/Cargo.toml against the
@@ -18,6 +18,19 @@ on:
       - 'scripts/acceptance/command-keys/**'
       - 'tests/command_keys_server.rs'
   workflow_dispatch:
+    inputs:
+      crate_version:
+        description: Exact crates.io SDK version for Native acceptance. Leave blank for the command-key cohort.
+        type: string
+      server_index:
+        description: Exact published Native Server image index digest (sha256:...)
+        type: string
+      server_version:
+        description: Native Server release version and image tag label
+        type: string
+      server_revision:
+        description: Full Native Server source commit from the image label
+        type: string
 
 permissions:
   contents: read
@@ -29,7 +42,9 @@ concurrency:
 jobs:
   cohort:
     name: Installed command-key cohort
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    if: >-
+      !inputs.crate_version &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     env:
@@ -100,4 +115,54 @@ jobs:
           name: published-rust-command-keys
           path: ${{ runner.temp }}/command-keys
           retention-days: 7
+          if-no-files-found: warn
+
+  native:
+    name: Installed Native lifecycle and deadline
+    if: github.event_name == 'workflow_dispatch' && inputs.crate_version != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CRATE_VERSION: ${{ inputs.crate_version }}
+      SERVER_INDEX: ${{ inputs.server_index }}
+      SERVER_VERSION: ${{ inputs.server_version }}
+      SERVER_REVISION: ${{ inputs.server_revision }}
+      CONTAINER_PREFIX: sdk-rust-native-ci
+      RUST_IMAGE: rust@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
+      PYTHON_IMAGE: python@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Qualify the installed registry crate on Native Server
+        run: |
+          set -euo pipefail
+          [[ "$SERVER_INDEX" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$SERVER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SERVER_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          python3 scripts/acceptance/installed-native/run.py \
+            --crate-version "$CRATE_VERSION" --server-index "$SERVER_INDEX" \
+            --expect-server-version "$SERVER_VERSION" --expect-release-tag "$SERVER_VERSION" \
+            --expect-revision "$SERVER_REVISION" --platform linux/amd64 \
+            --rust-image "$RUST_IMAGE" --python-image "$PYTHON_IMAGE" \
+            --baselines required --jobs 2 --container-prefix "$CONTAINER_PREFIX" \
+            --work-dir "$RUNNER_TEMP/installed-native"
+      - name: Recover owned resources if the harness was interrupted
+        if: always()
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/installed-native"
+          if [[ -f "$root/run.json" && ! -f "$root/summary.json" ]]; then
+            run_token=$(jq -er '.token' "$root/run.json")
+            python3 scripts/acceptance/installed-native/run.py cleanup \
+              --work-dir "$root" --container-prefix "$CONTAINER_PREFIX" --run-token "$run_token"
+          fi
+      - name: Retain the sanitized Native acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: published-rust-native-acceptance
+          path: ${{ runner.temp }}/installed-native/summary.json
+          retention-days: 30
           if-no-files-found: warn
