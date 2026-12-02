@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.2.0
+
 ### Added
 
 - `DurableWorkflow::signal_url` builds a link, signed with Laravel's URL signing, that sends
