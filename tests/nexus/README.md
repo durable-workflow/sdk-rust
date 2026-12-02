@@ -22,7 +22,7 @@ and Rust 1.86 or later. Build this checkout's `nexus_cooperation` example into
 `STATE/target`, install `composer.json` into `STATE/php` and `requirements.txt`
 into `STATE/python`. The state directory is an absolute path outside the checkout.
 Build current actors with the SDK lockfile at the repository root. Retain the
-source and binary identities during review. The [historical lock](Cargo.lock)
+source and binary identities during review. The [historical lock](historical-4.10.1.Cargo.lock)
 records the dependencies of an earlier 4.10.1 source cohort and belongs to
 that checkout. Its recorded results cover that cohort only.
 
