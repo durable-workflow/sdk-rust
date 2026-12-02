@@ -57,6 +57,7 @@ mod command;
 mod config;
 mod error;
 mod provider;
+pub mod signal_url;
 pub mod testing;
 
 pub use crate::client::{DurableWorkflow, StartOptions, WorkflowInstance};
@@ -67,6 +68,7 @@ pub use crate::config::{
 };
 pub use crate::error::{Error, Result};
 pub use crate::provider::{DurableWorkflowServiceProvider, DurableWorkflowWorkers, WorkerOptions};
+pub use crate::signal_url::SignalUrl;
 
 /// Resolve the application's [`DurableWorkflow`] from anywhere the application runs, such as a
 /// job or a scheduled task. Handlers usually take `Inject<DurableWorkflow>` instead.

@@ -182,6 +182,33 @@ impl DurableWorkflow {
         self.workflow(workflow_id).signal(name, input).await
     }
 
+    /// Send the signal `name` with `input` to exactly the run `run_id`, with the caller command
+    /// key `request_id`, as a signal URL does.
+    pub(crate) async fn signal_run_with_request_id(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        name: &str,
+        input: Value,
+        request_id: &str,
+    ) -> Result<()> {
+        match &self.backend {
+            Backend::Client(client) => {
+                client
+                    .signal_workflow_run_with_request_id(
+                        workflow_id,
+                        run_id,
+                        name,
+                        input,
+                        request_id,
+                    )
+                    .await?;
+            }
+            Backend::Fake(fake) => fake.record_signal(workflow_id, name, &input)?,
+        }
+        Ok(())
+    }
+
     /// Run the query `name` with `input` against the workflow with `workflow_id`.
     ///
     /// # Errors
