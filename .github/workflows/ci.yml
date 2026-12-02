@@ -712,12 +712,20 @@ jobs:
           if [ -n "$LOCAL_SDK_VERSION" ]; then arguments=(--manifest-path .history-consumer/Cargo.toml); fi
           cargo test "${arguments[@]}" --test history_limit_server -- --ignored --nocapture --test-threads=1 2>&1 | tee history-limit-results.log
           grep -F 'PASS: over-budget fan-out failed once' history-limit-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Read early and late signals with next_signal across a worker replacement
+        if: ${{ inputs.local_sdk_version == '' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --test next_signal_server -- --ignored --nocapture --test-threads=1 2>&1 | tee next-signal-results.log
+          grep -F 'PASS: next_signal' next-signal-results.log >> "$GITHUB_STEP_SUMMARY"
       - name: Retain bounded scenario evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
         with:
           name: history-limit-server-${{ github.sha }}
-          path: history-limit-results.log
+          path: |
+            history-limit-results.log
+            next-signal-results.log
           retention-days: 30
           if-no-files-found: warn
       - name: Emit failure diagnostics
