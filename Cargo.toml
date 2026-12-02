@@ -28,7 +28,7 @@ include = [
 ]
 
 [package.metadata.durable-workflow]
-product-train = "5.0.0"
+product-train = "5.1.0"
 compatibility-authority = "protocol-manifests"
 supported-server-versions = "2.0.0"
 supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2" }
