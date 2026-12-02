@@ -540,3 +540,5 @@ mod parallel;
 mod parallel_child;
 
 mod entry;
+
+mod resolution;

@@ -1,0 +1,161 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-business-replay-clock-condition-resolution-clock",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.business-replay-clock-condition",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "corpus.business-replay-clock-condition",
+        "workflow_run_id": "regression-corpus-run"
+      },
+      "recorded_at": "2026-01-01T00:00:00.200000Z",
+      "sequence": 1
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 1,
+        "condition_wait_id": "clock-condition-1",
+        "condition_wait_occurrence_id": "rust:condition-wait:0",
+        "condition_key": "ready",
+        "condition_definition_fingerprint": "sha256:ready-v1",
+        "condition_wait_resolution_clock_policy": "task_start_v1"
+      },
+      "recorded_at": "2026-01-01T00:00:00.300000Z",
+      "sequence": 2
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "workflow_sequence": 1,
+        "signal_name": "ready",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgZBZGEA"
+        }
+      },
+      "recorded_at": "2026-01-01T00:00:04.000000Z",
+      "sequence": 3
+    },
+    {
+      "event_type": "ConditionWaitSatisfied",
+      "payload": {
+        "sequence": 1,
+        "condition_wait_id": "clock-condition-1",
+        "condition_wait_occurrence_id": "rust:condition-wait:0",
+        "condition_key": "ready",
+        "condition_definition_fingerprint": "sha256:ready-v1",
+        "condition_wait_resolution_clock": {
+          "schema": "durable-workflow.condition-wait-resolution-clock/v1",
+          "resolved_at": "2026-01-01T00:00:04.123457Z"
+        }
+      },
+      "recorded_at": "2026-01-01T00:00:05.654321Z",
+      "sequence": 4
+    },
+    {
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "clock-condition-2",
+        "condition_wait_occurrence_id": "rust:condition-wait:1",
+        "condition_key": "ready",
+        "condition_definition_fingerprint": "sha256:ready-v1",
+        "timeout_seconds": 30
+      },
+      "recorded_at": "2026-01-01T00:00:05.700000Z",
+      "sequence": 5
+    },
+    {
+      "event_type": "TimerScheduled",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "clock-condition-2",
+        "condition_wait_occurrence_id": "rust:condition-wait:1",
+        "condition_key": "ready",
+        "condition_definition_fingerprint": "sha256:ready-v1",
+        "timer_id": "clock-condition-timeout-2",
+        "timer_kind": "condition_timeout",
+        "delay_seconds": 30
+      },
+      "recorded_at": "2026-01-01T00:00:05.700001Z",
+      "sequence": 6
+    },
+    {
+      "event_type": "TimerFired",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "clock-condition-2",
+        "condition_wait_occurrence_id": "rust:condition-wait:1",
+        "condition_key": "ready",
+        "condition_definition_fingerprint": "sha256:ready-v1",
+        "timer_id": "clock-condition-timeout-2",
+        "timer_kind": "condition_timeout",
+        "delay_seconds": 30
+      },
+      "recorded_at": "2026-01-01T00:00:35.999999Z",
+      "sequence": 7
+    },
+    {
+      "event_type": "ConditionWaitTimedOut",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "clock-condition-2",
+        "condition_wait_occurrence_id": "rust:condition-wait:1",
+        "condition_key": "ready",
+        "condition_definition_fingerprint": "sha256:ready-v1",
+        "timeout_seconds": 30
+      },
+      "recorded_at": "2026-01-01T00:00:36.123456Z",
+      "sequence": 8
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": {
+      "entry_unavailable": false,
+      "results": [
+        "Satisfied",
+        "TimedOut"
+      ],
+      "first_time": "2026-01-01T00:00:04.123457Z",
+      "second_time": "2026-01-01T00:00:04.123457Z",
+      "unchanged_prefix": true
+    }
+  },
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": {
+        "entry_unavailable": false,
+        "results": [
+          "Satisfied",
+          "TimedOut"
+        ],
+        "first_time": "2026-01-01T00:00:04.123457Z",
+        "second_time": "2026-01-01T00:00:04.123457Z",
+        "unchanged_prefix": true
+      }
+    }
+  ],
+  "worker_task": {
+    "workflow_id": "condition-clock-parent",
+    "payload_codec": "avro",
+    "replay_clock": {
+      "schema": "durable-workflow.worker-replay-clock/v1",
+      "workflow_run_id": "regression-corpus-run",
+      "started_at": "2026-01-01T00:00:00.123456Z",
+      "source": "run_started_at"
+    }
+  }
+}
