@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use durable_workflow::{Value, json};
 use durable_workflow_laravel::{
     DEFAULT_TASK_QUEUE, DurableWorkflow, DurableWorkflowConfig, DurableWorkflowServiceProvider,
-    DurableWorkflowWorkers, StartOptions,
+    DurableWorkflowWorkers, StartOptions, WorkerOptions,
 };
 use laravel::Application;
 use laravel::config::Env;
@@ -74,6 +74,22 @@ async fn config_callbacks_override_the_environment() {
         app.config().section::<DurableWorkflowConfig>().runtime_url,
         durable_workflow_laravel::DEFAULT_RUNTIME_URL
     );
+}
+
+#[laravel::test]
+async fn the_client_and_worker_share_the_default_queue_and_keep_overrides() {
+    for (explicit, expected) in [(None, "default"), (Some("rust-workers"), "rust-workers")] {
+        let env = explicit.map(|queue| ("DURABLE_WORKFLOW_TASK_QUEUE", queue));
+        let app = app(env.as_slice());
+        let client = app.resolve::<DurableWorkflow>().await;
+        let workers = app.resolve::<DurableWorkflowWorkers>().await;
+        let mut options = WorkerOptions::default();
+        assert_eq!(client.task_queue(), expected);
+        assert_eq!(workers.task_queue(&options), expected);
+
+        options.queue = Some("explicit-poll-queue".to_owned());
+        assert_eq!(workers.task_queue(&options), "explicit-poll-queue");
+    }
 }
 
 #[laravel::test]

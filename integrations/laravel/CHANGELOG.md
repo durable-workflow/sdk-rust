@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The integration uses `default` as its task queue when no queue is configured.
+  Set `DURABLE_WORKFLOW_TASK_QUEUE=rust-workers` to keep the previous default.
+  (#396)
+
 ## 0.3.0
 
 ### Changed
