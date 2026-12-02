@@ -720,6 +720,12 @@ jobs:
           set -euo pipefail
           cargo test --locked --test next_signal_server -- --ignored --nocapture --test-threads=1 2>&1 | tee next-signal-results.log
           grep -F 'PASS: next_signal' next-signal-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Replay conditions satisfied without a command across a worker replacement
+        if: ${{ inputs.local_sdk_version == '' }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --test condition_replay_server -- --ignored --nocapture --test-threads=1 2>&1 | tee condition-replay-results.log
+          grep -F 'PASS: two conditions' condition-replay-results.log >> "$GITHUB_STEP_SUMMARY"
       - name: Retain bounded scenario evidence
         if: ${{ always() }}
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
@@ -728,6 +734,7 @@ jobs:
           path: |
             history-limit-results.log
             next-signal-results.log
+            condition-replay-results.log
           retention-days: 30
           if-no-files-found: warn
       - name: Emit failure diagnostics
