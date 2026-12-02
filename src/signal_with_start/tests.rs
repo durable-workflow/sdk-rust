@@ -53,6 +53,7 @@ async fn one_request_carries_the_start_and_the_signal() {
     assert_eq!(body["duplicate_policy"], "use-existing");
     assert_eq!(body["closed_run_policy"], "start_new_run");
     assert_eq!(body["execution_timeout_seconds"], 7200);
+    assert_eq!(body.get("run_timeout_seconds"), None);
     assert_eq!(body["business_key"], "order-1");
     assert_eq!(body["input"]["codec"], "avro");
     assert_eq!(body["signal_input"]["codec"], "avro");
@@ -86,6 +87,8 @@ async fn a_generated_key_is_sent_and_returned() {
     assert_eq!(answer["request_id"], key);
     assert_eq!(body["duplicate_policy"], "fail");
     assert_eq!(body["closed_run_policy"], "reject");
+    assert_eq!(body.get("execution_timeout_seconds"), None);
+    assert_eq!(body.get("run_timeout_seconds"), None);
 }
 
 #[tokio::test]

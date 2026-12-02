@@ -226,6 +226,7 @@ async fn protected_atomic_signal_restores_both_ciphertexts_and_start_options() {
     assert_eq!(requests[1]["closed_run_policy"], "start_new_run");
     assert_eq!(requests[1]["business_key"], "order-42");
     assert_eq!(requests[1]["execution_timeout_seconds"], 7200);
+    assert_eq!(requests[1].get("run_timeout_seconds"), None);
     assert_eq!(
         open(&requests[1]["input"], Boundary::WorkflowInput),
         AvroValue::Array(vec![

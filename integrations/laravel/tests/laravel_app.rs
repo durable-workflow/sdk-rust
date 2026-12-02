@@ -349,6 +349,8 @@ async fn handlers_reach_the_server_with_the_laravel_configuration_and_the_contro
     assert_eq!(start.body["workflow_type"], ORDER_WORKFLOW);
     assert_eq!(start.body["workflow_id"], id);
     assert_eq!(start.body["task_queue"], "checkout");
+    assert_eq!(start.body.get("execution_timeout_seconds"), None);
+    assert_eq!(start.body.get("run_timeout_seconds"), None);
     let signal = commands[1];
     assert!(
         signal
@@ -364,6 +366,33 @@ async fn handlers_reach_the_server_with_the_laravel_configuration_and_the_contro
         );
         assert_eq!(request.header("x-namespace"), Some("orders"));
     }
+}
+
+#[laravel::test]
+async fn start_with_forwards_explicit_workflow_timeouts() {
+    let (url, requests) = stub_server().await;
+    let app = app(&[("DURABLE_WORKFLOW_RUNTIME_URL", url.as_str())]);
+    let workflows = app.resolve::<DurableWorkflow>().await;
+
+    workflows
+        .start_with(
+            ORDER_WORKFLOW,
+            (),
+            StartOptions::new()
+                .id("order-with-timeouts")
+                .execution_timeout_seconds(3600)
+                .run_timeout_seconds(600),
+        )
+        .await
+        .expect("workflow start with timeouts");
+
+    let requests = requests.lock().unwrap();
+    let start = requests
+        .iter()
+        .find(|request| request.line.starts_with("POST /api/workflows "))
+        .expect("workflow start request");
+    assert_eq!(start.body["execution_timeout_seconds"], 3600);
+    assert_eq!(start.body["run_timeout_seconds"], 600);
 }
 
 /// The worker keeps retrying an unreachable Server, and Ctrl+C still stops it promptly. Stopping

@@ -98,7 +98,7 @@ impl DurableWorkflow {
     }
 
     /// Start a workflow of `workflow_type` with `input`, on the configured task queue and with a
-    /// generated workflow ID.
+    /// generated workflow ID. Server applies any namespace timeout limits.
     ///
     /// # Errors
     ///
@@ -318,7 +318,7 @@ pub struct StartOptions {
 }
 
 impl StartOptions {
-    /// The defaults: a generated ID, the configured task queue and the SDK's timeouts.
+    /// Use a generated ID and the configured task queue. Leave both timeouts to Server policy.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -338,14 +338,14 @@ impl StartOptions {
         self
     }
 
-    /// The Server-enforced deadline of the whole workflow, across continue-as-new runs.
+    /// Set the timeout across continue-as-new runs. Pass zero to omit it.
     #[must_use]
     pub fn execution_timeout_seconds(mut self, seconds: u64) -> Self {
         self.timeouts = self.timeouts.execution_timeout_seconds(seconds);
         self
     }
 
-    /// The Server-enforced deadline of each run.
+    /// Set the timeout for each run. Pass zero to omit it.
     #[must_use]
     pub fn run_timeout_seconds(mut self, seconds: u64) -> Self {
         self.timeouts = self.timeouts.run_timeout_seconds(seconds);
