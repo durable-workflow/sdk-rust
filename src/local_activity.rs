@@ -160,7 +160,7 @@ impl WorkflowContext {
         let result = self
             .local_activity_avro_value_with_options(activity_type.clone(), options, args)
             .await?;
-        decode_handler_result(result, HandlerKind::Activity, &activity_type)
+        decode_caller_result(result, HandlerKind::Activity, &activity_type)
     }
 }
 

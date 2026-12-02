@@ -187,7 +187,11 @@ impl Client {
             input: Value::Null,
         };
         let path = prepared.path()?;
-        let args = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
+        let args = normalize_avro_arguments(crate::encode_caller_arguments(
+            &input,
+            prepared.operation.path_part(),
+            &prepared.name,
+        )?);
         prepared.input = self.encode_client_payload(&args, prepared.operation.boundary())?;
         self.prepare_command_references(&mut prepared, &path)
             .await?;
@@ -218,7 +222,11 @@ impl Client {
         validate_request_id(&request_id)?;
         let path = atomic_signal_path(workflow_id, signal_name)?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
-        let signal_input = normalize_avro_arguments(AvroValue::from_serialize(&signal_input)?);
+        let signal_input = normalize_avro_arguments(crate::encode_caller_arguments(
+            &signal_input,
+            "signal",
+            signal_name,
+        )?);
         let mut command = PreparedPayloadCommand {
             schema: SCHEMA.into(),
             namespace: self.namespace.clone(),
