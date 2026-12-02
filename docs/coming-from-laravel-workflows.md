@@ -29,7 +29,7 @@ Both kinds of workflow can live side by side while you move them over one at a t
 | `workflow::find(run_id)` / `RunInfo` | `client.describe_workflow(id)`, run history and Waterline | |
 | `OnboardUser { .. }.start().await` | `workflows.start("users.onboard", input).await` | Starts on the configured task queue with a generated ID, unless `StartOptions` say otherwise. |
 | `workflow::fake()` and `assert_started` | `DurableWorkflow::fake(&app)` and `assert_workflow_started` | See [Testing](#testing). |
-| `cargo artisan queue:work` runs the advances | `cargo artisan durable-workflow:work` | Workers poll the Server; your database needs no workflow tables. |
+| `laravel queue:work` runs the queued jobs | `laravel durable-workflow:work` | Workers poll the Server. Your database needs no workflow tables. |
 
 ### Waiting for an approval
 
@@ -115,7 +115,9 @@ deduplicates request IDs (native Server 3.9.0 and later), and refuse to send oth
 
 ## Set up the integration
 
-Add the crate and register the provider:
+Follow the [crate's installation steps](../integrations/laravel/README.md#install)
+for the SDK, Laravel for Rust and the Serde dependencies. Then register the
+provider.
 
 ```rust
 use durable_workflow_laravel::DurableWorkflowServiceProvider;
@@ -138,14 +140,21 @@ Configure it with `DURABLE_WORKFLOW_RUNTIME_URL`, `DURABLE_WORKFLOW_NAMESPACE`,
 `DURABLE_WORKFLOW_TOKEN`, `DURABLE_WORKFLOW_CLIENT_TOKEN` and `DURABLE_WORKFLOW_WORKER_TOKEN`.
 The [crate README](../integrations/laravel/README.md) lists every setting.
 
-Run a worker:
+Run the worker with the `laravel` CLI during development.
 
 ```sh
-cargo artisan durable-workflow:work
-cargo artisan durable-workflow:work --queue orders --poll-timeout 10
+laravel durable-workflow:work
+laravel durable-workflow:work --queue orders --poll-timeout 10
 ```
 
+Without the CLI, run `cargo run -- durable-workflow:work`. In production,
+pass the command to your release binary, for example `./example-app durable-workflow:work`.
 Ctrl+C or SIGTERM stops the worker after its current tasks.
+
+The service provider registers `durable-workflow:work`. Laravel for Rust
+discovers application `#[command]` functions in the library crate named `app`.
+For a custom layout, set `name = "app"` under `[lib]` in `Cargo.toml` or
+register command structs explicitly with `commands.add`.
 
 Activities run outside Laravel's request context. An activity that needs Laravel services runs
 its body in `app.scope(..)`, using the `Application` that the `worker` callback receives.
