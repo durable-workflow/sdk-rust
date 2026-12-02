@@ -73,13 +73,17 @@ that needs a Laravel service runs its body in `app.scope(async || ...)`.
 | --- | --- | --- |
 | `runtime_url` | `DURABLE_WORKFLOW_RUNTIME_URL`, then `DURABLE_WORKFLOW_SERVER_URL` | `http://localhost:8080` |
 | `namespace` | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
-| `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `rust-workers` |
+| `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `default` |
 | `token` | `DURABLE_WORKFLOW_TOKEN` | none |
 | `control_token` | `DURABLE_WORKFLOW_CLIENT_TOKEN` | none |
 | `worker_token` | `DURABLE_WORKFLOW_WORKER_TOKEN` | none |
 | `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5`, at most `60` |
 | `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
 | `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | generated |
+
+The PHP and Rust integrations share the `default` task queue. If your existing
+workers and runs use the previous Rust default, set
+`DURABLE_WORKFLOW_TASK_QUEUE=rust-workers` before upgrading to keep using it.
 
 `runtime_url` is the Server origin or the complete Cloud namespace runtime URL, without `/api`.
 The application's client uses `token` or `control_token` and never receives `worker_token`, so a
