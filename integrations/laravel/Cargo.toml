@@ -2,7 +2,8 @@
 name = "durable-workflow-laravel"
 version = "0.1.0"
 edition = "2024"
-# Laravel for Rust 0.1.2 requires Rust 1.99. The core SDK keeps its own MSRV.
+# The Rust version that the pinned Laravel for Rust release requires. The core
+# SDK keeps its own MSRV.
 rust-version = "1.99"
 description = "Laravel for Rust integration for the Durable Workflow Rust SDK"
 license = "MIT"
@@ -25,6 +26,7 @@ publish = ["crates-io"]
 # registry version.
 durable-workflow = { version = "4.30.0", path = "../..", default-features = false }
 # Laravel for Rust is 0.1.x and expects API churn: pin the exact release.
+# .github/workflows/laravel-rust-canary.yml tests the newest release daily.
 # `laravel-rust` pins `laravel-rust-workflow` and its other crates to the same version.
 laravel = { package = "laravel-rust", version = "=0.1.2", default-features = false }
 serde = "1"

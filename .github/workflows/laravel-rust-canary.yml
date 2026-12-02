@@ -1,0 +1,180 @@
+name: Laravel for Rust canary
+
+# Builds and tests integrations/laravel against the newest published
+# laravel-rust, which ships 0.1.x releases every few days. The crate keeps its
+# exact pin; this run only reports. `canary` compiles third-party code with a
+# read-only token. `report` runs no crate code: it keeps one tracking issue
+# current and pushes an automation/laravel-rust-<version> branch, because
+# Actions in this repository cannot open pull requests.
+on:
+  schedule:
+    - cron: "37 6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: laravel-rust-canary
+  cancel-in-progress: false
+
+jobs:
+  canary:
+    name: Build and test against the newest laravel-rust
+    if: ${{ github.repository == 'durable-workflow/sdk-rust' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    outputs:
+      pinned: ${{ steps.resolve.outputs.pinned }}
+      latest: ${{ steps.resolve.outputs.latest }}
+      latest_rust_version: ${{ steps.resolve.outputs.latest_rust_version }}
+      workflow_latest: ${{ steps.resolve.outputs.workflow_latest }}
+      newer: ${{ steps.resolve.outputs.newer }}
+    defaults:
+      run:
+        working-directory: integrations/laravel
+    env:
+      DURABLE_WORKFLOW_TOKEN: laravel-integration-token
+      DURABLE_WORKFLOW_RUNTIME_URL: http://127.0.0.1:8080
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.12"
+      - name: Bootstrap verified dependency trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python,cargo,curl,git
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+      - name: Compare the pin with the newest published release
+        id: resolve
+        working-directory: .
+        run: python -I scripts/ci/laravel-rust-canary.py resolve
+      - name: Move the pin and the lock to the newest release
+        if: ${{ steps.resolve.outputs.newer == 'true' }}
+        working-directory: .
+        env:
+          LATEST: ${{ steps.resolve.outputs.latest }}
+          LATEST_RUST_VERSION: ${{ steps.resolve.outputs.latest_rust_version }}
+        run: |
+          python -I scripts/ci/laravel-rust-canary.py bump "$LATEST" --rust-version "$LATEST_RUST_VERSION"
+          git diff --stat
+      - if: ${{ steps.resolve.outputs.newer == 'true' }}
+        run: cargo fmt --check
+      - if: ${{ steps.resolve.outputs.newer == 'true' }}
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test the integration in a real Laravel application
+        if: ${{ steps.resolve.outputs.newer == 'true' }}
+        run: cargo test --locked
+      - name: Build the example Laravel application
+        if: ${{ steps.resolve.outputs.newer == 'true' }}
+        run: cargo build --locked --example laravel_app
+      # The same published native Server image as CI's Laravel job.
+      - name: Start the published native Server
+        if: ${{ steps.resolve.outputs.newer == 'true' }}
+        env:
+          SERVER_IMAGE: ${{ steps.resolve.outputs.server_image }}
+        run: |
+          docker pull "$SERVER_IMAGE"
+          docker run --detach --init --name sdk-rust-laravel-canary-runtime \
+            --cpus 1 --memory 512m --pids-limit 256 \
+            --publish 127.0.0.1:8080:8080 \
+            --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
+            --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_TOKEN" \
+            "$SERVER_IMAGE"
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent "$DURABLE_WORKFLOW_RUNTIME_URL/api/ready" > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent "$DURABLE_WORKFLOW_RUNTIME_URL/api/ready" > /dev/null
+      - name: Run workflows through the Laravel application and its worker command
+        if: ${{ steps.resolve.outputs.newer == 'true' }}
+        run: |
+          set -euo pipefail
+          LARAVEL_APP_BIN="$PWD/target/debug/examples/laravel_app" \
+            cargo test --locked --test server -- --ignored --nocapture --test-threads=1 2>&1 | tee laravel-canary-results.log
+          grep -F 'PASS: Laravel app' laravel-canary-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Summarize the comparison
+        if: ${{ always() && steps.resolve.outcome == 'success' }}
+        env:
+          PINNED: ${{ steps.resolve.outputs.pinned }}
+          LATEST: ${{ steps.resolve.outputs.latest }}
+          NEWER: ${{ steps.resolve.outputs.newer }}
+        run: |
+          if [ "$NEWER" = true ]; then
+            printf 'Tested laravel-rust %s against the pinned =%s integration.\n' "$LATEST" "$PINNED" >> "$GITHUB_STEP_SUMMARY"
+          else
+            printf 'laravel-rust =%s is the newest published release; CI already tests it.\n' "$PINNED" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain bounded canary evidence
+        if: ${{ always() && steps.resolve.outputs.newer == 'true' }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: laravel-rust-canary-${{ steps.resolve.outputs.latest }}-${{ github.run_id }}
+          path: |
+            integrations/laravel/Cargo.toml
+            integrations/laravel/Cargo.lock
+            integrations/laravel/laravel-canary-results.log
+          retention-days: 14
+          if-no-files-found: warn
+      - name: Emit failure diagnostics
+        if: ${{ failure() && steps.resolve.outputs.newer == 'true' }}
+        run: docker logs --tail 200 sdk-rust-laravel-canary-runtime || true
+      - name: Remove the runtime
+        if: ${{ always() }}
+        run: docker rm --force --volumes sdk-rust-laravel-canary-runtime || true
+
+  report:
+    name: Update the tracking issue and bump branch
+    needs: canary
+    if: >-
+      ${{
+        always() &&
+        github.repository == 'durable-workflow/sdk-rust' &&
+        github.ref == 'refs/heads/main' &&
+        needs.canary.outputs.latest != ''
+      }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.12"
+      - name: Bootstrap verified dependency trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python,cargo,curl,git
+      - name: Install stable Rust
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: stable
+      - name: Report the result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          OUTCOME: ${{ needs.canary.result }}
+          PINNED: ${{ needs.canary.outputs.pinned }}
+          LATEST: ${{ needs.canary.outputs.latest }}
+          LATEST_RUST_VERSION: ${{ needs.canary.outputs.latest_rust_version }}
+          WORKFLOW_LATEST: ${{ needs.canary.outputs.workflow_latest }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python -I scripts/ci/laravel-rust-canary.py report \
+            --pinned "$PINNED" --latest "$LATEST" --workflow-latest "$WORKFLOW_LATEST" \
+            --outcome "$OUTCOME" --rust-version "$LATEST_RUST_VERSION"

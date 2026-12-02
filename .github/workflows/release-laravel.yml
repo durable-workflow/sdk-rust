@@ -79,7 +79,7 @@ jobs:
         with:
           clients: pip,python,cargo,curl,git
 
-      # laravel-rust 0.1.2 requires Rust 1.99; the companion crate has its own lock and MSRV.
+      # laravel-rust needs a newer Rust than the core MSRV; the companion crate has its own lock and MSRV.
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:

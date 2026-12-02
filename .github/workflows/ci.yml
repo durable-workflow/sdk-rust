@@ -154,6 +154,8 @@ jobs:
         run: python scripts/ci/test-validate-regression-corpus.py
       - name: Test the dependency advisory check
         run: python scripts/ci/test-check-dependency-advisories.py
+      - name: Test the Laravel for Rust canary offline
+        run: python scripts/ci/test-laravel-rust-canary.py
       - name: Test the acceptance proxy header relay
         run: python scripts/acceptance/installed-native/test_proxy.py
       - name: Test the acceptance harness container bounds and cleanup
@@ -764,7 +766,7 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      # laravel-rust 0.1.2 requires Rust 1.99; the companion crate has its own lock and MSRV.
+      # laravel-rust needs a newer Rust than the core MSRV; the companion crate has its own lock and MSRV.
       - name: Install stable Rust
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
