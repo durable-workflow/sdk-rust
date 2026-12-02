@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- Re-exported the core Rust SDK and added a prelude for workflow, activity and
+  Laravel handler code. Applications can add just `durable-workflow-laravel`
+  for Durable Workflow. (#405)
+
 ### Changed
 
 - The integration uses `default` as its task queue when no queue is configured.
