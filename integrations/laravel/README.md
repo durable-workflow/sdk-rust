@@ -9,7 +9,7 @@ for PHP Laravel:
 | Service provider | `DurableWorkflowServiceProvider` builds the client and the worker from config and registers them in the container |
 | Config | The `DurableWorkflowConfig` section, read from `DURABLE_WORKFLOW_*` variables |
 | Facade | `DurableWorkflow`, injected as `Inject<DurableWorkflow>` or resolved with `durable_workflow_laravel::workflows()` |
-| Artisan command | `cargo artisan durable-workflow:work` |
+| Worker command | `cargo run -- durable-workflow:work` |
 | Test fake | `DurableWorkflow::fake(&app)`, with `assert_workflow_started`, `assert_signal_sent` and more |
 
 Coming from Laravel's own workflows? Read
@@ -21,6 +21,8 @@ Coming from Laravel's own workflows? Read
 cargo add durable-workflow-laravel
 cargo add durable-workflow --no-default-features
 cargo add laravel-rust@=0.1.4 --rename laravel
+cargo add serde --features derive
+cargo add serde_json
 ```
 
 Workflow and activity code uses the core `durable-workflow` crate too. Its default feature pins
@@ -29,20 +31,31 @@ Laravel for Rust does. Laravel for Rust is 0.1.x and its
 API may change in any minor release, so this crate pins `laravel-rust` 0.1.4 exactly. The core
 `durable-workflow` crate does not depend on Laravel.
 
+Laravel's application scaffold uses the Cargo package name `app`. Keep that
+name if you use automatic discovery of your application's `#[command]`
+functions. The Durable Workflow service provider registers its worker command
+when the application starts.
+
 ## Register the provider
 
 ```rust
 use durable_workflow_laravel::DurableWorkflowServiceProvider;
+use serde::{Deserialize, Serialize};
+
+#[derive(Serialize, Deserialize)]
+struct Order {
+    id: u64,
+}
 
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()
         .with_providers(|providers| {
             providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, _app| {
-                worker.register_typed_workflow("orders.checkout", |ctx, order_id: u64| async move {
-                    ctx.activity_typed::<_, String>("orders.charge", order_id).await
+                worker.register_typed_workflow("orders.checkout", |ctx, order: Order| async move {
+                    ctx.activity_typed::<_, String>("orders.charge", order).await
                 });
-                worker.register_typed_activity("orders.charge", |_ctx, order_id: u64| async move {
-                    Ok(format!("charged order {order_id}"))
+                worker.register_typed_activity("orders.charge", |_ctx, order: Order| async move {
+                    Ok(format!("charged order {}", order.id))
                 });
                 Ok(worker)
             }));
@@ -90,10 +103,16 @@ laravel::Application::configure().with_config(|config, _env| {
 ```rust
 use durable_workflow_laravel::{DurableWorkflow, StartOptions};
 use laravel::prelude::*;
+use serde::Serialize;
+
+#[derive(Serialize)]
+struct Order {
+    id: u64,
+}
 
 async fn checkout(workflows: Inject<DurableWorkflow>, Params(order_id): Params<u64>) -> laravel::Result<String> {
     let workflow = workflows
-        .start_with("orders.checkout", order_id, StartOptions::new().id(format!("order-{order_id}")))
+        .start_with("orders.checkout", Order { id: order_id }, StartOptions::new().id(format!("order-{order_id}")))
         .await?;
 
     Ok(workflow.id().to_owned())
@@ -101,8 +120,8 @@ async fn checkout(workflows: Inject<DurableWorkflow>, Params(order_id): Params<u
 
 async fn approve(workflows: Inject<DurableWorkflow>, Params(id): Params<String>) -> laravel::Result<()> {
     workflows.signal(&id, "approve", ()).await?;
-    let status: String = workflows.query(&id, "status", ()).await?;
-    let note: String = workflows.update(&id, "note", "gift wrap").await?;
+    let _status: String = workflows.query(&id, "status", ()).await?;
+    let _note: String = workflows.update(&id, "note", "gift wrap").await?;
 
     Ok(())
 }
@@ -161,10 +180,15 @@ before the workflow reached the read.
 
 ## Run a worker
 
+In development, run `laravel durable-workflow:work` with the Laravel CLI installed.
+You can also start it through Cargo.
+
 ```sh
-cargo artisan durable-workflow:work
-cargo artisan durable-workflow:work --queue orders --poll-timeout 10 --worker-id web-1
+cargo run -- durable-workflow:work
+cargo run -- durable-workflow:work --queue orders --poll-timeout 10 --worker-id web-1
 ```
+
+In production, pass `durable-workflow:work` to the compiled application binary.
 
 The command builds a worker with the worker credential, runs the `worker` callbacks, and polls
 until Ctrl+C or SIGTERM. It then finishes its current tasks and exits with status 0. It refuses
@@ -182,10 +206,13 @@ async fn checkout_starts_the_workflow(app: Application) {
     let workflows = DurableWorkflow::fake(&app);
     workflows.set_query_result("order-42", "status", "approved");
 
-    app.post("/api/orders/42/checkout").await.assert_ok();
+    app.post("/api/orders/42/checkout")
+        .json(json!({ "id": 42 }))
+        .await
+        .assert_ok();
 
     workflows
-        .assert_workflow_started_with("orders.checkout", 42)
+        .assert_workflow_started_with("orders.checkout", json!({ "id": 42 }))
         .assert_workflow_started_where("orders.checkout", |started| started.workflow_id == "order-42");
 }
 ```

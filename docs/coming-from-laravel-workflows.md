@@ -29,7 +29,7 @@ Both kinds of workflow can live side by side while you move them over one at a t
 | `workflow::find(run_id)` / `RunInfo` | `client.describe_workflow(id)`, run history and Waterline | |
 | `OnboardUser { .. }.start().await` | `workflows.start("users.onboard", input).await` | Starts on the configured task queue with a generated ID, unless `StartOptions` say otherwise. |
 | `workflow::fake()` and `assert_started` | `DurableWorkflow::fake(&app)` and `assert_workflow_started` | See [Testing](#testing). |
-| `cargo artisan queue:work` runs the advances | `cargo artisan durable-workflow:work` | Workers poll the Server; your database needs no workflow tables. |
+| `cargo run -- queue:work` runs the queued jobs | `cargo run -- durable-workflow:work` | Workers poll the Server; your database needs no workflow tables. |
 
 ### Waiting for an approval
 
@@ -141,8 +141,8 @@ The [crate README](../integrations/laravel/README.md) lists every setting.
 Run a worker:
 
 ```sh
-cargo artisan durable-workflow:work
-cargo artisan durable-workflow:work --queue orders --poll-timeout 10
+cargo run -- durable-workflow:work
+cargo run -- durable-workflow:work --queue orders --poll-timeout 10
 ```
 
 Ctrl+C or SIGTERM stops the worker after its current tasks.

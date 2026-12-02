@@ -36,7 +36,7 @@
 //! }
 //! ```
 //!
-//! Run a worker with `cargo artisan durable-workflow:work`. Ctrl+C or SIGTERM stops it after its
+//! Run a worker with `cargo run -- durable-workflow:work`. Ctrl+C or SIGTERM stops it after its
 //! current tasks.
 //!
 //! | Laravel piece | Here |

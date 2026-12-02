@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Corrected the worker command and added the Serde dependencies required by the
+  Laravel for Rust examples. (#388)
+
 ## 0.3.0
 
 ### Changed
@@ -38,7 +41,7 @@
 - `DurableWorkflowServiceProvider` reads the `DurableWorkflowConfig` section
   from `DURABLE_WORKFLOW_*` variables and registers the SDK client, the
   `DurableWorkflow` entry point and the worker in the container.
-- `cargo artisan durable-workflow:work` runs a worker until Ctrl+C or SIGTERM.
+- `cargo run -- durable-workflow:work` runs a worker until Ctrl+C or SIGTERM.
 - `DurableWorkflow`, injected as `Inject<DurableWorkflow>` or resolved with
   `workflows()`, starts, signals, queries, updates and cancels workflows and
   waits for typed results, including for workflows addressed by ID.
