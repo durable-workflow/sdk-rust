@@ -31,11 +31,9 @@ async fn main() -> durable_workflow::Result<()> {
         Ok([charge, total])
     });
 
-    let mut shutdown = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-        .expect("install SIGTERM handler");
     worker
         .run_until(async {
-            shutdown.recv().await;
+            let _ = tokio::signal::ctrl_c().await;
         })
         .await
 }

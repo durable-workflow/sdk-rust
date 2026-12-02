@@ -1279,7 +1279,7 @@ isolation while runs change concurrently. See the read-only
 Activities receive a positional argument list. In Rust, pass a tuple to
 `activity_typed` or `activity_typed_with_options` to set those positions. A PHP
 activity with parameters `$orderId` and `$cents` receives the same values as
-this call:
+this call.
 
 ```rust,no_run
 # async fn charge(ctx: &durable_workflow::WorkflowContext) -> durable_workflow::Result<()> {
@@ -1299,7 +1299,7 @@ workflow.
 $receipt = $context->activity('orders.charge', ['order-42', 500]);
 ```
 
-The Rust activity reads the same positions:
+The Rust activity reads the same positions.
 
 ```rust,no_run
 # fn register(worker: &mut durable_workflow::Worker) {
