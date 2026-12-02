@@ -238,7 +238,11 @@ impl Client {
         validate_request_id(&request_id)?;
         let path = atomic_signal_path(workflow_id, signal_name)?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
-        let signal_input = normalize_avro_arguments(AvroValue::from_serialize(&signal_input)?);
+        let signal_input = normalize_avro_arguments(crate::encode_caller_arguments(
+            &signal_input,
+            "signal",
+            signal_name,
+        )?);
         let body = start.body(
             &self.encode_client_payload(&input, Boundary::WorkflowInput)?,
             &self.encode_client_payload(&signal_input, Boundary::SignalInput)?,
