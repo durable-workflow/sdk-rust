@@ -162,6 +162,8 @@ uuid = { version = "=1.26.1", features = ["serde", "v4"] }
 zeroize = { version = "1.8", optional = true }
 
 [dev-dependencies]
+# The replay corpus uses SystemTime to compare 4.x and 5.x observations.
+chrono = { version = "0.4", default-features = false, features = ["std"] }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "testing", "internal-logs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_bytes = "0.11"
