@@ -7,8 +7,11 @@
 ### Added
 
 - `WorkflowContext::wait_signal_as` and `signals_as` bind positional signal
-  arguments to Rust types. Incompatible recorded arguments produce a
-  recoverable task fault with the signal's history sequence. (#434)
+  arguments to Rust types. When workflow code reads incompatible recorded
+  arguments, the worker faults the task with the signal's history sequence
+  so a compatible worker can resume. Replay reuses the recorded result of a
+  satisfied condition wait. Call `signals_as` after the wait to check the
+  arguments on replay. (#434)
 
 ### Fixed
 
