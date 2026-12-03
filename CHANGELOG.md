@@ -9,6 +9,8 @@
   result. An incompatible recorded binding faults the parent workflow task
   with the history sequence so a compatible worker can resume the same run.
 
+## 5.5.2
+
 ### Fixed
 
 - During graceful shutdown, workers retry transient activity outcome reports

@@ -324,7 +324,7 @@ dependencies = [
 
 [[package]]
 name = "durable-workflow"
-version = "5.5.1"
+version = "5.5.2"
 dependencies = [
  "apache-avro",
  "base64 0.22.1",
