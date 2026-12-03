@@ -322,7 +322,7 @@ impl Client {
                 ));
             }
             let blob = self
-                .fetch_runtime_payload(&reference, RequestProtocol::ControlPlane)
+                .fetch_runtime_payload(&reference, RequestProtocol::ControlPlane, None)
                 .await?;
             crate::PayloadEnvelope {
                 codec: DEFAULT_CODEC.into(),

@@ -1,7 +1,8 @@
 use std::{collections::BTreeMap, env, fs, path::Path, time::Duration};
 
+use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    decode_avro_value, encode_avro_value, encode_payload, ActivityTask, AvroValue, Client,
+    decode_avro_value, encode_avro_value, encode_payload, ActivityTask, AvroValue, Client, Error,
     ParallelGroupMetadata, PayloadEnvelope, QueryTask, SearchAttributeUpdate,
     SearchAttributeUpdateError, Worker, WorkflowStreamAppendItem, WorkflowTask,
     AVRO_VALUE_SCHEMA_FINGERPRINT_HEX, DEFAULT_CODEC, MESSAGE_STREAM_SCHEMA,
@@ -213,6 +214,70 @@ fn check_task_boundary(fixture: &Value) {
             ));
         }
         operation => panic!("unsupported task-boundary corpus operation {operation:?}"),
+    }
+}
+
+fn check_recorded_payload_binding(fixture: &Value) {
+    let Some(evidence) = fixture.get("recorded_binding") else {
+        return;
+    };
+    const WORKFLOW: &str = "corpus.recorded-payload-binding";
+    const SIGNAL: &str = "codec.input";
+    assert_eq!(evidence["declared_kind"], "map");
+    let sequence = evidence["sequence"]
+        .as_u64()
+        .expect("recorded signal sequence");
+    let decoded = decode_avro_value(&PayloadEnvelope {
+        codec: DEFAULT_CODEC.to_string(),
+        blob: fixture["framing"]["wire_base64"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    })
+    .expect("decode the valid fixture value");
+    let arguments = encode_avro_value(&AvroValue::Array(vec![decoded])).unwrap();
+    let truncated = PayloadEnvelope {
+        codec: DEFAULT_CODEC.to_string(),
+        blob: evidence["truncated_frame_base64"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    };
+    let mut environment = WorkflowEnvironment::new().unwrap();
+    environment.register_workflow(WORKFLOW, |context, _| async move {
+        let _ = context.signals_as::<(BTreeMap<String, i64>,)>(SIGNAL);
+        Ok(Value::Null)
+    });
+
+    for (envelope, expected) in [
+        (arguments, &evidence["decoded_value_codec_error"]),
+        (truncated, &evidence["truncated_frame_codec_error"]),
+    ] {
+        let history = WorkflowHistory::from_history(WORKFLOW, (), serde_json::json!([{
+            "event_type": "SignalReceived",
+            "sequence": sequence,
+            "payload": {"signal_id": "codec-proof", "signal_name": SIGNAL, "arguments": envelope},
+        }])).unwrap();
+        let error = environment
+            .replay(&history)
+            .expect_err("invalid recorded signal must fault");
+        let Error::SignalReplayFault {
+            sequence: observed_sequence,
+            ..
+        } = &error
+        else {
+            panic!("expected a recorded signal fault, got {error}");
+        };
+        assert_eq!(*observed_sequence, Some(sequence));
+        // The corpus also runs on older SDK code. Read the added classification
+        // from its native error representation without requiring the new field
+        // to compile there. The unit fixture pins the normalized wire code.
+        let classified = format!("{error:?}").contains("value_kind_mismatch: true");
+        assert_eq!(
+            classified.then_some("value_kind_mismatch"),
+            expected.as_str(),
+            "recorded payload codec classification"
+        );
     }
 }
 
@@ -562,6 +627,7 @@ fn check_corpus() {
         check_empty_collection_map_fields(&fixture);
         check_json_number_encoding(&fixture);
         check_task_boundary(&fixture);
+        check_recorded_payload_binding(&fixture);
         check_workflow_stream_encoding(&fixture);
         check_message_stream_delivery_encoding(&fixture);
         check_parallel_group_replay(&fixture);

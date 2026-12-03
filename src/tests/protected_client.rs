@@ -692,8 +692,9 @@ fn typed_protected_signal_binding_reports_a_fixed_fenced_fault() {
         context.signals_as::<(i64,)>("adjust")?;
         Ok(json!("unreachable"))
     });
-    let Err(Error::SignalReplayFault { sequence: Some(4) }) =
-        incompatible.execute_workflow_task(task.clone())
+    let Err(Error::SignalReplayFault {
+        sequence: Some(4), ..
+    }) = incompatible.execute_workflow_task(task.clone())
     else {
         panic!("expected the recorded protected signal's binding fault");
     };
@@ -894,7 +895,7 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
             8,
         ),
     ] {
-        let Err(Error::UpdateReplayFault { sequence }) =
+        let Err(Error::UpdateReplayFault { sequence, .. }) =
             worker.execute_workflow_task(make_task(events))
         else {
             panic!("expected an unreadable protected update to fault the recorded event");

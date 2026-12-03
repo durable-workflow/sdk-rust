@@ -135,6 +135,13 @@ impl HydrationClaim {
                     biased;
                     _ = renew.tick() => claim.confirm(client).await?,
                     result = &mut loading => {
+                        if let Err(error @ Error::RecordedExternalPayloadFault { .. }) = &result {
+                            if client.worker_storage_admission.is_some() {
+                                claim.confirm(client).await?;
+                                claim.settle_external_payload_fault(client, error).await?;
+                                return Err(Error::WorkflowHydrationFaultSettled);
+                            }
+                        }
                         let result = result?;
                         claim.confirm(client).await?;
                         return Ok((result, claim.pending.clone()));
@@ -148,6 +155,34 @@ impl HydrationClaim {
             result = tokio::time::timeout(client.hydration_timeout, protected) => {
                 result.map_err(|_| Error::Timeout)?
             }
+        }
+    }
+
+    async fn settle_external_payload_fault(&self, client: &Client, error: &Error) -> Result<()> {
+        let failure = payload_replay_task_failure(error, client.protection_enabled())
+            .expect("recorded external integrity fault");
+        let (owner, run) = cooperative_cancellation::cancellation_claim(&self.task)?;
+        let result = client
+            .fail_workflow_task_with_failure(
+                &self.task.task_id,
+                owner,
+                self.task.workflow_task_attempt,
+                failure,
+            )
+            .await;
+        match result {
+            Ok(_) => Ok(()),
+            Err(report)
+                if workflow_task_report_is_settled(
+                    &report,
+                    &self.task.task_id,
+                    self.task.workflow_task_attempt,
+                    Some(run),
+                ) =>
+            {
+                Ok(())
+            }
+            Err(report) => Err(report),
         }
     }
 }

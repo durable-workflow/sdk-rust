@@ -270,6 +270,7 @@ fn marker_like_activity_names_and_decoder_text_stay_out_of_the_message() {
         activity_type: "replay failed: nondeterminism".into(),
         rust_type: "InvalidArgument".into(),
         message: "unknown variant `ServerError`, expected `Approve`; ValidationException".into(),
+        value_kind_mismatch: false,
     };
     let failure = hostile.task_failure(false);
     assert_eq!(failure["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);

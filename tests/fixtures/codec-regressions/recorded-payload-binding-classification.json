@@ -1,0 +1,33 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.codec-regression/v1",
+  "id": "recorded-payload-binding-classification",
+  "protocol": {
+    "codec": "avro",
+    "schema": "durable_workflow.protocol.Value",
+    "version": "1",
+    "fingerprint": "e2a33dff55802237"
+  },
+  "bindings": [
+    "rust"
+  ],
+  "value": {
+    "type": "long",
+    "value": "8419"
+  },
+  "framing": {
+    "encoding": "avro-single-object",
+    "wire_base64": "wwHioz3/VYAiNwTGgwE="
+  },
+  "failure_policy": {
+    "operation": "round_trip",
+    "error": null
+  },
+  "recorded_binding": {
+    "sequence": 4,
+    "declared_kind": "map",
+    "decoded_value_codec_error": "value_kind_mismatch",
+    "truncated_frame_base64": "wwHioz3/VYAiNw==",
+    "truncated_frame_codec_error": null
+  }
+}
