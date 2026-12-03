@@ -1,8 +1,8 @@
 use crate::{
     declared_payload_codec, decode_task_avro_arguments, decode_wire_avro_value,
     durable_event_sequence, encode_typed_envelope, history_signal_events, json, replay_clock,
-    AvroValue, Error, HistoryEvent, QueryContext, Result, UpdateHandler, Value, Worker,
-    WorkflowTask,
+    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result, UpdateHandler, Value,
+    Worker, WorkflowTask,
 };
 use futures_util::task::noop_waker_ref;
 use std::{
@@ -63,7 +63,11 @@ pub(super) fn payload_error(claimed: Option<&str>, event: &HistoryEvent, error: 
 pub(super) fn replay_fault(reason: &'static str, event: &HistoryEvent) -> Error {
     Error::UpdateReplayFault {
         reason,
-        sequence: durable_event_sequence(event),
+        sequence: event
+            .raw
+            .get("sequence")
+            .and_then(value_as_u64)
+            .or_else(|| durable_event_sequence(event)),
     }
 }
 

@@ -99,7 +99,7 @@ fn a_recorded_success_checks_input_and_outcome_at_the_admission_boundary() {
         "UpdateAccepted",
         accepted_sequence,
         json!({
-            "update_id":id, "update_name":"record",
+            "update_id":id, "update_name":"record", "workflow_sequence":1,
             "arguments":encode_typed_envelope(&AvroValue::Array(vec![long_max()]), DEFAULT_CODEC).unwrap(),
         }),
     );
