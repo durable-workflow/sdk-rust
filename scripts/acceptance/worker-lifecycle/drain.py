@@ -22,7 +22,10 @@ HERE = Path(__file__).resolve().parent
 CORPUS_COMMIT = "fe82fd46f1c8b10652d28a1e067d2f2a67995631"
 NATIVE_VERSION = "3.35.0"
 NATIVE_IMAGE = "ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"
-CASES = ("sigterm_drain", "terminal_report")
+DRAIN_CASES = ("sigterm_drain", "terminal_report")
+LEASE_CASES = ("shutdown_expiry", "fenced_worker_release", "stale_report")
+CASES = (*DRAIN_CASES, "shutdown_deregistration", "cancellation_latency", *LEASE_CASES)
+RECOVERY_LEASE_SECONDS = 8
 
 
 def read_module(name, path):
@@ -42,6 +45,7 @@ class Reports:
         self.entries = []
         self.failure_waiting = threading.Event()
         self.return_report = threading.Event()
+        self.return_claim = threading.Event()
 
     def now(self):
         return (time.monotonic_ns() - self.epoch) // 1_000_000
@@ -66,7 +70,7 @@ class Reports:
 
 
 @contextmanager
-def observed_runtime(origin, reports, hold_failure):
+def observed_runtime(origin, reports, *, hold_failure=False, hold_claim=False, lease_case=None):
     address = urlsplit(origin)
     if address.hostname != "127.0.0.1" or address.port is None:
         raise ValueError("lifecycle observer requires a disposable loopback runtime")
@@ -84,6 +88,14 @@ def observed_runtime(origin, reports, hold_failure):
             path = urlsplit(self.path).path
             activity_poll = path == "/api/worker/activity-tasks/poll"
             activity_report = path.startswith("/api/worker/activity-tasks/") and path.endswith(("/complete", "/fail"))
+            if lease_case == "fenced_worker_release" and path.startswith("/api/worker/activity-tasks/") and path.endswith("/renew-lease"):
+                reports.record(kind="renewal_unavailable")
+                self.send_response(503)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"{}")
+                return
             if activity_poll:
                 reports.record(kind="poll")
             if path.startswith("/api/worker/workflow-tasks/") and path.endswith("/complete"):
@@ -91,10 +103,11 @@ def observed_runtime(origin, reports, hold_failure):
                 for command in commands:
                     if command["type"] == "schedule_activity":
                         reports.record(kind="schedule", retry_policy=command["retry_policy"])
-            if activity_report and path.endswith("/fail") and hold_failure and not reports.failure_waiting.is_set():
+            hold = (path.endswith("/fail") and hold_failure) or lease_case == "stale_report"
+            if activity_report and hold and not reports.failure_waiting.is_set():
                 reports.record(kind="outcome_selected")
                 reports.failure_waiting.set()
-                if not reports.return_report.wait(timeout=8):
+                if not reports.return_report.wait(timeout=20):
                     self.send_error(503)
                     return
             headers = {
@@ -109,13 +122,47 @@ def observed_runtime(origin, reports, hold_failure):
                 if len(body) > 1024 * 1024:
                     self.send_error(502)
                     return
-                if activity_report and 200 <= reply.status < 300:
+                if activity_poll and hold_claim and reply.status == 200:
+                    claim = json.loads(body).get("task")
+                    if claim is not None:
+                        reports.record(
+                            kind="claim",
+                            attempt_id=claim["activity_attempt_id"],
+                            activity_id=claim["activity_execution_id"],
+                            owner=claim["lease_owner"],
+                            number=claim["attempt_number"],
+                        )
+                        if not reports.return_claim.wait(timeout=8):
+                            self.send_error(503)
+                            return
+                if self.command == "DELETE" and path.startswith("/api/worker/registrations/") and reply.status == 200:
+                    reports.record(kind="deregistered")
+                if path.endswith("/request-cancellation") and 200 <= reply.status < 300:
+                    reports.record(kind="request_accepted")
+                if path.endswith("/deliver-cancellation") and 200 <= reply.status < 300:
+                    delivery = json.loads(body)
+                    if delivery.get("delivered") is True or delivery.get("reason") == "cancellation_waiting_for_activity":
+                        reports.record(kind="canonical_delivery")
+                if path.startswith("/api/worker/activity-tasks/") and path.endswith("/status") and reply.status == 200:
+                    status = json.loads(body)
+                    if status.get("cancel_requested") is True and status.get("can_continue") is False:
+                        reports.record(kind="cancellation_observation", cancel_requested=True, can_continue=False)
+                if activity_report:
                     selected = json.loads(request)
-                    reports.record(
-                        kind="outcome_recorded",
-                        attempt_id=selected["activity_attempt_id"],
-                        owner=selected["lease_owner"],
-                    )
+                    if lease_case:
+                        result = json.loads(body)
+                        reports.record(
+                            kind="lease_report", attempt_id=selected["activity_attempt_id"],
+                            exception_type=selected.get("failure", {}).get("type"),
+                            recorded=result.get("recorded"), status=reply.status,
+                        )
+                        if lease_case == "fenced_worker_release":
+                            reports.return_report.wait(timeout=8)
+                    elif 200 <= reply.status < 300:
+                        reports.record(
+                            kind="outcome_recorded",
+                            attempt_id=selected["activity_attempt_id"], owner=selected["lease_owner"],
+                        )
                 self.send_response(reply.status)
                 self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
@@ -137,6 +184,7 @@ def observed_runtime(origin, reports, hold_failure):
         yield f"http://127.0.0.1:{server.server_port}"
     finally:
         reports.return_report.set()
+        reports.return_claim.set()
         server.shutdown()
         server.server_close()
         thread.join(timeout=2)
@@ -194,6 +242,197 @@ def outcomes(export):
     return terminal
 
 
+def read_export(binary, env, run):
+    return runtime.invoke(binary, env, "export", run["workflow_id"], run["run_id"])
+
+
+def wait_for_retry(binary, env, run, timeout):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        export = read_export(binary, env, run)
+        retries = [
+            event["payload"] for event in export["history_events"]
+            if runtime.event_kind(event) == "ActivityRetryScheduled"
+        ]
+        if retries:
+            retry, = retries
+            return retry
+        time.sleep(0.2)
+    raise RuntimeError("the runtime did not record a retry for the original activity")
+
+
+def replacement_activity(binary, env, run, queue, control, deadline_ms):
+    with worker(binary, env, queue, "replacement", control) as replacement:
+        claim = observe(replacement, "callback_started")
+        export = runtime.wait_export(
+            binary, env, run,
+            lambda events: any(runtime.event_kind(event) == "WorkflowCompleted" for event in events),
+        )
+        replacement.terminate()
+        if replacement.wait(timeout=deadline_ms / 1000) != 0:
+            raise RuntimeError("the replacement worker did not stop cleanly")
+        callbacks = 1 + sum(json.loads(line)["stage"] == "callback_started" for line in replacement.stdout)
+    return attempt(claim, callbacks), outcomes(export)
+
+
+def attempt(claim, callbacks):
+    return {"id": claim["attempt_id"], "owner": claim["owner"], "number": claim["number"], "callbacks": callbacks}
+
+
+def retry_record(retry):
+    return {
+        "attempt_id": retry["activity_attempt_id"], "activity_id": retry["activity_execution_id"],
+        "reason": retry.get("retry_reason") or retry.get("exception_type"),
+    }
+
+
+def recover_shutdown_delivery(binary, env, deadline_ms, *, expire):
+    reports = Reports()
+    queue = "fixture-delivery-" + uuid4().hex[:10]
+    with tempfile.TemporaryDirectory(prefix="sdk-rust-lifecycle-") as folder:
+        control = Path(folder) / "release"
+        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, hold_claim=True) as observer:
+            original_env = {**env, "DW_REPLAY_ENDPOINT": observer}
+            with worker(binary, env, queue, "driver", control):
+                with worker(binary, original_env, queue, "hold", control) as original:
+                    run = runtime.invoke(binary, env, "start", queue, queue)
+                    claim = reports.wait("claim")
+                    timeline = {"claim": claim["elapsed_ms"]}
+                    if expire:
+                        original.kill()
+                    else:
+                        timeline["sigterm"] = reports.now()
+                        original.terminate()
+                        observe(original, "drain_started")
+                        timeline["reply_released"] = reports.now()
+                    if not expire:
+                        reports.return_claim.set()
+                    status = original.wait(timeout=deadline_ms / 1000)
+                    reports.return_claim.set()
+                    original_callbacks = sum(
+                        json.loads(line)["stage"] == "callback_started" for line in original.stdout
+                    )
+                    if expire:
+                        if status != -9:
+                            raise RuntimeError("the original worker did not stop on SIGKILL")
+                        timeline["process_stopped"] = reports.now()
+                    elif status != 0:
+                        raise RuntimeError(f"the original worker exited {status}")
+                if not expire:
+                    timeline["deregistered"] = reports.wait("deregistered")["elapsed_ms"]
+                retry = wait_for_retry(binary, env, run, 20)
+                timeline["retry"] = reports.now()
+                if expire:
+                    # The persisted retry receipt attests that expiry occurred.
+                    timeline["lease_expired"] = timeline["retry"]
+
+                replacement, terminal = replacement_activity(binary, env, run, queue, control, deadline_ms)
+
+    return {
+        "run_id": run["run_id"], "activity_id": claim["activity_id"],
+        "original_attempt": attempt(claim, original_callbacks),
+        "replacement_attempt": replacement,
+        "retry": retry_record(retry),
+        "terminal_outcomes": terminal, "timeline_ms": timeline,
+    }
+
+
+def lease_loss(binary, env, deadline_ms, case):
+    reports = Reports()
+    queue = "fixture-lease-loss-" + uuid4().hex[:10]
+    stale = case == "stale_report"
+    mode = "late" if stale else "hold"
+    with tempfile.TemporaryDirectory(prefix="sdk-rust-lifecycle-") as folder:
+        control = Path(folder) / "stay-running"
+        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, lease_case=case) as observer:
+            original_env = {**env, "DW_REPLAY_ENDPOINT": observer}
+            with worker(binary, env, queue, "driver", control):
+                with worker(binary, original_env, queue, mode, control) as original:
+                    run = runtime.invoke(binary, env, "start", queue, queue)
+                    claim = observe(original, "callback_started")
+                    if stale:
+                        reports.wait("outcome_selected")
+                        original.kill()
+                        original.wait(timeout=5)
+                        retry = wait_for_retry(binary, env, run, 20)
+                        reports.return_report.set()
+                        report = reports.wait("lease_report")
+                        if report["status"] != 409:
+                            raise RuntimeError("the original attempt did not receive a refused report")
+                    else:
+                        reports.wait("renewal_unavailable")
+                        report = reports.wait("lease_report", timeout=20)
+                        if report["exception_type"] != "worker_lost":
+                            raise RuntimeError("the worker did not release its original claim")
+                        original.terminate()
+                        observe(original, "drain_started")
+                        reports.return_report.set()
+                        if original.wait(timeout=deadline_ms / 1000) != 0:
+                            raise RuntimeError("the releasing worker did not stop cleanly")
+                        retry = wait_for_retry(binary, env, run, 20)
+                    original_callbacks = 1 + sum(
+                        json.loads(line)["stage"] == "callback_started" for line in original.stdout
+                    )
+
+                replacement, terminal = replacement_activity(binary, env, run, queue, control, deadline_ms)
+
+    receipt = {
+        "run_id": run["run_id"], "activity_id": claim["activity_id"],
+        "original_attempt": attempt(claim, original_callbacks),
+        "replacement_attempt": replacement,
+        "retry": retry_record(retry),
+        "terminal_outcomes": terminal,
+    }
+    if stale:
+        receipt["stale_report"] = {key: report[key] for key in ("attempt_id", "recorded")}
+    else:
+        receipt["retry"]["recorded"] = report["recorded"]
+    return receipt
+
+
+def cancellation_latency(binary, env):
+    reports = Reports()
+    queue = "fixture-cancellation-" + uuid4().hex[:10]
+    # Cooperative status is polled every second with the SDK's five-second
+    # request timeout. This fixture has a Drop marker and no async cleanup.
+    budget = {
+        "observation_interval_ms": 1000,
+        "observation_request_timeout_ms": 5000,
+        "callback_cleanup_timeout_ms": 100,
+    }
+    with tempfile.TemporaryDirectory(prefix="sdk-rust-lifecycle-") as folder:
+        control = Path(folder) / "leave-blocked"
+        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports) as observer:
+            worker_env = {**env, "DW_REPLAY_ENDPOINT": observer}
+            with worker(binary, worker_env, queue, "cancel-driver", control), worker(binary, worker_env, queue, "cancel", control) as activity:
+                run = runtime.invoke(binary, env, "start", queue, queue)
+                claim = observe(activity, "callback_started")
+                started = reports.now()
+                acceptance = runtime.invoke(binary, worker_env, "cancel", run["workflow_id"], run["run_id"])
+                if acceptance["run_id"] != run["run_id"]:
+                    raise RuntimeError("cancellation accepted for another run")
+                accepted = reports.wait("request_accepted")["elapsed_ms"]
+                delivered = reports.wait("canonical_delivery")["elapsed_ms"]
+                observe(activity, "callback_stopped", timeout=sum(budget.values()) / 1000)
+                stopped = reports.now()
+                observation = reports.wait("cancellation_observation")
+                export = runtime.wait_export(
+                    binary, env, run,
+                    lambda events: any(runtime.event_kind(event) == "ActivityCancellationAcknowledged" for event in events),
+                )
+
+    return {
+        "run_id": run["run_id"], "activity_id": claim["activity_id"],
+        "original_attempt": {"id": claim["attempt_id"], "owner": claim["owner"], "number": claim["number"], "callbacks": 1},
+        "terminal_outcomes": outcomes(export),
+        "observation": {key: observation[key] for key in ("cancel_requested", "can_continue")},
+        "budget_ms": budget,
+        "timeline_ms": {
+            "callback_started": started, "request_accepted": accepted, "canonical_delivery": delivered, "callback_stopped": stopped,
+        },
+    }
+
+
 def scenario(binary, env, dimension, deadline_ms):
     terminal = dimension == "terminal_report"
     reports = Reports()
@@ -201,7 +440,7 @@ def scenario(binary, env, dimension, deadline_ms):
     mode = "failure" if terminal else "hold"
     with tempfile.TemporaryDirectory(prefix="sdk-rust-lifecycle-") as folder:
         release = Path(folder) / "release"
-        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, terminal) as observer:
+        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, hold_failure=terminal) as observer:
             worker_env = {**env, "DW_REPLAY_ENDPOINT": observer}
             with worker(binary, worker_env, queue, "driver", release), worker(binary, worker_env, queue, mode, release) as process:
                 run = runtime.invoke(binary, env, "start", queue, queue)
@@ -224,7 +463,7 @@ def scenario(binary, env, dimension, deadline_ms):
                 timeline["exit"] = reports.now()
                 later_observations = [json.loads(line) for line in process.stdout]
                 callbacks = 1 + sum(row["stage"] == "callback_started" for row in later_observations)
-                export = runtime.invoke(binary, env, "export", run["workflow_id"], run["run_id"])
+                export = read_export(binary, env, run)
     entries = reports.snapshot()
     completed = next((entry for entry in entries if entry["kind"] == "outcome_recorded"), None)
     attempts = sum(runtime.event_kind(event) == "ActivityRetryScheduled" for event in export["history_events"])
@@ -264,7 +503,9 @@ def main():
     parser.add_argument("--sdk-artifact", type=Path, required=True)
     parser.add_argument("--sdk-version", required=True)
     parser.add_argument("--receipt", type=Path, required=True)
-    parser.add_argument("--case", choices=CASES, action="append")
+    selection = parser.add_mutually_exclusive_group()
+    selection.add_argument("--case", choices=CASES, action="append")
+    selection.add_argument("--full-matrix", action="store_true")
     args = parser.parse_args()
     pinned = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.corpus, text=True).strip()
     if pinned != CORPUS_COMMIT:
@@ -273,23 +514,36 @@ def main():
     checker = read_module("lifecycle_receipts", lifecycle / "check_receipts.py")
     fixture = json.loads((lifecycle / "worker-lifecycle-v1.json").read_text())
     failures = json.loads((lifecycle.parent / "failures" / "failure-envelope-v1.json").read_text())
-    selected = args.case or CASES
+    selected = CASES if args.full_matrix else args.case or DRAIN_CASES
     receipt = {
         "schema": checker.SCHEMA,
         "sdk": {"name": "durable-workflow", "version": args.sdk_version, "sha256": sha256(args.sdk_artifact.read_bytes()).hexdigest()},
         "runtime": {"name": "durable-workflow/server", "version": NATIVE_VERSION, "sha256": NATIVE_IMAGE.rsplit(":", 1)[1]},
         "cases": {},
     }
-    with runtime.native(NATIVE_IMAGE, "worker-lifecycle") as endpoint:
+    lease = RECOVERY_LEASE_SECONDS if set(LEASE_CASES).intersection(selected) else None
+    with runtime.native(NATIVE_IMAGE, "worker-lifecycle", activity_lease_seconds=lease) as endpoint:
         env = {**os.environ, **endpoint}
         for case in selected:
-            receipt["cases"][case] = scenario(
-                args.binary.resolve(), env, case, fixture["sigterm_drain"]["exit_limit_ms"]
-            )
+            deadline = fixture["sigterm_drain"]["exit_limit_ms"]
+            if case in ("shutdown_deregistration", "shutdown_expiry"):
+                observed = recover_shutdown_delivery(
+                    args.binary.resolve(), env, deadline, expire=case == "shutdown_expiry",
+                )
+            elif case == "cancellation_latency":
+                observed = cancellation_latency(args.binary.resolve(), env)
+            elif case in ("fenced_worker_release", "stale_report"):
+                observed = lease_loss(args.binary.resolve(), env, deadline, case)
+            else:
+                observed = scenario(args.binary.resolve(), env, case, deadline)
+            receipt["cases"][case] = observed
     checker.validate(receipt, fixture, failures, selected)
     args.receipt.write_text(json.dumps(receipt, indent=2) + "\n")
     print(f"Passed {len(selected)} Rust worker lifecycle cells")
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except RuntimeError as error:
+        raise SystemExit(str(error)) from None
