@@ -17,7 +17,13 @@ Coming from Laravel's own workflows? Read
 
 ## Install
 
+Start with [Laravel's Rust installer](https://laravel.com/rust/docs) and the
+[Durable Workflow CLI](https://durable-workflow.com/docs/installation/).
+The Laravel scaffold uses Rust 1.99 or later and Node.js with npm.
+
 ```sh
+laravel new orders --rust
+cd orders
 cargo add durable-workflow-laravel
 ```
 
@@ -30,47 +36,53 @@ The optional `payload-protection`, `telemetry` and `metrics-prometheus` features
 corresponding core SDK features. For example, run
 `cargo add durable-workflow-laravel --features payload-protection`.
 
-An application scaffolded with `laravel new --rust` already includes `laravel-rust`
-and `serde` with `derive`. Set the existing Laravel dependency's version to `=0.1.4`,
-keeping its features.
+The scaffold already includes `laravel-rust` with a `0.1` requirement and
+`serde` with `derive`. Cargo selects the framework version required by the
+integration and keeps the app's framework features. For the published
+integration 0.4.0, that framework version is 0.1.4. If your app pins an exact
+framework version, match it to the integration version you install.
 
 ### App dependencies
 
 In a manually created app, add these dependencies if needed.
 
 ```sh
-cargo add laravel-rust@=0.1.5 --rename laravel
+cargo add laravel-rust@0.1 --rename laravel
 cargo add serde --features derive
 ```
 
 ## Register the provider
+
+Add the imports, input type and activity to the scaffold's `src/app.rs`.
 
 ```rust
 use durable_workflow_laravel::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
-struct Order {
-    id: u64,
+pub(crate) struct Order {
+    pub id: u64,
 }
 
 async fn charge(_ctx: ActivityContext, order: Order) -> laravel::Result<String> {
     Ok(format!("charged order {}", order.id))
 }
+```
 
-fn main() -> std::process::ExitCode {
-    laravel::Application::configure()
-        .with_providers(|providers| {
-            providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, app| {
-                worker.register_typed_workflow("orders.checkout", |ctx: WorkflowContext, order: Order| async move {
-                    ctx.activity_typed::<_, String>("orders.charge", order).await
-                });
-                worker.register_typed_laravel_activity("orders.charge", app, charge);
-                Ok(worker)
-            }));
-        })
-        .run()
-}
+In the same file, add the `.with_providers(...)` call to the existing builder
+chain in `configure()`. Keep the scaffold's routing, migrations and middleware.
+
+```rust
+Application::configure()
+    .with_providers(|providers| {
+        providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, app| {
+            worker.register_typed_workflow("orders.checkout", |ctx: WorkflowContext, order: Order| async move {
+                ctx.activity_typed::<_, String>("orders.charge", order).await
+            });
+            worker.register_typed_laravel_activity("orders.charge", app, charge);
+            Ok(worker)
+        }));
+    })
 ```
 
 The `worker` callback receives the `durable_workflow::Worker` that `durable-workflow:work` runs,
@@ -84,13 +96,31 @@ marker yourself. An SDK error for a lost activity claim keeps the SDK's existing
 
 ## Local development
 
+To try the workflow over HTTP, add the imports and handler to `src/routes/api.rs`.
+Add `route.post("/durable-demo/{order_id}", checkout);` inside `routes`, before
+its fallback route.
+
+```rust
+use crate::app::Order;
+use durable_workflow_laravel::DurableWorkflow;
+
+async fn checkout(
+    workflows: Inject<DurableWorkflow>,
+    Params(order_id): Params<u64>,
+) -> laravel::Result<String> {
+    let workflow = workflows.start("orders.checkout", Order { id: order_id }).await?;
+    Ok(workflow.result::<String>().await?)
+}
+```
+
 Start the development Server in one terminal.
 
 ```sh
 dw server:start-dev
 ```
 
-Run your Laravel application in a second terminal.
+Run your Laravel application in a second terminal. The demo endpoint runs
+without a Laravel database. The development Server has its own SQLite database.
 
 ```sh
 laravel serve
@@ -100,6 +130,14 @@ Start its worker in a third terminal.
 
 ```sh
 laravel durable-workflow:work
+```
+
+Send a request after the worker prints `orders.checkout` and `orders.charge`
+on the `default` queue.
+
+```sh
+curl --fail --request POST http://127.0.0.1:8000/api/durable-demo/17
+# charged order 17
 ```
 
 With `APP_ENV=local` and a loopback runtime, the service provider uses the

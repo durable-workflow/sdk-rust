@@ -117,9 +117,11 @@ deduplicates request IDs (native Server 3.9.0 and later), and refuse to send oth
 
 Run `cargo add durable-workflow-laravel` and import `durable_workflow_laravel::prelude::*`
 for the provider and common SDK types. An application scaffolded with `laravel new --rust`
-already has Laravel for Rust and Serde with `derive`. Pin the existing Laravel dependency to
-`=0.1.4`. See the [installation steps](../integrations/laravel/README.md#install)
-for an app created by hand. Then register the provider.
+already has Laravel for Rust and Serde with `derive`. Cargo can select the framework
+version required by the integration from the scaffold's `0.1` requirement. See the
+[installation steps](../integrations/laravel/README.md#install) for a fresh app and
+the [provider example](../integrations/laravel/README.md#register-the-provider)
+for where to register it in the scaffold.
 
 ```rust
 use durable_workflow_laravel::prelude::*;
