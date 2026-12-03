@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.3.0
+
 ### Added
 
 - Activity handlers can wrap a classified `ActivityError` with a Rust cause
