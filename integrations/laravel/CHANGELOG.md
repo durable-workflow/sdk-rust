@@ -1,10 +1,12 @@
 # Changelog
 
-## Unreleased
+## 0.4.1
 
 ### Changed
 
 - Updated the exact Laravel for Rust dependency to 0.1.5. (#423)
+- Requires Durable Workflow Rust SDK 5.6.0 or later in the 5.x series for the
+  worker registration receipt.
 
 ### Fixed
 
