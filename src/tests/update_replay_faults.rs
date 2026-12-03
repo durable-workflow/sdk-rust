@@ -109,6 +109,45 @@ fn replay_keeps_the_readable_arguments_of_an_application_update_failure() {
 }
 
 #[test]
+fn claimed_update_handler_sees_signals_recorded_after_admission() {
+    let update_id = "claimed-update";
+    let arguments = encode_typed_envelope(&AvroValue::Array(vec![]), DEFAULT_CODEC).unwrap();
+    let signal = encode_typed_envelope(
+        &AvroValue::Array(vec![AvroValue::String("after admission".into())]),
+        DEFAULT_CODEC,
+    )
+    .unwrap();
+    let events = vec![
+        update_event(
+            "UpdateAccepted",
+            4,
+            json!({"update_id":update_id, "update_name":"record", "arguments":arguments}),
+        ),
+        update_event(
+            "SignalReceived",
+            5,
+            json!({"signal_id":"later-signal", "signal_name":"changed", "arguments":signal}),
+        ),
+    ];
+    let mut task = workflow_task(WORKFLOW, events, DEFAULT_CODEC);
+    task.workflow_update_id = Some(update_id.into());
+    let mut worker = test_worker();
+    worker.register_update(WORKFLOW, "record", |context, _| async move {
+        Ok(json!(context.signals("changed")))
+    });
+
+    let commands = worker.execute_workflow_task(task).unwrap();
+    assert_eq!(commands[0]["type"], "complete_update");
+    assert_eq!(
+        decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC)
+            .unwrap()
+            .into_json()
+            .unwrap(),
+        json!([["after admission"]])
+    );
+}
+
+#[test]
 fn replay_reads_committed_update_payloads_without_calling_the_handler() {
     let fixture = fixture();
     let id = fixture["input"]["committed_update"].as_str().unwrap();
