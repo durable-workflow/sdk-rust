@@ -410,7 +410,6 @@ def main():
             directory = args.out / ("first" if index == 0 else "second")
             directory.mkdir()
             baseline = {}
-            prior = retained if index == 0 else None
             with worker(binary, env) as (producer, _):
                 for family in families:
                     run, _ = prepare(binary, env, family)
@@ -418,11 +417,11 @@ def main():
                     history = directory / f"{family}.json"
                     write_json(history, export)
                     baseline[family] = decision_record(export, binary, env)
-                    if prior and any(
-                        baseline[family][field] != prior["cases"][family][field]
+                    if retained and any(
+                        baseline[family][field] != retained["cases"][family][field]
                         for field in ("checkpoint_history_sequence", "decisions", "terminal")
                     ):
-                        raise RuntimeError(f"{family} differs from the retained predecessor decisions")
+                        raise RuntimeError(f"{directory.name} {family} differs from the retained predecessor decisions")
                     write_json(directory / f"{family}.decisions.json", baseline[family])
                     assert_replay(peer, history, baseline[family])
                 pending = {family: prepare(binary, env, family) for family in families}
@@ -452,7 +451,7 @@ def main():
                         "checkpoint_history_sequence": record["checkpoint_history_sequence"],
                     })
                     print(f"{directory.name} {family}: offline and restarted worker passed", flush=True)
-            run_reorder(binary, peer, env, directory, prior)
+            run_reorder(binary, peer, env, directory, retained)
 
 
 if __name__ == "__main__":

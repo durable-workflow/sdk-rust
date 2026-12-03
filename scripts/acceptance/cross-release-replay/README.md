@@ -8,11 +8,12 @@ before building either worker. Each Cargo build uses two jobs.
 
 Each direction replays the opposite worker's history offline and restarts a
 live run with the opposite worker after the producer commits a signal wait.
-The driver compares the original history prefix, the canonical authored
-decisions, the activity input observed during offline replay and the
-terminal Avro result. The ordered activity control delivers the second
-result at the first recorded position in the offline test history. The
-replacement application's fixture observes that same recorded value at its
+Both producers' complete decision records must match the retained predecessor.
+The driver compares the original history prefix, the activity input observed
+during offline replay and the terminal Avro result. The ordered activity
+control delivers the second result at the first recorded position in the
+offline test history. The replacement application's fixture observes that
+same recorded value at its
 first activity-result boundary. The isolated Native run retains the genuine
 history and the SDK reports the same command mismatch as offline replay.
 

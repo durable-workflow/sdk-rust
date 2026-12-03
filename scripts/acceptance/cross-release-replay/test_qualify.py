@@ -1,3 +1,6 @@
+from contextlib import nullcontext
+from copy import deepcopy
+import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -66,6 +69,51 @@ class ReleaseReplayTest(unittest.TestCase):
         })
         with self.assertRaisesRegex(RuntimeError, "did not refuse the recorded activity"):
             run.reorder_mismatch(history, {**failure, "sequence": 3})
+
+    def test_candidate_cannot_change_an_activity_argument_before_the_checkpoint(self):
+        family = "single-activity"
+        baseline = {
+            "checkpoint_history_sequence": 6,
+            "decisions": [
+                {"history_sequence": 2, "commands": [{"authored": {"arguments": ["original"]}}]},
+                {"history_sequence": 8, "commands": [{"authored": {"arguments": ["after"]}}]},
+            ],
+            "terminal": {"status": "completed", "result": "unchanged"},
+        }
+        changed = deepcopy(baseline)
+        changed["decisions"][0]["commands"][0]["authored"]["arguments"] = ["changed"]
+        history = {"history_events": [
+            {"type": kind, "payload": {"task": {"lease_owner": "replacement"}}}
+            for kind in ("ActivityScheduled", "WorkflowCompleted")
+        ]}
+        with TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            contract = root / "manifest.json"
+            run.write_json(contract, {"families": [family]})
+            retained = root / "retained"
+            retained.mkdir()
+            run.write_json(retained / "manifest.json", {"cases": {family: baseline}})
+            argv = [
+                "run", "--image", "fixture", "--contract", str(contract), "--out", str(root / "output"),
+                "--first", str(root / "predecessor"), "--second", str(root / "candidate"),
+                "--retained", str(retained),
+            ]
+            with (
+                patch.object(sys, "argv", argv),
+                patch.object(run, "native", return_value=nullcontext({})),
+                patch.object(run, "worker", side_effect=[
+                    nullcontext(("producer", None)), nullcontext(("replacement", None)),
+                    nullcontext(("candidate", None)), nullcontext(("replacement", None)),
+                ]),
+                patch.object(run, "prepare", return_value=({"run_id": "original"}, {"history_events": []})),
+                patch.object(run, "finish", return_value=history),
+                patch.object(run, "decision_record", side_effect=[baseline, baseline, changed, changed]),
+                patch.object(run, "assert_retained_replay"),
+                patch.object(run, "assert_replay"),
+                patch.object(run, "run_reorder"),
+            ):
+                with self.assertRaisesRegex(RuntimeError, "second single-activity differs from the retained"):
+                    run.main()
 
 
 if __name__ == "__main__":
