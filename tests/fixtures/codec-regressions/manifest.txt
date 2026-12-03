@@ -8,6 +8,7 @@ official-avro-encoder-nested-boundaries.json
 protected-value-needs-keyring.json
 raw-json-null-payload-rejected.json
 raw-json-payload-rejected.json
+recorded-payload-binding-classification.json
 runtime-external-activity-result.json
 serde-json-arbitrary-precision-numbers.json
 typed-handler-avro-request.json

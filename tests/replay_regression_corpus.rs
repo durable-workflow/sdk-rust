@@ -47,6 +47,9 @@ mod workflow_logging;
 #[path = "replay_regression_corpus/typed_signals.rs"]
 mod typed_signals;
 
+#[path = "replay_regression_corpus/typed_children.rs"]
+mod typed_children;
+
 #[path = "replay_regression_corpus/update_validation.rs"]
 mod update_validation;
 
@@ -619,6 +622,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.activity-result-marker-type-mismatch"
             | "corpus.signal-external-applied-value"
             | typed_signals::WORKFLOW
+            | typed_children::WORKFLOW
             | "corpus.next-signal"
             | "corpus.condition-immediate"
     ) {
@@ -1465,6 +1469,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             });
         }
         typed_signals::WORKFLOW => typed_signals::register(&mut worker),
+        typed_children::WORKFLOW => typed_children::register(&mut worker),
         "corpus.next-signal" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 let first = ctx.next_signal("vote").await?;

@@ -23,11 +23,25 @@ fn oversized() -> Error {
     )
 }
 
-fn integrity_mismatch() -> Error {
-    Error::Codec(
-        "external_payload_integrity_mismatch: runtime payload differs from its reference"
-            .to_owned(),
-    )
+const INTEGRITY_MISMATCH: &str =
+    "external_payload_integrity_mismatch: runtime payload differs from its reference";
+
+fn integrity_mismatch(sequence: Option<u64>, integrity: ExternalPayloadIntegrityFailure) -> Error {
+    match sequence {
+        Some(sequence) => Error::RecordedExternalPayloadFault {
+            sequence,
+            integrity,
+        },
+        None => Error::Codec(INTEGRITY_MISMATCH.to_owned()),
+    }
+}
+
+fn native_integrity_refusal(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        && serde_json::from_str::<Value>(body).is_ok_and(|value| {
+            value["schema"] == "durable-workflow.v2.runtime-external-payload-error.v1"
+                && value["reason"] == "external_payload_integrity_mismatch"
+        })
 }
 
 impl Reference {
@@ -87,10 +101,13 @@ impl Client {
     ) -> Result<()> {
         let mut used = std::collections::HashSet::new();
         let mut remaining = self.max_external_payload_bytes;
+        let workflow_history =
+            self.worker_storage_admission.is_some() && path.starts_with("/worker/workflow-tasks/");
         for path in envelope_paths(path, protocol) {
             let mut envelopes = Vec::new();
-            at(response, &path, &mut envelopes);
-            for envelope in envelopes {
+            let within_history = workflow_history && path.contains(&"history_events");
+            at(response, &path, within_history, None, &mut envelopes);
+            for (envelope, sequence) in envelopes {
                 let Some(reference) = Reference::parse(envelope)? else {
                     continue;
                 };
@@ -103,7 +120,9 @@ impl Client {
                 let blob = if let Some(blob) = fetched.get(&reference) {
                     blob.clone()
                 } else {
-                    let blob = self.fetch_runtime_payload(&reference, protocol).await?;
+                    let blob = self
+                        .fetch_runtime_payload(&reference, protocol, sequence)
+                        .await?;
                     // A claim can reuse verified immutable bytes during canonical
                     // refresh. Retention stays bounded; response limits still count hits.
                     if fetched.values().map(String::len).sum::<usize>()
@@ -125,6 +144,7 @@ impl Client {
         &self,
         reference: &Reference,
         protocol: RequestProtocol,
+        history_sequence: Option<u64>,
     ) -> Result<String> {
         // Only opaque IDs enter the URL; provider URIs and redirects are never followed.
         let mut request = self
@@ -179,17 +199,33 @@ impl Client {
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            return Err(Error::Http {
-                status,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            });
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            if history_sequence.is_some() && native_integrity_refusal(status, &body) {
+                return Err(integrity_mismatch(
+                    history_sequence,
+                    ExternalPayloadIntegrityFailure::NativeRefusal,
+                ));
+            }
+            return Err(Error::Http { status, body });
         }
-        if bytes.len() != reference.size_bytes
-            || format!("{:x}", Sha256::digest(&bytes)) != reference.sha256
-        {
-            return Err(integrity_mismatch());
+        if bytes.len() != reference.size_bytes {
+            return Err(integrity_mismatch(
+                history_sequence,
+                ExternalPayloadIntegrityFailure::LengthMismatch,
+            ));
         }
-        String::from_utf8(bytes).map_err(|_| integrity_mismatch())
+        if format!("{:x}", Sha256::digest(&bytes)) != reference.sha256 {
+            return Err(integrity_mismatch(
+                history_sequence,
+                ExternalPayloadIntegrityFailure::Sha256Mismatch,
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            integrity_mismatch(
+                history_sequence,
+                ExternalPayloadIntegrityFailure::InvalidUtf8,
+            )
+        })
     }
 }
 
@@ -295,21 +331,34 @@ fn export_paths(prefix: &[&'static str], paths: &mut Vec<Vec<&'static str>>) {
     }
 }
 
-fn at<'a>(value: &'a mut Value, path: &[&str], output: &mut Vec<&'a mut Value>) {
+fn at<'a>(
+    value: &'a mut Value,
+    path: &[&str],
+    within_history: bool,
+    sequence: Option<u64>,
+    output: &mut Vec<(&'a mut Value, Option<u64>)>,
+) {
     let Some((key, rest)) = path.split_first() else {
-        output.push(value);
+        output.push((value, sequence));
         return;
     };
     if *key == "*" {
         if let Some(items) = value.as_array_mut() {
             for item in items {
                 if applies_to_history_slot(item, rest) {
-                    at(item, rest, output);
+                    let sequence = if within_history && rest.first() == Some(&"payload") {
+                        item["sequence"]
+                            .as_u64()
+                            .filter(|sequence| (1..=i64::MAX as u64).contains(sequence))
+                    } else {
+                        sequence
+                    };
+                    at(item, rest, within_history, sequence, output);
                 }
             }
         }
     } else if let Some(value) = value.get_mut(*key) {
-        at(value, rest, output);
+        at(value, rest, within_history, sequence, output);
     }
 }
 

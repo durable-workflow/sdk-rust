@@ -15,7 +15,10 @@ fn reader() -> Worker {
 }
 
 fn check_fault(result: Result<Vec<Value>>) {
-    let Err(Error::SignalReplayFault { sequence: Some(4) }) = result else {
+    let Err(Error::SignalReplayFault {
+        sequence: Some(4), ..
+    }) = result
+    else {
         panic!("the worker must fault the recorded signal at sequence 4");
     };
     let failure = signal_replay_task_failure(Some(4));

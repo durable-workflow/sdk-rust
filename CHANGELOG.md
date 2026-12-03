@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- `WorkflowContext::updates_as` binds committed update arguments to Rust
+  types. `WorkflowContext::start_child_workflow_typed` binds a child workflow's
+  result. An incompatible recorded binding faults the parent workflow task
+  with the history sequence so a compatible worker can resume the same run.
+
 ## 5.5.2
 
 ### Fixed

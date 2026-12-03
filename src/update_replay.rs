@@ -98,6 +98,7 @@ fn replay_fault(event: &HistoryEvent) -> Error {
             .get("sequence")
             .and_then(value_as_u64)
             .or_else(|| durable_event_sequence(event)),
+        value_kind_mismatch: false,
     }
 }
 

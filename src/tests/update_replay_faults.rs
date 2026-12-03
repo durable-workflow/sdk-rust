@@ -208,8 +208,9 @@ fn replay_reads_committed_update_payloads_without_calling_the_handler() {
         } else {
             payload.remove(field);
         }
-        let Err(Error::UpdateReplayFault { sequence: recorded }) =
-            test_worker().execute_workflow_task(incompatible)
+        let Err(Error::UpdateReplayFault {
+            sequence: recorded, ..
+        }) = test_worker().execute_workflow_task(incompatible)
         else {
             panic!("expected a structured fault for the unreadable committed update payload");
         };
