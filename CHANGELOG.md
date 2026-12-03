@@ -2,13 +2,23 @@
 
 ## Unreleased
 
+## 5.3.0
+
 ### Added
 
 - Activity handlers can wrap a classified `ActivityError` with a Rust cause
-  and attach Avro details. The innermost classified error supplies the portable
-  type, message and details. A stop flag on any classified layer prevents
-  retries. Remote activities and local activities on Servers advertising the
-  terminal details field preserve those details through replay. (#410)
+  using `ActivityError::with_source` or `Error::activity_handler`. They can
+  attach Avro details with `ActivityError::with_details`, returning the new
+  `ActivityErrorWithContext`. The innermost classified error supplies the
+  portable type, message and details. A stop flag on any classified layer
+  prevents retries. Remote activities send details within the failure-report
+  size limits. Local activities include details when the Server advertises
+  version 1 of the local failure-details field and the value fits
+  `min(max_envelope_bytes, 64 KiB)`, 64 levels of depth, and 16,384 logical
+  Values. Doubles must be finite. When the local value exceeds those limits,
+  the worker omits details and still reports the type, message and stop flag.
+  Workers with payload protection omit details. `Error` gains the
+  `ActivityErrorWithContext` and `ActivityHandler` variants. (#410)
 
 ## 5.2.1
 
