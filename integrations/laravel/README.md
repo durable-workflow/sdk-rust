@@ -75,7 +75,7 @@ so it can register workflows, activities, queries and updates and set any worker
 for a dynamic JSON handler. An ordinary `laravel::Error` becomes a retryable
 `LaravelActivityError` with the fixed message `Laravel activity failed`. Return an
 `ActivityError` directly or through `laravel::Result` to set the public type, message and retry
-marker yourself.
+marker yourself. An SDK error for a lost activity claim keeps the SDK's existing settlement.
 
 ## Local development
 
