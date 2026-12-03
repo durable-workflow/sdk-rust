@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.2.1
+
 ### Fixed
 
 - Worker authentication diagnostics name the runtime origin, namespace and
