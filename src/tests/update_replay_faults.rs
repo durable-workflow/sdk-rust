@@ -67,6 +67,7 @@ fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
             5,
             json!({
                 "update_id": update_id, "update_name":"record", "failure_id":"failure-1",
+                "exception_type":"update_argument_decode_failed",
             }),
         );
         let ordinary_task = workflow_task(WORKFLOW, vec![accepted, failed], DEFAULT_CODEC);
@@ -77,6 +78,34 @@ fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
             AvroValue::Long(0)
         );
     }
+}
+
+#[test]
+fn replay_keeps_the_readable_arguments_of_an_application_update_failure() {
+    let events = vec![
+        update_event(
+            "UpdateAccepted",
+            4,
+            json!({
+                "update_id":"application-failure", "update_name":"record",
+                "arguments":encode_typed_envelope(&AvroValue::Array(vec![long_max()]), DEFAULT_CODEC).unwrap(),
+            }),
+        ),
+        update_event(
+            "UpdateCompleted",
+            5,
+            json!({
+                "update_id":"application-failure", "update_name":"record",
+                "failure_id":"failure-1", "exception_type":"UpdateFailed",
+            }),
+        ),
+    ];
+    let task = workflow_task(WORKFLOW, events, DEFAULT_CODEC);
+    let commands = test_worker().execute_workflow_task(task).unwrap();
+    assert_eq!(
+        decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+        AvroValue::Long(1)
+    );
 }
 
 #[derive(Clone, Copy)]

@@ -157,24 +157,25 @@ impl Client {
         self.project_required_input(&mut task.arguments, Boundary::WorkflowInput)?;
         project_optional(self, task.signal_arguments.as_mut(), Boundary::SignalInput)?;
         let claimed_update = task.workflow_update_id.as_deref();
-        let failed_updates: std::collections::HashSet<String> =
-            crate::update_replay::failed_ids(&task.history_events)
-                .into_iter()
-                .map(str::to_owned)
-                .collect();
+        use crate::update_replay::{self, SettledArguments};
+
+        let settled_updates = update_replay::settled_arguments(&task.history_events);
         for event in &mut task.history_events {
-            if event.event_type == "UpdateAccepted"
-                && crate::update_replay::event_id(event)
-                    .is_some_and(|id| failed_updates.contains(id))
-            {
+            let disposition = update_replay::accepted_argument_disposition(event, &settled_updates);
+            if disposition == Some(SettledArguments::DecodeRefused) {
                 continue;
             }
             if let Err(error) = project_history_event(self, event) {
-                return Err(crate::update_replay::payload_error(
-                    claimed_update,
-                    event,
-                    error,
-                ));
+                if disposition == Some(SettledArguments::ProtectedFailure) {
+                    // Older Native releases erase the specific protected failure code.
+                    // Keep readable arguments visible and avoid revisiting unreadable
+                    // input for an update that already reached terminal failure.
+                    if let Some(payload) = event.payload.as_object_mut() {
+                        payload.remove("arguments");
+                    }
+                    continue;
+                }
+                return Err(update_replay::payload_error(claimed_update, event, error));
             }
         }
         Ok(())

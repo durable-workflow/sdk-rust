@@ -6,7 +6,7 @@ use crate::{
 };
 use futures_util::task::noop_waker_ref;
 use std::{
-    collections::{HashMap, HashSet},
+    collections::HashMap,
     panic::{catch_unwind, AssertUnwindSafe},
     sync::Arc,
     task::{Context, Poll},
@@ -33,19 +33,43 @@ pub(super) fn is_claimed_argument(task: &WorkflowTask, event: &HistoryEvent) -> 
         && claimed_id(task).is_some_and(|id| event_id(event) == Some(id))
 }
 
-pub(super) fn failed_ids(events: &[HistoryEvent]) -> HashSet<&str> {
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub(super) enum SettledArguments {
+    DecodeRefused,
+    ProtectedFailure,
+}
+
+pub(super) fn settled_arguments(events: &[HistoryEvent]) -> HashMap<String, SettledArguments> {
     events
         .iter()
         .filter(|event| {
             event.event_type == "UpdateCompleted" && !event.payload["failure_id"].is_null()
         })
-        .filter_map(event_id)
+        .filter_map(|event| {
+            let id = event_id(event)?;
+            let exception_type = &event.payload["exception_type"];
+            let disposition = if exception_type == ARGUMENT_DECODE_FAILED {
+                SettledArguments::DecodeRefused
+            } else if exception_type.is_null()
+                && event.payload["exception_class"] == "ProtectedUpdateFailed"
+            {
+                SettledArguments::ProtectedFailure
+            } else {
+                return None;
+            };
+            Some((id.to_owned(), disposition))
+        })
         .collect()
 }
 
-pub(super) fn failed_input(event: &HistoryEvent, failed_updates: &HashSet<&str>) -> bool {
-    event.event_type == "UpdateAccepted"
-        && event_id(event).is_some_and(|id| failed_updates.contains(id))
+pub(super) fn accepted_argument_disposition(
+    event: &HistoryEvent,
+    settled: &HashMap<String, SettledArguments>,
+) -> Option<SettledArguments> {
+    if event.event_type == "UpdateAccepted" {
+        return event_id(event).and_then(|id| settled.get(id).copied());
+    }
+    None
 }
 
 pub(super) fn payload_error(claimed: Option<&str>, event: &HistoryEvent, error: Error) -> Error {

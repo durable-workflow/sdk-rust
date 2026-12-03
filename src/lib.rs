@@ -14534,13 +14534,14 @@ impl WorkflowContext {
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         let mut seen = Vec::new();
         let mut updates = Vec::new();
-        let failed_updates = update_replay::failed_ids(&state.history_events);
+        let settled_updates = update_replay::settled_arguments(&state.history_events);
         for event in state.history_events.iter() {
             if !matches!(
                 event.event_type.as_str(),
                 "UpdateAccepted" | "UpdateApplied"
             ) || event.payload.get("update_name").and_then(Value::as_str) != Some(update_name)
-                || update_replay::failed_input(event, &failed_updates)
+                || update_replay::accepted_argument_disposition(event, &settled_updates)
+                    == Some(update_replay::SettledArguments::DecodeRefused)
                 || event.payload.get("arguments").is_none()
                 || state
                     .condition_input_view
@@ -20991,9 +20992,11 @@ fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
     validate_payload_codec(&task.payload_codec)?;
     validate_optional_inbound_payload(task.arguments.as_ref(), &task.payload_codec)?;
     validate_optional_inbound_payload(task.signal_arguments.as_ref(), &task.payload_codec)?;
-    let failed_updates = update_replay::failed_ids(&task.history_events);
+    let settled_updates = update_replay::settled_arguments(&task.history_events);
     for event in &task.history_events {
-        if update_replay::failed_input(event, &failed_updates) {
+        if update_replay::accepted_argument_disposition(event, &settled_updates)
+            == Some(update_replay::SettledArguments::DecodeRefused)
+        {
             continue;
         }
         if let Err(error) = validate_history_event_payloads(event, &task.payload_codec) {

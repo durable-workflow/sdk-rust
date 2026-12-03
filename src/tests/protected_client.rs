@@ -675,7 +675,9 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
     const UPDATE_ID: &str = "update";
     let server = MockWorkerServer::start();
     let mut worker = Worker::new(client(&server, NAMESPACE, true), "queue");
-    worker.register_workflow(WORKFLOW, |_, _| async { Ok(json!(null)) });
+    worker.register_workflow(WORKFLOW, |context, _| async move {
+        Ok(json!(context.updates_avro_value("approve")?.len()))
+    });
     worker.register_update_avro_value(WORKFLOW, "approve", |_, _| async { Ok(AvroValue::Null) });
 
     let arguments = AvroValue::Array(vec![AvroValue::String("private fixture".into())]);
@@ -740,6 +742,28 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
             .unwrap()[0]["type"],
         "complete_workflow"
     );
+
+    let terminal_protected_failure = || {
+        history_event(
+            "UpdateCompleted",
+            json!({
+                "update_id":UPDATE_ID, "update_name":"approve", "failure_id":"failure",
+                "exception_type":null, "exception_class":"ProtectedUpdateFailed",
+            }),
+        )
+    };
+    for (inputs, expected) in [(good_input.clone(), 1), (bad_input.clone(), 0)] {
+        let commands = worker
+            .execute_workflow_task(make_task(vec![
+                accepted(inputs),
+                terminal_protected_failure(),
+            ]))
+            .unwrap();
+        assert_eq!(
+            decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+            AvroValue::Long(expected)
+        );
+    }
 
     for (events, expected_sequence) in [
         (vec![accepted(bad_input), completed(good_result)], 7),
