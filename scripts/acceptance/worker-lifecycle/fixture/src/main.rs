@@ -1,6 +1,6 @@
 use durable_workflow::{
     json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, Client,
-    CooperativeCancellationOptions, Error, Result, Worker,
+    CooperativeCancellationOptions, Error, Result, Worker, WorkflowResultOptions,
 };
 use std::env;
 use std::fs;
@@ -11,17 +11,20 @@ const WORKFLOW: &str = "lifecycle.workflow";
 const ACTIVITY: &str = "lifecycle.activity";
 
 #[derive(Debug)]
-struct FixtureFailure(ActivityError);
+struct FixtureFailure {
+    message: &'static str,
+    source: Box<dyn std::error::Error + Send + Sync>,
+}
 
 impl std::fmt::Display for FixtureFailure {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("fixture application failure")
+        formatter.write_str(self.message)
     }
 }
 
 impl std::error::Error for FixtureFailure {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-        Some(&self.0)
+        Some(self.source.as_ref())
     }
 }
 
@@ -38,8 +41,9 @@ async fn run_worker(
         .poll_timeout(Duration::from_secs(1))
         .max_concurrent_activity_tasks(1)
         .cooperative_cancellation(mode == "cancel" || mode == "cancel-driver");
-    if matches!(mode, "driver" | "cancel-driver") {
+    if matches!(mode, "driver" | "cancel-driver" | "failure-driver") {
         let cancel = mode == "cancel-driver";
+        let observe_failure = mode == "failure-driver";
         let queue = queue.to_owned();
         worker.register_workflow(WORKFLOW, move |ctx, _| {
             let queue = queue.clone();
@@ -52,7 +56,21 @@ async fn run_worker(
                 } else {
                     options
                 };
-                ctx.activity_with_options(ACTIVITY, options, ()).await
+                let result = ctx.activity_with_options(ACTIVITY, options, ()).await;
+                if !observe_failure {
+                    return result;
+                }
+                let Err(Error::ActivityFailed(failure)) = result else {
+                    return Err(Error::WorkerLoop(
+                        "expected a terminal application failure".into(),
+                    ));
+                };
+                Ok(json!({
+                    "exception_type": failure.exception_type,
+                    "message": failure.message,
+                    "non_retryable": failure.non_retryable,
+                    "details": failure.exception.as_ref().and_then(|value| value.get("details")),
+                }))
             }
         });
     } else {
@@ -79,13 +97,16 @@ async fn run_worker(
                     tokio::time::sleep(Duration::from_millis(10)).await;
                 }
                 if mode == "failure" {
-                    return Err(Error::activity_handler(Box::new(FixtureFailure(
-                        ActivityError::new(
-                            "ledger.period_closed",
-                            "the statement period is closed",
-                        )
-                        .non_retryable(true),
-                    ))));
+                    let inner =
+                        ActivityError::new("ledger.period_closed", "The ledger period is closed")
+                            .non_retryable(true);
+                    return Err(Error::activity_handler(Box::new(FixtureFailure {
+                        message: "Failed to post invoice",
+                        source: Box::new(FixtureFailure {
+                            message: "Failed to commit posting",
+                            source: Box::new(inner),
+                        }),
+                    })));
                 }
                 Ok(json!("lifecycle-result"))
             }
@@ -126,6 +147,12 @@ async fn main() -> Result<()> {
         }
         [verb, workflow_id, run_id] if verb == "export" => {
             client.export_workflow_history(workflow_id, run_id).await?
+        }
+        [verb, workflow_id, run_id] if verb == "result" => {
+            client
+                .workflow_handle(workflow_id.clone(), Some(run_id.clone()))
+                .result_selected_run(WorkflowResultOptions::default())
+                .await?
         }
         [verb, workflow_id, run_id] if verb == "cancel" => {
             let receipt = client
