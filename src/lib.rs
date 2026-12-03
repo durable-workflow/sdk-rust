@@ -439,6 +439,7 @@ pub enum Error {
     #[error("the worker could not decode the update arguments")]
     UpdateArgumentDecode,
     /// A committed update could not be replayed by this worker.
+    #[non_exhaustive]
     #[error("workflow update replay failed ({reason})")]
     UpdateReplayFault {
         reason: &'static str,
