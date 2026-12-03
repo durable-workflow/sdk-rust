@@ -2,8 +2,8 @@
   "schema": "durable-workflow.rust-sdk.approved-package/v1",
   "package": "durable-workflow",
   "version": "5.5.0",
-  "commit": "669cefb8ecbdec4a20656f06375976c03e638aa5",
-  "crate_sha256": "3ceb5867ca279db651d295113c6b1bb5945d19cdf5f3e05264bdd58e997834da",
+  "commit": "ea48fa7e03e878238d996588f7ad7ae05fa5298f",
+  "crate_sha256": "5ab5feb37be7084d05676d009a94ea5f0cc9ca3763ed20465ac73a614d956513",
   "cargo_version": "1.86.0",
   "files": [
     ".cargo_vcs_info.json",
@@ -175,8 +175,8 @@
   ],
   "file_list_sha256": "0eccab8ef87086386ceeed7b9197aa145906646a229025a25e69023f3e6d78b9",
   "acceptance": {
-    "summary_sha256": "41cc75d1b26f9a960d26b3c15bbc3a4aaa9df0de6406bd6bdcfdbe26b54945f6",
-    "harness_commit": "669cefb8ecbdec4a20656f06375976c03e638aa5",
+    "summary_sha256": "78c25531a837d0c52844f7469b99cedd854aa9e9f56e1f4fc543c89d65e2ac39",
+    "harness_commit": "ea48fa7e03e878238d996588f7ad7ae05fa5298f",
     "server_index": "ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0",
     "executed_manifest": "ghcr.io/durable-workflow/server@sha256:df3455d35dfda42d6a8b1d215cbd4804041382ad212870880edfeec0423faaba",
     "platform": "linux/amd64",
@@ -190,7 +190,7 @@
       "deadline",
       "lifecycle"
     ],
-    "finished_at": "2026-12-03T11:54:12.257731+00:00",
+    "finished_at": "2026-12-03T12:01:43.723429+00:00",
     "outcome": "pass"
   }
 }
