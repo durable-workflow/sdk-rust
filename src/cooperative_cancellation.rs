@@ -1867,10 +1867,6 @@ impl Worker {
             loop {
                 tokio::select! {
                     biased;
-                    _ = guard.wait_for_shutdown() => {
-                        guard.abandon();
-                        break None;
-                    }
                     result = &mut invocation => break Some(result),
                     _ = tokio::time::sleep(Duration::from_secs(1)) => {
                         if guard.observe().await.is_err() {
@@ -2319,7 +2315,6 @@ pub(super) struct ActivityClaimGuard {
     owner: String,
     active: Arc<AtomicBool>,
     cancellation_receipt: Arc<Mutex<Option<Value>>>,
-    stop: Option<Arc<AtomicBool>>,
 }
 
 struct AbandonActivityOnDrop(ActivityClaimGuard);
@@ -2355,10 +2350,6 @@ impl ActivityClaimGuard {
             owner: owner.to_owned(),
             active: Arc::new(AtomicBool::new(true)),
             cancellation_receipt: Arc::new(Mutex::new(None)),
-            stop: client
-                .worker_storage_admission
-                .as_ref()
-                .map(|admission| Arc::clone(&admission.stop)),
         })
     }
 
@@ -2439,26 +2430,13 @@ impl ActivityClaimGuard {
     }
 
     fn boundary(&self) -> Result<()> {
-        if !self.active.load(Ordering::SeqCst)
-            || self
-                .stop
-                .as_ref()
-                .is_some_and(|stop| stop.load(Ordering::SeqCst))
-        {
+        if !self.active.load(Ordering::SeqCst) {
             self.abandon();
             return Err(Error::ActivityExecutionAbandoned(
-                "callback completed, was abandoned, or its worker is stopping".into(),
+                "callback completed or was abandoned".into(),
             ));
         }
         Ok(())
-    }
-
-    async fn wait_for_shutdown(&self) {
-        if let Some(stop) = &self.stop {
-            wait_for_worker_stop(stop).await;
-        } else {
-            std::future::pending::<()>().await;
-        }
     }
 
     pub(super) async fn observe(&self) -> Result<()> {

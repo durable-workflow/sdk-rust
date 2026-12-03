@@ -3956,7 +3956,7 @@ async fn cooperative_activity_observer_drops_a_pending_callback_and_fences_its_c
 }
 
 #[tokio::test]
-async fn cooperative_activity_worker_shutdown_abandons_a_pending_callback_before_deregistration() {
+async fn cooperative_activity_worker_shutdown_bounds_pending_callbacks_before_deregistration() {
     let server = remote_activity_server();
     let mut worker = coordinator_worker(&server, "remote-valid");
     let saved = Arc::new(Mutex::new(None::<ActivityContext>));
@@ -3970,10 +3970,13 @@ async fn cooperative_activity_worker_shutdown_abandons_a_pending_callback_before
         invoked.notify_one();
         PendingActivityCallback(Arc::clone(&finished))
     });
-    tokio::time::timeout(Duration::from_secs(3), worker.run_until(started.notified()))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        worker.run_until_with_drain(started.notified(), Duration::from_millis(150)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let context = saved.lock().unwrap().as_ref().unwrap().clone();
     assert!(dropped.load(Ordering::SeqCst));
     let before = server.requests.lock().unwrap().len();
@@ -4053,10 +4056,13 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
         }
     });
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let draining = Arc::new(tokio::sync::Notify::new());
+    let drain_started = draining.clone();
     let running = tokio::spawn(async move {
         worker
             .run_until(async {
                 let _ = shutdown_rx.await;
+                drain_started.notify_one();
             })
             .await
     });
@@ -4087,6 +4093,11 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
     assert_eq!(entered, ["activity-1", "activity-2", "activity-3"]);
     assert_eq!(active.load(Ordering::SeqCst), 2);
     shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), draining.notified())
+        .await
+        .unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+    release.add_permits(2);
     tokio::time::timeout(Duration::from_secs(3), running)
         .await
         .unwrap()
@@ -4095,9 +4106,16 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
     assert_eq!(
         active.load(Ordering::SeqCst),
         0,
-        "shutdown must drop all managed callbacks"
+        "shutdown must settle all admitted callbacks"
     );
     let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path.ends_with("/complete"))
+            .count(),
+        3,
+    );
     assert_eq!(
         requests
             .iter()
