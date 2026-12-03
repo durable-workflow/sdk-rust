@@ -871,7 +871,7 @@ impl Authority {
                     target: "durable_workflow::activity_lease",
                     task_id = %self.task_id,
                     activity_attempt_id = %self.attempt_id,
-                    error = %error,
+                    error = %self.client.worker_error_diagnostic(&error),
                     "could not release an unrenewable activity claim; the Server settles it at lease expiry"
                 );
                 return;
