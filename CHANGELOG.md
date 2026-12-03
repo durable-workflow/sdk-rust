@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.4.0
+
 ### Added
 
 - `Error::update_execution_failure()` reads the failure receipt for an accepted
@@ -15,6 +17,12 @@
   reports `payload_type_mismatch` and the recorded event sequence so another
   worker can resume the run. Update handlers run only for newly claimed
   updates. (#428)
+
+- On protected runs, Native versions that redact update failure types report
+  a generic protected update failure for unreadable caller arguments. The
+  typed receipt still identifies the failed update. Server tracks retaining
+  the fixed `update_argument_decode_failed` code.
+  [Server #1508](https://github.com/durable-workflow/server/issues/1508)
 
 ## 5.3.0
 
