@@ -155,7 +155,6 @@ impl Client {
             return Ok(());
         }
         self.project_required_input(&mut task.arguments, Boundary::WorkflowInput)?;
-        project_optional(self, task.signal_arguments.as_mut(), Boundary::SignalInput)?;
         let claimed_update = task.workflow_update_id.as_deref();
         use crate::update_replay::{self, SettledArguments};
 
@@ -175,10 +174,14 @@ impl Client {
                     }
                     continue;
                 }
-                return Err(update_replay::payload_error(claimed_update, event, error));
+                return Err(crate::workflow_history_payload_error(
+                    claimed_update,
+                    event,
+                    error,
+                ));
             }
         }
-        Ok(())
+        project_optional(self, task.signal_arguments.as_mut(), Boundary::SignalInput)
     }
 
     pub(super) fn project_activity_claim(&self, task: &mut ActivityTask) -> Result<()> {

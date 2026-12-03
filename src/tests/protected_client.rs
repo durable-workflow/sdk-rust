@@ -670,6 +670,78 @@ fn protected_worker_refuses_scalar_and_cross_boundary_start_arguments() {
 }
 
 #[test]
+fn protected_signal_replay_checks_the_recorded_event_before_the_claim_projection() {
+    const WORKFLOW: &str = "protected-condition-signal";
+    let server = MockWorkerServer::start();
+    let make_worker = |protection| {
+        let client = Client::builder(server.base_url())
+            .namespace(NAMESPACE)
+            .payload_protection(protection)
+            .build()
+            .unwrap();
+        let mut worker = Worker::new(client, "queue");
+        worker.register_workflow(WORKFLOW, |context, _| async move {
+            let satisfied = crate::wait_condition!(context, "test-ready", {
+                let reads = context.clone();
+                move || Ok(!reads.signals_avro_value("adjust")?.is_empty())
+            })
+            .await?;
+            Ok(json!(satisfied))
+        });
+        worker
+    };
+    let rotated = Arc::new(
+        PayloadProtection::new(
+            [
+                ("fixture".into(), [17; 32]),
+                ("signal-key".into(), [19; 32]),
+            ],
+            Some("signal-key".into()),
+        )
+        .unwrap(),
+    );
+    let protected_signal = serde_json::to_value(
+        rotated
+            .protect(
+                &AvroValue::Array(vec![AvroValue::String("private signal fixture".into())]),
+                ProtectionContext::new(NAMESPACE, Boundary::SignalInput).unwrap(),
+            )
+            .unwrap(),
+    )
+    .unwrap();
+    let mut received = history_event(
+        "SignalReceived",
+        json!({
+            "signal_id":"adjustment", "signal_name":"adjust", "workflow_sequence":1,
+            "arguments":protected_signal,
+        }),
+    );
+    received.raw.insert("sequence".into(), json!(5));
+    let mut task = workflow_task(WORKFLOW, vec![received], DEFAULT_CODEC);
+    task.arguments = Some(protected(
+        &AvroValue::Array(vec![]),
+        Boundary::WorkflowInput,
+    ));
+    task.signal_arguments = Some(protected_signal);
+
+    let incompatible = make_worker(protection(true));
+    let Err(Error::SignalReplayFault { sequence, .. }) =
+        incompatible.execute_workflow_task(task.clone())
+    else {
+        panic!("the incompatible worker must fault the recorded signal event");
+    };
+    assert_eq!(sequence, Some(5));
+    let fault = signal_replay_task_failure(sequence);
+    assert_eq!(fault["reason"], "payload_type_mismatch");
+    assert!(!fault.to_string().contains("signal-key"));
+    assert!(!fault.to_string().contains("private signal fixture"));
+
+    let compatible = make_worker(rotated);
+    let commands = compatible.execute_workflow_task(task).unwrap();
+    assert_eq!(commands[0]["type"], "complete_workflow");
+}
+
+#[test]
 fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() {
     const WORKFLOW: &str = "protected-update-replay";
     const UPDATE_ID: &str = "update";

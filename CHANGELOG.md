@@ -17,6 +17,10 @@
   Update handlers must be deterministic because they can run again on replay.
   (#428)
 
+- If a worker cannot decode a committed signal payload, it faults the workflow
+  task with `payload_type_mismatch` and the recorded history sequence. A
+  compatible worker can resume the run. (#431)
+
 ## 5.3.0
 
 ### Added
