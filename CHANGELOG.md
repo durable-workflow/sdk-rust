@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 5.6.0
 
 ### Added
 
@@ -11,6 +11,16 @@
   types. `WorkflowContext::start_child_workflow_typed` binds a child workflow's
   result. An incompatible recorded binding faults the parent workflow task
   with the history sequence so a compatible worker can resume the same run.
+
+### Qualification
+
+- The five committed-payload recovery cases passed the shared corpus and
+  source-level worker tests. The published Native check for repeated fenced
+  failures and same-run recovery is tracked in [#440][rust-440] and awaits a
+  Native release containing [Server #1501][server-1501].
+
+[rust-440]: https://github.com/durable-workflow/sdk-rust/issues/440
+[server-1501]: https://github.com/durable-workflow/server/pull/1501
 
 ## 5.5.2
 
