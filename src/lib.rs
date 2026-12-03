@@ -11011,6 +11011,20 @@ impl Worker {
         F: Future<Output = ()>,
         O: FnOnce(&RegisterWorkerResponse),
     {
+        self.run_until_with_drain(shutdown, Duration::from_secs(25), on_registered)
+            .await
+    }
+
+    async fn run_until_with_drain<F, O>(
+        &self,
+        shutdown: F,
+        drain: Duration,
+        on_registered: O,
+    ) -> Result<()>
+    where
+        F: Future<Output = ()>,
+        O: FnOnce(&RegisterWorkerResponse),
+    {
         let _clear_cache_on_drop =
             sticky_worker::ClearCacheOnDrop(self.client.sticky_cache.clone());
         let stop = Arc::new(AtomicBool::new(false));
@@ -11025,7 +11039,7 @@ impl Worker {
         tokio::select! {
             result = &mut run => result,
             _ = &mut shutdown => {
-                let _ = drain_deadline.set(tokio::time::Instant::now() + Duration::from_secs(25));
+                let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
                 stop.store(true, Ordering::SeqCst);
                 run.await
             }

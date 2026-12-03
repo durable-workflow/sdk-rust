@@ -658,7 +658,7 @@ async fn graceful_shutdown_drops_a_stuck_leased_activity_at_the_drain_deadline()
     };
     tokio::time::timeout(
         Duration::from_secs(5),
-        Box::pin(worker.run_until_with_drain(shutdown, grace)),
+        Box::pin(worker.run_until_with_drain(shutdown, grace, |_| {})),
     )
     .await
     .unwrap()

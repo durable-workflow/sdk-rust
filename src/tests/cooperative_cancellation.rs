@@ -3972,7 +3972,7 @@ async fn cooperative_activity_worker_shutdown_bounds_pending_callbacks_before_de
     });
     tokio::time::timeout(
         Duration::from_secs(3),
-        worker.run_until_with_drain(started.notified(), Duration::from_millis(150)),
+        worker.run_until_with_drain(started.notified(), Duration::from_millis(150), |_| {}),
     )
     .await
     .unwrap()
