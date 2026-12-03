@@ -41,6 +41,16 @@ class DocumentationIdentity(unittest.TestCase):
         self.assertIn('/blob/' + revision + '/examples/', html)
         self.assertNotIn('/blob/main/examples/', html)
 
+    def test_go_preview_link_in_landing_and_api_navigation(self):
+        identity.prepare(self.root)
+        link = '<a href="https://go.durable-workflow.com/">Go (preview)</a>'
+        for page in (self.root / 'index.html', self.api):
+            rendered = page.read_text()
+            for region in ('header', 'footer'):
+                with self.subTest(page=page.name, region=region):
+                    chrome = rendered.split(f'<!-- dw:{region}:start -->')[1]
+                    self.assertIn(link, chrome.split(f'<!-- dw:{region}:end -->')[0])
+
     def test_redirects_remain_untouched(self):
         redirect = self.root / 'redirect.html'
         original = '<meta http-equiv="refresh" content="0;URL=api.html">'
