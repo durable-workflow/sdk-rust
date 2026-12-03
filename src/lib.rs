@@ -13009,6 +13009,7 @@ impl Worker {
             return HashSet::new();
         };
         if !state.local_activity_requests.is_empty()
+            || state.payload_binding_fault.is_some()
             || state.cancellation_delivery_intent.is_some()
             || state.cancellation_scope_opening.is_some()
             || state
@@ -13063,8 +13064,8 @@ impl Worker {
     ) -> Result<WorkflowTaskDecision> {
         // A result that failed to bind faults the task before any command is
         // published, even when workflow code handled the binding error.
-        if let Some(mismatch) = ctx.take_payload_type_mismatch()? {
-            return Err(Error::PayloadTypeMismatch(mismatch));
+        if let Some(error) = ctx.take_payload_binding_fault()? {
+            return Err(error);
         }
         if !ctx
             .state
@@ -14421,6 +14422,20 @@ impl WorkflowContext {
         std::future::poll_fn(|cx| Pin::new(&mut call).poll_avro_value(cx)).await
     }
 
+    /// Wait for a signal and bind its positional argument list to a Rust type.
+    ///
+    /// Use a tuple for a fixed argument list, including a one-element tuple
+    /// when the signal carries one list. A binding error on a recorded signal
+    /// faults the workflow task so a compatible worker can resume this run.
+    pub async fn wait_signal_as<T: DeserializeOwned>(
+        &self,
+        signal_name: impl Into<String>,
+    ) -> Result<T> {
+        let mut call = self.wait_signal(signal_name);
+        let arguments = std::future::poll_fn(|cx| Pin::new(&mut call).poll_arguments(cx)).await?;
+        arguments.bind(self)
+    }
+
     /// Return every committed signal argument list with the given name.
     ///
     /// This history-backed view is deterministic and is intended for
@@ -14440,6 +14455,29 @@ impl WorkflowContext {
 
     /// Lossless fixed Avro Value view of committed signals with the given name.
     pub fn signals_avro_value(&self, signal_name: &str) -> Result<Vec<Vec<AvroValue>>> {
+        self.read_signal_history(signal_name, decode_signal_event_arguments)
+    }
+
+    /// Bind each committed signal argument list to a Rust type in history order.
+    ///
+    /// This uses the same history view as [`signals`](Self::signals), including
+    /// inside a condition predicate. Each `T` represents one positional
+    /// argument list, as in [`wait_signal_as`](Self::wait_signal_as).
+    pub fn signals_as<T: DeserializeOwned>(&self, signal_name: &str) -> Result<Vec<T>> {
+        let signals = self.read_signal_history(signal_name, |event, codec| {
+            SignalArguments::from_event(event, codec, recorded_history_sequence(event))
+        })?;
+        signals
+            .into_iter()
+            .map(|signal| signal.bind(self))
+            .collect()
+    }
+
+    fn read_signal_history<T>(
+        &self,
+        signal_name: &str,
+        mut read: impl FnMut(&HistoryEvent, &str) -> Result<T>,
+    ) -> Result<Vec<T>> {
         let state = self
             .state
             .lock()
@@ -14455,7 +14493,7 @@ impl WorkflowContext {
                         .as_ref()
                         .is_none_or(|view| view.includes(event))
             })
-            .map(|event| decode_signal_event_arguments(event, &state.payload_codec))
+            .map(|event| read(event, &state.payload_codec))
             .collect()
     }
 
@@ -15264,21 +15302,24 @@ impl WorkflowContext {
         Ok(Some(Value::Object(command)))
     }
 
-    /// Keep the first result-binding mismatch of this workflow task.
-    fn record_payload_type_mismatch(&self, mismatch: PayloadTypeMismatch) {
-        // A poisoned state already fails the task with WorkflowStatePoisoned.
+    /// Keep the first binding fault of this workflow task.
+    fn record_payload_binding_fault(&self, fault: PayloadBindingFault) {
         if let Ok(mut state) = self.state.lock() {
-            state.payload_type_mismatch.get_or_insert(mismatch);
+            state.payload_binding_fault.get_or_insert(fault);
         }
     }
 
-    fn take_payload_type_mismatch(&self) -> Result<Option<PayloadTypeMismatch>> {
-        Ok(self
+    fn take_payload_binding_fault(&self) -> Result<Option<Error>> {
+        let fault = self
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
-            .payload_type_mismatch
-            .take())
+            .payload_binding_fault
+            .take();
+        Ok(fault.map(|fault| match fault {
+            PayloadBindingFault::Activity(mismatch) => Error::PayloadTypeMismatch(mismatch),
+            PayloadBindingFault::Signal { sequence } => Error::SignalReplayFault { sequence },
+        }))
     }
 
     fn matched_recorded_pending(&self) -> Result<bool> {
@@ -15456,9 +15497,14 @@ struct WorkflowState {
     /// Open marked waits that already completed in history earlier tasks
     /// committed; a probe replay records them here instead.
     condition_resolution_passed: HashSet<String>,
-    /// The first recorded result in this task that failed to bind to its
-    /// declared type. It fails the task however the workflow handled it.
-    payload_type_mismatch: Option<PayloadTypeMismatch>,
+    /// The first recorded payload that failed to bind to its declared type.
+    /// It fails the task however the workflow handled the error.
+    payload_binding_fault: Option<PayloadBindingFault>,
+}
+
+enum PayloadBindingFault {
+    Activity(PayloadTypeMismatch),
+    Signal { sequence: Option<u64> },
 }
 
 /// `cancellation_reason` of an `ActivityCancelled` that the run's own close
@@ -15854,7 +15900,7 @@ impl WorkflowState {
             condition_resolution_claim: replay_clock::resolution::Claim::default(),
             condition_resolution_confirmation: None,
             condition_resolution_passed: HashSet::new(),
-            payload_type_mismatch: None,
+            payload_binding_fault: None,
         })
     }
 }
@@ -15971,7 +16017,7 @@ enum RecordedCommand {
     SignalWait {
         sequence: u64,
         signal_name: String,
-        value: Option<Vec<AvroValue>>,
+        value: Option<SignalArguments>,
         parallel_group_path: Option<Vec<ParallelGroupMetadata>>,
     },
     ConditionWait {
@@ -16741,7 +16787,34 @@ fn ensure_version_supported(
 #[derive(Clone, Debug)]
 struct ResumeSignal {
     signal_name: String,
-    arguments: Vec<AvroValue>,
+    arguments: SignalArguments,
+}
+
+#[derive(Clone, Debug)]
+struct SignalArguments {
+    values: Vec<AvroValue>,
+    history_sequence: Option<u64>,
+}
+
+impl SignalArguments {
+    fn from_event(
+        event: &HistoryEvent,
+        codec: &str,
+        history_sequence: Option<u64>,
+    ) -> Result<Self> {
+        Ok(Self {
+            values: decode_signal_event_arguments(event, codec)?,
+            history_sequence,
+        })
+    }
+
+    fn bind<T: DeserializeOwned>(self, context: &WorkflowContext) -> Result<T> {
+        AvroValue::Array(self.values).deserialize().map_err(|_| {
+            let sequence = self.history_sequence;
+            context.record_payload_binding_fault(PayloadBindingFault::Signal { sequence });
+            Error::SignalReplayFault { sequence }
+        })
+    }
 }
 
 const MAX_PARALLEL_OPERATIONS: usize = 1000;
@@ -18568,7 +18641,7 @@ fn recorded_selection_member_outcome(
                 None => return Ok(None),
             },
             RecordedCommand::SignalWait { value, .. } => match value {
-                Some(value) => ParallelAvroResult::Signal(value.clone()),
+                Some(value) => ParallelAvroResult::Signal(value.values.clone()),
                 None => return Ok(None),
             },
             RecordedCommand::ConditionWait { result, .. } => match result {
@@ -19010,13 +19083,16 @@ impl ActivityCall {
         }) = &bound
         {
             if !self.local {
-                self.ctx.record_payload_type_mismatch(PayloadTypeMismatch {
-                    event: "ActivityCompleted".to_string(),
-                    sequence,
-                    activity_type: self.activity_type.clone(),
-                    rust_type: (*rust_type).to_string(),
-                    message: source.to_string(),
-                });
+                self.ctx
+                    .record_payload_binding_fault(PayloadBindingFault::Activity(
+                        PayloadTypeMismatch {
+                            event: "ActivityCompleted".to_string(),
+                            sequence,
+                            activity_type: self.activity_type.clone(),
+                            rust_type: (*rust_type).to_string(),
+                            message: source.to_string(),
+                        },
+                    ));
             }
         }
         bound
@@ -20668,9 +20744,16 @@ pub struct SignalCall {
 
 impl SignalCall {
     fn poll_avro_value(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Vec<AvroValue>>> {
+        self.poll_arguments(cx).map_ok(|arguments| arguments.values)
+    }
+
+    fn poll_arguments(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<Vec<AvroValue>>> {
+    ) -> Poll<Result<SignalArguments>> {
         if self.matched_pending {
             return Poll::Pending;
         }
@@ -20986,9 +21069,18 @@ fn decode_resume_signal(task: &WorkflowTask) -> Result<Option<ResumeSignal>> {
         unreachable!("normalize_avro_arguments always returns an array");
     };
 
+    let history_sequence = task.workflow_signal_id.as_deref().and_then(|signal_id| {
+        task.history_events
+            .iter()
+            .find(|event| received_signal_id(event) == Some(signal_id))
+            .and_then(recorded_history_sequence)
+    });
     Ok(Some(ResumeSignal {
         signal_name: signal_name.to_string(),
-        arguments,
+        arguments: SignalArguments {
+            values: arguments,
+            history_sequence,
+        },
     }))
 }
 
@@ -21496,9 +21588,15 @@ fn recorded_commands(
     parent: WorkflowIdentity,
 ) -> Result<Vec<RecordedCommand>> {
     let mut events_by_sequence: BTreeMap<u64, Vec<&HistoryEvent>> = BTreeMap::new();
+    let mut signal_sequences = HashMap::new();
     let mut last_new_sequence = None;
 
     for event in events {
+        if let Some(id) = received_signal_id(event) {
+            if let Some(sequence) = recorded_history_sequence(event) {
+                signal_sequences.entry(id).or_insert(sequence);
+            }
+        }
         let is_activity = matches!(
             event.event_type.as_str(),
             "ActivityScheduled"
@@ -21928,7 +22026,13 @@ fn recorded_commands(
                 }
                 let value = applied
                     .first()
-                    .map(|event| decode_signal_event_arguments(event, fallback_codec))
+                    .map(|event| {
+                        let history_sequence = event.payload["signal_id"]
+                            .as_str()
+                            .and_then(|id| signal_sequences.get(id).copied())
+                            .or_else(|| recorded_history_sequence(event));
+                        SignalArguments::from_event(event, fallback_codec, history_sequence)
+                    })
                     .transpose()?;
                 return Ok(RecordedCommand::SignalWait {
                     sequence,
@@ -22372,6 +22476,13 @@ fn durable_event_sequence(event: &HistoryEvent) -> Option<u64> {
         .or_else(|| event.raw.get("sequence"))
         .or_else(|| event.raw.get("workflow_sequence"))
         .and_then(value_as_u64)
+}
+
+fn received_signal_id(event: &HistoryEvent) -> Option<&str> {
+    if event.event_type == "SignalReceived" {
+        return event.payload["signal_id"].as_str();
+    }
+    None
 }
 
 fn recorded_history_sequence(event: &HistoryEvent) -> Option<u64> {
@@ -23869,6 +23980,7 @@ mod tests {
     mod runtime_uploads;
     mod static_credentials;
     mod typed_activity_arguments;
+    mod typed_signal_readers;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;

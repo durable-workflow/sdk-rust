@@ -322,8 +322,8 @@ impl Worker {
         loop {
             let outcome = Self::poll_workflow_future(&context, &mut future)?;
             // Do not run local work for a task that already must fail.
-            if let Some(mismatch) = context.take_payload_type_mismatch()? {
-                return Err(Error::PayloadTypeMismatch(mismatch));
+            if let Some(error) = context.take_payload_binding_fault()? {
+                return Err(error);
             }
             let requests = {
                 let mut state = context
