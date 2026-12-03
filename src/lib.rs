@@ -11862,10 +11862,14 @@ impl Worker {
                 .run_stop
                 .as_ref()
                 .is_some_and(|stop| stop.load(Ordering::SeqCst));
+            // The request layer owns retries for explicit storage-admission
+            // refusals. Keep those refusals interruptible at shutdown.
+            let storage_refused = worker_storage_admission_body(&error).is_some();
             let drain_deadline = self
                 .drain_deadline
                 .as_ref()
-                .and_then(|deadline| deadline.get());
+                .and_then(|deadline| deadline.get())
+                .filter(|_| !storage_refused);
             if !worker_error_is_transient(&error)
                 || self.retry_policy.max_retries == 0
                 || (stopping && drain_deadline.is_none())
@@ -11913,9 +11917,16 @@ impl Worker {
             );
             match &self.run_stop {
                 Some(stop) => {
+                    let interrupted = async {
+                        if storage_refused {
+                            wait_for_worker_stop(stop).await;
+                        } else {
+                            self.wait_for_poller_drain_end(stop, true).await;
+                        }
+                    };
                     tokio::select! {
                         biased;
-                        _ = self.wait_for_poller_drain_end(stop, true) => return Err(error),
+                        _ = interrupted => return Err(error),
                         _ = server_retry_after::sleep(delay) => {}
                     }
                 }
