@@ -56,6 +56,7 @@
 
 #![warn(missing_docs)]
 
+mod activity;
 mod client;
 mod command;
 mod config;
@@ -64,6 +65,7 @@ mod provider;
 pub mod signal_url;
 pub mod testing;
 
+pub use crate::activity::LaravelWorkerExt;
 pub use crate::client::{DurableWorkflow, StartOptions, WorkflowInstance};
 pub use crate::command::WorkCommand;
 pub use crate::config::{
@@ -79,8 +81,8 @@ pub use durable_workflow;
 /// Imports for registering workflows and activities and using the SDK from Laravel handlers.
 pub mod prelude {
     pub use crate::{
-        DurableWorkflow, DurableWorkflowServiceProvider, StartOptions, WorkflowInstance,
-        durable_workflow, workflows,
+        DurableWorkflow, DurableWorkflowServiceProvider, LaravelWorkerExt, StartOptions,
+        WorkflowInstance, durable_workflow, workflows,
     };
     pub use durable_workflow::{
         ActivityContext, ActivityError, ActivityOptions, ActivityRetryPolicy, Value, Worker,
