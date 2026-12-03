@@ -168,12 +168,14 @@ async fn published_native_replays_update_argument_failures_and_resumes_the_same_
     let refused = client
         .update_workflow_receipt(&name, bad, input.clone(), Some("bad-input"))
         .await
-        .unwrap();
+        .expect_err("the bad update must fail independently of its workflow run")
+        .update_execution_failure()
+        .expect("the Server must return a typed failure receipt");
     assert_eq!(
-        refused["update_status"],
+        refused.body["update_status"],
         fixture["expected"]["claimed_input"]["update_status"]
     );
-    assert_eq!(refused["run_id"], run_id);
+    assert_eq!(refused.run_id, run_id);
     let recorded = fixture["input"]["committed_update"].as_str().unwrap();
     let result = client
         .update_workflow_avro_value(&name, recorded, input, Some("recorded-input"))
@@ -191,8 +193,7 @@ async fn published_native_replays_update_argument_failures_and_resumes_the_same_
     let refused_update = events(&accepted_history)
         .iter()
         .find(|event| {
-            event["type"] == "UpdateCompleted"
-                && event["payload"]["update_id"] == refused["update_id"]
+            event["type"] == "UpdateCompleted" && event["payload"]["update_id"] == refused.update_id
         })
         .expect("the refused update is recorded");
     assert_eq!(

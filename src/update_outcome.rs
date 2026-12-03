@@ -131,6 +131,48 @@ impl fmt::Display for UpdatePending {
 
 impl std::error::Error for UpdatePending {}
 
+/// A terminal failure after the Server accepted a workflow update.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct UpdateExecutionFailed {
+    pub workflow_id: String,
+    pub run_id: String,
+    pub update_id: String,
+    pub failure_id: String,
+    pub message: Option<String>,
+    pub body: Value,
+}
+
+impl Error {
+    /// Read a typed failure receipt for an accepted update that failed.
+    pub fn update_execution_failure(&self) -> Option<UpdateExecutionFailed> {
+        let Self::Http { status, body } = self else {
+            return None;
+        };
+        if *status != reqwest::StatusCode::UNPROCESSABLE_ENTITY {
+            return None;
+        }
+        let body: Value = serde_json::from_str(body).ok()?;
+        if body["update_status"] != "failed" || body["outcome"] != "update_failed" {
+            return None;
+        }
+        let string = |name: &str| {
+            body[name]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .map(str::to_owned)
+        };
+        Some(UpdateExecutionFailed {
+            workflow_id: string("workflow_id")?,
+            run_id: string("run_id")?,
+            update_id: string("update_id")?,
+            failure_id: string("failure_id")?,
+            message: string("failure_message"),
+            body,
+        })
+    }
+}
+
 /// Whether a completion-wait receipt describes an update that has not finished.
 ///
 /// A receipt with a result envelope is finished (an encoded null is a real

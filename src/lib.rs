@@ -145,7 +145,7 @@ use sha2::{Digest, Sha256};
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 use thiserror::Error;
-pub use update_outcome::{UpdatePending, UpdateWaitStage};
+pub use update_outcome::{UpdateExecutionFailed, UpdatePending, UpdateWaitStage};
 pub use uuid::Uuid;
 pub use worker_session::{WorkerSession, WorkerSessionOptions};
 

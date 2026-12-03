@@ -243,6 +243,8 @@ A claimed update with unreadable arguments fails that update with fixed text
 and the type `update_argument_decode_failed`. The workflow can continue. A
 handler registered with `register_update_avro_value` can return
 `Error::UpdateArgumentDecode` when the arguments cannot bind to its input type.
+Callers can read the accepted update's failure receipt with
+`Error::update_execution_failure()`.
 
 Keep update handlers deterministic and put external side effects in activities.
 A worker can replay a successful update against the history at its admission.
