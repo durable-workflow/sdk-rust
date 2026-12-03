@@ -15502,6 +15502,7 @@ struct WorkflowState {
     payload_binding_fault: Option<PayloadBindingFault>,
 }
 
+#[derive(Debug)]
 enum PayloadBindingFault {
     Activity(PayloadTypeMismatch),
     Signal { sequence: Option<u64> },
@@ -27874,7 +27875,7 @@ mod tests {
         let decoded = decode_resume_signal(&signal)
             .expect("valid Avro signal")
             .expect("named signal resumes the workflow");
-        assert!(decoded.arguments.is_empty());
+        assert!(decoded.arguments.values.is_empty());
     }
 
     #[tokio::test]

@@ -1,5 +1,5 @@
 use super::*;
-use crate::ResumeSignal;
+use crate::{ResumeSignal, SignalArguments};
 
 const SIGNAL_TIME: &str = "2026-01-01T00:00:05.654321Z";
 
