@@ -15,7 +15,7 @@ for PHP Laravel:
 Coming from Laravel's own workflows? Read
 [Coming from Laravel workflows (Rust)](https://durable-workflow.com/docs/polyglot/rust-coming-from-laravel-workflows/).
 
-## Install
+## Create an app
 
 Start with [Laravel's Rust installer](https://laravel.com/rust/docs) and the
 [Durable Workflow CLI](https://durable-workflow.com/docs/installation/).
@@ -24,6 +24,11 @@ The Laravel scaffold uses Rust 1.99 or later and Node.js with npm.
 ```sh
 laravel new orders --rust
 cd orders
+```
+
+## Install
+
+```sh
 cargo add durable-workflow-laravel
 ```
 
@@ -71,6 +76,8 @@ async fn charge(_ctx: ActivityContext, order: Order) -> laravel::Result<String> 
 
 In the same file, add the `.with_providers(...)` call to the existing builder
 chain in `configure()`. Keep the scaffold's routing, migrations and middleware.
+
+### Add the provider
 
 ```rust
 Application::configure()

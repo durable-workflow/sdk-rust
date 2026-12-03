@@ -37,6 +37,9 @@ def main() -> None:
         with (app / "Cargo.toml").open("a", encoding="utf-8") as manifest:
             manifest.write('\n[lib]\nname = "app"\n')
         (app / "src/lib.rs").write_text(
+            "mod app;\n"
+            "mod demo;\n"
+            "pub use app::configure;\n"
             "use laravel::console::{Console, command};\n"
             '#[command("onboarding:verify")]\n'
             "async fn verify(console: &mut Console) -> laravel::Result<()> {\n"
@@ -60,7 +63,23 @@ def main() -> None:
                 raise ValueError(f"expected a cargo add command in the install example: {line}")
             run(command, app)
 
-        source = "use app as _;\n" + code_block(readme, "Register the provider", "rust")
+        (app / "src/app.rs").write_text(
+            "use laravel::Application;\n"
+            + code_block(readme, "Register the provider", "rust")
+            + "\npub fn configure() -> laravel::foundation::ApplicationBuilder {\n"
+            + code_block(readme, "Add the provider", "rust")
+            + ".with_routing(|routing, _| { routing.api(crate::demo::routes); })\n}\n",
+            encoding="utf-8",
+        )
+        (app / "src/demo.rs").write_text(
+            "use laravel::prelude::*;\n"
+            + code_block(readme, "Local development", "rust")
+            + '\npub fn routes(route: &mut Router) {\n'
+            '    route.post("/durable-demo/{order_id}", checkout);\n}\n',
+            encoding="utf-8",
+        )
+
+        source = "fn main() -> std::process::ExitCode { app::configure().run() }\n"
         config = code_block(readme, "Configure", "rust").rstrip().removesuffix(";")
         source += (
             "\n#[allow(dead_code)]\nfn configure_queue() -> laravel::foundation::ApplicationBuilder {\n"
