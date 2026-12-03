@@ -10995,13 +10995,35 @@ impl Worker {
     where
         F: Future<Output = ()>,
     {
-        self.run_until_with_drain(shutdown, Duration::from_secs(25))
+        self.run_until_with_registration(shutdown, |_| {}).await
+    }
+
+    /// Run like [`Worker::run_until`], calling `on_registered` once at startup.
+    ///
+    /// The callback receives the accepted registration receipt before polling or heartbeats
+    /// begin. It is skipped if registration fails or shutdown has already begun.
+    pub async fn run_until_with_registration<F, O>(
+        &self,
+        shutdown: F,
+        on_registered: O,
+    ) -> Result<()>
+    where
+        F: Future<Output = ()>,
+        O: FnOnce(&RegisterWorkerResponse),
+    {
+        self.run_until_with_drain(shutdown, Duration::from_secs(25), on_registered)
             .await
     }
 
-    async fn run_until_with_drain<F>(&self, shutdown: F, drain: Duration) -> Result<()>
+    async fn run_until_with_drain<F, O>(
+        &self,
+        shutdown: F,
+        drain: Duration,
+        on_registered: O,
+    ) -> Result<()>
     where
         F: Future<Output = ()>,
+        O: FnOnce(&RegisterWorkerResponse),
     {
         let _clear_cache_on_drop =
             sticky_worker::ClearCacheOnDrop(self.client.sticky_cache.clone());
@@ -11011,7 +11033,7 @@ impl Worker {
         let mut worker = self.with_storage_admission(Arc::clone(&stop));
         worker.run_stop = Some(Arc::clone(&stop));
         worker.drain_deadline = Some(Arc::clone(&drain_deadline));
-        let run = worker.run_with_storage_admission(Arc::clone(&stop));
+        let run = worker.run_with_storage_admission(Arc::clone(&stop), on_registered);
         tokio::pin!(run);
         tokio::pin!(shutdown);
         tokio::select! {
@@ -11047,7 +11069,11 @@ impl Worker {
         worker
     }
 
-    async fn run_with_storage_admission(&self, stop: Arc<AtomicBool>) -> Result<()> {
+    async fn run_with_storage_admission(
+        &self,
+        stop: Arc<AtomicBool>,
+        on_registered: impl FnOnce(&RegisterWorkerResponse),
+    ) -> Result<()> {
         let mut outage = Outage::default();
         let registration = loop {
             match self.register().await {
@@ -11068,7 +11094,9 @@ impl Worker {
             )));
         }
         let registered_worker_id = registration.worker_id.clone();
-        let primary = self.run_registered_until(stop, registration).await;
+        let primary = self
+            .run_registered_until(stop, registration, on_registered)
+            .await;
         let primary = match (primary, self.close_worker_sessions().await) {
             (Ok(()), result) => result,
             (Err(error), Ok(())) => Err(error),
@@ -11106,6 +11134,7 @@ impl Worker {
         &self,
         stop: Arc<AtomicBool>,
         registration: RegisterWorkerResponse,
+        on_registered: impl FnOnce(&RegisterWorkerResponse),
     ) -> Result<()> {
         if self.require_query_task_authority
             && !self.query_authority_confirmed.load(Ordering::SeqCst)
@@ -11113,6 +11142,9 @@ impl Worker {
             return Err(Error::WorkerLoop(
                 "registration did not confirm query_task_authority".into(),
             ));
+        }
+        if !stop.load(Ordering::SeqCst) {
+            on_registered(&registration);
         }
         let heartbeat_interval = Duration::from_secs(
             registration
@@ -39543,7 +39575,9 @@ mod tests {
         let worker = Worker::new(client, "rust-workers").worker_id("never-registered");
 
         let error = worker
-            .run_until(async {})
+            .run_until_with_registration(async {}, |_| {
+                panic!("a refused registration must not call the startup callback")
+            })
             .await
             .expect_err("registration must fail");
         assert!(matches!(
@@ -39596,7 +39630,9 @@ mod tests {
         let worker = Worker::new(client, "rust-workers").worker_id("declined-worker");
 
         let error = worker
-            .run_until(async {})
+            .run_until_with_registration(async {}, |_| {
+                panic!("a refused registration must not call the startup callback")
+            })
             .await
             .expect_err("declined registration must fail");
         assert!(matches!(error, Error::WorkerLoop(_)));
@@ -39744,6 +39780,41 @@ mod tests {
         );
 
         worker.run_until(async {}).await.expect("run worker");
+    }
+
+    #[tokio::test]
+    async fn worker_registration_callback_receives_the_receipt_before_polling() {
+        let server = MockWorkerServer::start();
+        let client = Client::builder(server.base_url()).build().expect("client");
+        let mut worker = Worker::new(client, "rust-workers").worker_id("startup-worker");
+        worker.register_workflow(
+            "workflow.startup",
+            |_ctx, _input| async move { Ok(Value::Null) },
+        );
+        let (registered, shutdown) = tokio::sync::oneshot::channel();
+
+        worker
+            .run_until_with_registration(
+                async {
+                    tokio::time::timeout(Duration::from_secs(2), shutdown)
+                        .await
+                        .expect("registration receipt within timeout")
+                        .expect("registration callback runs");
+                },
+                |receipt| {
+                    assert!(receipt.registered);
+                    assert_eq!(receipt.worker_id, "mock-worker");
+                    assert_eq!(server.captured_paths(), ["/api/worker/register"]);
+                    registered.send(()).expect("shutdown still waiting");
+                },
+            )
+            .await
+            .expect("run worker");
+        assert_eq!(server.request_count("/api/worker/register"), 1);
+        assert_eq!(
+            server.request_count("/api/worker/registrations/mock-worker"),
+            1
+        );
     }
 
     #[tokio::test]
