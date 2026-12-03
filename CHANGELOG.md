@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.5.0
+
 ### Added
 
 - `WorkflowContext::wait_signal_as` and `signals_as` bind positional signal
