@@ -26,7 +26,10 @@ fn php_rust_empty_collection_frame_preserves_wire_kinds_and_binds_typed_maps() {
     let value = decode_avro_value(&frame).unwrap();
     let raw: serde_json::Value = value.clone().deserialize().unwrap();
     assert_eq!(raw, fixture["arguments"]);
-    assert_eq!(encode_payload(&raw, DEFAULT_CODEC).unwrap().blob, frame.blob);
+    assert_eq!(
+        encode_payload(&raw, DEFAULT_CODEC).unwrap().blob,
+        frame.blob
+    );
 
     #[derive(serde::Deserialize, serde::Serialize)]
     struct Nested {
