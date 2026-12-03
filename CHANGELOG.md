@@ -4,6 +4,9 @@
 
 ### Added
 
+- `Worker::run_until_with_registration` invokes a startup callback with the
+  accepted Server registration receipt before the worker starts polling.
+
 - `WorkflowContext::updates_as` binds committed update arguments to Rust
   types. `WorkflowContext::start_child_workflow_typed` binds a child workflow's
   result. An incompatible recorded binding faults the parent workflow task
