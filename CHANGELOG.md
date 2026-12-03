@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- During graceful shutdown, workers retry transient activity outcome reports
+  within the remaining activity lease and drain period. The retry sends the
+  original completion or failure on the original attempt. Explicit storage
+  admission waits still stop when shutdown begins. (#445)
+
 ## 5.5.1
 
 ### Fixed
