@@ -325,6 +325,7 @@ pub(crate) struct Authority {
     identity: Value,
     state: Mutex<State>,
     active: AtomicBool,
+    admitted: AtomicBool,
     changed: Notify,
     /// Latest transient renewal failure, named in a release report.
     last_failure: Mutex<Option<String>>,
@@ -391,6 +392,7 @@ impl Authority {
                 requested,
             )?),
             active: AtomicBool::new(true),
+            admitted: AtomicBool::new(false),
             changed: Notify::new(),
             last_failure: Mutex::new(None),
             release: Mutex::new(None),
@@ -406,11 +408,12 @@ impl Authority {
 
     fn remaining(&self) -> Result<Duration> {
         if !self.active.load(Ordering::SeqCst)
-            || self
-                .client
-                .worker_storage_admission
-                .as_ref()
-                .is_some_and(|value| value.stop.load(Ordering::SeqCst))
+            || (!self.admitted.load(Ordering::SeqCst)
+                && self
+                    .client
+                    .worker_storage_admission
+                    .as_ref()
+                    .is_some_and(|value| value.stop.load(Ordering::SeqCst)))
         {
             return Err(self.invalidate("callback settled, claim lost or worker stopping"));
         }
@@ -419,6 +422,14 @@ impl Authority {
             .map_err(|_| lost("claim state poisoned"))?
             .remaining()
             .map_err(|error| self.invalidate(&error.to_string()))
+    }
+
+    /// After hydration, an admitted activity keeps its lease during graceful
+    /// drain. The poller bounds the drain and drops the claim on timeout.
+    pub(crate) fn admit(&self) -> Result<()> {
+        self.remaining()?;
+        self.admitted.store(true, Ordering::SeqCst);
+        Ok(())
     }
 
     /// Time left on the acknowledged lease while this claim is still held.
@@ -502,7 +513,9 @@ impl Authority {
             let remaining = self.remaining()?;
             tokio::select! {
                 biased;
-                _ = &mut stopped => return Err(self.invalidate("worker stopping")),
+                _ = &mut stopped, if !self.admitted.load(Ordering::SeqCst) => {
+                    return Err(self.invalidate("worker stopping"));
+                }
                 _ = tokio::time::sleep(remaining) => { self.remaining()?; },
                 _ = &mut changed => { self.remaining()?; },
                 value = &mut operation => { self.remaining()?; return value; },

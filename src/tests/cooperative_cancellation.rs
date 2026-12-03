@@ -3956,7 +3956,7 @@ async fn cooperative_activity_observer_drops_a_pending_callback_and_fences_its_c
 }
 
 #[tokio::test]
-async fn cooperative_activity_worker_shutdown_abandons_a_pending_callback_before_deregistration() {
+async fn cooperative_activity_worker_shutdown_bounds_pending_callbacks_before_deregistration() {
     let server = remote_activity_server();
     let mut worker = coordinator_worker(&server, "remote-valid");
     let saved = Arc::new(Mutex::new(None::<ActivityContext>));
@@ -3970,10 +3970,13 @@ async fn cooperative_activity_worker_shutdown_abandons_a_pending_callback_before
         invoked.notify_one();
         PendingActivityCallback(Arc::clone(&finished))
     });
-    tokio::time::timeout(Duration::from_secs(3), worker.run_until(started.notified()))
-        .await
-        .unwrap()
-        .unwrap();
+    tokio::time::timeout(
+        Duration::from_secs(3),
+        worker.run_until_with_drain(started.notified(), Duration::from_millis(150)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
     let context = saved.lock().unwrap().as_ref().unwrap().clone();
     assert!(dropped.load(Ordering::SeqCst));
     let before = server.requests.lock().unwrap().len();

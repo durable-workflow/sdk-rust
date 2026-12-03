@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- On graceful worker shutdown, admitted remote activities retain their
+  existing lease and can record their original outcome before deregistration.
+  The worker stops taking new work and bounds the drain to 25 seconds. (#441)
+
 ## 5.5.0
 
 ### Added

@@ -40,10 +40,10 @@ def docker(*args, check=True):
 
 
 @contextmanager
-def native(image):
+def native(image, purpose="release-replay"):
     if not re.fullmatch(re.escape(NATIVE) + "[a-f0-9]{64}", image):
         raise ValueError("expected an immutable published Native image index")
-    name = "sdk-rust-release-replay-" + uuid4().hex[:12]
+    name = f"sdk-rust-{purpose}-" + uuid4().hex[:12]
     with tempfile.TemporaryDirectory(prefix=name + "-") as directory:
         token_file = Path(directory) / "token"
         token_file.write_text("fixture-" + secrets.token_hex(24))

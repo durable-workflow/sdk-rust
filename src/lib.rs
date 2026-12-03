@@ -9520,6 +9520,7 @@ pub struct Worker {
     retry_policy: WorkerRetryPolicy,
     recover_transient_outages: bool,
     run_stop: Option<Arc<AtomicBool>>,
+    drain_deadline: Option<Arc<OnceLock<tokio::time::Instant>>>,
     heartbeat_observer: Option<WorkerHeartbeatObserver>,
     cooperative_cancellation_enabled: bool,
     nexus_cooperative_cancellation_enabled: bool,
@@ -9578,6 +9579,7 @@ impl Worker {
             retry_policy: WorkerRetryPolicy::default(),
             recover_transient_outages: true,
             run_stop: None,
+            drain_deadline: None,
             heartbeat_observer: None,
             cooperative_cancellation_enabled: false,
             nexus_cooperative_cancellation_enabled: false,
@@ -10922,26 +10924,52 @@ impl Worker {
 
     /// Run until `shutdown` resolves or a terminal worker error occurs.
     ///
+    /// On graceful shutdown, stop polling and allow admitted work to settle
+    /// for up to 25 seconds before ending its task and deregistering.
     /// This has the same liveness and terminal-error contract as [`Worker::run`].
     pub async fn run_until<F>(&self, shutdown: F) -> Result<()>
+    where
+        F: Future<Output = ()>,
+    {
+        self.run_until_with_drain(shutdown, Duration::from_secs(25))
+            .await
+    }
+
+    async fn run_until_with_drain<F>(&self, shutdown: F, drain: Duration) -> Result<()>
     where
         F: Future<Output = ()>,
     {
         let _clear_cache_on_drop =
             sticky_worker::ClearCacheOnDrop(self.client.sticky_cache.clone());
         let stop = Arc::new(AtomicBool::new(false));
+        let drain_deadline = Arc::new(OnceLock::new());
         let _stop_on_drop = StopWorkerOnDrop(Arc::clone(&stop));
         let mut worker = self.with_storage_admission(Arc::clone(&stop));
         worker.run_stop = Some(Arc::clone(&stop));
+        worker.drain_deadline = Some(Arc::clone(&drain_deadline));
         let run = worker.run_with_storage_admission(Arc::clone(&stop));
         tokio::pin!(run);
         tokio::pin!(shutdown);
         tokio::select! {
             result = &mut run => result,
             _ = &mut shutdown => {
+                let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
                 stop.store(true, Ordering::SeqCst);
                 run.await
             }
+        }
+    }
+
+    async fn wait_for_poller_drain_end(&self, stop: &AtomicBool, abort_on_worker_error: bool) {
+        wait_for_worker_stop(stop).await;
+        if let Some(deadline) = self
+            .drain_deadline
+            .as_ref()
+            .and_then(|deadline| deadline.get())
+        {
+            tokio::time::sleep_until(*deadline).await;
+        } else if !abort_on_worker_error {
+            std::future::pending::<()>().await;
         }
     }
 
@@ -11672,6 +11700,17 @@ impl Worker {
         let mut task_metrics = self.metrics.worker(true, "activity", &self.task_queue);
         task_metrics.outcome("failed");
         let lease = task.activity_lease.clone();
+        if self
+            .run_stop
+            .as_ref()
+            .is_some_and(|stop| stop.load(Ordering::SeqCst))
+            || lease
+                .as_ref()
+                .is_some_and(|lease| lease.authority.admit().is_err())
+        {
+            task_metrics.outcome("expired");
+            return Ok(ManagedPollOutcome::Handled);
+        }
         let mut worker = self.clone();
         worker.client = self.client.with_activity_lease_authority(
             lease.as_ref().map(|lease| Arc::clone(&lease.authority)),
@@ -12148,7 +12187,12 @@ impl Worker {
     async fn poll_queries_until_stopped(self, stop: Arc<AtomicBool>) -> Result<()> {
         let mut outage = Outage::default();
         while !stop.load(Ordering::SeqCst) {
-            match self.poll_query_once().await {
+            let outcome = tokio::select! {
+                biased;
+                _ = self.wait_for_poller_drain_end(&stop, false) => break,
+                outcome = self.poll_query_once() => outcome,
+            };
+            match outcome {
                 Ok(ManagedPollOutcome::Stop) => {
                     stop.store(true, Ordering::SeqCst);
                     break;

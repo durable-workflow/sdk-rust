@@ -1,0 +1,13 @@
+[package]
+name = "worker-lifecycle-fixture"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.86"
+publish = false
+
+[workspace]
+
+[dependencies]
+durable-workflow = "=5.5.0"
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }

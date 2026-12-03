@@ -217,9 +217,16 @@ impl Worker {
             lanes.push(async move {
                 let mut outage = crate::Outage::default();
                 while !stop.load(Ordering::SeqCst) {
-                    let outcome = match family {
-                        TaskFamily::Workflow => worker.poll_workflow_once().await,
-                        TaskFamily::Activity => worker.poll_activity_once().await,
+                    let poll = async {
+                        match family {
+                            TaskFamily::Workflow => worker.poll_workflow_once().await,
+                            TaskFamily::Activity => worker.poll_activity_once().await,
+                        }
+                    };
+                    let outcome = tokio::select! {
+                        biased;
+                        _ = worker.wait_for_poller_drain_end(&stop, matches!(family, TaskFamily::Activity)) => break,
+                        outcome = poll => outcome,
                     };
                     match outcome {
                         Ok(ManagedPollOutcome::Stop) => {
