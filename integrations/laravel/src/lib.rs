@@ -5,7 +5,7 @@
 //! container, and adds the `durable-workflow:work` command.
 //!
 //! ```no_run
-//! use durable_workflow_laravel::{DurableWorkflow, DurableWorkflowServiceProvider};
+//! use durable_workflow_laravel::prelude::*;
 //! use laravel::prelude::*;
 //!
 //! async fn checkout(workflows: Inject<DurableWorkflow>, Params(order_id): Params<u64>) -> laravel::Result<String> {
@@ -18,8 +18,10 @@
 //!     Application::configure()
 //!         .with_providers(|providers| {
 //!             providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, _app| {
-//!                 worker.register_typed_workflow("orders.checkout", |ctx, order_id: u64| async move {
-//!                     ctx.activity_typed::<_, String>("orders.charge", order_id).await
+//!                 worker.register_typed_workflow("orders.checkout", |ctx: WorkflowContext, order_id: u64| async move {
+//!                     ctx.activity_typed_with_options::<_, String>(
+//!                         "orders.charge", ActivityOptions::new(), order_id,
+//!                     ).await
 //!                 });
 //!                 worker.register_typed_activity("orders.charge", |_ctx, order_id: u64| async move {
 //!                     Ok(format!("charged order {order_id}"))
@@ -71,6 +73,20 @@ pub use crate::config::{
 pub use crate::error::{Error, Result};
 pub use crate::provider::{DurableWorkflowServiceProvider, DurableWorkflowWorkers, WorkerOptions};
 pub use crate::signal_url::SignalUrl;
+/// The core SDK used by this integration, including its client and testing utilities.
+pub use durable_workflow;
+
+/// Imports for registering workflows and activities and using the SDK from Laravel handlers.
+pub mod prelude {
+    pub use crate::{
+        DurableWorkflow, DurableWorkflowServiceProvider, StartOptions, WorkflowInstance,
+        durable_workflow, workflows,
+    };
+    pub use durable_workflow::{
+        ActivityContext, ActivityError, ActivityOptions, ActivityRetryPolicy, Value, Worker,
+        WorkflowContext, json, wait_condition,
+    };
+}
 
 /// Resolve the application's [`DurableWorkflow`] from anywhere the application runs, such as a
 /// job or a scheduled task. Handlers usually take `Inject<DurableWorkflow>` instead.

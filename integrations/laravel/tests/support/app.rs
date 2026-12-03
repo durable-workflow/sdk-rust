@@ -4,10 +4,11 @@
 
 use std::time::Duration;
 
-use durable_workflow::{
-    ActivityError, ActivityOptions, ActivityRetryPolicy, Value, Worker, json, wait_condition,
+use durable_workflow_laravel::prelude::{
+    ActivityError, ActivityOptions, ActivityRetryPolicy, DurableWorkflow,
+    DurableWorkflowServiceProvider, StartOptions, Value, Worker, durable_workflow, json,
+    wait_condition,
 };
-use durable_workflow_laravel::{DurableWorkflow, DurableWorkflowServiceProvider, StartOptions};
 use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
 use serde::{Deserialize, Serialize};
