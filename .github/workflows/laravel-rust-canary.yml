@@ -97,10 +97,16 @@ jobs:
             sleep 1
           done
           curl --fail --silent "$DURABLE_WORKFLOW_RUNTIME_URL/api/ready" > /dev/null
+      - name: Install the official Python Avro binding for Laravel wire verification
+        if: ${{ steps.resolve.outputs.newer == 'true' }}
+        run: |
+          python3 -m venv --without-pip "${RUNNER_TEMP}/official-avro-python"
+          python3 -I -m pip --python "${RUNNER_TEMP}/official-avro-python/bin/python" install --requirement ../../scripts/ci/official-avro-consumers/requirements.txt
       - name: Run workflows through the Laravel application and its worker command
         if: ${{ steps.resolve.outputs.newer == 'true' }}
         run: |
           set -euo pipefail
+          OFFICIAL_AVRO_PYTHON="${RUNNER_TEMP}/official-avro-python/bin/python" \
           LARAVEL_APP_BIN="$PWD/target/debug/examples/laravel_app" \
             cargo test --locked --test server -- --ignored --nocapture --test-threads=1 2>&1 | tee laravel-canary-results.log
           grep -F 'PASS: Laravel app' laravel-canary-results.log >> "$GITHUB_STEP_SUMMARY"
