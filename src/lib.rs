@@ -2714,6 +2714,17 @@ impl std::fmt::Display for PayloadTypeMismatch {
     }
 }
 
+impl PayloadTypeMismatch {
+    /// The same description with [`PROTECTED_DIAGNOSTIC`] for the decoder text.
+    fn protected_description(&self) -> String {
+        Self {
+            message: PROTECTED_DIAGNOSTIC.to_string(),
+            ..self.clone()
+        }
+        .to_string()
+    }
+}
+
 impl std::error::Error for PayloadTypeMismatch {}
 
 /// The whole `failure.message` of a payload type mismatch task failure.
@@ -2731,17 +2742,82 @@ impl PayloadTypeMismatch {
     /// `message` is only [`PAYLOAD_TYPE_MISMATCH_MESSAGE`]. Activity, type and
     /// decoder text is application-controlled and could match a Server
     /// repair marker, so it goes in `stack_trace`, which neither Server scans.
-    fn task_failure(&self) -> Value {
+    ///
+    /// With payload `protection` the decoder diagnostic can echo the decrypted
+    /// value, so `stack_trace` keeps only the event, activity, sequence and
+    /// declared type, with [`PROTECTED_DIAGNOSTIC`] in place of the diagnostic.
+    fn task_failure(&self, protection: bool) -> Value {
+        let details = if protection {
+            self.protected_description()
+        } else {
+            self.to_string()
+        };
         let mut failure = json!({
             "message": PAYLOAD_TYPE_MISMATCH_MESSAGE,
             "type": PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE,
             "reason": PAYLOAD_TYPE_MISMATCH,
-            "stack_trace": self.to_string(),
+            "stack_trace": details,
         });
         if let Some(sequence) = self.sequence {
             failure["sequence"] = json!(sequence);
         }
         failure
+    }
+}
+
+/// Replaces a decoder or serde diagnostic in Server-bound failure text when
+/// payload protection is enabled, as protected query and update failures do.
+const PROTECTED_DIAGNOSTIC: &str =
+    "decoder diagnostic withheld because payload protection is enabled";
+
+/// The text of `error` that a worker sends to the Server.
+///
+/// With payload protection a decoder, serde or encoder diagnostic can quote a
+/// decrypted or not-yet-encrypted value, so those diagnostics become
+/// [`PROTECTED_DIAGNOSTIC`]. Operation, handler and activity names and Rust
+/// type names stay. Other errors, and every error without protection, keep
+/// their full text.
+fn reportable_error_message(error: &Error, protection: bool) -> String {
+    if !protection {
+        return error.to_string();
+    }
+    match error {
+        Error::ResultDecoding {
+            operation,
+            name,
+            rust_type,
+            ..
+        } => format!(
+            "could not decode the result from {operation} {name:?} as {rust_type} ({PROTECTED_DIAGNOSTIC})"
+        ),
+        Error::HandlerType {
+            handler_kind,
+            handler_name,
+            value_kind,
+            rust_type,
+            ..
+        } => format!(
+            "{handler_kind} handler {handler_name:?} {value_kind} type {rust_type} is incompatible with the fixed Avro Value codec: {PROTECTED_DIAGNOSTIC}"
+        ),
+        Error::ArgumentEncoding {
+            operation, name, ..
+        } => format!("could not encode arguments for {operation} {name:?} ({PROTECTED_DIAGNOSTIC})"),
+        Error::Codec(_) => format!("codec error: {PROTECTED_DIAGNOSTIC}"),
+        Error::Json(_) => format!("json error: {PROTECTED_DIAGNOSTIC}"),
+        Error::PayloadTypeMismatch(mismatch) => mismatch.protected_description(),
+        Error::ParallelFailed(failure) => format!(
+            "parallel group {} member {:?} failed: {}",
+            failure.group_id,
+            failure.member_path,
+            reportable_error_message(&failure.cause, true)
+        ),
+        Error::SagaCompensationFailed(failure) => format!(
+            "saga forward execution failed; compensation activity {} (registration {}) also failed: {}",
+            failure.compensation_activity_type,
+            failure.compensation_registration_order,
+            reportable_error_message(&failure.compensation_failure, true)
+        ),
+        other => other.to_string(),
     }
 }
 
@@ -11243,7 +11319,7 @@ impl Worker {
             error = %error,
             "the Server refused the workflow task completion over a structural limit; failing the run with a structural-limit failure"
         );
-        let command = workflow_failure_command(&error, None);
+        let command = workflow_failure_command(&error, None, self.client.protection_enabled());
         match self
             .client
             .complete_workflow_task(task_id, lease_owner, attempt, vec![command])
@@ -11434,7 +11510,7 @@ impl Worker {
                             task_id,
                             lease_owner,
                             attempt,
-                            mismatch.task_failure(),
+                            mismatch.task_failure(self.client.protection_enabled()),
                         )
                         .await
                 } else if matches!(
@@ -11451,7 +11527,10 @@ impl Worker {
                             lease_owner,
                             attempt,
                             json!({
-                                "message": error.to_string(),
+                                "message": reportable_error_message(
+                                    &error,
+                                    self.client.protection_enabled(),
+                                ),
                                 "type": "WorkflowEntryArgumentsMismatch",
                                 "reason": "workflow_entry_arguments_mismatch",
                             }),
@@ -11459,7 +11538,12 @@ impl Worker {
                         .await
                 } else {
                     self.client
-                        .fail_workflow_task(task_id, lease_owner, attempt, error.to_string())
+                        .fail_workflow_task(
+                            task_id,
+                            lease_owner,
+                            attempt,
+                            reportable_error_message(&error, self.client.protection_enabled()),
+                        )
                         .await
                 }
             }
@@ -12974,6 +13058,7 @@ impl Worker {
                 let mut command = workflow_failure_command(
                     &error,
                     recorded_activity_failure_boundary(ctx, &error),
+                    self.client.protection_enabled(),
                 );
                 // Only a worker that advertised timeout_cleanup sends the marker.
                 if self.cooperative_cancellation_enabled {
@@ -22956,7 +23041,9 @@ fn recorded_activity_failure_boundary(
 fn workflow_failure_command(
     error: &Error,
     failed_activity_boundary: Option<(u64, String)>,
+    protection: bool,
 ) -> Value {
+    let message = reportable_error_message(error, protection);
     let (exception_type, exception_class, properties) = match error {
         Error::NexusOperationFailed(failure) => (
             "NexusOperationFailed",
@@ -23020,7 +23107,7 @@ fn workflow_failure_command(
                 "parallel_group_path": failure.group_path,
                 "completed_members": failure.completed.iter().map(|completion| &completion.member_path).collect::<Vec<_>>(),
                 "cause_type": workflow_error_type(&failure.cause),
-                "cause_message": failure.cause.to_string(),
+                "cause_message": reportable_error_message(&failure.cause, protection),
             }),
         ),
         Error::SagaCompensationFailed(failure) => (
@@ -23028,11 +23115,11 @@ fn workflow_failure_command(
             "durable_workflow::SagaCompensationFailure",
             json!({
                 "initiating_failure_type": workflow_error_type(&failure.initiating_failure),
-                "initiating_failure_message": failure.initiating_failure.to_string(),
+                "initiating_failure_message": reportable_error_message(&failure.initiating_failure, protection),
                 "compensation_activity_type": failure.compensation_activity_type,
                 "compensation_registration_order": failure.compensation_registration_order,
                 "compensation_failure_type": workflow_error_type(&failure.compensation_failure),
-                "compensation_failure_message": failure.compensation_failure.to_string(),
+                "compensation_failure_message": reportable_error_message(&failure.compensation_failure, protection),
             }),
         ),
         Error::WorkflowCancellationRequested(_) => (
@@ -23097,14 +23184,14 @@ fn workflow_failure_command(
 
     let mut command = json!({
         "type": "fail_workflow",
-        "message": error.to_string(),
+        "message": message.clone(),
         "exception_type": exception_type,
         "exception_class": exception_class,
         "non_retryable": non_retryable,
         "exception": {
             "type": exception_type,
             "class": exception_class,
-            "message": error.to_string(),
+            "message": message,
             "properties": properties,
         }
     });
@@ -23604,6 +23691,8 @@ mod tests {
     mod path_segments;
     #[cfg(feature = "payload-protection")]
     mod protected_client;
+    #[cfg(feature = "payload-protection")]
+    mod protected_diagnostics;
     mod run_closed_settlement;
     mod runtime_payloads;
     mod runtime_uploads;
