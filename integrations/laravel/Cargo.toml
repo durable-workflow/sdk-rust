@@ -29,7 +29,7 @@ metrics-prometheus = ["durable-workflow/metrics-prometheus"]
 [dependencies]
 # The path builds against this checkout. The published crate requires this
 # registry version.
-durable-workflow = { version = "5.1.0", path = "../..", default-features = false }
+durable-workflow = { version = "5.2.0", path = "../..", default-features = false }
 # Laravel for Rust is 0.1.x and expects API churn: pin the exact release.
 # .github/workflows/laravel-rust-canary.yml tests the newest release daily.
 # `laravel-rust` pins `laravel-rust-workflow` and its other crates to the same version.

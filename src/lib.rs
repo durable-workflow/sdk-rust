@@ -35958,9 +35958,24 @@ mod tests {
             .await
             .expect("workflow start");
 
+        client
+            .start_workflow_with_options(
+                "rust.timeout",
+                "rust-timeouts",
+                "wf-zero-timeouts",
+                WorkflowStartOptions::new()
+                    .execution_timeout_seconds(30)
+                    .run_timeout_seconds(1)
+                    .execution_timeout_seconds(0)
+                    .run_timeout_seconds(0),
+                (),
+            )
+            .await
+            .expect("explicit zero omits both timeouts");
+
         assert_eq!(handle.run_id.as_deref(), Some("run-start-options"));
         let bodies = server.request_bodies("/api/workflows");
-        assert_eq!(bodies.len(), 4);
+        assert_eq!(bodies.len(), 5);
         assert!(bodies
             .iter()
             .all(|body| body.get("duplicate_policy").is_none()));
@@ -35972,6 +35987,8 @@ mod tests {
         assert_eq!(bodies[2]["run_timeout_seconds"], 1);
         assert_eq!(bodies[3]["execution_timeout_seconds"], 30);
         assert_eq!(bodies[3]["run_timeout_seconds"], 1);
+        assert_eq!(bodies[4].get("execution_timeout_seconds"), None);
+        assert_eq!(bodies[4].get("run_timeout_seconds"), None);
 
         let invalid = client
             .start_workflow_with_options(
@@ -35988,7 +36005,7 @@ mod tests {
         assert!(invalid
             .to_string()
             .contains("run_timeout_seconds cannot exceed execution_timeout_seconds"));
-        assert_eq!(server.request_count("/api/workflows"), 4);
+        assert_eq!(server.request_count("/api/workflows"), 5);
     }
 
     async fn terminal_error(client: &Client, workflow_id: &str, run_id: Option<&str>) -> Error {
