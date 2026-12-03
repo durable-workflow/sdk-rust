@@ -11002,6 +11002,7 @@ impl Worker {
     ///
     /// The callback receives the accepted registration receipt before polling or heartbeats
     /// begin. It is skipped if registration fails or shutdown has already begun.
+    /// The callback must not panic. A panic unwinds the run before it can deregister.
     pub async fn run_until_with_registration<F, O>(
         &self,
         shutdown: F,
