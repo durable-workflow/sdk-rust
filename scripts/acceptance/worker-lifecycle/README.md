@@ -1,7 +1,9 @@
 # Rust worker shutdown on Native
 
-These cells exercise a real SIGTERM while an activity is running and while an
-application failure is ready to report. The runner uses the shared receipt
+The drain cells exercise a real SIGTERM while an activity is running and while
+an application failure is ready to report. Additional cells cover recovery of a
+held poll reply, lease expiry, a worker's fenced release, a late report refusal,
+and canonical cancellation. The runner uses the shared receipt
 validator at durable-workflow/.github commit
 `fe82fd46f1c8b10652d28a1e067d2f2a67995631` and starts a disposable Native 3.35.0
 container. It records original attempt identity, callback count, durable
@@ -25,8 +27,13 @@ python3 drain.py --binary fixture/target/debug/worker-lifecycle-fixture \
 
 On 5.5.0 the held activity is retried after SIGTERM and the command fails.
 For the source candidate, pass the candidate executable as `--sdk-artifact`
-and append `-source` to its version. Run without `--case` to exercise both
-cells. For a released crate, pin the new registry version and compare its
+and append `-source` to its version. The default runs the two drain cells.
+Use `--full-matrix` to run all seven against a disposable Native configured
+with an eight-second activity lease. The cooperative cancellation budget is
+one second between SDK status checks, five seconds for the SDK status request,
+and 100 ms for observing the fixture callback's immediate drop marker.
+
+For a released crate, pin the new registry version and compare its
 archive SHA-256 with Cargo.lock before running the same command.
 
 The Laravel for Rust console command uses `Worker::run_until` for SIGTERM

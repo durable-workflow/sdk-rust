@@ -40,10 +40,14 @@ def docker(*args, check=True):
 
 
 @contextmanager
-def native(image, purpose="release-replay"):
+def native(image, purpose="release-replay", *, activity_lease_seconds=None):
     if not re.fullmatch(re.escape(NATIVE) + "[a-f0-9]{64}", image):
         raise ValueError("expected an immutable published Native image index")
     name = f"sdk-rust-{purpose}-" + uuid4().hex[:12]
+    lease_setting = (
+        ("-e", f"DW_ACTIVITY_TASK_TIMEOUT={activity_lease_seconds}")
+        if activity_lease_seconds is not None else ()
+    )
     with tempfile.TemporaryDirectory(prefix=name + "-") as directory:
         token_file = Path(directory) / "token"
         token_file.write_text("fixture-" + secrets.token_hex(24))
@@ -58,6 +62,7 @@ def native(image, purpose="release-replay"):
                 "--tmpfs", f"/fixture:rw,size=100m,uid={os.getuid()},gid={os.getgid()},mode=0700",
                 "--mount", f"type=bind,src={token_file},dst=/fixture-token,readonly",
                 "-e", "DB_CONNECTION=sqlite", "-e", "DB_DATABASE=/fixture/server.sqlite",
+                *lease_setting,
                 "--entrypoint", "/bin/sh", image, "-ec",
                 'DW_AUTH_TOKEN=$(cat /fixture-token); export DW_AUTH_TOKEN; '
                 'exec /usr/local/bin/durable-workflow-server',
