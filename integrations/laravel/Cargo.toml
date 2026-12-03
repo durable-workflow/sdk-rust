@@ -21,6 +21,11 @@ publish = ["crates-io"]
 # dependency graph never include the 0.1.x Laravel crates.
 [workspace]
 
+[features]
+payload-protection = ["durable-workflow/payload-protection"]
+telemetry = ["durable-workflow/telemetry"]
+metrics-prometheus = ["durable-workflow/metrics-prometheus"]
+
 [dependencies]
 # The path builds against this checkout. The published crate requires this
 # registry version.

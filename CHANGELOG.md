@@ -2,6 +2,35 @@
 
 ## Unreleased
 
+### Behavior changes
+
+- A recorded activity result that cannot bind to the Rust type the workflow
+  declared for it now fails the workflow task, even when workflow code catches
+  the binding error. Earlier releases returned the error to workflow code, and
+  a workflow that caught it went on to complete the run with the bad binding.
+  A worker running fixed code could not then recover that run. (#411)
+
+  This applies to `activity_typed`, `activity_typed_with_options` and
+  `ActivityCall::typed`. Workflow code still receives
+  `Error::ResultDecoding`. Whatever it does next, the worker sends no
+  completion or commands for that task. It reports the fenced workflow-task
+  failure with `reason` `payload_type_mismatch` and an integer `sequence` when
+  history records one, the history sequence of the `ActivityCompleted` event.
+  The run stays open. A
+  worker whose declared type accepts the recorded value then processes the
+  redelivered task and completes the same run without running the activity
+  again. Before this change, an uncaught binding error failed the run; it now
+  fails only the task.
+
+  To accept optional or variant results, declare a type that accepts them, such
+  as an `Option`, an enum or `AvroValue`. Argument encoding errors and local
+  activity results are unchanged.
+
+  The task failure is `Error::PayloadTypeMismatch`, with the new public
+  `PayloadTypeMismatch` details and the `PAYLOAD_TYPE_MISMATCH` reason
+  constant. Replays through the `testing` module return that error for such a
+  task.
+
 ### Changed
 
 - Workflow starts omit the run and execution timeouts unless configured.
