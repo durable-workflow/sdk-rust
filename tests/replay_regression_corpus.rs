@@ -612,6 +612,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.run-closed-all-failure"
             | "corpus.signal-external"
             | "corpus.activity-lease-loss"
+            | "corpus.activity-result-type-mismatch"
             | "corpus.signal-external-applied-value"
             | "corpus.next-signal"
             | "corpus.condition-immediate"
@@ -1229,6 +1230,19 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     other => Err(Error::WorkerLoop(format!(
                         "expected a recorded activity failure, got {other:?}"
                     ))),
+                }
+            });
+        }
+        "corpus.activity-result-type-mismatch" => {
+            // sdk-rust#411: a recorded result that cannot bind to the declared
+            // type faults the task even though the workflow handles the error.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                match ctx
+                    .activity_typed::<_, i64>("corpus.decode-recovery.map", ())
+                    .await
+                {
+                    Ok(value) => Ok(json!(value)),
+                    Err(_) => Ok(json!("caught")),
                 }
             });
         }
