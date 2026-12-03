@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Added
+
+- Activity handlers can wrap a classified `ActivityError` with a Rust cause
+  and attach Avro details. The innermost classified error supplies the portable
+  type, message and details. A stop flag on any classified layer prevents
+  retries. Remote activities and local activities on Servers advertising the
+  terminal details field preserve those details through replay. (#410)
+
 ## 5.2.0
 
 ### Security

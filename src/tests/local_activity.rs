@@ -109,7 +109,7 @@ async fn local_activity_executes_typed_values_once_and_cold_replay_is_read_only(
         }
     });
     let decision = worker
-        .execute_workflow_with_local_activities(task.clone())
+        .execute_workflow_with_local_activities(task.clone(), None)
         .await
         .unwrap()
         .unwrap();
@@ -153,13 +153,13 @@ async fn unacknowledged_local_completion_can_execute_again_but_committed_result_
         async { Ok(json!("done")) }
     });
     let first = worker
-        .execute_workflow_with_local_activities(task.clone())
+        .execute_workflow_with_local_activities(task.clone(), None)
         .await
         .unwrap()
         .unwrap();
     let second = worker
         .clone()
-        .execute_workflow_with_local_activities(task.clone())
+        .execute_workflow_with_local_activities(task.clone(), None)
         .await
         .unwrap()
         .unwrap();
@@ -169,7 +169,7 @@ async fn unacknowledged_local_completion_can_execute_again_but_committed_result_
     replay.history_events = committed_local_history(&second.commands[0]);
     worker
         .clone()
-        .execute_workflow_with_local_activities(replay)
+        .execute_workflow_with_local_activities(replay, None)
         .await
         .unwrap()
         .unwrap();
@@ -197,7 +197,7 @@ async fn local_activity_retries_with_ordered_attempt_and_heartbeat_reports() {
         Ok(json!("recovered"))
     });
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -246,7 +246,7 @@ async fn refused_or_ambiguous_lease_stops_local_work_without_application_heartbe
         });
         let result = tokio::time::timeout(
             Duration::from_secs(3),
-            worker.execute_workflow_with_local_activities(task),
+            worker.execute_workflow_with_local_activities(task, None),
         )
         .await
         .unwrap()
@@ -283,7 +283,7 @@ async fn local_activity_timeout_drops_callback_and_replays_typed_failure() {
             }
         });
         let decision = worker
-            .execute_workflow_with_local_activities(task)
+            .execute_workflow_with_local_activities(task, None)
             .await
             .unwrap()
             .unwrap();
@@ -305,7 +305,7 @@ async fn local_activity_externalizes_input_result_and_heartbeat_details() {
         Ok(json!("r".repeat(128)))
     });
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -335,7 +335,7 @@ async fn local_activity_refused_input_upload_prevents_callback_execution() {
         panic!("input must be admitted before side effects")
     });
     assert!(worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .is_none());
@@ -359,7 +359,7 @@ async fn total_deadline_includes_backoff_and_prevents_another_callback() {
     });
     let decision = tokio::time::timeout(
         Duration::from_secs(3),
-        worker.execute_workflow_with_local_activities(task),
+        worker.execute_workflow_with_local_activities(task, None),
     )
     .await
     .unwrap()
@@ -397,7 +397,7 @@ async fn application_heartbeats_extend_only_the_heartbeat_timeout() {
         Ok(json!("done"))
     });
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -431,7 +431,7 @@ async fn local_work_retains_the_workflow_future_across_mixed_commands() {
     worker.register_activity("one", |_, _| async { Ok(json!(1)) });
     worker.register_activity("two", |_, _| async { Ok(json!(2)) });
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -466,7 +466,7 @@ async fn local_heartbeat_report_budget_is_enforced_even_when_handler_ignores_err
         Ok(Value::Null)
     });
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -503,7 +503,7 @@ async fn local_non_retryable_type_and_missing_registration_do_not_retry() {
             });
         }
         let decision = worker
-            .execute_workflow_with_local_activities(task)
+            .execute_workflow_with_local_activities(task, None)
             .await
             .unwrap()
             .unwrap();
@@ -575,7 +575,7 @@ async fn disabled_local_execution_refuses_before_callback_or_lease_request() {
         panic!("disabled local work must not execute")
     });
     assert!(
-        matches!(worker.execute_workflow_with_local_activities(task).await, Err(Error::WorkerLoop(message))
+        matches!(worker.execute_workflow_with_local_activities(task, None).await, Err(Error::WorkerLoop(message))
         if message.starts_with("local_activities_not_enabled:"))
     );
     assert!(server.captured_paths().is_empty());
@@ -661,7 +661,7 @@ async fn marked_wait_confirmation_survives_inline_local_work() {
     signal.raw.insert("sequence".into(), json!(2));
     task.history_events = vec![opened, signal];
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();

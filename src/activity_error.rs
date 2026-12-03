@@ -1,4 +1,7 @@
-use crate::Error;
+use crate::{AvroValue, Error, Result, Value, DEFAULT_CODEC};
+use std::error::Error as StdError;
+
+type ActivityErrorSource = Box<dyn StdError + Send + Sync>;
 
 /// An application failure returned by an activity handler.
 ///
@@ -29,6 +32,28 @@ impl ActivityError {
         self
     }
 
+    /// Attach a Rust cause without replacing this layer's classification.
+    pub fn with_source(self, source: impl Into<ActivityErrorSource>) -> ActivityErrorWithContext {
+        ActivityErrorWithContext {
+            failure: self,
+            details: None,
+            source: Some(source.into()),
+        }
+    }
+
+    /// Attach structured Avro details to this layer of an application failure.
+    ///
+    /// Workers with payload protection enabled omit failure details. Local
+    /// activities include details when the Server advertises the terminal
+    /// details field and the envelope fits the advertised byte limit.
+    pub fn with_details(self, details: AvroValue) -> ActivityErrorWithContext {
+        ActivityErrorWithContext {
+            failure: self,
+            details: Some(details),
+            source: None,
+        }
+    }
+
     /// The failure an activity worker reports for `error`.
     ///
     /// An application's own [`ActivityError`], a recorded activity failure and
@@ -36,14 +61,8 @@ impl ActivityError {
     /// through `reportable_error_message`, so with payload `protection` a
     /// decoder, serde or encoder diagnostic that could quote a decrypted or
     /// not-yet-encrypted value is replaced with fixed SDK text.
-    pub(crate) fn from_error(error: &Error, fallback_type: &str, protection: bool) -> Self {
+    fn unclassified(error: &Error, fallback_type: &str, protection: bool) -> Self {
         match error {
-            Error::ActivityError(failure) => failure.clone(),
-            Error::ActivityFailed(failure) => Self::new(
-                failure.exception_type.as_deref().unwrap_or(fallback_type),
-                &failure.message,
-            )
-            .non_retryable(failure.non_retryable),
             Error::ActivityNotRegistered(_) => {
                 Self::new("ActivityNotRegistered", error.to_string()).non_retryable(true)
             }
@@ -78,6 +97,125 @@ impl ActivityError {
     }
 }
 
+/// An application failure with Avro details, a language-local source, or both.
+///
+/// When several layers classify a failure, the innermost layer supplies the
+/// portable type, message and details. Any classified layer may stop retries.
+#[derive(Debug, thiserror::Error)]
+#[error("{failure}")]
+pub struct ActivityErrorWithContext {
+    failure: ActivityError,
+    details: Option<AvroValue>,
+    #[source]
+    source: Option<ActivityErrorSource>,
+}
+
+impl ActivityErrorWithContext {
+    /// Set the classified layer's details.
+    pub fn with_details(mut self, details: AvroValue) -> Self {
+        self.details = Some(details);
+        self
+    }
+
+    /// Set the classified layer's Rust source.
+    pub fn with_source(mut self, source: impl Into<ActivityErrorSource>) -> Self {
+        self.source = Some(source.into());
+        self
+    }
+}
+
+impl Error {
+    /// Preserve an ordinary Rust wrapper returned by an activity handler.
+    pub fn activity_handler(source: impl Into<ActivityErrorSource>) -> Self {
+        Self::ActivityHandler(source.into())
+    }
+}
+
+pub(crate) struct ActivityFailureReport<'error> {
+    pub metadata: ActivityError,
+    pub details: Option<&'error AvroValue>,
+}
+
+impl<'error> ActivityFailureReport<'error> {
+    pub(crate) fn from_error(error: &'error Error, fallback_type: &str, protection: bool) -> Self {
+        let Some(mut report) = classified_failure(error, fallback_type) else {
+            return Self {
+                metadata: ActivityError::unclassified(error, fallback_type, protection),
+                details: None,
+            };
+        };
+        let validated = report.metadata.validated();
+        // Existing protected workers cannot send activity-failure details.
+        if protection || validated != report.metadata {
+            report.details = None;
+        }
+        report.metadata = validated;
+        report
+    }
+
+    pub(crate) fn details_envelope(&self) -> Result<Option<Value>> {
+        self.details
+            .map(|details| crate::encode_typed_envelope(details, DEFAULT_CODEC))
+            .transpose()
+    }
+
+    pub(crate) fn into_wire(self) -> Result<Value> {
+        let details = self.details_envelope()?;
+        let mut failure = crate::json!({
+            "message": self.metadata.message,
+            "type": self.metadata.exception_type,
+            "non_retryable": self.metadata.non_retryable,
+        });
+        if let Some(details) = details {
+            failure["details"] = details;
+        }
+        Ok(failure)
+    }
+}
+
+fn classified_failure<'error>(
+    error: &'error Error,
+    fallback_type: &str,
+) -> Option<ActivityFailureReport<'error>> {
+    let mut effective = None;
+    let mut non_retryable = false;
+    let mut cause: &(dyn StdError + 'static) = error;
+    // An application-provided source can be cyclic. Bound traversal so such an
+    // error cannot keep the worker from settling an activity attempt.
+    for _ in 0..128 {
+        let classified = match cause.downcast_ref::<Error>() {
+            Some(Error::ActivityError(failure)) => Some((failure.clone(), None)),
+            Some(Error::ActivityErrorWithContext(context)) => {
+                Some((context.failure.clone(), context.details.as_ref()))
+            }
+            Some(Error::ActivityFailed(failure)) => Some((
+                ActivityError::new(
+                    failure.exception_type.as_deref().unwrap_or(fallback_type),
+                    &failure.message,
+                )
+                .non_retryable(failure.non_retryable),
+                None,
+            )),
+            _ => cause
+                .downcast_ref::<ActivityErrorWithContext>()
+                .map(|context| (context.failure.clone(), context.details.as_ref()))
+                .or_else(|| {
+                    cause
+                        .downcast_ref::<ActivityError>()
+                        .map(|failure| (failure.clone(), None))
+                }),
+        };
+        if let Some((mut metadata, details)) = classified {
+            non_retryable |= metadata.non_retryable;
+            metadata.non_retryable = non_retryable;
+            effective = Some(ActivityFailureReport { metadata, details });
+        }
+        let Some(next) = cause.source() else { break };
+        cause = next;
+    }
+    effective
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -90,7 +228,8 @@ mod tests {
                 .into();
             for fallback in ["RustActivityFailure", "RustActivityError"] {
                 for protection in [false, true] {
-                    let failure = ActivityError::from_error(&error, fallback, protection);
+                    let failure =
+                        ActivityFailureReport::from_error(&error, fallback, protection).metadata;
                     assert_eq!(failure.exception_type, "PaymentDeclined");
                     assert_eq!(failure.message, "card declined");
                     assert_eq!(failure.non_retryable, non_retryable);
@@ -110,10 +249,12 @@ mod tests {
             (&serde, "RustActivityFailure", false),
             (&codec, "ActivityCodecError", true),
         ] {
-            let open = ActivityError::from_error(error, "RustActivityFailure", false);
+            let open =
+                ActivityFailureReport::from_error(error, "RustActivityFailure", false).metadata;
             assert_eq!(open.message, error.to_string());
             assert!(open.message.contains(VALUE));
-            let withheld = ActivityError::from_error(error, "RustActivityFailure", true);
+            let withheld =
+                ActivityFailureReport::from_error(error, "RustActivityFailure", true).metadata;
             assert!(!withheld.message.contains(VALUE), "{}", withheld.message);
             assert!(withheld.message.contains(crate::PROTECTED_DIAGNOSTIC));
             for failure in [&open, &withheld] {
@@ -124,9 +265,62 @@ mod tests {
         // Application-owned text is never rewritten.
         let unregistered = Error::ActivityNotRegistered("orders.charge".into());
         assert_eq!(
-            ActivityError::from_error(&unregistered, "RustActivityFailure", true).message,
+            ActivityFailureReport::from_error(&unregistered, "RustActivityFailure", true)
+                .metadata
+                .message,
             unregistered.to_string()
         );
+    }
+
+    #[derive(Debug, thiserror::Error)]
+    #[error("failed to post invoice")]
+    struct HandlerContext(#[source] Box<dyn StdError + Send + Sync>);
+
+    #[test]
+    fn wrapped_activity_failure_uses_inner_fields_and_any_stop_flag() {
+        for inner_stops_retries in [false, true] {
+            let inner = ActivityError::new("ledger.period_closed", "The ledger period is closed")
+                .non_retryable(inner_stops_retries);
+            let outer =
+                ActivityError::new("billing.invoice_error", "The invoice could not be posted")
+                    .non_retryable(!inner_stops_retries);
+            let wrapped = if inner_stops_retries {
+                outer.with_source(HandlerContext(Box::new(
+                    inner.with_details(AvroValue::Long(7)),
+                )))
+            } else {
+                outer
+                    .with_details(AvroValue::Long(7))
+                    .with_source(HandlerContext(Box::new(inner)))
+            };
+            let error = Error::activity_handler(HandlerContext(Box::new(wrapped)));
+
+            let cause = error.source().unwrap();
+            assert!(cause.is::<HandlerContext>());
+            assert!(cause.source().unwrap().is::<ActivityErrorWithContext>());
+
+            let wire = ActivityFailureReport::from_error(&error, "RustActivityFailure", false)
+                .into_wire()
+                .unwrap();
+            assert_eq!(wire["type"], "ledger.period_closed");
+            assert_eq!(wire["message"], "The ledger period is closed");
+            assert_eq!(wire["non_retryable"], true);
+            if inner_stops_retries {
+                assert_eq!(
+                    wire["details"],
+                    crate::json!({"codec":"avro","blob":"wwHioz3/VYAiNwQO"})
+                );
+            } else {
+                assert!(wire.get("details").is_none());
+            }
+
+            let protected = ActivityFailureReport::from_error(&error, "RustActivityFailure", true)
+                .into_wire()
+                .unwrap();
+            assert!(protected.get("details").is_none());
+            assert_eq!(protected["type"], wire["type"]);
+            assert_eq!(protected["non_retryable"], wire["non_retryable"]);
+        }
     }
 
     #[test]

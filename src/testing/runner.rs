@@ -1,7 +1,8 @@
 use super::{TestingError, WorkflowEnvironment, WorkflowHistory};
+use crate::activity_error::ActivityFailureReport;
 use crate::{
     decode_task_avro_arguments, encode_typed_envelope, json, local_activity,
-    normalize_avro_arguments, ActivityContext, ActivityError, AvroValue, Error, HistoryEvent,
+    normalize_avro_arguments, ActivityContext, AvroValue, Error, HistoryEvent,
     PreparedWorkflowTask, Result, Value, Worker, DEFAULT_CODEC,
 };
 use serde::Serialize;
@@ -272,7 +273,9 @@ impl WorkflowEnvironment {
                 return append(history, "ActivityCompleted", payload);
             };
             // The in-memory runner sends nothing to a Server.
-            let mut failure = ActivityError::from_error(&error, fallback, false);
+            let report = ActivityFailureReport::from_error(&error, fallback, false);
+            let details = report.details_envelope()?;
+            let mut failure = report.metadata;
             failure.non_retryable |= excluded_failure(policy, &failure.exception_type);
             if local {
                 local_messages.push((
@@ -326,6 +329,10 @@ impl WorkflowEnvironment {
             payload["exception_type"] = json!(failure.exception_type);
             payload["non_retryable"] = json!(failure.non_retryable);
             payload["failure_category"] = json!("activity");
+            if let Some(details) = details {
+                payload["exception"] =
+                    json!({"details": details, "details_payload_codec": DEFAULT_CODEC});
+            }
             return append(history, "ActivityFailed", payload);
         }
         Err(TestingError::InvalidHistory("activity retry policy has zero attempts".into()).into())
