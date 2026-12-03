@@ -29,9 +29,11 @@ On 5.5.0 the held activity is retried after SIGTERM and the command fails.
 For the source candidate, pass the candidate executable as `--sdk-artifact`
 and append `-source` to its version. The default runs the two drain cells.
 Use `--full-matrix` to run all seven against a disposable Native configured
-with an eight-second activity lease. The cooperative cancellation budget is
-one second between SDK status checks, five seconds for the SDK status request,
-and 100 ms for observing the fixture callback's immediate drop marker.
+with an eight-second activity lease. The cooperative cancellation budget
+uses the one-second observation interval in `settle_cooperative_activity`
+and the five-second status request timeout in `CONTROL_BUDGET`. The fixture
+adds a declared 100 ms allowance for observing its callback's immediate drop
+marker. [SDK implementation](../../../src/cooperative_cancellation.rs)
 
 For a released crate, pin the new registry version and compare its
 archive SHA-256 with Cargo.lock before running the same command.
