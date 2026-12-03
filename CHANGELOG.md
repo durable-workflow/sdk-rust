@@ -16,9 +16,12 @@
   completion or commands for that task. It reports the fenced workflow-task
   failure with `reason` `payload_type_mismatch` and an integer `sequence` when
   history records one, the history sequence of the `ActivityCompleted` event.
-  The run stays open. A
-  worker whose declared type accepts the recorded value then processes the
-  redelivered task and completes the same run without running the activity
+  Its `message` is fixed SDK text. The activity name, declared type and decoder
+  diagnostic go in `stack_trace`, because Servers scan the `type` and
+  `message` for repair-marker phrases (a type named `PaymentServerError`
+  matches `servererror`) and stop redelivering a matching task. The run stays
+  open. A worker whose declared type accepts the recorded value then processes
+  the redelivered task and completes the same run without running the activity
   again. Before this change, an uncaught binding error failed the run; it now
   fails only the task.
 
