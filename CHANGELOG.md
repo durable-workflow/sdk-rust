@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `Error::update_execution_failure()` reads the failure receipt for an accepted
+  workflow update. Avro update handlers can return `Error::UpdateArgumentDecode`
+  when they cannot bind caller arguments. (#428)
+
+### Fixed
+
+- Undecodable arguments for a newly claimed workflow update fail that update
+  with fixed text. If a worker cannot decode committed update history, it
+  reports `payload_type_mismatch` and the recorded event sequence so another
+  worker can resume the run. Update handlers run only for newly claimed
+  updates. (#428)
+
 ## 5.3.0
 
 ### Added

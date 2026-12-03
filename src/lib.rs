@@ -64,6 +64,7 @@ mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
 mod update_outcome;
+mod update_replay;
 mod update_validation;
 mod wire_time;
 mod worker_capacity;
@@ -144,7 +145,7 @@ use sha2::{Digest, Sha256};
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 use thiserror::Error;
-pub use update_outcome::{UpdatePending, UpdateWaitStage};
+pub use update_outcome::{UpdateExecutionFailed, UpdatePending, UpdateWaitStage};
 pub use uuid::Uuid;
 pub use worker_session::{WorkerSession, WorkerSessionOptions};
 
@@ -434,6 +435,13 @@ pub enum Error {
     WorkflowTaskHistoryLimitExceeded(WorkflowTaskHistoryLimitExceeded),
     #[error(transparent)]
     NonDeterministicReplay(ReplayFailure),
+    /// A claimed update's arguments cannot be decoded by its handler.
+    #[error("the worker could not decode the update arguments")]
+    UpdateArgumentDecode,
+    /// A committed update payload could not be decoded by this worker.
+    #[non_exhaustive]
+    #[error("the worker could not decode the recorded update payload")]
+    UpdateReplayFault { sequence: Option<u64> },
     /// A recorded activity result could not bind to the workflow's declared
     /// Rust type, so the worker failed the workflow task. See
     /// [`PayloadTypeMismatch`].
@@ -10518,6 +10526,10 @@ impl Worker {
     }
 
     /// Register a synchronous workflow update handler.
+    ///
+    /// The worker calls this handler when it executes a newly claimed update.
+    /// Workflows read committed arguments through [`WorkflowContext::updates`]
+    /// during replay.
     #[track_caller]
     pub fn register_update<F, Fut>(
         &mut self,
@@ -10544,14 +10556,16 @@ impl Worker {
             Arc::new(move |ctx, args| {
                 let handler = Arc::clone(&handler);
                 Box::pin(async move {
-                    let result = handler(ctx, args.into_json()?).await?;
+                    let args = args.into_json().map_err(|_| Error::UpdateArgumentDecode)?;
+                    let result = handler(ctx, args).await?;
                     AvroValue::from_serialize(&result)
                 })
             }),
         );
     }
 
-    /// Register an update handler on the lossless fixed Avro Value surface.
+    /// Register an update handler on the lossless Avro Value surface.
+    /// Return [`Error::UpdateArgumentDecode`] for an incompatible input shape.
     #[track_caller]
     pub fn register_update_avro_value<F, Fut>(
         &mut self,
@@ -11518,6 +11532,15 @@ impl Worker {
                             lease_owner,
                             attempt,
                             mismatch.task_failure(self.client.protection_enabled()),
+                        )
+                        .await
+                } else if let Error::UpdateReplayFault { sequence } = &error {
+                    self.client
+                        .fail_workflow_task_with_failure(
+                            task_id,
+                            lease_owner,
+                            attempt,
+                            update_replay::task_failure(*sequence),
                         )
                         .await
                 } else if matches!(
@@ -12774,8 +12797,20 @@ impl Worker {
         {
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
-        self.client.project_workflow_claim(&mut task)?;
-        validate_workflow_task_payloads(&task)?;
+        let validated = self
+            .client
+            .project_workflow_claim(&mut task)
+            .and_then(|()| validate_workflow_task_payloads(&task));
+        if matches!(validated, Err(Error::UpdateArgumentDecode)) {
+            if let Some(update_id) = update_replay::claimed_id(&task) {
+                return Ok(PreparedWorkflowTask::Decision(
+                    WorkflowTaskDecision::without_message_streams(vec![
+                        update_replay::argument_decode_failure(update_id),
+                    ]),
+                ));
+            }
+        }
+        validated?;
         self.prepare_projected_workflow_task_execution(task, observation)
     }
 
@@ -13198,7 +13233,7 @@ impl Worker {
 
         let accepted = task.history_events.iter().rev().find_map(|event| {
             (event.event_type == "UpdateAccepted"
-                && event.payload.get("update_id").and_then(Value::as_str) == Some(update_id))
+                && update_replay::event_id(event) == Some(update_id))
             .then_some(&event.payload)
         });
         let update_name = accepted
@@ -13225,31 +13260,26 @@ impl Worker {
         let arguments = accepted
             .and_then(|payload| payload.get("arguments"))
             .or(task.arguments.as_ref());
-        let arguments = decode_task_avro_arguments(arguments, &task.payload_codec)?;
-        let workflow_input_avro_value =
-            decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
-        let workflow_input = workflow_input_avro_value.clone().into_json()?;
-        let signal_events = history_signal_events(&task.history_events, None, &task.payload_codec)?;
-        let context = QueryContext {
-            workflow_id: task.workflow_id.clone(),
-            run_id: task.run_id.clone(),
-            workflow_type: task.workflow_type.clone(),
-            run_status: Some("running".to_string()),
-            workflow_input,
-            workflow_input_avro_value,
-            replay_time: replay_clock::update_time(&task.history_events, update_id),
-            history_events: Arc::new(task.history_events.clone()),
-            signal_events: Arc::new(signal_events),
+        let arguments = if let Some(accepted) = accepted {
+            declared_payload_codec(accepted, "payload_codec").and_then(|codec| {
+                decode_task_avro_arguments(arguments, codec.unwrap_or(&task.payload_codec))
+            })
+        } else {
+            decode_task_avro_arguments(arguments, &task.payload_codec)
         };
-        let mut future = handler(context, arguments);
-        let mut cx = TaskContext::from_waker(noop_waker_ref());
-
-        match future.as_mut().poll(&mut cx) {
+        let Ok(arguments) = arguments else {
+            return Ok(vec![update_replay::argument_decode_failure(update_id)]);
+        };
+        let context = update_replay::context(task, &task.history_events, update_id)?;
+        match update_replay::poll_handler(handler, context, arguments) {
             Poll::Ready(Ok(result)) => Ok(vec![json!({
                 "type": "complete_update",
                 "update_id": update_id,
                 "result": encode_typed_envelope(&result, &task.payload_codec)?,
             })]),
+            Poll::Ready(Err(Error::UpdateArgumentDecode)) => {
+                Ok(vec![update_replay::argument_decode_failure(update_id)])
+            }
             Poll::Ready(Err(error)) => Ok(vec![json!({
                 "type": "fail_update",
                 "update_id": update_id,
@@ -14495,11 +14525,14 @@ impl WorkflowContext {
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         let mut seen = Vec::new();
         let mut updates = Vec::new();
+        let settled_updates = update_replay::settled_arguments(&state.history_events);
         for event in state.history_events.iter() {
             if !matches!(
                 event.event_type.as_str(),
                 "UpdateAccepted" | "UpdateApplied"
             ) || event.payload.get("update_name").and_then(Value::as_str) != Some(update_name)
+                || update_replay::accepted_argument_disposition(event, &settled_updates)
+                    == Some(update_replay::SettledArguments::DecodeRefused)
                 || event.payload.get("arguments").is_none()
                 || state
                     .condition_input_view
@@ -14514,7 +14547,10 @@ impl WorkflowContext {
                 }
                 seen.push(update_id.to_string());
             }
-            updates.push(decode_update_event_arguments(event, &state.payload_codec)?);
+            updates.push(
+                decode_update_event_arguments(event, &state.payload_codec)
+                    .map_err(|error| update_replay::payload_error(None, event, error))?,
+            );
         }
         Ok(updates)
     }
@@ -20947,8 +20983,21 @@ fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
     validate_payload_codec(&task.payload_codec)?;
     validate_optional_inbound_payload(task.arguments.as_ref(), &task.payload_codec)?;
     validate_optional_inbound_payload(task.signal_arguments.as_ref(), &task.payload_codec)?;
+    let settled_updates = update_replay::settled_arguments(&task.history_events);
     for event in &task.history_events {
-        validate_history_event_payloads(event, &task.payload_codec)?;
+        if update_replay::accepted_argument_disposition(event, &settled_updates)
+            == Some(update_replay::SettledArguments::DecodeRefused)
+        {
+            continue;
+        }
+        update_replay::require_committed_payload(event, &settled_updates)?;
+        if let Err(error) = validate_history_event_payloads(event, &task.payload_codec) {
+            return Err(update_replay::payload_error(
+                update_replay::claimed_id(task),
+                event,
+                error,
+            ));
+        }
     }
     Ok(())
 }
@@ -23313,6 +23362,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
     matches!(
         error,
         Error::NonDeterministicReplay(_)
+            | Error::UpdateReplayFault { .. }
             | Error::Protocol(_)
             | Error::CancellationScopeExecutionUnavailable
             | Error::ContinueAsNewTargetUnsupported
@@ -23764,6 +23814,7 @@ mod tests {
     mod runtime_uploads;
     mod static_credentials;
     mod typed_activity_arguments;
+    mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;
     mod worker_capacity;
@@ -27904,10 +27955,15 @@ mod tests {
                 "arguments": {"codec": "json", "blob": null}
             }),
         ));
-        let error = worker
+        let commands = worker
             .execute_workflow_task(update)
-            .expect_err("nested update codec must be checked before handler lookup");
-        assert!(error.to_string().contains("unsupported_payload_codec"));
+            .expect("a claimed update with an invalid codec is settled locally");
+        assert_eq!(
+            commands,
+            vec![update_replay::argument_decode_failure(
+                "update-invalid-codec"
+            )]
+        );
 
         let query: QueryTask = serde_json::from_value(json!({
             "query_task_id": "query-invalid-codec",

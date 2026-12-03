@@ -1,0 +1,65 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-update-committed-result-unreadable",
+  "protocol_version": "1.20",
+  "bindings": ["rust"],
+  "workflow": {
+    "type": "corpus.update-snapshot",
+    "input": [100],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "UpdateAccepted",
+      "payload": {
+        "update_id": "update-committed",
+        "update_name": "inspect",
+        "arguments": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCBAYA"}
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "UpdateApplied",
+      "payload": {
+        "update_id": "update-committed",
+        "update_name": "inspect",
+        "arguments": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCBAYA"}
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "UpdateCompleted",
+      "payload": {
+        "update_id": "update-committed",
+        "update_name": "inspect",
+        "result": {"codec": "avro", "blob": "wwHioz3/VYAiNwQ="}
+      }
+    }
+  ],
+  "command_sequence": [],
+  "expected": {
+    "command_sequence": [],
+    "task_failure": {
+      "lease_owner": "regression-corpus-worker",
+      "workflow_task_attempt": 1,
+      "failure": {
+        "type": "RustWorkflowPayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "message": "The worker could not decode the recorded update payload."
+      }
+    }
+  }
+}

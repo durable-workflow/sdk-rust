@@ -669,6 +669,126 @@ fn protected_worker_refuses_scalar_and_cross_boundary_start_arguments() {
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
+#[test]
+fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() {
+    const WORKFLOW: &str = "protected-update-replay";
+    const UPDATE_ID: &str = "update";
+    let server = MockWorkerServer::start();
+    let mut worker = Worker::new(client(&server, NAMESPACE, true), "queue");
+    worker.register_workflow(WORKFLOW, |context, _| async move {
+        Ok(json!(context.updates_avro_value("approve")?.len()))
+    });
+    worker.register_update_avro_value(WORKFLOW, "approve", |_, _| async { Ok(AvroValue::Null) });
+
+    let arguments = AvroValue::Array(vec![AvroValue::String("private fixture".into())]);
+    let other_writer =
+        PayloadProtection::new([("other-key".into(), [25; 32])], Some("other-key".into())).unwrap();
+    let unknown_key = |value, boundary| {
+        serde_json::to_value(
+            other_writer
+                .protect(value, ProtectionContext::new(NAMESPACE, boundary).unwrap())
+                .unwrap(),
+        )
+        .unwrap()
+    };
+    let accepted = |arguments| {
+        let mut event = history_event(
+            "UpdateAccepted",
+            json!({"update_id":UPDATE_ID, "update_name":"approve", "arguments":arguments}),
+        );
+        event.raw.insert("sequence".into(), json!(7));
+        event
+    };
+    let completed = |result| {
+        let mut event = history_event(
+            "UpdateCompleted",
+            json!({"update_id":UPDATE_ID, "update_name":"approve", "result":result}),
+        );
+        event.raw.insert("sequence".into(), json!(8));
+        event
+    };
+    let make_task = |events| {
+        let mut task = workflow_task(WORKFLOW, events, DEFAULT_CODEC);
+        task.arguments = Some(protected(
+            &AvroValue::Array(vec![]),
+            Boundary::WorkflowInput,
+        ));
+        task
+    };
+
+    let bad_input = unknown_key(&arguments, Boundary::UpdateInput);
+    let mut claimed = make_task(vec![accepted(bad_input.clone())]);
+    claimed.workflow_update_id = Some(UPDATE_ID.into());
+    let mut commands = worker.execute_workflow_task(claimed).unwrap();
+    assert_eq!(
+        commands,
+        [update_replay::argument_decode_failure(UPDATE_ID)]
+    );
+    worker.client.seal_workflow_commands(&mut commands).unwrap();
+    assert_eq!(commands[0]["message"], "Protected update failed.");
+    assert_eq!(
+        commands[0]["exception_type"],
+        "update_argument_decode_failed"
+    );
+
+    let good_input = protected(&arguments, Boundary::UpdateInput);
+    let good_result = protected(&AvroValue::Null, Boundary::UpdateResult);
+    assert_eq!(
+        worker
+            .execute_workflow_task(make_task(vec![
+                accepted(good_input.clone()),
+                completed(good_result.clone()),
+            ]))
+            .unwrap()[0]["type"],
+        "complete_workflow"
+    );
+
+    let terminal_protected_failure = || {
+        history_event(
+            "UpdateCompleted",
+            json!({
+                "update_id":UPDATE_ID, "update_name":"approve", "failure_id":"failure",
+                "exception_type":null, "exception_class":"ProtectedUpdateFailed",
+            }),
+        )
+    };
+    for (inputs, expected) in [(good_input.clone(), 1), (bad_input.clone(), 0)] {
+        let commands = worker
+            .execute_workflow_task(make_task(vec![
+                accepted(inputs),
+                terminal_protected_failure(),
+            ]))
+            .unwrap();
+        assert_eq!(
+            decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+            AvroValue::Long(expected)
+        );
+    }
+
+    for (events, expected_sequence) in [
+        (vec![accepted(bad_input), completed(good_result)], 7),
+        (
+            vec![
+                accepted(good_input),
+                completed(unknown_key(&AvroValue::Null, Boundary::UpdateResult)),
+            ],
+            8,
+        ),
+    ] {
+        let Err(Error::UpdateReplayFault { sequence }) =
+            worker.execute_workflow_task(make_task(events))
+        else {
+            panic!("expected an unreadable protected update to fault the recorded event");
+        };
+        assert_eq!(sequence, Some(expected_sequence));
+        let failure = update_replay::task_failure(sequence);
+        assert_eq!(failure["reason"], PAYLOAD_TYPE_MISMATCH);
+        let reported = failure.to_string();
+        assert!(!reported.contains("private fixture"));
+        assert!(!reported.contains("other-key"));
+    }
+}
+
 #[tokio::test]
 async fn protected_signal_validation_authenticates_its_offer_without_entering_the_workflow() {
     struct UpdateOnly;

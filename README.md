@@ -237,6 +237,21 @@ let result = match client
 # }
 ```
 
+### Update execution and replay
+
+A claimed update with unreadable arguments fails that update with fixed text
+and the type `update_argument_decode_failed`. The workflow can continue. A
+handler registered with `register_update_avro_value` can return
+`Error::UpdateArgumentDecode` when the arguments cannot bind to its input type.
+Callers can read the accepted update's failure receipt with
+`Error::update_execution_failure()`.
+
+Workflow replay reads committed arguments from history through
+`WorkflowContext::updates` or `updates_avro_value`. Update handlers run only
+for newly claimed updates. If a worker cannot decode committed arguments or
+results, it faults the workflow task with `payload_type_mismatch` and the
+history event sequence. A compatible worker can continue the same run.
+
 ### Update validators
 
 Register a validator next to an update handler to reject a bad request before
