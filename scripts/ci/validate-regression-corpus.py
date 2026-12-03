@@ -741,6 +741,8 @@ def _canonical_executed_commands(
 ) -> Any:
     """Collapse every consumer-supported command assertion onto one output."""
 
+    if _is_result_binding_refusal(expected):
+        return _result_binding_refusal_assertions(command_sequence, expected)
     if "task_failure" in expected and expected.get("waiting_for_history") is not True:
         return _entry_refusal_assertions(command_sequence, expected)
 
@@ -787,6 +789,43 @@ def _canonical_executed_commands(
             ]
 
     return executed_commands
+
+
+def _is_result_binding_refusal(expected: Mapping[str, Any]) -> bool:
+    task = expected.get("task_failure")
+    return (
+        expected.get("waiting_for_history") is not True
+        and isinstance(task, Mapping)
+        and isinstance(task.get("failure"), Mapping)
+        and task["failure"].get("reason") == "payload_type_mismatch"
+    )
+
+
+def _result_binding_refusal_assertions(
+    command_sequence: Any,
+    expected: Mapping[str, Any],
+) -> Any:
+    """A recorded value that cannot bind to its declared type faults the task.
+
+    The fenced failure names the history sequence of the recorded value, and
+    the task publishes no command even when workflow code handled the error.
+    """
+
+    if set(expected) != {"command_sequence", "task_failure"} or command_sequence != [] or expected["command_sequence"] != []:
+        raise CorpusError("result binding refusal must assert zero commands and its task failure")
+    task = _object(expected["task_failure"], "result binding refusal task_failure")
+    if set(task) != {"lease_owner", "workflow_task_attempt", "failure"}:
+        raise CorpusError("result binding refusal must assert the original task ownership and attempt")
+    _string(task["lease_owner"], "result binding refusal lease_owner")
+    if type(task["workflow_task_attempt"]) is not int or task["workflow_task_attempt"] < 1:
+        raise CorpusError("result binding refusal workflow_task_attempt must be a positive integer")
+    failure = _object(task["failure"], "result binding refusal failure")
+    if set(failure) != {"type", "reason", "sequence"}:
+        raise CorpusError("result binding refusal must assert the failure type, reason and sequence")
+    _string(failure["type"], "result binding refusal failure type")
+    if type(failure["sequence"]) is not int or failure["sequence"] < 1:
+        raise CorpusError("result binding refusal sequence must be a positive integer history sequence")
+    return dict(expected)
 
 
 def _entry_refusal_assertions(command_sequence: Any, expected: Mapping[str, Any]) -> Any:
@@ -978,7 +1017,12 @@ def _replay_fixture(document: Mapping[str, Any], path: str, binding: str | None)
     expected = _object(document.get("expected"), f"{path}.expected")
     if not expected:
         raise CorpusError(f"{path}.expected must not be empty")
-    entry_refusal = "task_failure" in expected and expected.get("waiting_for_history") is not True
+    binding_refusal = _is_result_binding_refusal(expected)
+    entry_refusal = (
+        "task_failure" in expected
+        and expected.get("waiting_for_history") is not True
+        and not binding_refusal
+    )
     declared_history = document.get("history")
     commands = document.get("command_sequence")
     if declared_history is None and commands is None:
@@ -986,7 +1030,13 @@ def _replay_fixture(document: Mapping[str, Any], path: str, binding: str | None)
     if declared_history is not None:
         _list(declared_history, f"{path}.history", nonempty=not entry_refusal)
     if commands is not None:
-        _list(commands, f"{path}.command_sequence", nonempty=not entry_refusal)
+        # A refused task publishes no commands; a binding refusal still needs
+        # the recorded history whose value failed to bind.
+        _list(
+            commands,
+            f"{path}.command_sequence",
+            nonempty=not (entry_refusal or binding_refusal),
+        )
     history = declared_history if declared_history is not None else []
     supersedes = tuple(
         _string(item, f"{path}.supersedes[]")
