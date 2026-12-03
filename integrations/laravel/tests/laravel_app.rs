@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use durable_workflow::{Value, json};
 use durable_workflow_laravel::{
     DEFAULT_TASK_QUEUE, DurableWorkflow, DurableWorkflowConfig, DurableWorkflowServiceProvider,
-    DurableWorkflowWorkers, StartOptions, WorkerOptions,
+    DurableWorkflowWorkers, Error, StartOptions, WorkerOptions,
 };
 use laravel::Application;
 use laravel::config::Env;
@@ -155,6 +155,60 @@ async fn the_fake_records_what_http_handlers_do() {
 }
 
 #[laravel::test]
+async fn start_once_fake_records_new_and_existing_runs() {
+    let app = app(&[]);
+    let fake = DurableWorkflow::fake(&app);
+    fake.set_open_run("seeded", ORDER_WORKFLOW, "seeded-run");
+    let workflows = app.resolve::<DurableWorkflow>().await;
+
+    let (first, started) = workflows
+        .start_once("deduplicated", ORDER_WORKFLOW, 1)
+        .await
+        .unwrap();
+    assert!(started);
+    let (second, started) = workflows
+        .start_once("deduplicated", ORDER_WORKFLOW, 2)
+        .await
+        .unwrap();
+    assert!(!started);
+    assert_eq!(first.run_id(), second.run_id());
+    let (seeded, started) = workflows
+        .start_once("seeded", ORDER_WORKFLOW, ())
+        .await
+        .unwrap();
+    assert!(!started);
+    assert_eq!(seeded.run_id(), Some("seeded-run"));
+    let error = workflows
+        .start_once("seeded", "orders.unrelated", ())
+        .await
+        .unwrap_err();
+    assert_type_reservation(error, "seeded");
+    assert!(workflows.start_once(" ", ORDER_WORKFLOW, ()).await.is_err());
+
+    fake.assert_start_once("deduplicated", true)
+        .assert_start_once("deduplicated", false)
+        .assert_start_once("seeded", false);
+    assert_eq!(fake.started().len(), 1);
+    assert_eq!(fake.started()[0].input, 1);
+    assert_eq!(fake.start_once_calls().len(), 3);
+    assert_eq!(fake.start_once_calls()[1].input, 2);
+}
+
+fn assert_type_reservation(error: Error, expected_id: &str) {
+    let Error::WorkflowIdReservedForType {
+        workflow_id,
+        reserved_type,
+        requested_type,
+    } = error
+    else {
+        panic!("expected a workflow type reservation, got {error:?}");
+    };
+    assert_eq!(workflow_id, expected_id);
+    assert_eq!(reserved_type, ORDER_WORKFLOW);
+    assert_eq!(requested_type, "orders.unrelated");
+}
+
+#[laravel::test]
 async fn the_fake_is_resolved_from_anywhere_in_the_application() {
     let app = app(&[("DURABLE_WORKFLOW_TASK_QUEUE", "jobs")]);
     let workflows = DurableWorkflow::fake(&app);
@@ -232,10 +286,20 @@ impl Captured {
 
 /// A loopback stub that answers a workflow start and accepts everything else.
 async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
-    stub_server_with_auth_refusals(false).await
+    stub_server_with_start_reply(StubStart::Accept).await
 }
 
-async fn stub_server_with_auth_refusals(refuse: bool) -> (String, Arc<Mutex<Vec<Captured>>>) {
+#[derive(Clone, Copy)]
+enum StubStart {
+    Accept,
+    RefuseAuth,
+    ReturnOtherType,
+    RefuseClosed,
+}
+
+async fn stub_server_with_start_reply(
+    start_reply: StubStart,
+) -> (String, Arc<Mutex<Vec<Captured>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let requests = Arc::new(Mutex::new(Vec::new()));
@@ -280,21 +344,39 @@ async fn stub_server_with_auth_refusals(refuse: bool) -> (String, Arc<Mutex<Vec<
             let body: Value = serde_json::from_slice(&raw[header_end..header_end + length])
                 .unwrap_or(Value::Null);
             let (status, reply) = match line.split_ascii_whitespace().nth(1) {
-                Some("/api/workflows") if refuse => (
-                    "401 Unauthorized",
-                    json!({"message":"untrusted response body"}),
-                ),
-                Some("/api/worker/register") if refuse => (
+                Some("/api/workflows") => match start_reply {
+                    StubStart::RefuseAuth => (
+                        "401 Unauthorized",
+                        json!({"message":"untrusted response body"}),
+                    ),
+                    StubStart::Accept => (
+                        "200 OK",
+                        json!({
+                            "workflow_id": body["workflow_id"],
+                            "run_id": "run-1",
+                            "workflow_type": body["workflow_type"],
+                        }),
+                    ),
+                    StubStart::ReturnOtherType => (
+                        "200 OK",
+                        json!({
+                            "workflow_id": body["workflow_id"],
+                            "run_id": "run-1",
+                            "workflow_type": ORDER_WORKFLOW,
+                            "outcome": "returned_existing_active",
+                        }),
+                    ),
+                    StubStart::RefuseClosed => (
+                        "409 Conflict",
+                        json!({
+                            "outcome": "rejected_duplicate",
+                            "reason": "instance_already_started",
+                        }),
+                    ),
+                },
+                Some("/api/worker/register") if matches!(start_reply, StubStart::RefuseAuth) => (
                     "403 Forbidden",
                     json!({"message":"untrusted response body"}),
-                ),
-                Some("/api/workflows") => (
-                    "200 OK",
-                    json!({
-                        "workflow_id": body["workflow_id"],
-                        "run_id": "run-1",
-                        "workflow_type": body["workflow_type"],
-                    }),
                 ),
                 Some("/api/worker/register") => (
                     "200 OK",
@@ -321,6 +403,38 @@ async fn stub_server_with_auth_refusals(refuse: bool) -> (String, Arc<Mutex<Vec<
         }
     });
     (url, requests)
+}
+
+#[laravel::test]
+async fn start_once_refuses_an_active_run_of_a_different_type() {
+    let (url, _) = stub_server_with_start_reply(StubStart::ReturnOtherType).await;
+    let app = app(&[("DURABLE_WORKFLOW_RUNTIME_URL", &url)]);
+    let error = app
+        .resolve::<DurableWorkflow>()
+        .await
+        .start_once("reserved", "orders.unrelated", ())
+        .await
+        .unwrap_err();
+    assert_type_reservation(error, "reserved");
+}
+
+#[laravel::test]
+async fn start_once_keeps_the_closed_run_conflict_available_to_callers() {
+    let (url, _) = stub_server_with_start_reply(StubStart::RefuseClosed).await;
+    let app = app(&[("DURABLE_WORKFLOW_RUNTIME_URL", &url)]);
+    let error = app
+        .resolve::<DurableWorkflow>()
+        .await
+        .start_once("closed", ORDER_WORKFLOW, ())
+        .await
+        .unwrap_err();
+    let Some(durable_workflow::Error::Http { status, body }) = error.sdk() else {
+        panic!("expected the Server's duplicate-start refusal, got {error:?}");
+    };
+    assert_eq!(status.as_u16(), 409);
+    let refusal: Value = serde_json::from_str(body).unwrap();
+    assert_eq!(refusal["reason"], "instance_already_started");
+    assert_eq!(refusal["outcome"], "rejected_duplicate");
 }
 
 #[laravel::test]
@@ -378,30 +492,33 @@ async fn production_and_explicit_role_credentials_disable_the_development_defaul
 
 #[laravel::test]
 async fn authentication_diagnostics_name_the_runtime_namespace_and_expected_role() {
-    let (url, requests) = stub_server_with_auth_refusals(true).await;
+    let (url, requests) = stub_server_with_start_reply(StubStart::RefuseAuth).await;
     let app = app(&[
         ("DURABLE_WORKFLOW_RUNTIME_URL", &url),
         ("DURABLE_WORKFLOW_NAMESPACE", "onboarding"),
     ]);
-    let error = app
-        .resolve::<DurableWorkflow>()
-        .await
-        .start(ORDER_WORKFLOW, ())
-        .await
-        .unwrap_err();
-    assert!(error.sdk().is_some());
-    let start_message = error.to_string();
-    for expected in [
-        url.as_str(),
-        "onboarding",
-        "HTTP 401",
-        "DURABLE_WORKFLOW_CLIENT_TOKEN",
-        "dw server:start-dev",
+    let workflows = app.resolve::<DurableWorkflow>().await;
+    for error in [
+        workflows.start(ORDER_WORKFLOW, ()).await.unwrap_err(),
+        workflows
+            .start_once("new-order", ORDER_WORKFLOW, ())
+            .await
+            .unwrap_err(),
     ] {
-        assert!(start_message.contains(expected), "{start_message}");
+        assert!(error.sdk().is_some());
+        let start_message = error.to_string();
+        for expected in [
+            url.as_str(),
+            "onboarding",
+            "HTTP 401",
+            "DURABLE_WORKFLOW_CLIENT_TOKEN",
+            "dw server:start-dev",
+        ] {
+            assert!(start_message.contains(expected), "{start_message}");
+        }
+        assert!(!start_message.contains("untrusted response body"));
+        assert!(!format!("{error:?}").contains("untrusted response body"));
     }
-    assert!(!start_message.contains("untrusted response body"));
-    assert!(!format!("{error:?}").contains("untrusted response body"));
 
     let worker = app.command("durable-workflow:work").await;
     worker.assert_exit_code(1);

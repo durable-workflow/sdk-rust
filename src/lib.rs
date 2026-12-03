@@ -1453,6 +1453,25 @@ impl WorkflowStartOptions {
     }
 }
 
+/// The Server's decision for a workflow start with an explicit duplicate policy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum WorkflowStartOutcome {
+    /// The request created a run.
+    StartedNew,
+    /// The request returned the already active run.
+    ReturnedExistingActive,
+}
+
+/// An accepted workflow start, including the handle to the exact run.
+#[derive(Clone, Debug)]
+#[non_exhaustive]
+pub struct WorkflowStartReceipt {
+    /// The handle contains the returned run ID, including when a run was reused.
+    pub workflow: WorkflowHandle,
+    pub outcome: WorkflowStartOutcome,
+}
+
 /// Optional routing overrides for a continue-as-new transition.
 ///
 /// Omitted values retain the current workflow type and task queue. Server-owned
@@ -4030,6 +4049,65 @@ impl Client {
         options: WorkflowStartOptions,
         input: T,
     ) -> Result<WorkflowHandle> {
+        self.request_workflow_start(workflow_type, task_queue, workflow_id, options, None, input)
+            .await
+            .map(|(workflow, _)| workflow)
+    }
+
+    /// Start a workflow with an explicit policy for an existing workflow ID.
+    ///
+    /// [`OpenRunPolicy::UseExisting`] returns an active run and its original
+    /// input remains in effect. An ID with a closed run is refused.
+    pub async fn start_workflow_with_duplicate_policy<T: Serialize>(
+        &self,
+        workflow_type: &str,
+        task_queue: &str,
+        workflow_id: &str,
+        options: WorkflowStartOptions,
+        duplicate_policy: OpenRunPolicy,
+        input: T,
+    ) -> Result<WorkflowStartReceipt> {
+        if workflow_id.trim().is_empty() {
+            return Err(Error::Codec(
+                "a workflow ID is required with a duplicate policy".into(),
+            ));
+        }
+        let (workflow, data) = self
+            .request_workflow_start(
+                workflow_type,
+                task_queue,
+                workflow_id,
+                options,
+                Some(duplicate_policy),
+                input,
+            )
+            .await?;
+        let outcome = match data["outcome"].as_str() {
+            Some("started_new") => WorkflowStartOutcome::StartedNew,
+            Some("returned_existing_active") => WorkflowStartOutcome::ReturnedExistingActive,
+            _ => {
+                return Err(Error::Codec(
+                    "workflow start receipt has an unknown outcome".into(),
+                ))
+            }
+        };
+        if workflow.run_id.as_deref().is_none_or(str::is_empty) {
+            return Err(Error::Codec(
+                "workflow start receipt is missing the run ID".into(),
+            ));
+        }
+        Ok(WorkflowStartReceipt { workflow, outcome })
+    }
+
+    async fn request_workflow_start<T: Serialize>(
+        &self,
+        workflow_type: &str,
+        task_queue: &str,
+        workflow_id: &str,
+        options: WorkflowStartOptions,
+        duplicate_policy: Option<OpenRunPolicy>,
+        input: T,
+    ) -> Result<(WorkflowHandle, Value)> {
         options.validate()?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let input_envelope = self.encode_client_payload(&input, Boundary::WorkflowInput)?;
@@ -4039,6 +4117,9 @@ impl Client {
             "task_queue": task_queue,
             "input": input_envelope,
         });
+        if let Some(duplicate_policy) = duplicate_policy {
+            body["duplicate_policy"] = json!(duplicate_policy.as_str());
+        }
         if options.execution_timeout_seconds != 0 {
             body["execution_timeout_seconds"] = json!(options.execution_timeout_seconds);
         }
@@ -4056,7 +4137,7 @@ impl Client {
             )
             .await?;
 
-        Ok(WorkflowHandle {
+        let workflow = WorkflowHandle {
             client: self.clone(),
             workflow_id: data
                 .get("workflow_id")
@@ -4072,7 +4153,8 @@ impl Client {
                 .and_then(Value::as_str)
                 .unwrap_or(workflow_type)
                 .to_string(),
-        })
+        };
+        Ok((workflow, data))
     }
 
     /// Send a signal with an SDK-generated caller command key.
@@ -35660,6 +35742,82 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn workflow_start_with_duplicate_policy_returns_the_exact_run() {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            request_override: Some(|path, _body, number| {
+                if path != "/api/workflows" {
+                    return None;
+                }
+                let (status, outcome) = match number {
+                    1 => ("201 Created", "started_new"),
+                    2 => ("200 OK", "returned_existing_active"),
+                    _ => ("409 Conflict", "rejected_duplicate"),
+                };
+                Some((
+                    status,
+                    json!({
+                        "workflow_id": "order-42", "workflow_type": "orders.checkout",
+                        "run_id": "original-run", "outcome": outcome,
+                    })
+                    .to_string(),
+                ))
+            }),
+            ..Default::default()
+        });
+        let client = Client::new(server.base_url()).unwrap();
+
+        for expected in [
+            WorkflowStartOutcome::StartedNew,
+            WorkflowStartOutcome::ReturnedExistingActive,
+        ] {
+            let receipt = client
+                .start_workflow_with_duplicate_policy(
+                    "orders.checkout",
+                    "orders",
+                    "order-42",
+                    WorkflowStartOptions::new(),
+                    OpenRunPolicy::UseExisting,
+                    (),
+                )
+                .await
+                .unwrap();
+            assert_eq!(receipt.outcome, expected);
+            assert_eq!(receipt.workflow.run_id.as_deref(), Some("original-run"));
+        }
+        let error = client
+            .start_workflow_with_duplicate_policy(
+                "orders.checkout",
+                "orders",
+                "order-42",
+                WorkflowStartOptions::new(),
+                OpenRunPolicy::Fail,
+                (),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(error, Error::Http { status, .. } if status.as_u16() == 409));
+
+        let invalid_id = client
+            .start_workflow_with_duplicate_policy(
+                "orders.checkout",
+                "orders",
+                " ",
+                WorkflowStartOptions::new(),
+                OpenRunPolicy::UseExisting,
+                (),
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(invalid_id, Error::Codec(_)));
+
+        let requests = server.request_bodies("/api/workflows");
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[0]["duplicate_policy"], "use-existing");
+        assert_eq!(requests[1]["duplicate_policy"], "use-existing");
+        assert_eq!(requests[2]["duplicate_policy"], "fail");
+    }
+
+    #[tokio::test]
     async fn workflow_start_options_send_only_configured_deadlines() {
         let server = MockWorkerServer::start();
         let client = Client::builder(server.base_url())
@@ -35710,6 +35868,9 @@ mod tests {
         assert_eq!(handle.run_id.as_deref(), Some("run-start-options"));
         let bodies = server.request_bodies("/api/workflows");
         assert_eq!(bodies.len(), 4);
+        assert!(bodies
+            .iter()
+            .all(|body| body.get("duplicate_policy").is_none()));
         assert_eq!(bodies[0].get("execution_timeout_seconds"), None);
         assert_eq!(bodies[0].get("run_timeout_seconds"), None);
         assert_eq!(bodies[1]["execution_timeout_seconds"], 30);

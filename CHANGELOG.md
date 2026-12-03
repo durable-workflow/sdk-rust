@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `Client::start_workflow_with_duplicate_policy` selects how to handle an
+  existing workflow ID and returns the exact run and start outcome. (#407)
+
 ### Behavior changes
 
 - A recorded activity result that cannot bind to the Rust type the workflow
