@@ -5,9 +5,8 @@
 use std::time::Duration;
 
 use durable_workflow_laravel::prelude::{
-    ActivityError, ActivityOptions, ActivityRetryPolicy, DurableWorkflow,
-    DurableWorkflowServiceProvider, StartOptions, Value, Worker, durable_workflow, json,
-    wait_condition,
+    ActivityOptions, ActivityRetryPolicy, DurableWorkflow, DurableWorkflowServiceProvider,
+    LaravelWorkerExt, StartOptions, Value, Worker, durable_workflow, json, wait_condition,
 };
 use laravel::foundation::ApplicationBuilder;
 use laravel::prelude::*;
@@ -139,24 +138,15 @@ fn register(mut worker: Worker, app: &Application) -> durable_workflow::Result<W
         Ok(json!({"n": 0, "x": 1.5}))
     });
 
-    let app = app.clone();
-    worker.register_typed_activity(CHARGE_ACTIVITY, move |_ctx, order: Order| {
-        let app = app.clone();
-        async move {
-            // SDK tasks run outside Laravel's context; `scope` gives the activity one.
-            app.scope(async || {
-                let payments = laravel::resolve::<Payments>().await?;
-                laravel::Result::Ok(format!(
-                    "{} {} cents for order {}",
-                    payments.verb, order.cents, order.id
-                ))
-            })
-            .await
-            .map_err(|error: laravel::Error| {
-                durable_workflow::Error::from(ActivityError::new("laravel", error.to_string()))
-            })
-        }
-    });
+    worker.register_typed_laravel_activity(CHARGE_ACTIVITY, app, charge);
 
     Ok(worker)
+}
+
+async fn charge(_ctx: durable_workflow::ActivityContext, order: Order) -> laravel::Result<String> {
+    let payments = laravel::resolve::<Payments>().await?;
+    Ok(format!(
+        "{} {} cents for order {}",
+        payments.verb, order.cents, order.id
+    ))
 }
