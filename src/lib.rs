@@ -8030,7 +8030,7 @@ impl ClientBuilder {
         if self.danger_accept_invalid_certs {
             tracing::warn!(
                 target: "durable_workflow::tls",
-                endpoint = %tls_warning_endpoint(&base_url),
+                endpoint = %log_endpoint_origin(&base_url),
                 "TLS certificate and hostname verification is disabled for this client"
             );
             http = http.danger_accept_invalid_certs(true);
@@ -12145,13 +12145,30 @@ impl Worker {
             return false;
         }
         if !self.outlives(error) {
-            tracing::error!(
-                target: "durable_workflow::worker",
-                worker_id = %self.worker_id,
-                task_queue = %self.task_queue,
-                error = %error,
-                "worker stopping on a non-retryable failure"
-            );
+            let status = match error {
+                Error::Http { status, .. } => Some(status.as_u16()),
+                Error::Protocol(failure) => Some(failure.status),
+                Error::QueryFailed(failure) => Some(failure.status),
+                Error::ActivityTaskRejected(rejection) => Some(rejection.status),
+                _ => None,
+            };
+            if let Some(status @ (401 | 403)) = status {
+                tracing::error!(
+                    target: "durable_workflow::worker",
+                    runtime = %log_endpoint_origin(&self.client.base_url),
+                    namespace = ?self.namespace(),
+                    http_status = status,
+                    "worker stopping after authentication was rejected. Check ClientBuilder::worker_token or the shared ClientBuilder::token."
+                );
+            } else {
+                tracing::error!(
+                    target: "durable_workflow::worker",
+                    worker_id = %self.worker_id,
+                    task_queue = %self.task_queue,
+                    error = %error,
+                    "worker stopping on a non-retryable failure"
+                );
+            }
             return false;
         }
         outage.failures = outage.failures.saturating_add(1);
@@ -13466,7 +13483,7 @@ fn default_worker_id() -> String {
 
 /// Only the endpoint origin, since base paths can contain namespace identities
 /// or proxy credentials that must not appear in logs.
-fn tls_warning_endpoint(base_url: &str) -> String {
+fn log_endpoint_origin(base_url: &str) -> String {
     match reqwest::Url::parse(base_url) {
         Ok(url) => url.origin().ascii_serialization(),
         Err(_) => "<unparseable base URL>".to_string(),

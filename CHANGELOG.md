@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- When a worker stops on HTTP 401 or 403, its diagnostic names the runtime
+  origin, namespace, status and credential settings to check. The HTTP response
+  body stays out of the log and remains available on the returned error. (#422)
+
 ## 5.2.0
 
 ### Security

@@ -1,4 +1,5 @@
 use super::*;
+use tracing::instrument::WithSubscriber;
 
 const WORKFLOW_POLL: &str = "/api/worker/workflow-tasks/poll";
 
@@ -113,8 +114,17 @@ fn forbidden_registration(
     _body: &str,
     _number: usize,
 ) -> Option<(&'static str, String)> {
-    (path == "/api/worker/register")
-        .then(|| ("403 Forbidden", json!({"reason":"forbidden"}).to_string()))
+    (path == "/api/worker/register").then(|| {
+        (
+            "403 Forbidden",
+            json!({
+                "reason": "forbidden",
+                "message": "synthetic response diagnostic",
+                "server_capabilities": {"fixture": true},
+            })
+            .to_string(),
+        )
+    })
 }
 
 #[tokio::test]
@@ -139,6 +149,80 @@ async fn auth_and_non_retryable_failures_stop_the_worker() {
         };
         assert_eq!(observed, status, "{name}");
     }
+}
+
+#[derive(Default)]
+struct WorkerErrorLog(std::sync::Mutex<Vec<String>>);
+
+impl tracing::Subscriber for WorkerErrorLog {
+    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+        metadata.target() == "durable_workflow::worker"
+            && *metadata.level() == tracing::Level::ERROR
+    }
+
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+
+    fn event(&self, event: &tracing::Event<'_>) {
+        event.record(
+            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                self.0
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}={value:?}", field.name()));
+            },
+        );
+    }
+}
+
+#[tokio::test]
+async fn worker_authentication_log_contains_context_without_response_body() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(forbidden_registration),
+        ..MockWorkerBehavior::default()
+    });
+    let runtime = server.base_url();
+    let client = Client::builder(&runtime)
+        .namespace("onboarding")
+        .build()
+        .unwrap();
+    let worker = Worker::new(client, "rust-workers");
+    let log = Arc::new(WorkerErrorLog::default());
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        worker.run().with_subscriber(log.clone()),
+    )
+    .await
+    .expect("authentication rejection must stop the worker")
+    .expect_err("registration must be refused");
+
+    let fields = log.0.lock().unwrap().join(" ");
+    for expected in [
+        format!("runtime={runtime}").as_str(),
+        "namespace=\"onboarding\"",
+        "http_status=403",
+        "ClientBuilder::worker_token",
+        "ClientBuilder::token",
+    ] {
+        assert!(
+            fields.contains(expected),
+            "missing {expected:?} in {fields}"
+        );
+    }
+    assert!(!fields.contains("server_capabilities"));
+    assert!(!fields.contains("synthetic response diagnostic"));
+
+    let Error::Http { status, body } = error else {
+        panic!("expected the original HTTP error, got {error:?}");
+    };
+    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
+    assert!(body.contains("server_capabilities"));
 }
 
 #[test]
