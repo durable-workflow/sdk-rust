@@ -441,19 +441,34 @@ pub enum Error {
     /// A committed update payload could not be decoded by this worker.
     #[non_exhaustive]
     #[error("the worker could not decode the recorded update payload")]
-    UpdateReplayFault { sequence: Option<u64> },
+    UpdateReplayFault {
+        sequence: Option<u64>,
+        /// A decoded Avro kind the declared Rust type could not accept.
+        value_kind_mismatch: bool,
+    },
     /// A committed signal payload could not be decoded by this worker.
     #[non_exhaustive]
     #[error("the worker could not decode the recorded signal payload")]
-    SignalReplayFault { sequence: Option<u64> },
+    SignalReplayFault {
+        sequence: Option<u64>,
+        /// A decoded Avro kind the declared Rust type could not accept.
+        value_kind_mismatch: bool,
+    },
     /// A recorded child-workflow result did not bind to the declared Rust type.
     #[non_exhaustive]
     #[error("the worker could not decode the recorded child-workflow result")]
-    ChildResultReplayFault { sequence: Option<u64> },
+    ChildResultReplayFault {
+        sequence: Option<u64>,
+        /// A decoded Avro kind the declared Rust type could not accept.
+        value_kind_mismatch: bool,
+    },
     /// An external object did not match its recorded history reference.
     #[non_exhaustive]
     #[error("the recorded external payload did not match its integrity reference")]
-    RecordedExternalPayloadFault { sequence: u64 },
+    RecordedExternalPayloadFault {
+        sequence: u64,
+        integrity: ExternalPayloadIntegrityFailure,
+    },
     #[doc(hidden)]
     #[error("the worker settled a recorded payload fault during workflow hydration")]
     WorkflowHydrationFaultSettled,
@@ -2699,6 +2714,20 @@ pub const PAYLOAD_TYPE_MISMATCH: &str = "payload_type_mismatch";
 
 const PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE: &str = "RustWorkflowPayloadTypeMismatch";
 
+/// How a recorded external payload failed its integrity check.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum ExternalPayloadIntegrityFailure {
+    /// The SDK received a different byte length.
+    LengthMismatch,
+    /// The SDK verified the length and computed a different digest.
+    Sha256Mismatch,
+    /// The SDK received matching bytes that could not be read as UTF-8.
+    InvalidUtf8,
+    /// Native returned its generic integrity refusal without returning the object.
+    NativeRefusal,
+}
+
 /// A valid recorded activity result that cannot bind to the Rust type the
 /// workflow declared for it.
 ///
@@ -2722,6 +2751,7 @@ pub struct PayloadTypeMismatch {
     pub rust_type: String,
     /// Decoder diagnostic.
     pub message: String,
+    value_kind_mismatch: bool,
 }
 
 impl std::fmt::Display for PayloadTypeMismatch {
@@ -2788,6 +2818,9 @@ impl PayloadTypeMismatch {
         });
         if let Some(sequence) = self.sequence {
             failure["sequence"] = json!(sequence);
+        }
+        if self.value_kind_mismatch {
+            failure["codec_error"] = json!("value_kind_mismatch");
         }
         failure
     }
@@ -3151,12 +3184,24 @@ impl AvroValue {
     }
 
     pub fn deserialize<T: DeserializeOwned>(self) -> Result<T> {
-        T::deserialize(avro_value_de::Decode(self)).map_err(|error| {
-            Error::Codec(format!(
-                "avro_value_type_mismatch: could not adapt decoded value: {error}"
-            ))
-        })
+        self.deserialize_binding().map_err(avro_binding_error)
     }
+
+    fn deserialize_binding<T: DeserializeOwned>(
+        self,
+    ) -> std::result::Result<T, serde_value::DeserializerError> {
+        T::deserialize(avro_value_de::Decode(self))
+    }
+}
+
+fn avro_binding_error(error: serde_value::DeserializerError) -> Error {
+    Error::Codec(format!(
+        "avro_value_type_mismatch: could not adapt decoded value: {error}"
+    ))
+}
+
+fn is_avro_kind_mismatch(error: &serde_value::DeserializerError) -> bool {
+    matches!(error, serde_value::DeserializerError::InvalidType(..))
 }
 
 impl Serialize for AvroValue {
@@ -3336,12 +3381,20 @@ fn decode_caller_result<T: DeserializeOwned>(
 ) -> Result<T> {
     result
         .deserialize()
-        .map_err(|source| Error::ResultDecoding {
-            operation: handler_kind,
-            name: handler_name.to_owned(),
-            rust_type: std::any::type_name::<T>(),
-            source: Box::new(source),
-        })
+        .map_err(|source| caller_result_decoding_error::<T>(handler_kind, handler_name, source))
+}
+
+fn caller_result_decoding_error<T>(
+    handler_kind: HandlerKind,
+    handler_name: &str,
+    source: Error,
+) -> Error {
+    Error::ResultDecoding {
+        operation: handler_kind,
+        name: handler_name.to_owned(),
+        rust_type: std::any::type_name::<T>(),
+        source: Box::new(source),
+    }
 }
 
 #[cfg(test)]
@@ -14631,9 +14684,16 @@ impl WorkflowContext {
         updates
             .into_iter()
             .map(|(sequence, arguments)| {
-                arguments.deserialize().map_err(|_| {
-                    self.record_payload_binding_fault(PayloadBindingFault::Update { sequence });
-                    Error::UpdateReplayFault { sequence }
+                arguments.deserialize_binding().map_err(|error| {
+                    let value_kind_mismatch = is_avro_kind_mismatch(&error);
+                    self.record_payload_binding_fault(PayloadBindingFault::Update {
+                        sequence,
+                        value_kind_mismatch,
+                    });
+                    Error::UpdateReplayFault {
+                        sequence,
+                        value_kind_mismatch,
+                    }
                 })
             })
             .collect()
@@ -15334,9 +15394,16 @@ impl WorkflowContext {
         let mut call = self.start_child_workflow(workflow_type, options, arguments);
         let (child, sequence) =
             std::future::poll_fn(|cx| Pin::new(&mut call).poll_recorded_result(cx)).await?;
-        child.result.deserialize().map_err(|_| {
-            self.record_payload_binding_fault(PayloadBindingFault::Child { sequence });
-            Error::ChildResultReplayFault { sequence }
+        child.result.deserialize_binding().map_err(|error| {
+            let value_kind_mismatch = is_avro_kind_mismatch(&error);
+            self.record_payload_binding_fault(PayloadBindingFault::Child {
+                sequence,
+                value_kind_mismatch,
+            });
+            Error::ChildResultReplayFault {
+                sequence,
+                value_kind_mismatch,
+            }
         })
     }
 
@@ -15408,9 +15475,27 @@ impl WorkflowContext {
             .take();
         Ok(fault.map(|fault| match fault {
             PayloadBindingFault::Activity(mismatch) => Error::PayloadTypeMismatch(mismatch),
-            PayloadBindingFault::Signal { sequence } => Error::SignalReplayFault { sequence },
-            PayloadBindingFault::Update { sequence } => Error::UpdateReplayFault { sequence },
-            PayloadBindingFault::Child { sequence } => Error::ChildResultReplayFault { sequence },
+            PayloadBindingFault::Signal {
+                sequence,
+                value_kind_mismatch,
+            } => Error::SignalReplayFault {
+                sequence,
+                value_kind_mismatch,
+            },
+            PayloadBindingFault::Update {
+                sequence,
+                value_kind_mismatch,
+            } => Error::UpdateReplayFault {
+                sequence,
+                value_kind_mismatch,
+            },
+            PayloadBindingFault::Child {
+                sequence,
+                value_kind_mismatch,
+            } => Error::ChildResultReplayFault {
+                sequence,
+                value_kind_mismatch,
+            },
         }))
     }
 
@@ -15597,9 +15682,18 @@ struct WorkflowState {
 #[derive(Debug)]
 enum PayloadBindingFault {
     Activity(PayloadTypeMismatch),
-    Signal { sequence: Option<u64> },
-    Update { sequence: Option<u64> },
-    Child { sequence: Option<u64> },
+    Signal {
+        sequence: Option<u64>,
+        value_kind_mismatch: bool,
+    },
+    Update {
+        sequence: Option<u64>,
+        value_kind_mismatch: bool,
+    },
+    Child {
+        sequence: Option<u64>,
+        value_kind_mismatch: bool,
+    },
 }
 
 /// `cancellation_reason` of an `ActivityCancelled` that the run's own close
@@ -16905,11 +16999,20 @@ impl SignalArguments {
     }
 
     fn bind<T: DeserializeOwned>(self, context: &WorkflowContext) -> Result<T> {
-        AvroValue::Array(self.values).deserialize().map_err(|_| {
-            let sequence = self.history_sequence;
-            context.record_payload_binding_fault(PayloadBindingFault::Signal { sequence });
-            Error::SignalReplayFault { sequence }
-        })
+        AvroValue::Array(self.values)
+            .deserialize_binding()
+            .map_err(|error| {
+                let sequence = self.history_sequence;
+                let value_kind_mismatch = is_avro_kind_mismatch(&error);
+                context.record_payload_binding_fault(PayloadBindingFault::Signal {
+                    sequence,
+                    value_kind_mismatch,
+                });
+                Error::SignalReplayFault {
+                    sequence,
+                    value_kind_mismatch,
+                }
+            })
     }
 }
 
@@ -19173,11 +19276,9 @@ impl ActivityCall {
         result: AvroValue,
         sequence: Option<u64>,
     ) -> Result<O> {
-        let bound = decode_caller_result(result, HandlerKind::Activity, &self.activity_type);
-        if let Err(Error::ResultDecoding {
-            rust_type, source, ..
-        }) = &bound
-        {
+        result.deserialize_binding().map_err(|error| {
+            let value_kind_mismatch = is_avro_kind_mismatch(&error);
+            let source = avro_binding_error(error);
             if !self.local {
                 self.ctx
                     .record_payload_binding_fault(PayloadBindingFault::Activity(
@@ -19185,13 +19286,14 @@ impl ActivityCall {
                             event: "ActivityCompleted".to_string(),
                             sequence,
                             activity_type: self.activity_type.clone(),
-                            rust_type: (*rust_type).to_string(),
+                            rust_type: std::any::type_name::<O>().to_string(),
                             message: source.to_string(),
+                            value_kind_mismatch,
                         },
                     ));
             }
-        }
-        bound
+            caller_result_decoding_error::<O>(HandlerKind::Activity, &self.activity_type, source)
+        })
     }
 
     fn poll_avro_value(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<AvroValue>> {
@@ -21209,6 +21311,7 @@ fn workflow_history_payload_error(
     }) {
         return Error::SignalReplayFault {
             sequence: recorded_history_sequence(event),
+            value_kind_mismatch: false,
         };
     }
     update_replay::payload_error(claimed_update, event, error)
@@ -21245,20 +21348,53 @@ fn is_payload_replay_fault(error: &Error) -> bool {
 }
 
 fn payload_replay_task_failure(error: &Error, protection: bool) -> Option<Value> {
-    Some(match error {
-        Error::PayloadTypeMismatch(mismatch) => mismatch.task_failure(protection),
-        Error::SignalReplayFault { sequence } => signal_replay_task_failure(*sequence),
-        Error::UpdateReplayFault { sequence } => update_replay::task_failure(*sequence),
-        Error::ChildResultReplayFault { sequence } => recorded_payload_task_failure(
-            *sequence,
-            "The worker could not decode the recorded child-workflow result.",
+    let (mut failure, value_kind_mismatch) = match error {
+        Error::PayloadTypeMismatch(mismatch) => return Some(mismatch.task_failure(protection)),
+        Error::SignalReplayFault {
+            sequence,
+            value_kind_mismatch,
+        } => (signal_replay_task_failure(*sequence), *value_kind_mismatch),
+        Error::UpdateReplayFault {
+            sequence,
+            value_kind_mismatch,
+        } => (update_replay::task_failure(*sequence), *value_kind_mismatch),
+        Error::ChildResultReplayFault {
+            sequence,
+            value_kind_mismatch,
+        } => (
+            recorded_payload_task_failure(
+                *sequence,
+                "The worker could not decode the recorded child-workflow result.",
+            ),
+            *value_kind_mismatch,
         ),
-        Error::RecordedExternalPayloadFault { sequence } => recorded_payload_task_failure(
-            Some(*sequence),
-            "The recorded external payload did not match its integrity reference.",
-        ),
+        Error::RecordedExternalPayloadFault {
+            sequence,
+            integrity,
+        } => {
+            let mut failure = recorded_payload_task_failure(
+                Some(*sequence),
+                "The recorded external payload did not match its integrity reference.",
+            );
+            match integrity {
+                ExternalPayloadIntegrityFailure::Sha256Mismatch => {
+                    failure["codec_error"] = json!("external_payload_sha256_mismatch");
+                }
+                ExternalPayloadIntegrityFailure::NativeRefusal => {
+                    // A Native refusal alone cannot establish a digest mismatch.
+                    failure["source_codec_error"] = json!("external_payload_integrity_mismatch");
+                }
+                ExternalPayloadIntegrityFailure::LengthMismatch
+                | ExternalPayloadIntegrityFailure::InvalidUtf8 => {}
+            }
+            return Some(failure);
+        }
         _ => return None,
-    })
+    };
+    if value_kind_mismatch {
+        failure["codec_error"] = json!("value_kind_mismatch");
+    }
+    Some(failure)
 }
 
 fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
@@ -28416,7 +28552,13 @@ mod tests {
                     .execute_workflow_task(workflow)
                     .expect_err("signal payload codec must precede unknown workflow outcome");
                 assert!(
-                    matches!(error, Error::SignalReplayFault { sequence: Some(5) }),
+                    matches!(
+                        error,
+                        Error::SignalReplayFault {
+                            sequence: Some(5),
+                            ..
+                        }
+                    ),
                     "{event_type}.{payload_field} returned an unrelated workflow error: {error}"
                 );
 

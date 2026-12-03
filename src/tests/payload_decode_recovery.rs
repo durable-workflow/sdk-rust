@@ -4,7 +4,7 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 
 const CORPUS: &str = include_str!("../../tests/fixtures/payload-decode-recovery-v1.json");
-// durable-workflow/.github at 37ad3ee60b2be001adeae8cb07f0ff7c11df7a2f.
+// durable-workflow/.github at 55eddb71adb9b493b1b622865b95315f3234ad61.
 const CORPUS_SHA256: &str = "14870e1ce672fe54ff26c3bb57ec6401152bdb019c1385ebc07350cc5d451852";
 const WORKFLOW: &str = "decode-recovery";
 const ACTIVITY: &str = "decode-recovery.map";
@@ -148,7 +148,7 @@ fn assert_fault(result: Result<Vec<Value>>, case: &Value) {
     assert_eq!(
         json!({
             "reason": failure["reason"], "sequence": failure["sequence"],
-            "codec_error": "value_kind_mismatch",
+            "codec_error": failure["codec_error"],
         }),
         case["expected_fault"]["failure"]
     );
@@ -217,6 +217,48 @@ fn shared_signal_input_fault_and_compatible_replay() {
 }
 
 #[test]
+fn malformed_signal_frames_do_not_report_a_value_kind_mismatch() {
+    let case = case("signal_input");
+    let mut malformed = task(&case, case["fault_checkpoint_sequence"].as_u64().unwrap());
+    let bad_frame = json!({"codec": "avro", "blob": "not-avro"});
+    malformed.signal_arguments = Some(bad_frame.clone());
+    malformed
+        .history_events
+        .iter_mut()
+        .find(|event| event.event_type == "SignalReceived")
+        .unwrap()
+        .payload["arguments"] = bad_frame;
+    let mut worker = worker();
+    worker.register_workflow(WORKFLOW, |_, _| async {
+        panic!("the malformed frame must be refused before the callback")
+    });
+
+    let error = worker.execute_workflow_task(malformed).unwrap_err();
+    assert!(matches!(
+        error,
+        Error::SignalReplayFault {
+            sequence: Some(4),
+            ..
+        }
+    ));
+    let failure = payload_replay_task_failure(&error, false).unwrap();
+    assert_eq!(failure["reason"], "payload_type_mismatch");
+    assert!(failure.get("codec_error").is_none());
+}
+
+#[test]
+fn serde_range_and_length_errors_are_not_kind_mismatches() {
+    let range = AvroValue::Long(300)
+        .deserialize_binding::<i8>()
+        .unwrap_err();
+    let length = AvroValue::Array(vec![AvroValue::Long(1)])
+        .deserialize_binding::<[i64; 2]>()
+        .unwrap_err();
+    assert!(!is_avro_kind_mismatch(&range));
+    assert!(!is_avro_kind_mismatch(&length));
+}
+
+#[test]
 fn shared_committed_update_input_fault_and_compatible_replay() {
     let case = case("update_input");
     let original = task(&case, case["fault_checkpoint_sequence"].as_u64().unwrap());
@@ -268,12 +310,12 @@ fn shared_child_result_fault_and_compatible_replay() {
 }
 
 const CLAIM: &str = "/api/worker/workflow-tasks/fixture-external";
+const EXTERNAL_PAYLOAD: &str = "/api/external-payloads/v1/ep_00000000000000000000000000";
 
 fn external_reply(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
     let fixture = case("external_payload");
     let sequence = fixture["fault_checkpoint_sequence"].as_u64().unwrap();
     let expected = &fixture["history"][sequence as usize - 1]["payload"]["external_storage"];
-    let stored = fixture["external_object"]["after_repair"].as_str().unwrap();
     match path {
         "/api/worker/workflow-tasks/poll" => {
             let mut modeled = fixture.clone();
@@ -301,15 +343,19 @@ fn external_reply(path: &str, body: &str, number: usize) -> Option<(&'static str
                 "run_status":"waiting","lease_expires_at":"2099-01-01T00:00:00Z","cancellation_request":null,
             }).to_string()))
         }
-        "/api/external-payloads/v1/ep_00000000000000000000000000" => {
-            if number <= 2 {
-                Some(("422 Unprocessable Entity", json!({
-                    "schema":"durable-workflow.v2.runtime-external-payload-error.v1",
-                    "reason":"external_payload_integrity_mismatch","status":422,"retryable":false,
-                }).to_string()))
+        EXTERNAL_PAYLOAD => {
+            let phase = if number <= 2 {
+                "before_repair"
             } else {
-                Some(("200 OK", stored.to_owned()))
-            }
+                "after_repair"
+            };
+            Some((
+                "200 OK",
+                fixture["external_object"][phase]
+                    .as_str()
+                    .unwrap()
+                    .to_owned(),
+            ))
         }
         "/api/worker/workflow-tasks/fixture-external/fail"
         | "/api/worker/workflow-tasks/fixture-external/complete" => {
@@ -324,8 +370,35 @@ fn external_reply(path: &str, body: &str, number: usize) -> Option<(&'static str
     }
 }
 
+fn native_external_reply(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    if path == EXTERNAL_PAYLOAD {
+        return Some((
+            "422 Unprocessable Entity",
+            json!({
+                "schema":"durable-workflow.v2.runtime-external-payload-error.v1",
+                "reason":"external_payload_integrity_mismatch","status":422,"retryable":false,
+            })
+            .to_string(),
+        ));
+    }
+    external_reply(path, body, number)
+}
+
+fn external_fixture_worker(server: &MockWorkerServer) -> Worker {
+    let mut worker =
+        Worker::new(Client::new(server.base_url()).unwrap(), "fixture").worker_id("fixture-worker");
+    worker.register_workflow(WORKFLOW, |context, _| async move {
+        let result = context
+            .activity_typed::<_, BTreeMap<String, String>>(ACTIVITY, ())
+            .await?;
+        context.sleep(Duration::from_secs(1)).await?;
+        Ok(json!(result))
+    });
+    worker
+}
+
 #[tokio::test]
-async fn shared_external_integrity_refusal_settles_only_the_current_claim() {
+async fn shared_external_digest_mismatch_settles_only_the_current_claim() {
     let fixture = case("external_payload");
     let content = &fixture["external_object"];
     let before = content["before_repair"].as_str().unwrap();
@@ -339,15 +412,7 @@ async fn shared_external_integrity_refusal_settles_only_the_current_claim() {
         request_override: Some(external_reply),
         ..Default::default()
     });
-    let mut running =
-        Worker::new(Client::new(server.base_url()).unwrap(), "fixture").worker_id("fixture-worker");
-    running.register_workflow(WORKFLOW, |context, _| async move {
-        let result = context
-            .activity_typed::<_, BTreeMap<String, String>>(ACTIVITY, ())
-            .await?;
-        context.sleep(Duration::from_secs(1)).await?;
-        Ok(json!(result))
-    });
+    let running = external_fixture_worker(&server);
     let fail = format!("{CLAIM}/fail");
     let complete = format!("{CLAIM}/complete");
     for attempt in 1..=2 {
@@ -365,10 +430,11 @@ async fn shared_external_integrity_refusal_settles_only_the_current_claim() {
         assert_eq!(
             json!({
                 "reason": report["failure"]["reason"], "sequence": report["failure"]["sequence"],
-                "codec_error": "external_payload_sha256_mismatch",
+                "codec_error": report["failure"]["codec_error"],
             }),
             fixture["expected_fault"]["failure"]
         );
+        assert!(report["failure"].get("source_codec_error").is_none());
         let encoded = report["failure"].to_string();
         assert!(!encoded.contains(before) && !encoded.contains(after));
         assert!(!encoded.contains("fixture://"));
@@ -382,4 +448,23 @@ async fn shared_external_integrity_refusal_settles_only_the_current_claim() {
         frame(&fixture["repair"]["recovered_payload"])
     );
     assert_eq!(server.request_count(&fail), 2);
+}
+
+#[tokio::test]
+async fn native_integrity_refusal_keeps_its_source_code_without_qualifying_the_digest() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(native_external_reply),
+        ..Default::default()
+    });
+    let running = external_fixture_worker(&server);
+    assert_eq!(running.run_once().await.unwrap(), 1);
+    let failure = server.request_body(&format!("{CLAIM}/fail"))["failure"].clone();
+    assert_eq!(failure["reason"], "payload_type_mismatch");
+    assert_eq!(failure["sequence"], 5);
+    assert_eq!(
+        failure["source_codec_error"],
+        "external_payload_integrity_mismatch"
+    );
+    assert!(failure.get("codec_error").is_none());
+    assert_eq!(server.request_count(&format!("{CLAIM}/complete")), 0);
 }

@@ -26,30 +26,22 @@ fn oversized() -> Error {
 const INTEGRITY_MISMATCH: &str =
     "external_payload_integrity_mismatch: runtime payload differs from its reference";
 
-fn integrity_mismatch() -> Error {
-    Error::Codec(INTEGRITY_MISMATCH.to_owned())
-}
-
-fn is_integrity_mismatch(error: &Error) -> bool {
-    match error {
-        Error::Codec(message) => message == INTEGRITY_MISMATCH,
-        Error::Http { status, body } if *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY => {
-            serde_json::from_str::<Value>(body).is_ok_and(|value| {
-                value["schema"] == "durable-workflow.v2.runtime-external-payload-error.v1"
-                    && value["reason"] == "external_payload_integrity_mismatch"
-            })
-        }
-        _ => false,
-    }
-}
-
-fn recorded_payload_error(sequence: Option<u64>, error: Error) -> Error {
+fn integrity_mismatch(sequence: Option<u64>, integrity: ExternalPayloadIntegrityFailure) -> Error {
     match sequence {
-        Some(sequence) if is_integrity_mismatch(&error) => {
-            Error::RecordedExternalPayloadFault { sequence }
-        }
-        _ => error,
+        Some(sequence) => Error::RecordedExternalPayloadFault {
+            sequence,
+            integrity,
+        },
+        None => Error::Codec(INTEGRITY_MISMATCH.to_owned()),
     }
+}
+
+fn native_integrity_refusal(status: reqwest::StatusCode, body: &str) -> bool {
+    status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
+        && serde_json::from_str::<Value>(body).is_ok_and(|value| {
+            value["schema"] == "durable-workflow.v2.runtime-external-payload-error.v1"
+                && value["reason"] == "external_payload_integrity_mismatch"
+        })
 }
 
 impl Reference {
@@ -129,9 +121,8 @@ impl Client {
                     blob.clone()
                 } else {
                     let blob = self
-                        .fetch_runtime_payload(&reference, protocol)
-                        .await
-                        .map_err(|error| recorded_payload_error(sequence, error))?;
+                        .fetch_runtime_payload(&reference, protocol, sequence)
+                        .await?;
                     // A claim can reuse verified immutable bytes during canonical
                     // refresh. Retention stays bounded; response limits still count hits.
                     if fetched.values().map(String::len).sum::<usize>()
@@ -153,6 +144,7 @@ impl Client {
         &self,
         reference: &Reference,
         protocol: RequestProtocol,
+        history_sequence: Option<u64>,
     ) -> Result<String> {
         // Only opaque IDs enter the URL; provider URIs and redirects are never followed.
         let mut request = self
@@ -207,17 +199,33 @@ impl Client {
             bytes.extend_from_slice(&chunk);
         }
         if !status.is_success() {
-            return Err(Error::Http {
-                status,
-                body: String::from_utf8_lossy(&bytes).into_owned(),
-            });
+            let body = String::from_utf8_lossy(&bytes).into_owned();
+            if history_sequence.is_some() && native_integrity_refusal(status, &body) {
+                return Err(integrity_mismatch(
+                    history_sequence,
+                    ExternalPayloadIntegrityFailure::NativeRefusal,
+                ));
+            }
+            return Err(Error::Http { status, body });
         }
-        if bytes.len() != reference.size_bytes
-            || format!("{:x}", Sha256::digest(&bytes)) != reference.sha256
-        {
-            return Err(integrity_mismatch());
+        if bytes.len() != reference.size_bytes {
+            return Err(integrity_mismatch(
+                history_sequence,
+                ExternalPayloadIntegrityFailure::LengthMismatch,
+            ));
         }
-        String::from_utf8(bytes).map_err(|_| integrity_mismatch())
+        if format!("{:x}", Sha256::digest(&bytes)) != reference.sha256 {
+            return Err(integrity_mismatch(
+                history_sequence,
+                ExternalPayloadIntegrityFailure::Sha256Mismatch,
+            ));
+        }
+        String::from_utf8(bytes).map_err(|_| {
+            integrity_mismatch(
+                history_sequence,
+                ExternalPayloadIntegrityFailure::InvalidUtf8,
+            )
+        })
     }
 }
 
