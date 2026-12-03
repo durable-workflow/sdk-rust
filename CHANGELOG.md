@@ -10,6 +10,15 @@
   retries. Remote activities and local activities on Servers advertising the
   terminal details field preserve those details through replay. (#410)
 
+## 5.2.1
+
+### Fixed
+
+- Worker authentication diagnostics name the runtime origin, namespace and
+  HTTP status. When a worker stops on HTTP 401 or 403, the diagnostic also names
+  the credential settings to check. The HTTP response body stays out of these
+  logs and remains available on any returned error. (#422)
+
 ## 5.2.0
 
 ### Security

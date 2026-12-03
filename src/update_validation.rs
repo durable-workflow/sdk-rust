@@ -14,8 +14,9 @@
 //! rejected update and is never delivered to workflow code.
 
 use crate::{
-    path_segment, AvroValue, Boundary, Client, Error, ManagedPollOutcome, QueryContext, QueryTask,
-    RegisteredQuery, RegistrationKind, RequestProtocol, Result, Worker,
+    authentication_status, log_endpoint_origin, path_segment, AvroValue, Boundary, Client, Error,
+    ManagedPollOutcome, QueryContext, QueryTask, RegisteredQuery, RegistrationKind,
+    RequestProtocol, Result, Worker,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -689,8 +690,8 @@ impl Worker {
                 Err((UPDATE_VALIDATOR_REJECTED | INVALID_SIGNAL_ARGUMENTS, _)) => "rejected",
                 Err(_) => "failed",
             }),
-            Err(error) => match fenced(&error) {
-                Some(reason) => {
+            Err(error) => match (fenced(&error), authentication_status(&error)) {
+                (Some(reason), _) => {
                     task_metrics.outcome("expired");
                     tracing::info!(
                         target: "durable_workflow::worker",
@@ -699,7 +700,14 @@ impl Worker {
                         "update validation completion was fenced"
                     )
                 }
-                None => tracing::warn!(
+                (None, Some(status)) => tracing::warn!(
+                    target: "durable_workflow::worker",
+                    runtime = %log_endpoint_origin(&self.client.base_url),
+                    namespace = ?self.namespace(),
+                    http_status = status,
+                    "authentication rejected while completing an update validation task"
+                ),
+                (None, None) => tracing::warn!(
                     target: "durable_workflow::worker",
                     update_validation_task_id = task_id.as_str(),
                     error = %error,

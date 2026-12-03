@@ -8036,7 +8036,7 @@ impl ClientBuilder {
         if self.danger_accept_invalid_certs {
             tracing::warn!(
                 target: "durable_workflow::tls",
-                endpoint = %tls_warning_endpoint(&base_url),
+                endpoint = %log_endpoint_origin(&base_url),
                 "TLS certificate and hostname verification is disabled for this client"
             );
             http = http.danger_accept_invalid_certs(true);
@@ -11071,12 +11071,9 @@ impl Worker {
                         }
                         Ok(None) => break,
                         Err(error) => {
-                            tracing::error!(
-                                target: "durable_workflow::worker",
-                                worker_id = %self.worker_id,
-                                task_queue = %self.task_queue,
-                                error = %error,
-                                "worker stopping: heartbeat failed with a non-retryable failure"
+                            self.log_fatal_failure(
+                                &error,
+                                "worker stopping: heartbeat failed with a non-retryable failure",
                             );
                             stop.store(true, Ordering::SeqCst);
                             join_pollers(workflow_poller.take(), activity_poller.take(), query_poller.take()).await?;
@@ -11345,7 +11342,7 @@ impl Worker {
                     task_id,
                     workflow_task_attempt = attempt,
                     run_id,
-                    error = %report,
+                    error = %self.client.worker_error_diagnostic(&report),
                     "the structural-limit workflow failure was not recorded"
                 );
                 Err(error)
@@ -12142,6 +12139,26 @@ impl Worker {
             && worker_error_is_transient(error)
     }
 
+    fn log_fatal_failure(&self, error: &Error, message: &'static str) {
+        if let Some(status) = authentication_status(error) {
+            tracing::error!(
+                target: "durable_workflow::worker",
+                runtime = %log_endpoint_origin(&self.client.base_url),
+                namespace = ?self.namespace(),
+                http_status = status,
+                "worker stopping after authentication was rejected. Check ClientBuilder::worker_token or the shared ClientBuilder::token."
+            );
+        } else {
+            tracing::error!(
+                target: "durable_workflow::worker",
+                worker_id = %self.worker_id,
+                task_queue = %self.task_queue,
+                error = %error,
+                "{message}"
+            );
+        }
+    }
+
     /// Whether a running worker keeps going after `error`, which escaped a
     /// poll lane: a transient waits out the shared jittered backoff; anything
     /// else is logged as fatal. Shutdown before or during the wait returns the
@@ -12156,13 +12173,7 @@ impl Worker {
             return false;
         }
         if !self.outlives(error) {
-            tracing::error!(
-                target: "durable_workflow::worker",
-                worker_id = %self.worker_id,
-                task_queue = %self.task_queue,
-                error = %error,
-                "worker stopping on a non-retryable failure"
-            );
+            self.log_fatal_failure(error, "worker stopping on a non-retryable failure");
             return false;
         }
         outage.failures = outage.failures.saturating_add(1);
@@ -13477,10 +13488,50 @@ fn default_worker_id() -> String {
 
 /// Only the endpoint origin, since base paths can contain namespace identities
 /// or proxy credentials that must not appear in logs.
-fn tls_warning_endpoint(base_url: &str) -> String {
+fn log_endpoint_origin(base_url: &str) -> String {
     match reqwest::Url::parse(base_url) {
         Ok(url) => url.origin().ascii_serialization(),
         Err(_) => "<unparseable base URL>".to_string(),
+    }
+}
+
+fn authentication_status(error: &Error) -> Option<u16> {
+    let status = match error {
+        Error::Http { status, .. } => status.as_u16(),
+        Error::Protocol(failure) => failure.status,
+        Error::QueryFailed(failure) => failure.status,
+        Error::ActivityTaskRejected(rejection) => rejection.status,
+        _ => return None,
+    };
+    matches!(status, 401 | 403).then_some(status)
+}
+
+struct WorkerErrorDiagnostic<'a> {
+    client: &'a Client,
+    error: &'a Error,
+}
+
+impl std::fmt::Display for WorkerErrorDiagnostic<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = authentication_status(self.error) {
+            write!(
+                formatter,
+                "authentication rejected by {} for namespace {:?} (HTTP {status})",
+                log_endpoint_origin(&self.client.base_url),
+                self.client.namespace,
+            )
+        } else {
+            std::fmt::Display::fmt(self.error, formatter)
+        }
+    }
+}
+
+impl Client {
+    fn worker_error_diagnostic<'a>(&'a self, error: &'a Error) -> WorkerErrorDiagnostic<'a> {
+        WorkerErrorDiagnostic {
+            client: self,
+            error,
+        }
     }
 }
 
@@ -39953,6 +40004,50 @@ mod tests {
         stop: Arc<AtomicBool>,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
         thread: Option<thread::JoinHandle<()>>,
+    }
+
+    struct WorkerLogCapture {
+        level: tracing::Level,
+        fields: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl WorkerLogCapture {
+        fn new(level: tracing::Level) -> Self {
+            Self {
+                level,
+                fields: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fields(&self) -> String {
+            self.fields.lock().unwrap().join(" ")
+        }
+    }
+
+    impl tracing::Subscriber for WorkerLogCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "durable_workflow::worker" && *metadata.level() == self.level
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    self.fields
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}={value:?}", field.name()));
+                },
+            );
+        }
     }
 
     type RequestOverride = fn(&str, &str, usize) -> Option<(&'static str, String)>;
