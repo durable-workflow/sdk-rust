@@ -200,23 +200,23 @@ async fn a_second_start_once_returns_the_existing_run_on_a_real_server() {
 #[ignore = "requires a Durable Workflow Server and the built laravel_app example"]
 async fn a_laravel_app_runs_workflows_on_a_real_server() {
     let queue = format!("laravel-e2e-{}", Uuid::new_v4().simple());
+    let runtime_url = required("DURABLE_WORKFLOW_RUNTIME_URL");
+    let runtime = url::Url::parse(&runtime_url).unwrap();
+    let host = &runtime[url::Position::BeforeHost..url::Position::AfterPort];
     let env = vec![
-        (
-            "DURABLE_WORKFLOW_RUNTIME_URL".to_owned(),
-            required("DURABLE_WORKFLOW_RUNTIME_URL"),
-        ),
+        ("DURABLE_WORKFLOW_RUNTIME_URL".to_owned(), runtime_url),
         (
             "DURABLE_WORKFLOW_TOKEN".to_owned(),
             required("DURABLE_WORKFLOW_TOKEN"),
         ),
         ("DURABLE_WORKFLOW_TASK_QUEUE".to_owned(), queue.clone()),
     ];
+    let startup_line = format!(
+        "Registered and polling: runtime={host} namespace=default queue={queue} workflows=[laravel.numbers, laravel.order] activities=[laravel.charge, laravel.json_numbers] credential_role=worker."
+    );
     let mut worker = WorkerProcess::spawn(&env);
-    worker
-        .wait_for_output(&format!(
-            "Starting Durable Workflow worker. namespace=\"default\" queue={queue:?}"
-        ))
-        .await;
+    worker.wait_for_output(&startup_line).await;
+    assert!(worker.stderr().lines().any(|line| line == startup_line));
 
     let app = support::app::configure()
         .replace_env(Env::from_iter(env.iter().cloned()))

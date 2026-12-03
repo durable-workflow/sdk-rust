@@ -40,15 +40,26 @@ impl WorkCommand {
         };
         let worker = workers.make(app, &options)?;
         let shutdown = console.trap_shutdown()?;
-        console.info(format!(
-            "Starting Durable Workflow worker. namespace={:?} queue={:?} workflows={:?} activities={:?}",
-            worker.namespace(),
-            worker.task_queue(),
-            worker.workflow_types(),
-            worker.activity_types(),
-        ));
         worker
-            .run_until(async move { shutdown.wait().await })
+            .run_until_with_registration(async move { shutdown.wait().await }, |_| {
+                let line = format!(
+                    "Registered and polling: runtime={} namespace={} queue={} workflows=[{}] activities=[{}] credential_role=worker.",
+                    workers.runtime_host(),
+                    worker.namespace(),
+                    worker.task_queue(),
+                    worker.workflow_types().join(", "),
+                    worker.activity_types().join(", "),
+                );
+                let mut output = String::with_capacity(line.len());
+                for character in line.chars() {
+                    if character.is_control() {
+                        output.extend(character.escape_debug());
+                    } else {
+                        output.push(character);
+                    }
+                }
+                console.info(output);
+            })
             .await
             .map_err(|error| workers.runtime_error(error))?;
         console.info("Durable Workflow worker stopped.");

@@ -6,6 +6,12 @@
 
 - Updated the exact Laravel for Rust dependency to 0.1.5. (#423)
 
+### Fixed
+
+- The worker prints the same `Registered and polling` line as Laravel for PHP
+  and Go after the runtime confirms registration. It includes the host, namespace,
+  queue, sorted workflow and activity names, and credential role. (#390)
+
 ## 0.4.0
 
 ### Added

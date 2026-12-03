@@ -180,6 +180,16 @@ impl DurableWorkflowWorkers {
         RuntimeContext::worker(&self.config).report(error)
     }
 
+    pub(crate) fn runtime_host(&self) -> String {
+        use url::Position;
+
+        self.config
+            .parsed_runtime_url()
+            .map_or_else(String::new, |url| {
+                url[Position::BeforeHost..Position::AfterPort].to_owned()
+            })
+    }
+
     /// The task queue a worker polls with `options`.
     #[must_use]
     pub fn task_queue(&self, options: &WorkerOptions) -> String {
