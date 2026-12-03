@@ -217,33 +217,48 @@ fn shared_signal_input_fault_and_compatible_replay() {
 }
 
 #[test]
-fn malformed_signal_frames_do_not_report_a_value_kind_mismatch() {
-    let case = case("signal_input");
-    let mut malformed = task(&case, case["fault_checkpoint_sequence"].as_u64().unwrap());
-    let bad_frame = json!({"codec": "avro", "blob": "not-avro"});
-    malformed.signal_arguments = Some(bad_frame.clone());
-    malformed
-        .history_events
-        .iter_mut()
-        .find(|event| event.event_type == "SignalReceived")
-        .unwrap()
-        .payload["arguments"] = bad_frame;
+fn codec_corpus_distinguishes_binding_refusal_from_a_truncated_frame() {
+    let codec_fixture: Value = serde_json::from_str(include_str!(
+        "../../tests/fixtures/codec-regressions/recorded-payload-binding-classification.json"
+    ))
+    .unwrap();
+    let evidence = &codec_fixture["recorded_binding"];
+    assert_eq!(evidence["declared_kind"], "map");
+    let wire = json!({"codec": DEFAULT_CODEC, "blob": codec_fixture["framing"]["wire_base64"]});
+    let decoded = decode_wire_avro_value(&wire, DEFAULT_CODEC).unwrap();
+    let arguments = encode_typed_envelope(&AvroValue::Array(vec![decoded]), DEFAULT_CODEC).unwrap();
+    let truncated = json!({"codec": DEFAULT_CODEC, "blob": evidence["truncated_frame_base64"]});
+    let template = case("signal_input");
+    let original = task(
+        &template,
+        template["fault_checkpoint_sequence"].as_u64().unwrap(),
+    );
     let mut worker = worker();
-    worker.register_workflow(WORKFLOW, |_, _| async {
-        panic!("the malformed frame must be refused before the callback")
+    worker.register_workflow(WORKFLOW, |context, _| async move {
+        context
+            .wait_signal_as::<(BTreeMap<String, i64>,)>(SIGNAL)
+            .await?;
+        Ok(json!(null))
     });
 
-    let error = worker.execute_workflow_task(malformed).unwrap_err();
-    assert!(matches!(
-        error,
-        Error::SignalReplayFault {
-            sequence: Some(4),
-            ..
-        }
-    ));
-    let failure = payload_replay_task_failure(&error, false).unwrap();
-    assert_eq!(failure["reason"], "payload_type_mismatch");
-    assert!(failure.get("codec_error").is_none());
+    for (envelope, expected) in [
+        (arguments, &evidence["decoded_value_codec_error"]),
+        (truncated, &evidence["truncated_frame_codec_error"]),
+    ] {
+        let mut delivery = original.clone();
+        delivery.signal_arguments = Some(envelope.clone());
+        delivery
+            .history_events
+            .iter_mut()
+            .find(|event| event.event_type == "SignalReceived")
+            .unwrap()
+            .payload["arguments"] = envelope;
+        let error = worker.execute_workflow_task(delivery).unwrap_err();
+        let failure = payload_replay_task_failure(&error, false).unwrap();
+        assert_eq!(failure["reason"], "payload_type_mismatch");
+        assert_eq!(failure["sequence"], evidence["sequence"]);
+        assert_eq!(&failure["codec_error"], expected);
+    }
 }
 
 #[test]
