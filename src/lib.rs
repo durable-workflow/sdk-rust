@@ -28145,16 +28145,14 @@ mod tests {
                     "signal_name": "empty",
                     payload_field: {"codec": codec, "blob": null}
                 });
-                let workflow = workflow_task(
-                    "missing",
-                    vec![history_event(event_type, payload.clone())],
-                    DEFAULT_CODEC,
-                );
+                let mut event = history_event(event_type, payload.clone());
+                event.raw.insert("sequence".into(), json!(5));
+                let workflow = workflow_task("missing", vec![event], DEFAULT_CODEC);
                 let error = worker
                     .execute_workflow_task(workflow)
                     .expect_err("signal payload codec must precede unknown workflow outcome");
                 assert!(
-                    error.to_string().contains("unsupported_payload_codec"),
+                    matches!(error, Error::SignalReplayFault { sequence: Some(5) }),
                     "{event_type}.{payload_field} returned an unrelated workflow error: {error}"
                 );
 
