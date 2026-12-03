@@ -271,7 +271,8 @@ impl WorkflowEnvironment {
                 payload["result"] = encode_typed_envelope(&result?, DEFAULT_CODEC)?;
                 return append(history, "ActivityCompleted", payload);
             };
-            let mut failure = ActivityError::from_error(&error, fallback);
+            // The in-memory runner sends nothing to a Server.
+            let mut failure = ActivityError::from_error(&error, fallback, false);
             failure.non_retryable |= excluded_failure(policy, &failure.exception_type);
             if local {
                 local_messages.push((
