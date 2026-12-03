@@ -92,7 +92,7 @@ fn assert_fixture_fault(error: Error, rust_type: &str) -> PayloadTypeMismatch {
     );
     assert_eq!(mismatch.activity_type, ACTIVITY);
     assert_eq!(mismatch.rust_type, rust_type);
-    let failure = mismatch.task_failure();
+    let failure = mismatch.task_failure(false);
     assert_eq!(failure["reason"], expected["failure"]["reason"]);
     assert_eq!(failure["sequence"], expected["failure"]["sequence"]);
     assert!(failure["sequence"].is_u64(), "sequence must be an integer");
@@ -133,7 +133,7 @@ fn caught_result_binding_mismatch_faults_the_task_without_commands() {
         .to_string()
         .starts_with("payload_type_mismatch: the ActivityCompleted result of activity"));
     assert_eq!(
-        mismatch.task_failure()["stack_trace"],
+        mismatch.task_failure(false)["stack_trace"],
         json!(mismatch.to_string())
     );
 }
@@ -165,7 +165,7 @@ fn unusable_result_sequences_still_fault_without_a_sequence() {
             panic!("expected a payload type mismatch for sequence {sequence}, got {error}");
         };
         assert_eq!(mismatch.sequence, None, "sequence {sequence}");
-        let failure = mismatch.task_failure();
+        let failure = mismatch.task_failure(false);
         assert_eq!(failure["reason"], "payload_type_mismatch");
         assert!(failure.get("sequence").is_none(), "sequence {sequence}");
     }
@@ -180,7 +180,7 @@ fn unusable_result_sequences_still_fault_without_a_sequence() {
         panic!("expected a payload type mismatch");
     };
     assert_eq!(mismatch.sequence, Some(i64::MAX as u64));
-    assert_eq!(mismatch.task_failure()["sequence"], json!(i64::MAX));
+    assert_eq!(mismatch.task_failure(false)["sequence"], json!(i64::MAX));
 }
 
 /// Repair markers that Native `blocks_replay` and the PHP Server look for in
@@ -241,7 +241,7 @@ fn task_fault_message_is_fixed_sdk_text_and_details_go_to_the_stack_trace() {
     else {
         panic!("expected a payload type mismatch");
     };
-    let failure = mismatch.task_failure();
+    let failure = mismatch.task_failure(false);
     assert_eq!(failure["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);
     assert_eq!(
         failure["message"],
@@ -271,7 +271,7 @@ fn marker_like_activity_names_and_decoder_text_stay_out_of_the_message() {
         rust_type: "InvalidArgument".into(),
         message: "unknown variant `ServerError`, expected `Approve`; ValidationException".into(),
     };
-    let failure = hostile.task_failure();
+    let failure = hostile.task_failure(false);
     assert_eq!(failure["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);
     let scanned = scanned_text(&failure);
     for marker in SERVER_REPAIR_MARKERS {
@@ -302,7 +302,7 @@ fn marker_like_activity_names_and_decoder_text_stay_out_of_the_message() {
     };
     assert!(serde.message.contains("ServerError"), "{}", serde.message);
     assert_eq!(
-        serde.task_failure()["message"],
+        serde.task_failure(false)["message"],
         PAYLOAD_TYPE_MISMATCH_MESSAGE
     );
 }
@@ -403,7 +403,7 @@ fn local_activity_result_binding_errors_are_unchanged() {
     assert!(remote.bind_result::<i64>(golden_map(), None).is_err());
     let mismatch = remote.ctx.take_payload_type_mismatch().unwrap().unwrap();
     assert_eq!(mismatch.sequence, None);
-    assert!(mismatch.task_failure().get("sequence").is_none());
+    assert!(mismatch.task_failure(false).get("sequence").is_none());
     assert_eq!(
         remote
             .bind_result::<BTreeMap<String, String>>(golden_map(), Some(5))
@@ -490,4 +490,131 @@ async fn managed_worker_reports_the_fault_on_the_fenced_failure_route() {
         .as_str()
         .unwrap()
         .contains("cannot bind to i64"));
+}
+
+/// A recorded string result that a `Decision` enum cannot bind.
+fn history_with_string_result(value: &str) -> Vec<HistoryEvent> {
+    let mut history = history_through_result();
+    history[4].payload["result"] = fixture_envelope(json!(value));
+    history
+}
+
+#[tokio::test]
+async fn unprotected_failures_keep_their_decoder_diagnostics() {
+    const VALUE: &str = "ServerError-visible-4242";
+    let mut worker = worker();
+    worker.register_workflow("bind", |ctx, _| async move {
+        let _ = ctx.activity_typed::<_, Decision>(ACTIVITY, ()).await;
+        Ok(json!("caught"))
+    });
+    worker.register_workflow("serde", |ctx, _| async move {
+        let value = ctx.activity(ACTIVITY, ()).await?;
+        let decision: Decision = serde_json::from_value(value)?;
+        Ok(json!(format!("{decision:?}")))
+    });
+
+    let Err(Error::PayloadTypeMismatch(mismatch)) =
+        worker.execute_workflow_task_decision(task("bind", history_with_string_result(VALUE)))
+    else {
+        panic!("expected a payload type mismatch");
+    };
+    let failure = mismatch.task_failure(false);
+    assert_eq!(failure["stack_trace"], json!(mismatch.to_string()));
+    // The Avro adapter's diagnostic names the recorded value.
+    assert!(failure["stack_trace"]
+        .as_str()
+        .unwrap()
+        .contains(&format!("Unknown variant {VALUE}")));
+
+    let commands = worker
+        .execute_workflow_task(task("serde", history_with_string_result(VALUE)))
+        .unwrap();
+    assert_eq!(commands[0]["type"], "fail_workflow");
+    let message = commands[0]["message"].as_str().unwrap();
+    assert!(
+        message.contains(&format!("unknown variant `{VALUE}`")),
+        "{message}"
+    );
+    assert!(!message.contains(PROTECTED_DIAGNOSTIC));
+    assert_eq!(commands[0]["exception"]["message"], commands[0]["message"]);
+}
+
+#[test]
+fn protection_withholds_only_decoder_diagnostics_from_reported_errors() {
+    const VALUE: &str = "secret-4242";
+    let serde = serde_json::from_value::<u64>(json!(VALUE)).unwrap_err();
+    let codec = || Error::Codec(format!("avro_value_type_mismatch: {VALUE}"));
+    let cases = vec![
+        (
+            Error::ResultDecoding {
+                operation: HandlerKind::Activity,
+                name: ACTIVITY.into(),
+                rust_type: "u64",
+                source: Box::new(codec()),
+            },
+            vec!["activity", ACTIVITY, "u64"],
+        ),
+        (
+            Error::HandlerType {
+                handler_kind: HandlerKind::Workflow,
+                handler_name: "checkout".into(),
+                value_kind: HandlerValueKind::Input,
+                rust_type: "(u64,)",
+                message: format!("invalid type: string {VALUE:?}"),
+            },
+            vec!["\"checkout\"", "(u64,)"],
+        ),
+        (
+            Error::ArgumentEncoding {
+                operation: "activity",
+                name: ACTIVITY.into(),
+                source: Box::new(codec()),
+            },
+            vec!["could not encode arguments for activity", ACTIVITY],
+        ),
+        (codec(), vec!["codec error"]),
+        (Error::Json(serde), vec!["json error"]),
+        (
+            Error::ParallelFailed(ParallelFailure {
+                group_id: "group-1".into(),
+                member_path: vec![0],
+                group_path: Vec::new(),
+                completed: Vec::new(),
+                cause: Box::new(codec()),
+            }),
+            vec!["parallel group group-1 member [0] failed: codec error"],
+        ),
+        (
+            Error::SagaCompensationFailed(SagaCompensationFailure {
+                initiating_failure: Box::new(codec()),
+                compensation_failure: Box::new(codec()),
+                compensation_activity_type: "refund".into(),
+                compensation_registration_order: 1,
+            }),
+            vec!["compensation activity refund (registration 1)"],
+        ),
+    ];
+    for (error, kept) in cases {
+        let open = reportable_error_message(&error, false);
+        assert_eq!(open, error.to_string());
+        assert!(open.contains(VALUE), "{open}");
+        let withheld = reportable_error_message(&error, true);
+        assert!(!withheld.contains(VALUE), "{withheld}");
+        assert!(withheld.contains(PROTECTED_DIAGNOSTIC), "{withheld}");
+        for structure in kept {
+            assert!(
+                withheld.contains(structure),
+                "{structure:?} missing: {withheld}"
+            );
+        }
+        let command = workflow_failure_command(&error, None, true);
+        assert!(!command.to_string().contains(VALUE), "{command}");
+        assert_eq!(command["message"], json!(withheld));
+        let command = workflow_failure_command(&error, None, false);
+        assert_eq!(command["message"], json!(open));
+    }
+
+    // Errors that carry no decoder diagnostic keep their text.
+    let other = Error::WorkerLoop("application error 4242".into());
+    assert_eq!(reportable_error_message(&other, true), other.to_string());
 }
