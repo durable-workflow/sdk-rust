@@ -5,7 +5,10 @@ Use one disposable Native Server and the PHP and Rust Laravel apps. The
 records the PHP fixture and the exact published package and Server versions.
 
 Create a fresh Laravel for Rust application with those Rust dependency
-versions. Copy `app.rs` into its `src/lib.rs` and keep the library target name
+versions. Install the integration as the README does, with `cargo add
+durable-workflow-laravel`. `app.rs` reaches the core SDK through the
+integration's re-export, so the application has no direct `durable-workflow`
+dependency. Copy `app.rs` into its `src/lib.rs` and keep the library target name
 `app`. Put the following entry point in `src/main.rs`.
 
 ```rust

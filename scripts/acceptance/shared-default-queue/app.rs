@@ -1,6 +1,6 @@
 use std::time::Duration;
 
-use durable_workflow::WorkflowResultOptions;
+use durable_workflow_laravel::durable_workflow::WorkflowResultOptions;
 use durable_workflow_laravel::{DurableWorkflow, DurableWorkflowServiceProvider, Error};
 use laravel::console::{Console, command};
 use laravel::prelude::Inject;
