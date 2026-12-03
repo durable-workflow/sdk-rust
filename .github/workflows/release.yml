@@ -27,7 +27,8 @@ concurrency:
 # per job, not per step:
 #   gate    - no credential: reproduce the tag's package with Cargo's full
 #             verify build, require the reviewed approval and an absent
-#             version, and hand the exact .crate on as a digest-bound artifact.
+#             version, verify cross-release replay, and hand the exact .crate
+#             on as a digest-bound artifact.
 #   publish - the only job with id-token and the credential. It runs no build,
 #             test or other crate code: it validates the handed-off .crate,
 #             reproduces it with --no-verify, requires it to equal the gate
@@ -130,6 +131,37 @@ jobs:
           RUST_SDK_APPROVED_PACKAGE_REPOSITORY: ${{ github.workspace }}/release-tools
           RUST_SDK_GATED_PACKAGE_FILE: ${{ github.workspace }}/gated-package.crate
         run: ../release-tools/scripts/ci/publish-rust-sdk.sh gate
+
+      - name: Check out the retained cross-release histories
+        if: steps.gate.outputs.publish_required == 'true'
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          repository: durable-workflow/.github
+          # Advance after the previous published crate's retained set merges.
+          ref: 62a69df04875b789a85a46657405cb865d90fcd2
+          path: replay-corpus
+          sparse-checkout: conformance/cross-release-replay
+          persist-credentials: false
+
+      - name: Qualify offline and restarted-worker replay in both directions
+        if: steps.gate.outputs.publish_required == 'true'
+        env:
+          RUSTUP_TOOLCHAIN: 1.86.0
+          RELEASE_CRATE_SHA256: ${{ steps.gate.outputs.crate_sha256 }}
+        run: |
+          python3 -I release-tools/scripts/acceptance/cross-release-replay/qualify.py \
+            --corpus replay-corpus/conformance/cross-release-replay \
+            --version "$RELEASE_TAG" --revision "$RELEASE_COMMIT" \
+            --checksum "$RELEASE_CRATE_SHA256" --archive gated-package.crate \
+            --out replay-evidence
+
+      - name: Retain the qualified cross-release histories and receipts
+        if: steps.gate.outputs.publish_required == 'true'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: rust-sdk-cross-release-replay-${{ inputs.release_tag }}
+          path: replay-evidence
+          if-no-files-found: error
 
       - name: Hand the gated package to the publish job
         id: gated-upload

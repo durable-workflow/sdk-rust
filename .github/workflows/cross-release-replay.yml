@@ -1,0 +1,57 @@
+name: Cross-release replay
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/acceptance/cross-release-replay/**'
+      - '.github/workflows/cross-release-replay.yml'
+      - '.github/workflows/release.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: cross-release-replay-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  reference-pair:
+    name: Published Rust 5.4.0 and 5.5.0 replay receipts
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          repository: durable-workflow/.github
+          ref: 62a69df04875b789a85a46657405cb865d90fcd2
+          path: replay-corpus
+          sparse-checkout: conformance/cross-release-replay
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7 # clean-trust
+        with:
+          clients: python,cargo,curl
+      - uses: dtolnay/rust-toolchain@4d407b29186a635f0cc27475ef0bc0ae605a8866 # 1.86.0
+      - name: Qualify the published archive as the candidate
+        env:
+          RUSTUP_TOOLCHAIN: 1.86.0
+        run: |
+          curl --fail --silent --show-error --max-time 60 --output published.crate \
+            https://static.crates.io/crates/durable-workflow/durable-workflow-5.5.0.crate
+          python3 -I scripts/acceptance/cross-release-replay/qualify.py \
+            --corpus replay-corpus/conformance/cross-release-replay \
+            --version 5.5.0 --revision ea48fa7e03e878238d996588f7ad7ae05fa5298f \
+            --checksum 5ab5feb37be7084d05676d009a94ea5f0cc9ca3763ed20465ac73a614d956513 \
+            --archive published.crate --out replay-evidence
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: rust-sdk-5.4.0-5.5.0-cross-release-replay
+          path: replay-evidence
+          if-no-files-found: error
