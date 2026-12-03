@@ -4,22 +4,40 @@
 
 ## 5.2.0
 
+### Security
+
+- With payload protection enabled, a worker no longer sends decoder, serde or
+  encoder diagnostics to the Server, since they can quote a decrypted value
+  (for example `Unknown variant ServerError-...`). Earlier releases sent that
+  text in plain text in the `message` and `exception.message` of a
+  `fail_workflow` command for an uncaught error (including nested cause and
+  saga compensation messages), in other workflow-task failure messages such as
+  a `workflow_entry_arguments_mismatch` refusal, and in an activity task
+  failure (an input that fails to decode, a result that fails to encode, or an
+  error a handler propagates). This release also covers the `stack_trace` of
+  the new `payload_type_mismatch` fault. The diagnostic is replaced with fixed
+  text. An application's own `ActivityError` message is sent as written. Every
+  `Error::Codec` text is withheld, including SDK checks that quote no value,
+  because decoder output arrives in the same variant. The operation, handler or
+  activity name, the Rust type name and the history sequence are kept. This
+  matches how protected query and update failures are reported. Workers
+  without payload protection send the same text as before. If protected
+  values may have reached Server failure records or logs this way, review who
+  can read them. (#411, #419)
+
 ### Added
 
 - `Worker::register_typed_activity_args` reads the complete positional activity
   argument list into a tuple or vector. Wrap a single list argument in a
-  one-element tuple when calling an activity from Rust. (#386)
-- Workers expose their namespace, task queue, and sorted workflow and activity
-  type names. (#390)
+  one-element tuple when calling an activity from Rust. Existing
+  registrations and outbound activity commands are unchanged. (#386)
+- `Worker::namespace`, `Worker::task_queue`, `Worker::workflow_types` and
+  `Worker::activity_types` return the worker's namespace, task queue, and
+  sorted registered workflow and activity type names. (#390)
 - `Client::start_workflow_with_duplicate_policy` selects how to handle an
-  existing workflow ID and returns the exact run and start outcome. (#407)
-
-### Fixed
-
-- Typed Rust maps accept an empty Avro list, including in nested fields supplied
-  by a PHP caller. (#387)
-- Argument encoding errors name the local operation and retain the codec cause.
-  Typed result conversion reports the requested Rust type. (#391)
+  existing workflow ID with an `OpenRunPolicy` and returns a
+  `WorkflowStartReceipt` with the exact run and its `WorkflowStartOutcome`.
+  (#407)
 
 ### Behavior changes
 
@@ -52,6 +70,7 @@
   `PayloadTypeMismatch` details and the `PAYLOAD_TYPE_MISMATCH` reason
   constant. Replays through the `testing` module return that error for such a
   task.
+
 ### Changed
 
 - Workflow starts omit the run and execution timeouts unless configured.
@@ -61,22 +80,21 @@
   This also applies to signal-with-start. Send or discard prepared
   signal-with-start records with either timeout omitted before rolling back to
   5.1.0 or earlier. Those versions reject the record during restore. (#404)
+- A typed activity, child workflow, signal or update call whose arguments
+  cannot be encoded now returns `Error::ArgumentEncoding`, which names the
+  calling operation and keeps the codec cause. Earlier releases returned
+  `Error::HandlerType`, which read as if the remote handler had rejected its
+  input. A typed result that cannot be converted at the call site returns
+  `Error::ResultDecoding` with the requested Rust type. `Error::HandlerType`
+  now covers only a handler that cannot decode its input or encode its result.
+  An activity that fails either way still reports a non-retryable
+  `ActivityCodecError`. (#391)
 
 ### Fixed
 
-- With payload protection enabled, a worker no longer sends decoder, serde or
-  encoder diagnostics to the Server, since they can quote a decrypted value
-  (for example `Unknown variant ServerError-...`). This covers a
-  `fail_workflow` command for an uncaught error, a workflow-task failure, the
-  `stack_trace` of a `payload_type_mismatch` fault, and an activity task
-  failure (an input that fails to decode, a result that fails to encode, or an
-  error a handler propagates). The diagnostic is replaced with fixed text. An
-  application's own `ActivityError` message is sent as written. Every
-  `Error::Codec` text is withheld, including SDK checks that quote no value,
-  because decoder output arrives in the same variant. The operation, handler or activity name, the Rust
-  type name and the history sequence are kept. This matches how protected
-  query and update failures are reported. Workers without payload protection
-  send the same text as before.
+- Typed Rust maps accept an empty Avro list, including in nested fields supplied
+  by a PHP caller. A non-empty list still fails for a map target, and a Rust
+  map is still sent as an Avro map. (#387)
 
 ## 5.1.0
 
