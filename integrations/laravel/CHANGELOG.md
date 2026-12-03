@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Updated the exact Laravel for Rust dependency to 0.1.5. (#423)
+
 ## 0.4.0
 
 ### Added
