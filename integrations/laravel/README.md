@@ -21,9 +21,14 @@ Coming from Laravel's own workflows? Read
 cargo add durable-workflow-laravel
 ```
 
-The integration re-exports Durable Workflow Rust SDK 5.1.0 or later in the 5.x series
-as `durable_workflow_laravel::durable_workflow`. Import `durable_workflow_laravel::prelude::*`
+Laravel integration 0.4.0 re-exports Durable Workflow Rust SDK 5.2.0 or later in the 5.x
+series as `durable_workflow_laravel::durable_workflow`. A new major release of the core SDK
+would be a breaking change for the integration. Import `durable_workflow_laravel::prelude::*`
 for the common workflow, activity and handler types.
+
+The optional `payload-protection`, `telemetry` and `metrics-prometheus` features enable the
+corresponding core SDK features. For example, run
+`cargo add durable-workflow-laravel --features payload-protection`.
 
 An application scaffolded with `laravel new --rust` already includes `laravel-rust`
 and `serde` with `derive`. Set the existing Laravel dependency's version to `=0.1.4`,
