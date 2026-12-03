@@ -274,7 +274,16 @@ impl WorkflowEnvironment {
             };
             // The in-memory runner sends nothing to a Server.
             let report = ActivityFailureReport::from_error(&error, fallback, false);
-            let details = report.details_envelope()?;
+            let details = if local {
+                report.details.and_then(|value| {
+                    local_activity::failure_details_envelope(
+                        value,
+                        local_activity::FAILURE_DETAILS_V1_MAX_BYTES,
+                    )
+                })
+            } else {
+                report.details_envelope()?
+            };
             let mut failure = report.metadata;
             failure.non_retryable |= excluded_failure(policy, &failure.exception_type);
             if local {

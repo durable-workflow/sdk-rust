@@ -45,7 +45,7 @@ impl ActivityError {
     ///
     /// Workers with payload protection enabled omit failure details. Local
     /// activities include details when the Server advertises the terminal
-    /// details field and the envelope fits the advertised byte limit.
+    /// details field and the value fits its size and structure limits.
     pub fn with_details(self, details: AvroValue) -> ActivityErrorWithContext {
         ActivityErrorWithContext {
             failure: self,

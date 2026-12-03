@@ -1,11 +1,11 @@
 //! Shared activity failure-envelope acceptance against isolated Native 3.35.0 or later.
 //! Use the same runtime variables as activity_failure_server. An installed
-//! consumer also copies fixtures/failure-envelope-v1.json and depends on
-//! serde with derive, serde_json, thiserror and tokio with macros, rt and time.
+//! consumer also copies both referenced fixtures and depends on serde with
+//! derive, serde_json, thiserror and tokio with macros, rt and time.
 
 use durable_workflow::{
-    json, ActivityError, ActivityOptions, ActivityRetryPolicy, AvroValue, Client, Error,
-    LocalActivityOptions, Value, Worker, WorkflowResultOptions,
+    decode_avro_value, json, ActivityError, ActivityOptions, ActivityRetryPolicy, AvroValue,
+    Client, Error, LocalActivityOptions, PayloadEnvelope, Value, Worker, WorkflowResultOptions,
 };
 use serde::Deserialize;
 use std::{
@@ -222,5 +222,114 @@ async fn check_shared_failures(local: bool, cooperative: bool) {
 async fn shared_application_failures_preserve_nested_classification() {
     for (local, cooperative) in [(false, false), (false, true), (true, false)] {
         check_shared_failures(local, cooperative).await;
+    }
+}
+
+#[derive(Deserialize)]
+struct StructureCase {
+    name: String,
+    expected: StructureAdmission,
+    envelope: PayloadEnvelope,
+}
+
+#[derive(Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum StructureAdmission {
+    Admitted,
+    Refused,
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server 3.35.0 or later"]
+async fn local_failure_details_follow_the_native_v1_structure_boundaries() {
+    // Shared producer contract from durable-workflow/server#1478 at da0dda8e.
+    let fixture: Value = serde_json::from_str(include_str!(
+        "fixtures/local-activity-failure-details-structure-v1.json"
+    ))
+    .unwrap();
+    let cases: Arc<[StructureCase]> =
+        serde_json::from_value::<Vec<StructureCase>>(fixture["cases"].clone())
+            .unwrap()
+            .into();
+    let calls: Arc<[_]> = (0..cases.len())
+        .map(|_| AtomicUsize::new(0))
+        .collect::<Vec<_>>()
+        .into();
+    let client = isolated_client();
+    let queue = format!(
+        "rust-local-failure-structure-{}",
+        durable_workflow::Uuid::new_v4()
+    );
+    let mut worker = Worker::new(client.clone(), &queue)
+        .poll_timeout(Duration::from_millis(10))
+        .local_activities(true);
+
+    worker.register_activity("local.failure.structure", {
+        let cases = cases.clone();
+        let calls = calls.clone();
+        move |_, arguments| {
+            let cases = cases.clone();
+            let calls = calls.clone();
+            async move {
+                let index = arguments[0].as_u64().unwrap() as usize;
+                calls[index].fetch_add(1, Ordering::SeqCst);
+                let details = decode_avro_value(&cases[index].envelope)?;
+                Err(
+                    ActivityError::new("ledger.check_failed", "The ledger check failed")
+                        .non_retryable(true)
+                        .with_details(details)
+                        .into(),
+                )
+            }
+        }
+    });
+    worker.register_workflow("tests.local-failure-structure", {
+        let cases = cases.clone();
+        move |ctx, _| {
+            let cases = cases.clone();
+            async move {
+                for (index, case) in cases.iter().enumerate() {
+                    let result = ctx
+                        .local_activity_with_options(
+                            "local.failure.structure",
+                            LocalActivityOptions::new().retry_policy(ActivityRetryPolicy::new(3)),
+                            json!([index]),
+                        )
+                        .await;
+                    let Err(Error::ActivityFailed(failure)) = result else {
+                        panic!("{} must retain its terminal failure", case.name);
+                    };
+                    assert_eq!(
+                        failure.exception_type.as_deref(),
+                        Some("ledger.check_failed")
+                    );
+                    assert_eq!(failure.message, "The ledger check failed");
+                    assert!(failure.non_retryable);
+                    assert_eq!(failure.attempt_number, Some(1));
+                    let details = failure
+                        .exception
+                        .as_ref()
+                        .and_then(|value| value.get("details"));
+                    match case.expected {
+                        StructureAdmission::Admitted => assert_eq!(
+                            details,
+                            Some(&serde_json::to_value(&case.envelope).unwrap()),
+                            "{}",
+                            case.name,
+                        ),
+                        StructureAdmission::Refused => assert!(details.is_none(), "{}", case.name),
+                    }
+                    // Commit this activity and catch it again on the next task.
+                    ctx.sleep(Duration::from_secs(1)).await?;
+                }
+                Ok(json!(cases.len()))
+            }
+        }
+    });
+    let result =
+        run_failure_workflow(worker, &client, "tests.local-failure-structure", &queue).await;
+    assert_eq!(result, json!(cases.len()));
+    for (case, calls) in cases.iter().zip(calls.iter()) {
+        assert_eq!(calls.load(Ordering::SeqCst), 1, "{}", case.name);
     }
 }

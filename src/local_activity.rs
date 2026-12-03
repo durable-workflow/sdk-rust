@@ -3,6 +3,9 @@ use super::*;
 const MAX_ATTEMPTS: u64 = 100;
 const MAX_HEARTBEATS: usize = 1000;
 const LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const FAILURE_DETAILS_V1_MAX_BYTES: usize = 64 * 1024;
+const FAILURE_DETAILS_V1_MAX_DEPTH: usize = 64;
+const FAILURE_DETAILS_V1_MAX_VALUES: usize = 16_384;
 
 pub(super) fn failure_details_limit(capabilities: &Value) -> Option<usize> {
     let details = &capabilities["local_activities"]["command"]["failure_details"];
@@ -12,6 +15,34 @@ pub(super) fn failure_details_limit(capabilities: &Value) -> Option<usize> {
     usize::try_from(details["max_envelope_bytes"].as_u64()?)
         .ok()
         .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(FAILURE_DETAILS_V1_MAX_BYTES))
+}
+
+pub(super) fn failure_details_envelope(value: &AvroValue, limit: usize) -> Option<Value> {
+    fn fits(value: &AvroValue, depth: usize, remaining: &mut usize) -> bool {
+        if depth > FAILURE_DETAILS_V1_MAX_DEPTH || *remaining == 0 {
+            return false;
+        }
+        *remaining -= 1;
+        match value {
+            AvroValue::Array(values) => {
+                values.iter().all(|child| fits(child, depth + 1, remaining))
+            }
+            AvroValue::Map(values) => values
+                .values()
+                .all(|child| fits(child, depth + 1, remaining)),
+            _ => true,
+        }
+    }
+
+    // Count the logical Values before encoding, with root depth zero and map
+    // keys excluded. This also bounds the recursive codec walk.
+    let mut remaining = FAILURE_DETAILS_V1_MAX_VALUES;
+    if !fits(value, 0, &mut remaining) {
+        return None;
+    }
+    let envelope = encode_typed_envelope(value, DEFAULT_CODEC).ok()?;
+    (serde_json::to_vec(&envelope).ok()?.len() <= limit).then_some(envelope)
 }
 
 /// Retry and timeout settings for an activity executed by the workflow worker.
@@ -561,7 +592,7 @@ impl Worker {
                         if timeout_kind == "heartbeat" && heartbeat_extended(&reports, request.options.heartbeat_timeout)? { continue; }
                         break Err(LocalAttemptFailure::timeout(timeout_kind));
                     },
-                    result = &mut future => break result.map_err(local_error),
+                    result = &mut future => break result.map_err(|error| local_error(error, failure_details_limit)),
                     _ = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
                         tokio::select! {
                             biased;
@@ -687,11 +718,8 @@ impl Worker {
                     }
                 }
                 wire["attempts"] = json!(attempts);
-                if let Some((details, limit)) = details.zip(failure_details_limit) {
-                    let envelope = encode_typed_envelope(&details, DEFAULT_CODEC)?;
-                    if serde_json::to_vec(&envelope)?.len() <= limit {
-                        wire["failure_details"] = envelope;
-                    }
+                if let Some(details) = details {
+                    wire["failure_details"] = details;
                 }
                 if !self
                     .admit_local_command(task, context, request.command_index, &mut wire, &messages)
@@ -756,7 +784,7 @@ impl Worker {
 struct LocalAttemptFailure {
     metadata: ActivityError,
     timeout_kind: Option<&'static str>,
-    details: Option<AvroValue>,
+    details: Option<Value>,
 }
 
 impl LocalAttemptFailure {
@@ -780,7 +808,7 @@ impl LocalAttemptFailure {
     }
 }
 
-fn local_error(error: Error) -> LocalAttemptFailure {
+fn local_error(error: Error, details_limit: Option<usize>) -> LocalAttemptFailure {
     // Workers refuse local activities under payload protection.
     let report = crate::activity_error::ActivityFailureReport::from_error(
         &error,
@@ -790,7 +818,10 @@ fn local_error(error: Error) -> LocalAttemptFailure {
     LocalAttemptFailure {
         metadata: report.metadata,
         timeout_kind: None,
-        details: report.details.cloned(),
+        details: report
+            .details
+            .zip(details_limit)
+            .and_then(|(details, limit)| failure_details_envelope(details, limit)),
     }
 }
 
