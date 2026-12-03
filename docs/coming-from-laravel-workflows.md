@@ -115,12 +115,14 @@ deduplicates request IDs (native Server 3.9.0 and later), and refuse to send oth
 
 ## Set up the integration
 
-Follow the [crate's installation steps](../integrations/laravel/README.md#install)
-for the SDK, Laravel for Rust and the Serde dependencies. Then register the
-provider.
+Run `cargo add durable-workflow-laravel` and import `durable_workflow_laravel::prelude::*`
+for the provider and common SDK types. An application scaffolded with `laravel new --rust`
+already has Laravel for Rust and Serde with `derive`. Pin the existing Laravel dependency to
+`=0.1.4`. See the [installation steps](../integrations/laravel/README.md#install)
+for an app created by hand. Then register the provider.
 
 ```rust
-use durable_workflow_laravel::DurableWorkflowServiceProvider;
+use durable_workflow_laravel::prelude::*;
 
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()

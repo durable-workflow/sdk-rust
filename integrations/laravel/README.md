@@ -19,25 +19,34 @@ Coming from Laravel's own workflows? Read
 
 ```sh
 cargo add durable-workflow-laravel
-cargo add durable-workflow --no-default-features
-cargo add laravel-rust@=0.1.4 --rename laravel
-cargo add serde --features derive
-cargo add serde_json
 ```
 
-Workflow and activity code uses the core `durable-workflow` crate too. Its default feature pins
-a dependency for Rust 1.86, which this crate doesn't need: it requires Rust 1.99 or newer, as
-Laravel for Rust does. Laravel for Rust is 0.1.x and its
-API may change in any minor release, so this crate pins `laravel-rust` 0.1.4 exactly. The core
-`durable-workflow` crate does not depend on Laravel.
+Laravel integration 0.4.0 re-exports Durable Workflow Rust SDK 5.2.0 or later in the 5.x
+series as `durable_workflow_laravel::durable_workflow`. A new major release of the core SDK
+would be a breaking change for the integration. Import `durable_workflow_laravel::prelude::*`
+for the common workflow, activity and handler types.
 
-The examples use `serde` with `derive` for request and result structs. The
-testing example imports `serde_json` directly.
+The optional `payload-protection`, `telemetry` and `metrics-prometheus` features enable the
+corresponding core SDK features. For example, run
+`cargo add durable-workflow-laravel --features payload-protection`.
+
+An application scaffolded with `laravel new --rust` already includes `laravel-rust`
+and `serde` with `derive`. Set the existing Laravel dependency's version to `=0.1.4`,
+keeping its features.
+
+### App dependencies
+
+In a manually created app, add these dependencies if needed.
+
+```sh
+cargo add laravel-rust@=0.1.4 --rename laravel
+cargo add serde --features derive
+```
 
 ## Register the provider
 
 ```rust
-use durable_workflow_laravel::DurableWorkflowServiceProvider;
+use durable_workflow_laravel::prelude::*;
 use serde::{Deserialize, Serialize};
 
 #[derive(Serialize, Deserialize)]
@@ -49,7 +58,7 @@ fn main() -> std::process::ExitCode {
     laravel::Application::configure()
         .with_providers(|providers| {
             providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, _app| {
-                worker.register_typed_workflow("orders.checkout", |ctx, order: Order| async move {
+                worker.register_typed_workflow("orders.checkout", |ctx: WorkflowContext, order: Order| async move {
                     ctx.activity_typed::<_, String>("orders.charge", order).await
                 });
                 worker.register_typed_activity("orders.charge", |_ctx, order: Order| async move {
@@ -241,9 +250,8 @@ Starting Durable Workflow worker. namespace="default" queue="orders" workflows=[
 ## Test with the fake
 
 ```rust
-use durable_workflow_laravel::DurableWorkflow;
+use durable_workflow_laravel::prelude::{DurableWorkflow, json};
 use laravel::testing::prelude::*;
-use serde_json::json;
 
 #[laravel::test]
 async fn checkout_starts_the_workflow(app: Application) {
