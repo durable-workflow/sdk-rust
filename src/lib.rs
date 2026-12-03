@@ -11824,7 +11824,8 @@ impl Worker {
     /// Send one activity settlement (complete or fail), resending the same
     /// report after a transient failure with the shared jittered backoff while
     /// the lease lasts. A maintained lease authority bounds this too: it ends
-    /// the publication when the claim is lost. The resend is idempotent: the
+    /// the publication when the claim is lost. Graceful shutdown also bounds
+    /// retries by the remaining drain period. The resend is idempotent: the
     /// Server's answer to a copy it already recorded counts as recorded.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn settle_activity_report<F, Fut>(
@@ -11861,7 +11862,13 @@ impl Worker {
                 .run_stop
                 .as_ref()
                 .is_some_and(|stop| stop.load(Ordering::SeqCst));
-            if !worker_error_is_transient(&error) || self.retry_policy.max_retries == 0 || stopping
+            let drain_deadline = self
+                .drain_deadline
+                .as_ref()
+                .and_then(|deadline| deadline.get());
+            if !worker_error_is_transient(&error)
+                || self.retry_policy.max_retries == 0
+                || (stopping && drain_deadline.is_none())
             {
                 return Err(error);
             }
@@ -11883,13 +11890,16 @@ impl Worker {
                 // No known lease: keep the ordinary bounded budget.
                 None => failures as usize > self.retry_policy.max_retries,
             };
-            if out_of_time {
+            let drain_budget_exhausted = drain_deadline.is_some_and(|deadline| {
+                delay >= deadline.saturating_duration_since(tokio::time::Instant::now())
+            });
+            if out_of_time || drain_budget_exhausted {
                 tracing::error!(
                     target: "durable_workflow::worker",
                     worker_id = %self.worker_id,
                     task_id,
                     error = %error,
-                    "activity outcome not delivered before its lease ended; the Server settles the attempt"
+                    "activity outcome cannot be retried within the lease or shutdown budget"
                 );
                 return Ok(ActivitySettlement::LeaseEnded);
             }
@@ -11904,8 +11914,9 @@ impl Worker {
             match &self.run_stop {
                 Some(stop) => {
                     tokio::select! {
+                        biased;
+                        _ = self.wait_for_poller_drain_end(stop, true) => return Err(error),
                         _ = server_retry_after::sleep(delay) => {}
-                        _ = wait_for_worker_stop(stop) => return Err(error),
                     }
                 }
                 None => server_retry_after::sleep(delay).await,
