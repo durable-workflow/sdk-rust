@@ -1,8 +1,26 @@
 use super::*;
 
+mod failure_details;
+
 const MAX_ATTEMPTS: u64 = 100;
 const MAX_HEARTBEATS: usize = 1000;
 const LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(1);
+pub(super) const FAILURE_DETAILS_V1_MAX_BYTES: usize = 64 * 1024;
+
+pub(super) fn failure_details_limit(capabilities: &Value) -> Option<usize> {
+    let details = &capabilities["local_activities"]["command"]["failure_details"];
+    if details["version"].as_u64() != Some(1) {
+        return None;
+    }
+    usize::try_from(details["max_envelope_bytes"].as_u64()?)
+        .ok()
+        .filter(|limit| *limit > 0)
+        .map(|limit| limit.min(FAILURE_DETAILS_V1_MAX_BYTES))
+}
+
+pub(super) fn failure_details_envelope(value: &AvroValue, limit: usize) -> Option<Value> {
+    failure_details::encode(value, limit)
+}
 
 /// Retry and timeout settings for an activity executed by the workflow worker.
 ///
@@ -248,6 +266,7 @@ impl Worker {
     pub(super) async fn execute_workflow_with_local_activities(
         &self,
         task: WorkflowTask,
+        failure_details_limit: Option<usize>,
     ) -> Result<Option<WorkflowTaskDecision>> {
         #[cfg(feature = "telemetry")]
         if let Some(telemetry) = &self.telemetry {
@@ -258,7 +277,9 @@ impl Worker {
                     false,
                     self.workflow_observations(&task),
                     async {
-                        let mut decision = self.intercepted_workflow_task(task).await?;
+                        let mut decision = self
+                            .intercepted_workflow_task(task, failure_details_limit)
+                            .await?;
                         if let Some(decision) = &mut decision {
                             self.stamp_observability_commands(&mut decision.commands);
                         }
@@ -267,18 +288,20 @@ impl Worker {
                 )
                 .await;
         }
-        self.intercepted_workflow_task(task).await
+        self.intercepted_workflow_task(task, failure_details_limit)
+            .await
     }
 
     /// One workflow task inside the user interceptor chain (telemetry stays outside).
     async fn intercepted_workflow_task(
         &self,
         task: WorkflowTask,
+        failure_details_limit: Option<usize>,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let context = self.workflow_task_interceptor_context(&task);
         self.intercept_workflow_task(
             context,
-            self.execute_workflow_with_local_activities_inner(task),
+            self.execute_workflow_with_local_activities_inner(task, failure_details_limit),
         )
         .await
     }
@@ -286,6 +309,7 @@ impl Worker {
     async fn execute_workflow_with_local_activities_inner(
         &self,
         task: WorkflowTask,
+        failure_details_limit: Option<usize>,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let (task, context, mut future) = match self.prepare_workflow_task_execution(task, None)? {
             PreparedWorkflowTask::Decision(decision) => return Ok(Some(decision)),
@@ -323,7 +347,7 @@ impl Worker {
             }
             for request in requests {
                 let Some((wire, result)) = self
-                    .execute_local_activity(&task, &context, &request)
+                    .execute_local_activity(&task, &context, &request, failure_details_limit)
                     .await?
                 else {
                     // Do not fail, complete, or continue the workflow after a
@@ -416,6 +440,7 @@ impl Worker {
         task: &WorkflowTask,
         context: &WorkflowContext,
         request: &Request,
+        failure_details_limit: Option<usize>,
     ) -> Result<Option<(Value, ActivityOutcome)>> {
         let mut wire = context
             .state
@@ -542,15 +567,15 @@ impl Worker {
                     _ = self.local_worker_stopped() => return Ok(None),
                     _ = &mut timeout => {
                         if timeout_kind == "heartbeat" && heartbeat_extended(&reports, request.options.heartbeat_timeout)? { continue; }
-                        break Err((format!("local activity exceeded {timeout_kind} timeout"), "LocalActivityTimeout".to_owned(), false, Some(timeout_kind)));
+                        break Err(LocalAttemptFailure::timeout(timeout_kind));
                     },
-                    result = &mut future => break result.map_err(local_error),
+                    result = &mut future => break result.map_err(|error| local_error(error, failure_details_limit)),
                     _ = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
                         tokio::select! {
                             biased;
                             _ = &mut timeout => {
                                 if timeout_kind == "heartbeat" && heartbeat_extended(&reports, request.options.heartbeat_timeout)? { continue; }
-                                break Err((format!("local activity exceeded {timeout_kind} timeout"), "LocalActivityTimeout".to_owned(), false, Some(timeout_kind)));
+                                break Err(LocalAttemptFailure::timeout(timeout_kind));
                             },
                             active = self.local_claim_is_active(task) => { if !active { return Ok(None); } }
                         }
@@ -565,11 +590,12 @@ impl Worker {
             };
             heartbeat_count += heartbeats.len();
             let outcome = if overflowed {
-                Err((
-                    "local activity exceeded 1000 heartbeat reports".into(),
-                    "LocalActivityHeartbeatLimit".into(),
-                    true,
-                    None,
+                Err(LocalAttemptFailure::application(
+                    ActivityError::new(
+                        "LocalActivityHeartbeatLimit",
+                        "local activity exceeded 1000 heartbeat reports",
+                    )
+                    .non_retryable(true),
                 ))
             } else {
                 outcome
@@ -584,17 +610,25 @@ impl Worker {
                     }
                     Err(error) => (
                         None,
-                        Some((
-                            error.to_string(),
-                            "LocalActivityResultCodecError".into(),
-                            true,
-                            None,
+                        Some(LocalAttemptFailure::application(
+                            ActivityError::new("LocalActivityResultCodecError", error.to_string())
+                                .non_retryable(true),
                         )),
                     ),
                 },
                 Err(failure) => (None, Some(failure)),
             };
-            if let Some((message, exception_type, mut non_retryable, timeout_kind)) = failure {
+            if let Some(failure) = failure {
+                let LocalAttemptFailure {
+                    metadata,
+                    timeout_kind,
+                    details,
+                } = failure;
+                let ActivityError {
+                    message,
+                    exception_type,
+                    mut non_retryable,
+                } = metadata;
                 non_retryable |= policy
                     .and_then(|policy| policy["non_retryable_error_types"].as_array())
                     .is_some_and(|types| {
@@ -661,6 +695,9 @@ impl Worker {
                     }
                 }
                 wire["attempts"] = json!(attempts);
+                if let Some(details) = details {
+                    wire["failure_details"] = details;
+                }
                 if !self
                     .admit_local_command(task, context, request.command_index, &mut wire, &messages)
                     .await?
@@ -671,6 +708,10 @@ impl Worker {
                 // Match the terminal fields Server persists. Database-generated
                 // execution/failure IDs are only available on committed replay.
                 let mut payload = wire.clone();
+                if let Some(details) = wire.get("failure_details") {
+                    payload["exception"] =
+                        json!({"details": details, "details_payload_codec": DEFAULT_CODEC});
+                }
                 if let Some(message) = payload["message"].as_str() {
                     payload["message"] =
                         json!(crate::failure_reporting::committed_message(message));
@@ -717,15 +758,48 @@ impl Worker {
     }
 }
 
-fn local_error(error: Error) -> (String, String, bool, Option<&'static str>) {
+struct LocalAttemptFailure {
+    metadata: ActivityError,
+    timeout_kind: Option<&'static str>,
+    details: Option<Value>,
+}
+
+impl LocalAttemptFailure {
+    fn application(metadata: ActivityError) -> Self {
+        Self {
+            metadata,
+            timeout_kind: None,
+            details: None,
+        }
+    }
+
+    fn timeout(kind: &'static str) -> Self {
+        Self {
+            metadata: ActivityError::new(
+                "LocalActivityTimeout",
+                format!("local activity exceeded {kind} timeout"),
+            ),
+            timeout_kind: Some(kind),
+            details: None,
+        }
+    }
+}
+
+fn local_error(error: Error, details_limit: Option<usize>) -> LocalAttemptFailure {
     // Workers refuse local activities under payload protection.
-    let failure = crate::ActivityError::from_error(&error, "RustActivityError", false);
-    (
-        failure.message,
-        failure.exception_type,
-        failure.non_retryable,
-        None,
-    )
+    let report = crate::activity_error::ActivityFailureReport::from_error(
+        &error,
+        "RustActivityError",
+        false,
+    );
+    LocalAttemptFailure {
+        metadata: report.metadata,
+        timeout_kind: None,
+        details: report
+            .details
+            .zip(details_limit)
+            .and_then(|(details, limit)| failure_details_envelope(details, limit)),
+    }
 }
 
 fn heartbeat_extended(reports: &Arc<Mutex<Heartbeats>>, timeout: Option<u64>) -> Result<bool> {

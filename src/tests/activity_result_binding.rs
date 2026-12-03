@@ -451,7 +451,10 @@ async fn managed_worker_reports_the_fault_on_the_fenced_failure_route() {
             .unwrap_or_default()))
     });
     let decision = worker
-        .execute_workflow_with_local_activities(task("incompatible", history_through_result()))
+        .execute_workflow_with_local_activities(
+            task("incompatible", history_through_result()),
+            None,
+        )
         .await
         .map(|decision| decision.expect("the task lease is held"));
 
