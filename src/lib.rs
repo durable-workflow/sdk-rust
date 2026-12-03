@@ -11706,7 +11706,7 @@ impl Worker {
             .is_some_and(|stop| stop.load(Ordering::SeqCst))
             || lease
                 .as_ref()
-                .is_some_and(|lease| lease.authority.admit().is_err())
+                .is_some_and(|lease| lease.authority.admit(self.drain_deadline.as_ref()).is_err())
         {
             task_metrics.outcome("expired");
             return Ok(ManagedPollOutcome::Handled);

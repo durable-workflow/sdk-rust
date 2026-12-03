@@ -117,7 +117,7 @@ def observed_runtime(origin, reports, hold_failure):
                         owner=selected["lease_owner"],
                     )
                 self.send_response(reply.status)
-                self.send_header("Content-Type", reply.getheader("Content-Type", "application/json"))
+                self.send_header("Content-Type", "application/json")
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)

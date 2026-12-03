@@ -7,6 +7,10 @@ validator at durable-workflow/.github commit
 container. It records original attempt identity, callback count, durable
 outcomes and elapsed time.
 
+The credential-free Worker lifecycle workflow calls `check-drain.sh`
+to build the exact registry counterfactual and source candidate, then
+retains their results with the run.
+
 Build the fixture consumer with Rust 1.86. The fixture manifest pins 5.5.0
 for the published counterfactual. To test the candidate, copy `fixture/`
 to a scratch directory and replace the registry dependency with a path to

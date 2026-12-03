@@ -4056,10 +4056,13 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
         }
     });
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
+    let draining = Arc::new(tokio::sync::Notify::new());
+    let drain_started = draining.clone();
     let running = tokio::spawn(async move {
         worker
             .run_until(async {
                 let _ = shutdown_rx.await;
+                drain_started.notify_one();
             })
             .await
     });
@@ -4090,6 +4093,11 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
     assert_eq!(entered, ["activity-1", "activity-2", "activity-3"]);
     assert_eq!(active.load(Ordering::SeqCst), 2);
     shutdown_tx.send(()).unwrap();
+    tokio::time::timeout(Duration::from_secs(3), draining.notified())
+        .await
+        .unwrap();
+    assert_eq!(active.load(Ordering::SeqCst), 2);
+    release.add_permits(2);
     tokio::time::timeout(Duration::from_secs(3), running)
         .await
         .unwrap()
@@ -4098,9 +4106,16 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
     assert_eq!(
         active.load(Ordering::SeqCst),
         0,
-        "shutdown must drop all managed callbacks"
+        "shutdown must settle all admitted callbacks"
     );
     let requests = server.requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.path.ends_with("/complete"))
+            .count(),
+        3,
+    );
     assert_eq!(
         requests
             .iter()
