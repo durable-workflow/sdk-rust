@@ -11,6 +11,8 @@
   one-element tuple when calling an activity from Rust. (#386)
 - Workers expose their namespace, task queue, and sorted workflow and activity
   type names. (#390)
+- `Client::start_workflow_with_duplicate_policy` selects how to handle an
+  existing workflow ID and returns the exact run and start outcome. (#407)
 
 ### Fixed
 
