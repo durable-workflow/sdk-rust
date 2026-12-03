@@ -26,6 +26,7 @@ pub(super) fn event_id(event: &HistoryEvent) -> Option<&str> {
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub(super) enum SettledArguments {
+    Succeeded,
     DecodeRefused,
     ProtectedFailure,
 }
@@ -33,13 +34,13 @@ pub(super) enum SettledArguments {
 pub(super) fn settled_arguments(events: &[HistoryEvent]) -> HashMap<String, SettledArguments> {
     events
         .iter()
-        .filter(|event| {
-            event.event_type == "UpdateCompleted" && !event.payload["failure_id"].is_null()
-        })
+        .filter(|event| event.event_type == "UpdateCompleted")
         .filter_map(|event| {
             let id = event_id(event)?;
             let exception_type = &event.payload["exception_type"];
-            let disposition = if exception_type == ARGUMENT_DECODE_FAILED {
+            let disposition = if event.payload["failure_id"].is_null() {
+                SettledArguments::Succeeded
+            } else if exception_type == ARGUMENT_DECODE_FAILED {
                 SettledArguments::DecodeRefused
             } else if exception_type.is_null()
                 && event.payload["exception_class"] == "ProtectedUpdateFailed"
@@ -61,6 +62,23 @@ pub(super) fn accepted_argument_disposition(
         return event_id(event).and_then(|id| settled.get(id).copied());
     }
     None
+}
+
+pub(super) fn require_committed_payload(
+    event: &HistoryEvent,
+    settled: &HashMap<String, SettledArguments>,
+) -> Result<()> {
+    let field = match event.event_type.as_str() {
+        "UpdateAccepted" => "arguments",
+        "UpdateCompleted" => "result",
+        _ => return Ok(()),
+    };
+    if event.payload.get(field).is_none()
+        && event_id(event).and_then(|id| settled.get(id)) == Some(&SettledArguments::Succeeded)
+    {
+        return Err(replay_fault(event));
+    }
+    Ok(())
 }
 
 pub(super) fn payload_error(claimed: Option<&str>, event: &HistoryEvent, error: Error) -> Error {

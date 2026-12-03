@@ -20990,6 +20990,7 @@ fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
         {
             continue;
         }
+        update_replay::require_committed_payload(event, &settled_updates)?;
         if let Err(error) = validate_history_event_payloads(event, &task.payload_codec) {
             return Err(update_replay::payload_error(
                 update_replay::claimed_id(task),

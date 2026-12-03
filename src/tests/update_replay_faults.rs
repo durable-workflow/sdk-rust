@@ -192,12 +192,22 @@ fn replay_reads_committed_update_payloads_without_calling_the_handler() {
         (
             0,
             "arguments",
-            json!({"codec":"synthetic-unsupported", "blob":"AA=="}),
+            Some(json!({"codec":"synthetic-unsupported", "blob":"AA=="})),
         ),
-        (2, "result", json!({"codec":"avro", "blob":"AA=="})),
+        (0, "arguments", None),
+        (2, "result", Some(json!({"codec":"avro", "blob":"AA=="}))),
+        (2, "result", None),
     ] {
         let mut incompatible = task.clone();
-        incompatible.history_events[index].payload[field] = envelope;
+        let payload = incompatible.history_events[index]
+            .payload
+            .as_object_mut()
+            .unwrap();
+        if let Some(envelope) = envelope {
+            payload.insert(field.into(), envelope);
+        } else {
+            payload.remove(field);
+        }
         let Err(Error::UpdateReplayFault { sequence: recorded }) =
             test_worker().execute_workflow_task(incompatible)
         else {
