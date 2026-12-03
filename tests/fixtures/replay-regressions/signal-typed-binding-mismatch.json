@@ -50,7 +50,7 @@
     {
       "sequence": 7,
       "event_type": "TimerFired",
-      "payload": {"sequence": 2, "timer_id": "finish"}
+      "payload": {"sequence": 2, "timer_id": "finish", "delay_seconds": 2}
     }
   ],
   "command_sequence": [],
