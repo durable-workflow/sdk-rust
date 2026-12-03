@@ -3,6 +3,7 @@
 use super::*;
 use crate::update_validation::{UPDATE_VALIDATION_WORKER_FAILED, UPDATE_VALIDATOR_REJECTED};
 use std::sync::atomic::AtomicUsize;
+use tracing::instrument::WithSubscriber;
 
 const WORKER: &str = "validator-worker";
 
@@ -353,6 +354,78 @@ async fn fenced_validation_completion_is_settled_not_a_worker_failure() {
         1
     );
     assert_eq!(worker.run_once().await.unwrap(), 0);
+}
+
+fn validation_auth_refusal(
+    path: &str,
+    _body: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
+    match path {
+        "/api/cluster/info" => Some(("200 OK", capable_info().to_string())),
+        "/api/worker/workflow-tasks/poll" if number == 1 => Some((
+            "200 OK",
+            json!({"task": validation_task("val-auth", "approve", 1)}).to_string(),
+        )),
+        "/api/worker/update-validation-tasks/val-auth/approve" => Some((
+            "401 Unauthorized",
+            json!({
+                "reason": "unauthorized",
+                "message": "synthetic validation response diagnostic",
+                "server_capabilities": {"fixture": true},
+            })
+            .to_string(),
+        )),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn validation_completion_authentication_warning_omits_the_response_body() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(validation_auth_refusal),
+        ..MockWorkerBehavior::default()
+    });
+    let runtime = server.base_url();
+    let client = Client::builder(&runtime)
+        .namespace("validation")
+        .build()
+        .unwrap();
+    let worker = with_limit_validator(order_worker(client));
+    worker.register().await.unwrap();
+
+    let log = Arc::new(WorkerLogCapture::new(tracing::Level::WARN));
+    assert_eq!(
+        worker
+            .run_once()
+            .with_subscriber(log.clone())
+            .await
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        server.request_count("/api/worker/update-validation-tasks/val-auth/approve"),
+        1
+    );
+    assert_eq!(worker.run_once().await.unwrap(), 0);
+
+    let fields = log.fields();
+    assert!(!fields.contains("server_capabilities"), "{fields}");
+    assert!(
+        !fields.contains("synthetic validation response diagnostic"),
+        "{fields}"
+    );
+    for expected in [
+        "authentication rejected while completing an update validation task",
+        format!("runtime={runtime}").as_str(),
+        "namespace=\"validation\"",
+        "http_status=401",
+    ] {
+        assert!(
+            fields.contains(expected),
+            "missing {expected:?} in {fields}"
+        );
+    }
 }
 
 #[tokio::test]

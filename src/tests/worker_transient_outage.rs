@@ -161,36 +161,6 @@ async fn auth_and_non_retryable_failures_stop_the_worker() {
     }
 }
 
-#[derive(Default)]
-struct WorkerErrorLog(std::sync::Mutex<Vec<String>>);
-
-impl tracing::Subscriber for WorkerErrorLog {
-    fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
-        metadata.target() == "durable_workflow::worker"
-            && *metadata.level() == tracing::Level::ERROR
-    }
-
-    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
-        tracing::span::Id::from_u64(1)
-    }
-
-    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
-    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
-    fn enter(&self, _: &tracing::span::Id) {}
-    fn exit(&self, _: &tracing::span::Id) {}
-
-    fn event(&self, event: &tracing::Event<'_>) {
-        event.record(
-            &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
-                self.0
-                    .lock()
-                    .unwrap()
-                    .push(format!("{}={value:?}", field.name()));
-            },
-        );
-    }
-}
-
 #[tokio::test]
 async fn worker_authentication_log_contains_context_without_response_body() {
     for (request, handler, expected_status) in [
@@ -215,7 +185,7 @@ async fn worker_authentication_log_contains_context_without_response_body() {
             .build()
             .unwrap();
         let worker = Worker::new(client, "rust-workers");
-        let log = Arc::new(WorkerErrorLog::default());
+        let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
         let error = tokio::time::timeout(
             Duration::from_secs(5),
             worker.run().with_subscriber(log.clone()),
@@ -224,7 +194,7 @@ async fn worker_authentication_log_contains_context_without_response_body() {
         .expect("authentication rejection must stop the worker")
         .expect_err(request);
 
-        let fields = log.0.lock().unwrap().join(" ");
+        let fields = log.fields();
         assert!(
             !fields.contains("server_capabilities"),
             "{request}: {fields}"
@@ -253,6 +223,35 @@ async fn worker_authentication_log_contains_context_without_response_body() {
         assert!(body.contains("server_capabilities"), "{request}");
         assert_eq!(server.request_count(request), 1, "{request}");
     }
+}
+
+#[test]
+fn auxiliary_worker_diagnostics_redact_only_authentication_errors() {
+    let client = Client::builder("https://workflow.example/proxy-path")
+        .namespace("finance")
+        .build()
+        .unwrap();
+    for status in [
+        reqwest::StatusCode::UNAUTHORIZED,
+        reqwest::StatusCode::FORBIDDEN,
+    ] {
+        let error = Error::Http {
+            status,
+            body: "synthetic diagnostic body".into(),
+        };
+        assert_eq!(
+            client.worker_error_diagnostic(&error).to_string(),
+            format!("authentication rejected by https://workflow.example for namespace \"finance\" (HTTP {})", status.as_u16()),
+        );
+    }
+    let unavailable = Error::Http {
+        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        body: "synthetic diagnostic body".into(),
+    };
+    assert_eq!(
+        client.worker_error_diagnostic(&unavailable).to_string(),
+        unavailable.to_string()
+    );
 }
 
 #[test]

@@ -11332,7 +11332,7 @@ impl Worker {
                     task_id,
                     workflow_task_attempt = attempt,
                     run_id,
-                    error = %report,
+                    error = %self.client.worker_error_diagnostic(&report),
                     "the structural-limit workflow failure was not recorded"
                 );
                 Err(error)
@@ -12129,14 +12129,7 @@ impl Worker {
     }
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {
-        let status = match error {
-            Error::Http { status, .. } => Some(status.as_u16()),
-            Error::Protocol(failure) => Some(failure.status),
-            Error::QueryFailed(failure) => Some(failure.status),
-            Error::ActivityTaskRejected(rejection) => Some(rejection.status),
-            _ => None,
-        };
-        if let Some(status @ (401 | 403)) = status {
+        if let Some(status) = authentication_status(error) {
             tracing::error!(
                 target: "durable_workflow::worker",
                 runtime = %log_endpoint_origin(&self.client.base_url),
@@ -13488,6 +13481,46 @@ fn log_endpoint_origin(base_url: &str) -> String {
     match reqwest::Url::parse(base_url) {
         Ok(url) => url.origin().ascii_serialization(),
         Err(_) => "<unparseable base URL>".to_string(),
+    }
+}
+
+fn authentication_status(error: &Error) -> Option<u16> {
+    let status = match error {
+        Error::Http { status, .. } => status.as_u16(),
+        Error::Protocol(failure) => failure.status,
+        Error::QueryFailed(failure) => failure.status,
+        Error::ActivityTaskRejected(rejection) => rejection.status,
+        _ => return None,
+    };
+    matches!(status, 401 | 403).then_some(status)
+}
+
+struct WorkerErrorDiagnostic<'a> {
+    client: &'a Client,
+    error: &'a Error,
+}
+
+impl std::fmt::Display for WorkerErrorDiagnostic<'_> {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if let Some(status) = authentication_status(self.error) {
+            write!(
+                formatter,
+                "authentication rejected by {} for namespace {:?} (HTTP {status})",
+                log_endpoint_origin(&self.client.base_url),
+                self.client.namespace,
+            )
+        } else {
+            std::fmt::Display::fmt(self.error, formatter)
+        }
+    }
+}
+
+impl Client {
+    fn worker_error_diagnostic<'a>(&'a self, error: &'a Error) -> WorkerErrorDiagnostic<'a> {
+        WorkerErrorDiagnostic {
+            client: self,
+            error,
+        }
     }
 }
 
@@ -39960,6 +39993,50 @@ mod tests {
         stop: Arc<AtomicBool>,
         requests: Arc<Mutex<Vec<CapturedRequest>>>,
         thread: Option<thread::JoinHandle<()>>,
+    }
+
+    struct WorkerLogCapture {
+        level: tracing::Level,
+        fields: std::sync::Mutex<Vec<String>>,
+    }
+
+    impl WorkerLogCapture {
+        fn new(level: tracing::Level) -> Self {
+            Self {
+                level,
+                fields: std::sync::Mutex::new(Vec::new()),
+            }
+        }
+
+        fn fields(&self) -> String {
+            self.fields.lock().unwrap().join(" ")
+        }
+    }
+
+    impl tracing::Subscriber for WorkerLogCapture {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            metadata.target() == "durable_workflow::worker" && *metadata.level() == self.level
+        }
+
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            event.record(
+                &mut |field: &tracing::field::Field, value: &dyn std::fmt::Debug| {
+                    self.fields
+                        .lock()
+                        .unwrap()
+                        .push(format!("{}={value:?}", field.name()));
+                },
+            );
+        }
     }
 
     type RequestOverride = fn(&str, &str, usize) -> Option<(&'static str, String)>;
