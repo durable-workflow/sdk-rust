@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.5.1
+
 ### Fixed
 
 - On graceful worker shutdown, admitted remote activities retain their
