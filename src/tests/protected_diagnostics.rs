@@ -68,7 +68,7 @@ fn no_arguments() -> Value {
 
 async fn settle(worker: &Worker, task: WorkflowTask) {
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .map(|decision| decision.expect("the task lease is held"));
     let settled = worker

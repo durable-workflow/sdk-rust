@@ -858,7 +858,7 @@ mod tests {
             expected
         );
         let decision = enabled
-            .execute_workflow_with_local_activities(task)
+            .execute_workflow_with_local_activities(task, None)
             .await
             .unwrap()
             .unwrap();

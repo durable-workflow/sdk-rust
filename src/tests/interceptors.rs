@@ -148,12 +148,12 @@ async fn workflow_task_interceptors_run_in_order_and_see_the_submitted_commands(
 
     let task = workflow_task(Vec::new());
     let expected = plain
-        .execute_workflow_with_local_activities(task.clone())
+        .execute_workflow_with_local_activities(task.clone(), None)
         .await
         .unwrap()
         .unwrap();
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -188,13 +188,13 @@ async fn workflow_task_context_carries_the_task_identity_and_replay_state() {
     register_ship_order(&mut worker);
 
     let first = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .unwrap()
         .unwrap();
     assert_eq!(first.commands[0]["type"], "schedule_activity");
     let replayed = worker
-        .execute_workflow_with_local_activities(workflow_task(replayed_history()))
+        .execute_workflow_with_local_activities(workflow_task(replayed_history()), None)
         .await
         .unwrap()
         .unwrap();
@@ -223,7 +223,7 @@ async fn a_core_workflow_task_error_reaches_the_worker_unchanged() {
     // No workflow registered: the core fails with WorkflowNotRegistered.
     let worker = recorded_worker(&events);
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("the core error is reported");
     assert!(
@@ -315,7 +315,7 @@ async fn stashed_outcome() -> Arc<Mutex<Option<WorkflowTaskOutcome>>> {
     let mut worker = tamper_worker("retain", &stash);
     register_ship_order(&mut worker);
     worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .unwrap()
         .unwrap();
@@ -332,12 +332,12 @@ async fn a_retained_outcome_cannot_change_the_submitted_commands() {
     register_ship_order(&mut plain);
     let task = workflow_task(replayed_history());
     let expected = plain
-        .execute_workflow_with_local_activities(task.clone())
+        .execute_workflow_with_local_activities(task.clone(), None)
         .await
         .unwrap()
         .unwrap();
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
@@ -354,7 +354,7 @@ async fn an_interceptor_cannot_swallow_a_core_error_with_another_outcome() {
     // Unregistered workflow: the core fails.
     let worker = tamper_worker("swallow", &stash);
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("the core failure is reported");
     assert!(
@@ -383,7 +383,7 @@ async fn skipping_next_fails_the_workflow_task_without_running_workflow_code() {
         async move { ctx.activity("ship", json!([])).await }
     });
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("skipping next fails the task");
     let Error::WorkflowTaskInterceptor(message) = &error else {
@@ -401,7 +401,7 @@ async fn skipping_next_fails_the_workflow_task_without_running_workflow_code() {
 
     let worker = tamper_worker("abandon", &stash);
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("an abandoned core fails the task");
     assert!(
@@ -423,7 +423,7 @@ async fn skipping_next_fails_the_workflow_task_without_running_workflow_code() {
         });
     register_ship_order(&mut worker);
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("a caught violation still fails the task");
     assert!(
@@ -442,7 +442,7 @@ async fn an_interceptor_error_after_the_core_fails_the_workflow_task_not_the_wor
     let mut worker = tamper_worker("fail-after-core", &stash);
     register_ship_order(&mut worker);
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("the interceptor error fails the task");
     assert!(
@@ -740,7 +740,7 @@ async fn a_retained_core_failure_cannot_change_the_reported_error() {
     // No workflow registered: the core fails with WorkflowNotRegistered.
     let worker = plain_worker().interceptor(RetainFailure(retained.clone()));
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("the core failure is reported");
     assert!(
@@ -766,7 +766,7 @@ async fn an_interceptor_error_before_next_is_part_of_the_task_failure() {
         async move { ctx.activity("ship", json!([])).await }
     });
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("the interceptor error fails the task");
     let Error::WorkflowTaskInterceptor(message) = &error else {
@@ -800,7 +800,7 @@ async fn a_core_dropped_partway_is_reported_as_abandoned() {
         async move { Ok(args) }
     });
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("an abandoned core fails the task");
     assert!(
@@ -832,7 +832,7 @@ async fn an_unpolled_next_blames_the_interceptor_that_dropped_it() {
     });
     register_ship_order(&mut worker);
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()))
+        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
         .await
         .expect_err("an unpolled next fails the task");
     let Error::WorkflowTaskInterceptor(message) = &error else {
@@ -920,7 +920,7 @@ async fn a_local_activity_runs_through_the_activity_hook_inside_the_workflow_tas
     task.task_id = "local-task".into();
     task.lease_owner = Some("interceptor-worker".into());
     let decision = worker
-        .execute_workflow_with_local_activities(task)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();

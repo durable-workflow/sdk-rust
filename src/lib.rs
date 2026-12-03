@@ -79,7 +79,7 @@ pub use update_validation::{
 pub use workflow_logging::{WorkflowLogger, WorkflowReplayState};
 
 pub use activity_checkpoint::{ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable};
-pub use activity_error::ActivityError;
+pub use activity_error::{ActivityError, ActivityErrorWithContext};
 pub use activity_retry::{ActivityAttemptLimit, ActivityRetryInfo};
 pub use cancellation_context::{
     CancellationCause, CancellationContext, CancellationLineage, ScopedCancellationContext,
@@ -455,6 +455,11 @@ pub enum Error {
     ActivityFailed(ActivityFailure),
     #[error(transparent)]
     ActivityError(#[from] ActivityError),
+    #[error(transparent)]
+    ActivityErrorWithContext(#[from] ActivityErrorWithContext),
+    /// An activity handler error with its original Rust source chain.
+    #[error("activity handler failed: {0}")]
+    ActivityHandler(#[source] Box<dyn std::error::Error + Send + Sync>),
     #[error(transparent)]
     NexusOperationFailed(Box<NexusOperationFailure>),
     #[error(transparent)]
@@ -2814,6 +2819,7 @@ fn reportable_error_message(error: &Error, protection: bool) -> String {
         } => format!("could not encode arguments for {operation} {name:?} ({PROTECTED_DIAGNOSTIC})"),
         Error::Codec(_) => format!("codec error: {PROTECTED_DIAGNOSTIC}"),
         Error::Json(_) => format!("json error: {PROTECTED_DIAGNOSTIC}"),
+        Error::ActivityHandler(_) => format!("activity handler failed: {PROTECTED_DIAGNOSTIC}"),
         Error::PayloadTypeMismatch(mismatch) => mismatch.protected_description(),
         Error::ParallelFailed(failure) => format!(
             "parallel group {} member {:?} failed: {}",
@@ -11258,6 +11264,10 @@ impl Worker {
         }
         let memo_updates_supported =
             runtime_supports_workflow_memo_updates(response.server_capabilities.as_ref());
+        let local_failure_details_limit = response
+            .server_capabilities
+            .as_ref()
+            .and_then(local_activity::failure_details_limit);
         self.observe_workflow_poll_capabilities(response.server_capabilities.as_ref());
         let Some(task) = response.task else {
             return Ok(ManagedPollOutcome::Idle);
@@ -11278,7 +11288,7 @@ impl Worker {
         let mut claimed_worker = self.clone();
         claimed_worker.ordered_condition_claim = pending_input;
         let decision = match claimed_worker
-            .execute_workflow_with_local_activities(task)
+            .execute_workflow_with_local_activities(task, local_failure_details_limit)
             .await
         {
             Ok(Some(decision)) => Ok(decision),
@@ -11726,11 +11736,12 @@ impl Worker {
                 settlement
             }
             Err(error) => {
-                let failure = ActivityError::from_error(
+                let failure = activity_error::ActivityFailureReport::from_error(
                     &error,
                     "RustActivityFailure",
                     self.client.protection_enabled(),
-                );
+                )
+                .into_wire()?;
                 self.settle_activity_report(
                     ActivityReport::Failed,
                     &task_id,
@@ -11738,11 +11749,11 @@ impl Worker {
                     &lease_owner,
                     lease_deadline,
                     || {
-                        self.client.fail_activity_task_with_error(
+                        self.client.fail_activity_task_with_failure(
                             &task_id,
                             &attempt_id,
                             &lease_owner,
-                            &failure,
+                            failure.clone(),
                         )
                     },
                 )

@@ -1921,11 +1921,12 @@ impl Worker {
             }
             Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
             Err(error) => {
-                let failure = crate::ActivityError::from_error(
+                let failure = crate::activity_error::ActivityFailureReport::from_error(
                     &error,
                     "RustActivityFailure",
                     self.client.protection_enabled(),
-                );
+                )
+                .into_wire()?;
                 self.settle_activity_report(
                     crate::ActivityReport::Failed,
                     &guard.task_id,
@@ -1933,11 +1934,11 @@ impl Worker {
                     &guard.owner,
                     lease_deadline,
                     || {
-                        self.client.fail_activity_task_with_error(
+                        self.client.fail_activity_task_with_failure(
                             &guard.task_id,
                             &guard.attempt_id,
                             &guard.owner,
-                            &failure,
+                            failure.clone(),
                         )
                     },
                 )

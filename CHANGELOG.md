@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Added
+
+- Activity handlers can wrap a classified `ActivityError` with a Rust cause
+  and attach Avro details. The innermost classified error supplies the portable
+  type, message and details. A stop flag on any classified layer prevents
+  retries. Remote activities and local activities on Servers advertising the
+  terminal details field preserve those details through replay. (#410)
+
+- `Error::update_execution_failure()` reads the failure receipt for an accepted
+  workflow update. Avro update handlers can return `Error::UpdateArgumentDecode`
+  when they cannot bind caller arguments. (#428)
+
 ### Fixed
 
 - Undecodable arguments for a newly claimed workflow update fail that update
