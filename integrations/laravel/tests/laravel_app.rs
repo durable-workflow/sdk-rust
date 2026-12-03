@@ -292,6 +292,7 @@ async fn stub_server() -> (String, Arc<Mutex<Vec<Captured>>>) {
 #[derive(Clone, Copy)]
 enum StubStart {
     Accept,
+    AcceptThenRefusePoll,
     RefuseAuth,
     ReturnOtherType,
     RefuseClosed,
@@ -349,7 +350,7 @@ async fn stub_server_with_start_reply(
                         "401 Unauthorized",
                         json!({"message":"untrusted response body"}),
                     ),
-                    StubStart::Accept => (
+                    StubStart::Accept | StubStart::AcceptThenRefusePoll => (
                         "200 OK",
                         json!({
                             "workflow_id": body["workflow_id"],
@@ -381,11 +382,16 @@ async fn stub_server_with_start_reply(
                 Some("/api/worker/register") => (
                     "200 OK",
                     json!({
-                        "registered":true,"namespace":"default","worker_id":body["worker_id"],
+                        "registered":true,"namespace":body["namespace"],"worker_id":body["worker_id"],
                         "task_queue":body["task_queue"],"protocol_version":"1.20",
                         "capability_manifest":body["capability_manifest"],
                     }),
                 ),
+                Some("/api/worker/workflow-tasks/poll" | "/api/worker/activity-tasks/poll")
+                    if matches!(start_reply, StubStart::AcceptThenRefusePoll) =>
+                {
+                    ("403 Forbidden", json!({ "message": "poll refused" }))
+                }
                 _ => ("200 OK", json!({ "request_id": body["request_id"] })),
             };
             observed.lock().unwrap().push(Captured {
@@ -491,6 +497,46 @@ async fn production_and_explicit_role_credentials_disable_the_development_defaul
 }
 
 #[laravel::test]
+async fn work_command_reports_the_confirmed_registration_in_portable_format() {
+    let (url, requests) = stub_server_with_start_reply(StubStart::AcceptThenRefusePoll).await;
+    let app = app(&[
+        ("DURABLE_WORKFLOW_RUNTIME_URL", &url),
+        ("DURABLE_WORKFLOW_NAMESPACE", "orders"),
+        ("DURABLE_WORKFLOW_WORKER_TOKEN", "test-worker-credential"),
+    ]);
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        app.command("durable-workflow:work --queue shipping --poll-timeout 1")
+            .into_future(),
+    )
+    .await
+    .expect("the command stops after the first poll refusal");
+    result.assert_exit_code(1);
+
+    let host = url.strip_prefix("http://").unwrap();
+    let output = result.error_output();
+    let lines = output
+        .lines()
+        .filter(|line| line.starts_with("Registered and polling:"))
+        .collect::<Vec<_>>();
+    assert_eq!(
+        lines,
+        [format!(
+            "Registered and polling: runtime={host} namespace=orders queue=shipping workflows=[laravel.numbers, laravel.order] activities=[laravel.charge, laravel.json_numbers] credential_role=worker."
+        )],
+    );
+    assert!(!output.contains("test-worker-credential"));
+    let requests = requests.lock().unwrap();
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.line.starts_with("POST /api/worker/register "))
+            .count(),
+        1,
+    );
+}
+
+#[laravel::test]
 async fn authentication_diagnostics_name_the_runtime_namespace_and_expected_role() {
     let (url, requests) = stub_server_with_start_reply(StubStart::RefuseAuth).await;
     let app = app(&[
@@ -522,6 +568,7 @@ async fn authentication_diagnostics_name_the_runtime_namespace_and_expected_role
 
     let worker = app.command("durable-workflow:work").await;
     worker.assert_exit_code(1);
+    assert!(!worker.error_output().contains("Registered and polling:"));
     for expected in [
         url.as_str(),
         "onboarding",
@@ -679,11 +726,7 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
     )
     .await
     .expect("the worker stops after the interrupt");
-    result.assert_error_output_contains(concat!(
-        "Starting Durable Workflow worker. namespace=\"orders\" queue=\"unreachable\" ",
-        "workflows=[\"laravel.numbers\", \"laravel.order\"] ",
-        "activities=[\"laravel.charge\", \"laravel.json_numbers\"]",
-    ));
+    assert!(!result.error_output().contains("Registered and polling:"));
     if result
         .error_output()
         .contains("Durable Workflow worker stopped.")

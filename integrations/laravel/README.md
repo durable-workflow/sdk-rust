@@ -297,12 +297,12 @@ The command builds a worker with the worker credential, runs the `worker` callba
 until Ctrl+C or SIGTERM. It then finishes its current tasks and exits with status 0. It refuses
 to start without registered workflows or activities, or with a handler name registered twice.
 
-At startup the worker prints the effective namespace, task queue, and sorted
-workflow and activity types. This is the output from the provider above with
-`--queue orders`.
+After the runtime confirms registration, the worker prints the runtime host,
+namespace, task queue, and sorted workflow and activity types. This is the
+output from the provider above with `--queue orders`.
 
 ```text
-Starting Durable Workflow worker. namespace="default" queue="orders" workflows=["orders.checkout"] activities=["orders.charge"]
+Registered and polling: runtime=localhost:8080 namespace=default queue=orders workflows=[orders.checkout] activities=[orders.charge] credential_role=worker.
 ```
 
 ## Test with the fake
