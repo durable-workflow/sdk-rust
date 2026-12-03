@@ -58,4 +58,4 @@ fi
 grep -F 'sigterm_drain: worker exited 0, durable outcome missing, scheduled retries 1' "$work_dir/5.5.0.log"
 python3 -I "$here/drain.py" --binary "$work_dir/candidate-worker" --corpus "$corpus" \
   --sdk-artifact "$work_dir/candidate-worker" --sdk-version "source-$(git -C "$repo" rev-parse HEAD)" \
-  --receipt "$work_dir/candidate.json"
+  --full-matrix --receipt "$work_dir/candidate.json"

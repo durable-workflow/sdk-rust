@@ -1,5 +1,5 @@
 use durable_workflow::{
-    json, ActivityError, ActivityOptions, ActivityRetryPolicy, Client,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, Client,
     CooperativeCancellationOptions, Error, Result, Worker,
 };
 use std::env;
@@ -36,20 +36,23 @@ async fn run_worker(
     let mut worker = Worker::new(client, queue)
         .worker_id(id)
         .poll_timeout(Duration::from_secs(1))
+        .max_concurrent_activity_tasks(1)
         .cooperative_cancellation(mode == "cancel" || mode == "cancel-driver");
     if matches!(mode, "driver" | "cancel-driver") {
+        let cancel = mode == "cancel-driver";
         let queue = queue.to_owned();
         worker.register_workflow(WORKFLOW, move |ctx, _| {
             let queue = queue.clone();
             async move {
-                ctx.activity_with_options(
-                    ACTIVITY,
-                    ActivityOptions::new().task_queue(queue).retry_policy(
-                        ActivityRetryPolicy::new(2).backoff_intervals([Duration::ZERO]),
-                    ),
-                    (),
-                )
-                .await
+                let options = ActivityOptions::new()
+                    .task_queue(queue)
+                    .retry_policy(ActivityRetryPolicy::new(2).backoff_intervals([Duration::ZERO]));
+                let options = if cancel {
+                    options.cancellation_policy(CancellationPolicy::WaitCancellationCompleted)
+                } else {
+                    options
+                };
+                ctx.activity_with_options(ACTIVITY, options, ()).await
             }
         });
     } else {
