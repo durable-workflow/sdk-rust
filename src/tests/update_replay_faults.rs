@@ -42,6 +42,7 @@ fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
     });
     for arguments in [
         json!({"codec":"avro", "blob":"synthetic invalid frame"}),
+        json!({"codec":"synthetic-unsupported", "blob":"AA=="}),
         encode_typed_envelope(&AvroValue::Array(vec![long_max()]), DEFAULT_CODEC).unwrap(),
     ] {
         let accepted = update_event(
@@ -117,6 +118,21 @@ fn a_recorded_success_checks_input_and_outcome_at_the_admission_boundary() {
         }),
     );
     let task = workflow_task(WORKFLOW, vec![accepted, applied, completed], DEFAULT_CODEC);
+
+    for (index, field) in [(0, "arguments"), (2, "result")] {
+        let mut incompatible = task.clone();
+        incompatible.history_events[index].payload[field]["codec"] = json!("synthetic-unsupported");
+        let Err(Error::UpdateReplayFault { reason, sequence }) =
+            test_worker().execute_workflow_task(incompatible)
+        else {
+            panic!("expected an unsupported update codec to fault the recorded event");
+        };
+        assert_eq!(reason, PAYLOAD_TYPE_MISMATCH);
+        assert_eq!(sequence, Some(accepted_sequence + index as u64));
+        assert!(!update_replay::task_failure(reason, sequence)
+            .to_string()
+            .contains("synthetic-unsupported"));
+    }
 
     for (behavior, expected) in [
         (HandlerBehavior::Compatible, None),
