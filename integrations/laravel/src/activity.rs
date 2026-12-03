@@ -235,8 +235,8 @@ mod tests {
             .create();
 
         for expected in [1, 2] {
-            let ids = in_scope(app.clone(), async || {
-                laravel::Result::Ok((instance().await, instance().await))
+            let ids = in_scope(app.clone(), async || -> laravel::Result<_> {
+                Ok((instance().await, instance().await))
             })
             .await
             .unwrap();
