@@ -613,6 +613,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.signal-external"
             | "corpus.activity-lease-loss"
             | "corpus.activity-result-type-mismatch"
+            | "corpus.activity-result-marker-type-mismatch"
             | "corpus.signal-external-applied-value"
             | "corpus.next-signal"
             | "corpus.condition-immediate"
@@ -1242,6 +1243,24 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     .await
                 {
                     Ok(value) => Ok(json!(value)),
+                    Err(_) => Ok(json!("caught")),
+                }
+            });
+        }
+        "corpus.activity-result-marker-type-mismatch" => {
+            // A declared type named like a Server repair marker must not reach
+            // the scanned failure message, or the task stops being redelivered.
+            #[derive(Deserialize)]
+            #[allow(dead_code)]
+            struct PaymentServerError {
+                code: String,
+            }
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                match ctx
+                    .activity_typed::<_, PaymentServerError>("corpus.decode-recovery.map", ())
+                    .await
+                {
+                    Ok(_) => Ok(json!("bound")),
                     Err(_) => Ok(json!("caught")),
                 }
             });

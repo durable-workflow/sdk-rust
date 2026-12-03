@@ -14,7 +14,7 @@ LARAVEL = ROOT / "integrations" / "laravel"
 
 
 def code_block(readme: str, section: str, language: str) -> str:
-    chapter = re.search(rf"^## {re.escape(section)}\n(.*?)(?=^## |\Z)", readme, re.M | re.S)
+    chapter = re.search(rf"^#{{2,3}} {re.escape(section)}\n(.*?)(?=^#{{2,3}} |\Z)", readme, re.M | re.S)
     if chapter is not None:
         block = re.search(rf"^```{language}\n(.*?)^```$", chapter[1], re.M | re.S)
         if block is not None:
@@ -50,15 +50,14 @@ def main() -> None:
             "}\n",
             encoding="utf-8",
         )
-        candidate = {"durable-workflow": ROOT, "durable-workflow-laravel": LARAVEL}
-        for line in code_block(readme, "Install", "sh").splitlines():
+        install = code_block(readme, "Install", "sh").split()
+        if install != ["cargo", "add", "durable-workflow-laravel"]:
+            raise ValueError("the integration is the only Durable Workflow dependency")
+        run(["cargo", "add", "--path", str(LARAVEL)], app)
+        for line in code_block(readme, "App dependencies", "sh").splitlines():
             command = shlex.split(line)
-            if command[:2] != ["cargo", "add"]:
+            if command[:2] != ["cargo", "add"] or command[2] == "durable-workflow":
                 raise ValueError(f"expected a cargo add command in the install example: {line}")
-            # Check the proposed SDK and integration while resolving Laravel,
-            # Serde and the other crates through the documented install commands.
-            if command[2] in candidate:
-                command[2:3] = ["--path", str(candidate[command[2]])]
             run(command, app)
 
         source = "use app as _;\n" + code_block(readme, "Register the provider", "rust")

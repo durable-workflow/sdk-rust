@@ -1032,6 +1032,22 @@ class ResultBindingRefusalEvidenceTest(unittest.TestCase):
         evidence = VALIDATOR._replay_fixture(self.fixture(), "binding.json", "rust")
         self.assertEqual(1, len(evidence))
 
+    def test_binding_refusal_may_pin_its_exact_failure_message(self) -> None:
+        fixture = self.fixture()
+        unpinned = VALIDATOR._replay_fixture(fixture, "binding.json", "rust")[0]
+        fixture["expected"]["task_failure"]["failure"]["message"] = "fixed SDK text"
+        pinned = VALIDATOR._replay_fixture(fixture, "pinned.json", "rust")[0]
+        self.assertNotEqual(unpinned.semantic_digest, pinned.semantic_digest)
+        for message in ("", 5, None):
+            with self.subTest(message=message):
+                fixture["expected"]["task_failure"]["failure"]["message"] = message
+                with self.assertRaises(VALIDATOR.CorpusError):
+                    VALIDATOR._replay_fixture(fixture, "invalid.json", "rust")
+        fixture["expected"]["task_failure"]["failure"]["message"] = "fixed SDK text"
+        fixture["expected"]["task_failure"]["failure"]["stack_trace"] = "details"
+        with self.assertRaises(VALIDATOR.CorpusError):
+            VALIDATOR._replay_fixture(fixture, "invalid.json", "rust")
+
     def test_binding_refusal_keeps_the_failure_sequence_in_its_identity(self) -> None:
         original = VALIDATOR._replay_fixture(self.fixture(), "binding.json", "rust")[0]
         fixture = self.fixture()
