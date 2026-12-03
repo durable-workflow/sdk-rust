@@ -11065,12 +11065,9 @@ impl Worker {
                         }
                         Ok(None) => break,
                         Err(error) => {
-                            tracing::error!(
-                                target: "durable_workflow::worker",
-                                worker_id = %self.worker_id,
-                                task_queue = %self.task_queue,
-                                error = %error,
-                                "worker stopping: heartbeat failed with a non-retryable failure"
+                            self.log_fatal_failure(
+                                &error,
+                                "worker stopping: heartbeat failed with a non-retryable failure",
                             );
                             stop.store(true, Ordering::SeqCst);
                             join_pollers(workflow_poller.take(), activity_poller.take(), query_poller.take()).await?;
@@ -12131,6 +12128,33 @@ impl Worker {
             && worker_error_is_transient(error)
     }
 
+    fn log_fatal_failure(&self, error: &Error, message: &'static str) {
+        let status = match error {
+            Error::Http { status, .. } => Some(status.as_u16()),
+            Error::Protocol(failure) => Some(failure.status),
+            Error::QueryFailed(failure) => Some(failure.status),
+            Error::ActivityTaskRejected(rejection) => Some(rejection.status),
+            _ => None,
+        };
+        if let Some(status @ (401 | 403)) = status {
+            tracing::error!(
+                target: "durable_workflow::worker",
+                runtime = %log_endpoint_origin(&self.client.base_url),
+                namespace = ?self.namespace(),
+                http_status = status,
+                "worker stopping after authentication was rejected. Check ClientBuilder::worker_token or the shared ClientBuilder::token."
+            );
+        } else {
+            tracing::error!(
+                target: "durable_workflow::worker",
+                worker_id = %self.worker_id,
+                task_queue = %self.task_queue,
+                error = %error,
+                "{message}"
+            );
+        }
+    }
+
     /// Whether a running worker keeps going after `error`, which escaped a
     /// poll lane: a transient waits out the shared jittered backoff; anything
     /// else is logged as fatal. Shutdown before or during the wait returns the
@@ -12145,30 +12169,7 @@ impl Worker {
             return false;
         }
         if !self.outlives(error) {
-            let status = match error {
-                Error::Http { status, .. } => Some(status.as_u16()),
-                Error::Protocol(failure) => Some(failure.status),
-                Error::QueryFailed(failure) => Some(failure.status),
-                Error::ActivityTaskRejected(rejection) => Some(rejection.status),
-                _ => None,
-            };
-            if let Some(status @ (401 | 403)) = status {
-                tracing::error!(
-                    target: "durable_workflow::worker",
-                    runtime = %log_endpoint_origin(&self.client.base_url),
-                    namespace = ?self.namespace(),
-                    http_status = status,
-                    "worker stopping after authentication was rejected. Check ClientBuilder::worker_token or the shared ClientBuilder::token."
-                );
-            } else {
-                tracing::error!(
-                    target: "durable_workflow::worker",
-                    worker_id = %self.worker_id,
-                    task_queue = %self.task_queue,
-                    error = %error,
-                    "worker stopping on a non-retryable failure"
-                );
-            }
+            self.log_fatal_failure(error, "worker stopping on a non-retryable failure");
             return false;
         }
         outage.failures = outage.failures.saturating_add(1);

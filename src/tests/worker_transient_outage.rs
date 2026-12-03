@@ -114,17 +114,27 @@ fn forbidden_registration(
     _body: &str,
     _number: usize,
 ) -> Option<(&'static str, String)> {
-    (path == "/api/worker/register").then(|| {
-        (
-            "403 Forbidden",
-            json!({
-                "reason": "forbidden",
-                "message": "synthetic response diagnostic",
-                "server_capabilities": {"fixture": true},
-            })
-            .to_string(),
-        )
-    })
+    (path == "/api/worker/register").then(|| authentication_refusal("403 Forbidden", "forbidden"))
+}
+
+fn unauthorized_heartbeat(
+    path: &str,
+    _body: &str,
+    _number: usize,
+) -> Option<(&'static str, String)> {
+    (path == HEARTBEAT).then(|| authentication_refusal("401 Unauthorized", "unauthorized"))
+}
+
+fn authentication_refusal(status: &'static str, reason: &str) -> (&'static str, String) {
+    (
+        status,
+        json!({
+            "reason": reason,
+            "message": "synthetic response diagnostic",
+            "server_capabilities": {"fixture": true},
+        })
+        .to_string(),
+    )
 }
 
 #[tokio::test]
@@ -183,46 +193,66 @@ impl tracing::Subscriber for WorkerErrorLog {
 
 #[tokio::test]
 async fn worker_authentication_log_contains_context_without_response_body() {
-    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-        request_override: Some(forbidden_registration),
-        ..MockWorkerBehavior::default()
-    });
-    let runtime = server.base_url();
-    let client = Client::builder(&runtime)
-        .namespace("onboarding")
-        .build()
-        .unwrap();
-    let worker = Worker::new(client, "rust-workers");
-    let log = Arc::new(WorkerErrorLog::default());
-    let error = tokio::time::timeout(
-        Duration::from_secs(5),
-        worker.run().with_subscriber(log.clone()),
-    )
-    .await
-    .expect("authentication rejection must stop the worker")
-    .expect_err("registration must be refused");
-
-    let fields = log.0.lock().unwrap().join(" ");
-    for expected in [
-        format!("runtime={runtime}").as_str(),
-        "namespace=\"onboarding\"",
-        "http_status=403",
-        "ClientBuilder::worker_token",
-        "ClientBuilder::token",
+    for (request, handler, expected_status) in [
+        (
+            "/api/worker/register",
+            forbidden_registration as RequestOverride,
+            reqwest::StatusCode::FORBIDDEN,
+        ),
+        (
+            HEARTBEAT,
+            unauthorized_heartbeat,
+            reqwest::StatusCode::UNAUTHORIZED,
+        ),
     ] {
-        assert!(
-            fields.contains(expected),
-            "missing {expected:?} in {fields}"
-        );
-    }
-    assert!(!fields.contains("server_capabilities"));
-    assert!(!fields.contains("synthetic response diagnostic"));
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            request_override: Some(handler),
+            ..MockWorkerBehavior::default()
+        });
+        let runtime = server.base_url();
+        let client = Client::builder(&runtime)
+            .namespace("onboarding")
+            .build()
+            .unwrap();
+        let worker = Worker::new(client, "rust-workers");
+        let log = Arc::new(WorkerErrorLog::default());
+        let error = tokio::time::timeout(
+            Duration::from_secs(5),
+            worker.run().with_subscriber(log.clone()),
+        )
+        .await
+        .expect("authentication rejection must stop the worker")
+        .expect_err(request);
 
-    let Error::Http { status, body } = error else {
-        panic!("expected the original HTTP error, got {error:?}");
-    };
-    assert_eq!(status, reqwest::StatusCode::FORBIDDEN);
-    assert!(body.contains("server_capabilities"));
+        let fields = log.0.lock().unwrap().join(" ");
+        assert!(
+            !fields.contains("server_capabilities"),
+            "{request}: {fields}"
+        );
+        assert!(
+            !fields.contains("synthetic response diagnostic"),
+            "{request}: {fields}"
+        );
+        for expected in [
+            format!("runtime={runtime}").as_str(),
+            "namespace=\"onboarding\"",
+            format!("http_status={}", expected_status.as_u16()).as_str(),
+            "ClientBuilder::worker_token",
+            "ClientBuilder::token",
+        ] {
+            assert!(
+                fields.contains(expected),
+                "{request}: missing {expected:?} in {fields}"
+            );
+        }
+
+        let Error::Http { status, body } = error else {
+            panic!("{request}: expected the original HTTP error, got {error:?}");
+        };
+        assert_eq!(status, expected_status, "{request}");
+        assert!(body.contains("server_capabilities"), "{request}");
+        assert_eq!(server.request_count(request), 1, "{request}");
+    }
 }
 
 #[test]
