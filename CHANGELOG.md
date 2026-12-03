@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- `Error::update_execution_failure()` reads the failure receipt for an accepted
+  workflow update. Avro update handlers can return `Error::UpdateArgumentDecode`
+  when they cannot bind caller arguments. (#428)
+
+### Fixed
+
+- Undecodable arguments for a newly claimed workflow update fail that update
+  with fixed text. A worker checking committed updates reports a recoverable
+  task fault for undecodable history or a missing handler. A changed handler
+  outcome for a recorded success reports `recorded_command_detail_mismatch`.
+  Update handlers must be deterministic because they can run again on replay.
+  (#428)
+
 ## 5.3.0
 
 ### Added
@@ -19,19 +34,6 @@
   the worker omits details and still reports the type, message and stop flag.
   Workers with payload protection omit details. `Error` gains the
   `ActivityErrorWithContext` and `ActivityHandler` variants. (#410)
-
-- `Error::update_execution_failure()` reads the failure receipt for an accepted
-  workflow update. Avro update handlers can return `Error::UpdateArgumentDecode`
-  when they cannot bind caller arguments. (#428)
-
-### Fixed
-
-- Undecodable arguments for a newly claimed workflow update fail that update
-  with fixed text. A worker checking committed updates reports a recoverable
-  task fault for undecodable history or a missing handler. A changed handler
-  outcome for a recorded success reports `recorded_command_detail_mismatch`.
-  Update handlers must be deterministic because they can run again on replay.
-  (#428)
 
 ## 5.2.1
 
