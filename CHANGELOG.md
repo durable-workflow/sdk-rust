@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Fixed
+
+- If a worker cannot decode a committed signal payload, it faults the workflow
+  task with `payload_type_mismatch` and the recorded history sequence. A
+  compatible worker can resume the run. (#431)
+
 ## 5.4.0
 
 ### Added
