@@ -165,6 +165,38 @@ fn check_activity_numbers_with_python(payload: &str) {
 }
 
 #[laravel::test]
+#[ignore = "requires a Durable Workflow Server"]
+async fn a_second_start_once_returns_the_existing_run_on_a_real_server() {
+    let queue = format!("laravel-start-once-{}", Uuid::new_v4().simple());
+    let app = support::app::configure()
+        .replace_env(Env::from_iter([
+            (
+                "DURABLE_WORKFLOW_RUNTIME_URL",
+                required("DURABLE_WORKFLOW_RUNTIME_URL"),
+            ),
+            ("DURABLE_WORKFLOW_TOKEN", required("DURABLE_WORKFLOW_TOKEN")),
+            ("DURABLE_WORKFLOW_TASK_QUEUE", queue),
+        ]))
+        .create();
+    let workflows = app.resolve::<DurableWorkflow>().await;
+    let id = format!("start-once-{}", Uuid::new_v4().simple());
+    let (first, newly_started) = workflows
+        .start_once(&id, ORDER_WORKFLOW, Order { id: 1, cents: 500 })
+        .await
+        .unwrap();
+    assert!(newly_started);
+    let (second, newly_started) = workflows
+        .start_once(&id, ORDER_WORKFLOW, Order { id: 1, cents: 700 })
+        .await
+        .unwrap();
+    assert!(!newly_started);
+    assert!(first.run_id().is_some());
+    assert_eq!(first.run_id(), second.run_id());
+    let description = second.handle().unwrap().describe().await.unwrap();
+    assert_eq!(description.raw["run_count"], 1);
+}
+
+#[laravel::test]
 #[ignore = "requires a Durable Workflow Server and the built laravel_app example"]
 async fn a_laravel_app_runs_workflows_on_a_real_server() {
     let queue = format!("laravel-e2e-{}", Uuid::new_v4().simple());

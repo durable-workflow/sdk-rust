@@ -22,6 +22,15 @@ pub enum Error {
         /// The original SDK error, available for programmatic inspection.
         sdk_error: durable_workflow::Error,
     },
+    /// An active run reserves this workflow ID for a different workflow type.
+    WorkflowIdReservedForType {
+        /// The ID supplied by the caller.
+        workflow_id: String,
+        /// The type of the active run.
+        reserved_type: String,
+        /// The type the caller asked to start.
+        requested_type: String,
+    },
     /// The Durable Workflow configuration is invalid.
     Config(String),
     /// A value didn't convert to or from JSON.
@@ -34,6 +43,21 @@ pub enum Error {
 pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
+    pub(crate) fn check_start_once_type(
+        workflow_id: &str,
+        reserved_type: &str,
+        requested_type: &str,
+    ) -> Result<()> {
+        if reserved_type != requested_type {
+            return Err(Self::WorkflowIdReservedForType {
+                workflow_id: workflow_id.to_owned(),
+                reserved_type: reserved_type.to_owned(),
+                requested_type: requested_type.to_owned(),
+            });
+        }
+        Ok(())
+    }
+
     /// The SDK error, when this error came from the SDK.
     #[must_use]
     pub fn sdk(&self) -> Option<&durable_workflow::Error> {
@@ -52,6 +76,14 @@ impl fmt::Display for Error {
         match self {
             Self::Sdk(error) => write!(f, "{error}"),
             Self::Runtime { message, .. } => f.write_str(message),
+            Self::WorkflowIdReservedForType {
+                workflow_id,
+                reserved_type,
+                requested_type,
+            } => write!(
+                f,
+                "Workflow instance {workflow_id:?} is reserved for durable type {reserved_type:?} and cannot be reused for {requested_type:?}"
+            ),
             Self::Config(message) => write!(f, "invalid Durable Workflow configuration: {message}"),
             Self::Json(error) => write!(f, "Durable Workflow value conversion failed: {error}"),
             Self::Fake(message) => f.write_str(message),
@@ -66,6 +98,16 @@ impl fmt::Debug for Error {
             Self::Runtime { message, .. } => {
                 f.debug_struct("Runtime").field("message", message).finish()
             }
+            Self::WorkflowIdReservedForType {
+                workflow_id,
+                reserved_type,
+                requested_type,
+            } => f
+                .debug_struct("WorkflowIdReservedForType")
+                .field("workflow_id", workflow_id)
+                .field("reserved_type", reserved_type)
+                .field("requested_type", requested_type)
+                .finish(),
             Self::Config(message) => f.debug_tuple("Config").field(message).finish(),
             Self::Json(error) => f.debug_tuple("Json").field(error).finish(),
             Self::Fake(message) => f.debug_tuple("Fake").field(message).finish(),
@@ -80,7 +122,10 @@ impl std::error::Error for Error {
             Self::Json(error) => Some(error),
             // Laravel includes this chain in logs and debug responses. The
             // SDK error can contain the entire remote response or request URL.
-            Self::Runtime { .. } | Self::Config(_) | Self::Fake(_) => None,
+            Self::Runtime { .. }
+            | Self::WorkflowIdReservedForType { .. }
+            | Self::Config(_)
+            | Self::Fake(_) => None,
         }
     }
 }

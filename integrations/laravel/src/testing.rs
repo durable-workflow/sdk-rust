@@ -48,6 +48,28 @@ pub struct StartedWorkflow {
     pub run_timeout_seconds: u64,
 }
 
+/// A call to `DurableWorkflow::start_once` that the fake recorded.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct StartOnceCall {
+    /// The requested workflow type.
+    pub workflow_type: String,
+    /// The requested workflow ID.
+    pub workflow_id: String,
+    /// The returned run ID.
+    pub run_id: String,
+    /// The requested input as JSON.
+    pub input: Value,
+    /// Whether the call created a run.
+    pub newly_started: bool,
+}
+
+#[derive(Clone)]
+pub(crate) struct OpenRun {
+    pub(crate) workflow_type: String,
+    pub(crate) run_id: String,
+}
+
 /// What an [`Interaction`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -93,6 +115,8 @@ pub struct Interaction {
 #[derive(Default)]
 struct State {
     started: Vec<StartedWorkflow>,
+    open_runs: HashMap<String, OpenRun>,
+    start_once_calls: Vec<StartOnceCall>,
     interactions: Vec<Interaction>,
     results: HashMap<String, Value>,
     queries: HashMap<(String, String), Value>,
@@ -170,6 +194,38 @@ impl DurableWorkflowFake {
     #[must_use]
     pub fn started(&self) -> Vec<StartedWorkflow> {
         self.state().started.clone()
+    }
+
+    /// Configure an active run to return when a start-once call uses this ID.
+    pub fn set_open_run(&self, workflow_id: &str, workflow_type: &str, run_id: &str) -> &Self {
+        self.state().open_runs.insert(
+            workflow_id.to_owned(),
+            OpenRun {
+                workflow_type: workflow_type.to_owned(),
+                run_id: run_id.to_owned(),
+            },
+        );
+        self
+    }
+
+    /// The start-once calls the fake recorded, including reused runs.
+    #[must_use]
+    pub fn start_once_calls(&self) -> Vec<StartOnceCall> {
+        self.state().start_once_calls.clone()
+    }
+
+    /// Assert that a start-once call for this ID had the expected outcome.
+    #[track_caller]
+    pub fn assert_start_once(&self, workflow_id: &str, newly_started: bool) -> &Self {
+        let state = self.state();
+        assert!(
+            state.start_once_calls.iter().any(|call| {
+                call.workflow_id == workflow_id && call.newly_started == newly_started
+            }),
+            "no start-once call for {workflow_id:?} had newly_started={newly_started}; recorded calls: {:#?}",
+            state.start_once_calls,
+        );
+        self
     }
 
     /// The signals, queries, updates, result waits and cancellations the fake recorded, in order.
@@ -383,17 +439,66 @@ impl DurableWorkflowFake {
         timeouts: &WorkflowStartOptions,
         input: &T,
     ) -> Result<StartedWorkflow> {
-        let started = StartedWorkflow {
-            workflow_type: workflow_type.to_owned(),
-            workflow_id: workflow_id.to_owned(),
-            run_id: Some(Uuid::new_v4().to_string()),
-            task_queue: task_queue.to_owned(),
-            input: to_json(input)?,
-            execution_timeout_seconds: timeouts.execution_timeout_seconds,
-            run_timeout_seconds: timeouts.run_timeout_seconds,
-        };
+        let started = new_start(
+            workflow_type,
+            workflow_id,
+            task_queue,
+            timeouts,
+            to_json(input)?,
+        );
         self.state().started.push(started.clone());
         Ok(started)
+    }
+
+    pub(crate) fn record_start_once<T: Serialize>(
+        &self,
+        workflow_type: &str,
+        workflow_id: &str,
+        task_queue: &str,
+        input: &T,
+    ) -> Result<(OpenRun, bool)> {
+        let input = to_json(input)?;
+        let mut state = self.state();
+        let active = state.open_runs.get(workflow_id).cloned().or_else(|| {
+            state
+                .started
+                .iter()
+                .rev()
+                .find(|started| started.workflow_id == workflow_id)
+                .and_then(|started| {
+                    Some(OpenRun {
+                        workflow_type: started.workflow_type.clone(),
+                        run_id: started.run_id.clone()?,
+                    })
+                })
+        });
+        if let Some(run) = &active {
+            Error::check_start_once_type(workflow_id, &run.workflow_type, workflow_type)?;
+        }
+        let newly_started = active.is_none();
+        let run = active.unwrap_or_else(|| {
+            let started = new_start(
+                workflow_type,
+                workflow_id,
+                task_queue,
+                &WorkflowStartOptions::default(),
+                input.clone(),
+            );
+            let run = OpenRun {
+                workflow_type: started.workflow_type.clone(),
+                run_id: started.run_id.clone().expect("the fake creates a run ID"),
+            };
+            state.started.push(started);
+            run
+        });
+        state.start_once_calls.push(StartOnceCall {
+            workflow_type: workflow_type.to_owned(),
+            workflow_id: workflow_id.to_owned(),
+            run_id: run.run_id.clone(),
+            input,
+            newly_started,
+        });
+        Ok((run, newly_started))
     }
 
     pub(crate) fn record_signal<T: Serialize>(
@@ -475,6 +580,24 @@ impl DurableWorkflowFake {
             name: name.map(str::to_owned),
             input,
         });
+    }
+}
+
+fn new_start(
+    workflow_type: &str,
+    workflow_id: &str,
+    task_queue: &str,
+    timeouts: &WorkflowStartOptions,
+    input: Value,
+) -> StartedWorkflow {
+    StartedWorkflow {
+        workflow_type: workflow_type.to_owned(),
+        workflow_id: workflow_id.to_owned(),
+        run_id: Some(Uuid::new_v4().to_string()),
+        task_queue: task_queue.to_owned(),
+        input,
+        execution_timeout_seconds: timeouts.execution_timeout_seconds,
+        run_timeout_seconds: timeouts.run_timeout_seconds,
     }
 }
 

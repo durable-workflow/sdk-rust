@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Added
+
+- `Client::start_workflow_with_duplicate_policy` selects how to handle an
+  existing workflow ID and returns the exact run and start outcome. (#407)
+
 ### Behavior changes
 
 - A recorded activity result that cannot bind to the Rust type the workflow
@@ -16,9 +21,12 @@
   completion or commands for that task. It reports the fenced workflow-task
   failure with `reason` `payload_type_mismatch` and an integer `sequence` when
   history records one, the history sequence of the `ActivityCompleted` event.
-  The run stays open. A
-  worker whose declared type accepts the recorded value then processes the
-  redelivered task and completes the same run without running the activity
+  Its `message` is fixed SDK text. The activity name, declared type and decoder
+  diagnostic go in `stack_trace`, because Servers scan the `type` and
+  `message` for repair-marker phrases (a type named `PaymentServerError`
+  matches `servererror`) and stop redelivering a matching task. The run stays
+  open. A worker whose declared type accepts the recorded value then processes
+  the redelivered task and completes the same run without running the activity
   again. Before this change, an uncaught binding error failed the run; it now
   fails only the task.
 
