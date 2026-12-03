@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.4.0
+
 ### Added
 
 - Re-exported the core Rust SDK and added a prelude for workflow, activity and
@@ -16,9 +18,12 @@
 - Laravel applications in their local environment can connect to the loopback
   development Server with its default credential. Connection and authentication
   errors name the affected runtime and the configuration to check. (#406)
-- `DurableWorkflow::start_once` returns the active run for a duplicate stable
-  ID and reports whether this call created a run. The test fake records both
-  outcomes. (#407)
+- `DurableWorkflow::start_once` returns the active run for a duplicate ID of
+  the same workflow type and reports whether it created a run. An ID reserved
+  for a different type returns `WorkflowIdReservedForType`. The test fake
+  mirrors these rules. (#407)
+- The worker startup line shows its namespace, task queue, and sorted workflow
+  and activity type names. (#390)
 
 ### Changed
 
