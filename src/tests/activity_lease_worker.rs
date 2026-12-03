@@ -551,6 +551,89 @@ async fn graceful_shutdown_keeps_an_admitted_activity_lease_until_completion() {
 }
 
 #[tokio::test]
+async fn graceful_shutdown_retries_the_same_activity_completion() {
+    fn unavailable_once(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        if path == COMPLETE && number == 1 {
+            return Some((
+                "503 Service Unavailable",
+                json!({"reason":"backend_unavailable"}).to_string(),
+            ));
+        }
+        replies(path, body, number)
+    }
+
+    let server = server(unavailable_once);
+    let mut worker = worker(&server).max_concurrent_activity_tasks(1);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let report = Arc::new(tokio::sync::Notify::new());
+    let callback_started = started.clone();
+    let callback_report = report.clone();
+    worker.register_activity("LeaseActivity", move |_context, _args| {
+        let callback_started = callback_started.clone();
+        let callback_report = callback_report.clone();
+        async move {
+            callback_started.notify_one();
+            callback_report.notified().await;
+            Ok(json!("finished while draining"))
+        }
+    });
+    let shutdown = async {
+        started.notified().await;
+        report.notify_one();
+    };
+    tokio::time::timeout(Duration::from_secs(5), Box::pin(worker.run_until(shutdown)))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let reports = server.request_bodies(COMPLETE);
+    assert_eq!(
+        reports.len(),
+        2,
+        "retry the original completion after the 503"
+    );
+    assert_eq!(reports[0], reports[1]);
+    assert_eq!(reports[1]["activity_attempt_id"], "lease-attempt");
+    assert_eq!(reports[1]["lease_owner"], "lease-worker");
+    assert_eq!(server.request_count(POLL), 1);
+    assert_eq!(server.request_count(FAIL), 0);
+}
+
+#[tokio::test]
+async fn graceful_shutdown_does_not_retry_past_its_deadline() {
+    let server = server(replies);
+    let mut worker = worker(&server);
+    let now = tokio::time::Instant::now();
+    worker.run_stop = Some(Arc::new(AtomicBool::new(true)));
+    worker.drain_deadline = Some(Arc::new(OnceLock::from(now + Duration::from_millis(50))));
+    let mut requests = 0;
+    let result = worker
+        .settle_activity_report(
+            ActivityReport::Completed,
+            "lease-task",
+            "lease-attempt",
+            "lease-worker",
+            Some(now + Duration::from_secs(5)),
+            || {
+                requests += 1;
+                let status = reqwest::StatusCode::SERVICE_UNAVAILABLE;
+                let retry_after = reqwest::header::HeaderValue::from_static("1");
+                worker
+                    .client
+                    .retry_after
+                    .observe(status, Some(&retry_after));
+                std::future::ready(Err(Error::Http {
+                    status,
+                    body: "{}".into(),
+                }))
+            },
+        )
+        .await;
+    assert_eq!(requests, 1);
+    assert!(matches!(result, Ok(ActivitySettlement::LeaseEnded)));
+}
+
+#[tokio::test]
 async fn graceful_shutdown_drops_a_stuck_leased_activity_at_the_drain_deadline() {
     let server = server(replies);
     let mut worker = worker(&server).max_concurrent_activity_tasks(1);
