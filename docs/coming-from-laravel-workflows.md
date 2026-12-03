@@ -127,9 +127,9 @@ use durable_workflow_laravel::prelude::*;
 fn main() -> std::process::ExitCode {
     laravel::Application::configure()
         .with_providers(|providers| {
-            providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, _app| {
+            providers.add(DurableWorkflowServiceProvider::new().worker(|mut worker, app| {
                 worker.register_typed_workflow("orders.checkout", checkout);
-                worker.register_typed_activity("orders.charge", charge);
+                worker.register_typed_laravel_activity("orders.charge", app, charge);
                 Ok(worker)
             }));
         })
@@ -158,8 +158,10 @@ discovers application `#[command]` functions in the library crate named `app`.
 For a custom layout, set `name = "app"` under `[lib]` in `Cargo.toml` or
 register command structs explicitly with `commands.add`.
 
-Activities run outside Laravel's request context. An activity that needs Laravel services runs
-its body in `app.scope(..)`, using the `Application` that the `worker` callback receives.
+An activity registered with `register_typed_laravel_activity` can use Laravel services via
+`laravel::resolve`, database and config helpers. Use `laravel::Result<T>` for the handler's
+return type. Framework errors become retryable `LaravelActivityError` failures with a fixed
+message. Return an explicit `ActivityError` to choose the public type, message and retry marker.
 
 ## Testing
 
