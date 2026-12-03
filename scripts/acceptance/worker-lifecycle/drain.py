@@ -440,7 +440,7 @@ def scenario(binary, env, dimension, deadline_ms):
     mode = "failure" if terminal else "hold"
     with tempfile.TemporaryDirectory(prefix="sdk-rust-lifecycle-") as folder:
         release = Path(folder) / "release"
-        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, terminal) as observer:
+        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, hold_failure=terminal) as observer:
             worker_env = {**env, "DW_REPLAY_ENDPOINT": observer}
             with worker(binary, worker_env, queue, "driver", release), worker(binary, worker_env, queue, mode, release) as process:
                 run = runtime.invoke(binary, env, "start", queue, queue)
