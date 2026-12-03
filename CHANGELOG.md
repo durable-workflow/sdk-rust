@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.5.2
+
 ### Fixed
 
 - During graceful shutdown, workers retry transient activity outcome reports
