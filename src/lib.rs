@@ -2697,36 +2697,33 @@ impl std::fmt::Display for PayloadTypeMismatch {
 
 impl std::error::Error for PayloadTypeMismatch {}
 
+/// The whole `failure.message` of a payload type mismatch task failure.
+///
+/// Native and PHP Servers scan a task failure's `type` and the first 4096
+/// bytes of its `message` for repair-marker phrases such as `servererror` or
+/// `invalidargument`, and stop redelivering a task that matches. This text is
+/// fixed SDK wording that matches none of them.
+const PAYLOAD_TYPE_MISMATCH_MESSAGE: &str =
+    "payload_type_mismatch: an activity result could not be bound to the declared workflow type";
+
 impl PayloadTypeMismatch {
     /// The `failure` object of the fenced workflow-task failure request.
     ///
-    /// Native treats a task failure message containing `replay failed` as
-    /// needing operator repair and stops redelivering the task. The fixed
-    /// wording never contains it, and an activity name, type name or decoder
-    /// diagnostic that does is rewritten so the task stays recoverable.
+    /// `message` is only [`PAYLOAD_TYPE_MISMATCH_MESSAGE`]. Activity, type and
+    /// decoder text is application-controlled and could match a Server
+    /// repair marker, so it goes in `stack_trace`, which neither Server scans.
     fn task_failure(&self) -> Value {
         let mut failure = json!({
-            "message": without_repair_marker(self.to_string()),
+            "message": PAYLOAD_TYPE_MISMATCH_MESSAGE,
             "type": PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE,
             "reason": PAYLOAD_TYPE_MISMATCH,
+            "stack_trace": self.to_string(),
         });
         if let Some(sequence) = self.sequence {
             failure["sequence"] = json!(sequence);
         }
         failure
     }
-}
-
-/// Break every ASCII-case-insensitive `replay failed` in a task failure message.
-fn without_repair_marker(message: String) -> String {
-    const MARKER: &str = "replay failed";
-    let mut message = message;
-    // ASCII lowercasing keeps byte offsets, so a match maps back one to one.
-    while let Some(index) = message.to_ascii_lowercase().find(MARKER) {
-        let space = index + "replay".len();
-        message.replace_range(space..space + 1, "-");
-    }
-    message
 }
 
 impl ReplayFailure {
