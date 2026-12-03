@@ -38,6 +38,30 @@ def read_module(name, path):
 runtime = read_module("lifecycle_runtime", HERE.parent / "cross-release-replay" / "run.py")
 
 
+def reported_failure(body):
+    failure = body.get("failure") or {}
+    return {
+        "exception_type": failure.get("type"),
+        "message": failure.get("message"),
+        "non_retryable": failure.get("non_retryable"),
+        "details": failure.get("details"),
+    }
+
+
+def committed_failure(export):
+    failures = [event["payload"] for event in export["history_events"]
+                if runtime.event_kind(event) == "ActivityFailed"]
+    if len(failures) != 1:
+        raise RuntimeError("terminal_report: expected one committed activity failure")
+    failure = failures[0]
+    return {
+        "exception_type": failure["exception_type"],
+        "message": failure["message"],
+        "non_retryable": failure["non_retryable"],
+        "details": (failure.get("exception") or {}).get("details"),
+    }
+
+
 class Reports:
     def __init__(self):
         self.epoch = time.monotonic_ns()
@@ -105,7 +129,8 @@ def observed_runtime(origin, reports, *, hold_failure=False, hold_claim=False, l
                         reports.record(kind="schedule", retry_policy=command["retry_policy"])
             hold = (path.endswith("/fail") and hold_failure) or lease_case == "stale_report"
             if activity_report and hold and not reports.failure_waiting.is_set():
-                reports.record(kind="outcome_selected")
+                fields = {"failure": reported_failure(json.loads(request))} if hold_failure else {}
+                reports.record(kind="outcome_selected", **fields)
                 reports.failure_waiting.set()
                 if not reports.return_report.wait(timeout=20):
                     self.send_error(503)
@@ -159,9 +184,11 @@ def observed_runtime(origin, reports, *, hold_failure=False, hold_claim=False, l
                         if lease_case == "fenced_worker_release":
                             reports.return_report.wait(timeout=8)
                     elif 200 <= reply.status < 300:
+                        fields = {"failure": reported_failure(selected)} if hold_failure else {}
                         reports.record(
                             kind="outcome_recorded",
                             attempt_id=selected["activity_attempt_id"], owner=selected["lease_owner"],
+                            **fields,
                         )
                 self.send_response(reply.status)
                 self.send_header("Content-Type", "application/json")
@@ -433,7 +460,7 @@ def cancellation_latency(binary, env):
     }
 
 
-def scenario(binary, env, dimension, deadline_ms):
+def scenario(binary, env, dimension, deadline_ms, *, expected_failure=None):
     terminal = dimension == "terminal_report"
     reports = Reports()
     queue = "fixture-drain-" + uuid4().hex[:10]
@@ -442,12 +469,19 @@ def scenario(binary, env, dimension, deadline_ms):
         release = Path(folder) / "release"
         with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, hold_failure=terminal) as observer:
             worker_env = {**env, "DW_REPLAY_ENDPOINT": observer}
-            with worker(binary, worker_env, queue, "driver", release), worker(binary, worker_env, queue, mode, release) as process:
+            with (
+                worker(binary, worker_env, queue, "driver", release) as driver,
+                worker(binary, worker_env, queue, mode, release) as process,
+            ):
                 run = runtime.invoke(binary, env, "start", queue, queue)
                 claim = observe(process, "callback_started")
                 timeline = {"callback_started": reports.now()}
                 if terminal:
-                    timeline["outcome_selected"] = reports.wait("outcome_selected")["elapsed_ms"]
+                    selected = reports.wait("outcome_selected")
+                    timeline["outcome_selected"] = selected["elapsed_ms"]
+                    driver.terminate()
+                    if driver.wait(timeout=8) != 0:
+                        raise RuntimeError("the workflow worker did not stop before committing the failure")
                 timeline["sigterm"] = reports.now()
                 process.terminate()
                 observe(process, "drain_started")
@@ -464,6 +498,9 @@ def scenario(binary, env, dimension, deadline_ms):
                 later_observations = [json.loads(line) for line in process.stdout]
                 callbacks = 1 + sum(row["stage"] == "callback_started" for row in later_observations)
                 export = read_export(binary, env, run)
+            if terminal:
+                with worker(binary, worker_env, queue, "failure-driver", release):
+                    caught = runtime.invoke(binary, env, "result", run["workflow_id"], run["run_id"])
     entries = reports.snapshot()
     completed = next((entry for entry in entries if entry["kind"] == "outcome_recorded"), None)
     attempts = sum(runtime.event_kind(event) == "ActivityRetryScheduled" for event in export["history_events"])
@@ -482,6 +519,18 @@ def scenario(binary, env, dimension, deadline_ms):
         "timeline_ms": timeline,
     }
     if terminal:
+        if exit_status != 0 or sum(entry["kind"] == "outcome_recorded" for entry in entries) != 1:
+            raise RuntimeError("terminal_report: expected a clean drain and one accepted activity report")
+        observed = {
+            "selected": selected["failure"],
+            "acknowledged": completed["failure"],
+            "committed": committed_failure(export),
+            "caught_after_restart": caught,
+        }
+        for stage, failure in observed.items():
+            if failure != expected_failure or type(failure.get("non_retryable")) is not bool:
+                raise RuntimeError(f"terminal_report: {stage} changed the fixture failure envelope")
+        record["failure_envelope"] = observed
         policy = next(row["retry_policy"] for row in entries if row["kind"] == "schedule")
         record["retry_policy"] = {
             "max_attempts": policy.get("max_attempts"),
@@ -534,6 +583,13 @@ def main():
                 observed = cancellation_latency(args.binary.resolve(), env)
             elif case in ("fenced_worker_release", "stale_report"):
                 observed = lease_loss(args.binary.resolve(), env, deadline, case)
+            elif case == "terminal_report":
+                shutdown = next(row for row in failures["shutdown_cases"]
+                                if row["id"] == fixture[case]["shutdown_case"])
+                application = next(row for row in failures["application_cases"]
+                                   if row["id"] == shutdown["application_case"])
+                observed = scenario(args.binary.resolve(), env, case, deadline,
+                                    expected_failure=application["expected"])
             else:
                 observed = scenario(args.binary.resolve(), env, case, deadline)
             receipt["cases"][case] = observed

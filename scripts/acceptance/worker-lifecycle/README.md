@@ -9,6 +9,12 @@ validator at durable-workflow/.github commit
 container. It records original attempt identity, callback count, durable
 outcomes and elapsed time.
 
+The terminal report uses the shared `wrapped_non_retryable_failure` case.
+It compares the portable envelope at selection before SIGTERM, Server
+acknowledgement, committed activity history, and the workflow's catch after a
+fresh worker loads that history. The receipt includes all four observations and
+requires one accepted activity report with no scheduled retry.
+
 The credential-free Worker lifecycle workflow calls `check-drain.sh`
 to build the exact registry counterfactual and source candidate, then
 retains their results with the run.
