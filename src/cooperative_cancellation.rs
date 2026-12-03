@@ -2063,6 +2063,9 @@ impl Worker {
             .await;
         poll_metrics.poll(&response, |value| value.outcome.clone());
         drop(poll_metrics);
+        if matches!(response, Err(Error::WorkflowHydrationFaultSettled)) {
+            return Ok(ManagedPollOutcome::Handled);
+        }
         let Some(response) = self.settle_worker_poll_response(response).await? else {
             return Ok(ManagedPollOutcome::Idle);
         };
@@ -2114,6 +2117,7 @@ impl Worker {
                 Err(error @ Error::WorkflowTaskInterceptor(_)),
                 CoreProgress::Completed | CoreProgress::NotStarted,
             ) => Err(error),
+            (Err(error), CoreProgress::Completed) if is_payload_replay_fault(&error) => Err(error),
             (Err(error), _) => return Err(error),
         };
         let (owner, _) = cancellation_claim(&claim.task)?;
