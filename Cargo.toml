@@ -25,6 +25,7 @@ include = [
     "/tests/fixtures/workflow-task-completion-limits-v1-vectors.json",
     "/tests/fixtures/auth-configuration/static-credentials-v1.json",
     "/tests/fixtures/wire-time-chrono-reference.json",
+    "/tests/fixtures/update-argument-decode-recovery-v1.json",
 ]
 
 [package.metadata.durable-workflow]

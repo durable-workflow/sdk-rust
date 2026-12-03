@@ -156,8 +156,26 @@ impl Client {
         }
         self.project_required_input(&mut task.arguments, Boundary::WorkflowInput)?;
         project_optional(self, task.signal_arguments.as_mut(), Boundary::SignalInput)?;
+        let claimed_update = task.workflow_update_id.as_deref();
+        let failed_updates: std::collections::HashSet<String> =
+            crate::update_replay::failed_ids(&task.history_events)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
         for event in &mut task.history_events {
-            project_history_event(self, event)?;
+            if event.event_type == "UpdateAccepted"
+                && crate::update_replay::event_id(event)
+                    .is_some_and(|id| failed_updates.contains(id))
+            {
+                continue;
+            }
+            if let Err(error) = project_history_event(self, event) {
+                return Err(crate::update_replay::payload_error(
+                    claimed_update,
+                    event,
+                    error,
+                ));
+            }
         }
         Ok(())
     }

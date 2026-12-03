@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+### Fixed
+
+- Undecodable arguments for a newly claimed workflow update fail that update
+  with fixed text. A worker checking committed updates reports a recoverable
+  task fault for undecodable history or a missing handler. A changed handler
+  outcome for a recorded success reports `recorded_command_detail_mismatch`.
+  Update handlers must be deterministic because they can run again on replay.
+  (#428)
+
 ## 5.2.1
 
 ### Fixed
