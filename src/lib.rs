@@ -442,6 +442,10 @@ pub enum Error {
     #[non_exhaustive]
     #[error("the worker could not decode the recorded update payload")]
     UpdateReplayFault { sequence: Option<u64> },
+    /// A committed signal payload could not be decoded by this worker.
+    #[non_exhaustive]
+    #[error("the worker could not decode the recorded signal payload")]
+    SignalReplayFault { sequence: Option<u64> },
     /// A recorded activity result could not bind to the workflow's declared
     /// Rust type, so the worker failed the workflow task. See
     /// [`PayloadTypeMismatch`].
@@ -2678,8 +2682,8 @@ pub struct ReplayFailure {
     pub message: String,
 }
 
-/// Stable workflow-task failure reason for a valid recorded payload that cannot
-/// bind to the workflow's declared Rust type.
+/// Stable workflow-task failure reason for a recorded payload this worker
+/// cannot decode or bind to the workflow's declared Rust type.
 pub const PAYLOAD_TYPE_MISMATCH: &str = "payload_type_mismatch";
 
 const PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE: &str = "RustWorkflowPayloadTypeMismatch";
@@ -11532,6 +11536,15 @@ impl Worker {
                             lease_owner,
                             attempt,
                             mismatch.task_failure(self.client.protection_enabled()),
+                        )
+                        .await
+                } else if let Error::SignalReplayFault { sequence } = &error {
+                    self.client
+                        .fail_workflow_task_with_failure(
+                            task_id,
+                            lease_owner,
+                            attempt,
+                            signal_replay_task_failure(*sequence),
                         )
                         .await
                 } else if let Error::UpdateReplayFault { sequence } = &error {
@@ -20979,10 +20992,42 @@ fn decode_resume_signal(task: &WorkflowTask) -> Result<Option<ResumeSignal>> {
     }))
 }
 
+fn workflow_history_payload_error(
+    claimed_update: Option<&str>,
+    event: &HistoryEvent,
+    error: Error,
+) -> Error {
+    if matches!(
+        event.event_type.as_str(),
+        "SignalReceived" | "SignalApplied"
+    ) && SIGNAL_HISTORY_PAYLOAD_FIELDS.iter().any(|field| {
+        event
+            .payload
+            .get(*field)
+            .is_some_and(|value| !value.is_null())
+    }) {
+        return Error::SignalReplayFault {
+            sequence: recorded_history_sequence(event),
+        };
+    }
+    update_replay::payload_error(claimed_update, event, error)
+}
+
+fn signal_replay_task_failure(sequence: Option<u64>) -> Value {
+    let mut failure = json!({
+        "type": PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE,
+        "reason": PAYLOAD_TYPE_MISMATCH,
+        "message": "The worker could not decode the recorded signal payload.",
+    });
+    if let Some(sequence) = sequence {
+        failure["sequence"] = json!(sequence);
+    }
+    failure
+}
+
 fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
     validate_payload_codec(&task.payload_codec)?;
     validate_optional_inbound_payload(task.arguments.as_ref(), &task.payload_codec)?;
-    validate_optional_inbound_payload(task.signal_arguments.as_ref(), &task.payload_codec)?;
     let settled_updates = update_replay::settled_arguments(&task.history_events);
     for event in &task.history_events {
         if update_replay::accepted_argument_disposition(event, &settled_updates)
@@ -20992,14 +21037,14 @@ fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
         }
         update_replay::require_committed_payload(event, &settled_updates)?;
         if let Err(error) = validate_history_event_payloads(event, &task.payload_codec) {
-            return Err(update_replay::payload_error(
+            return Err(workflow_history_payload_error(
                 update_replay::claimed_id(task),
                 event,
                 error,
             ));
         }
     }
-    Ok(())
+    validate_optional_inbound_payload(task.signal_arguments.as_ref(), &task.payload_codec)
 }
 
 fn validate_activity_task_payloads(task: &ActivityTask) -> Result<()> {
@@ -22329,6 +22374,15 @@ fn durable_event_sequence(event: &HistoryEvent) -> Option<u64> {
         .and_then(value_as_u64)
 }
 
+fn recorded_history_sequence(event: &HistoryEvent) -> Option<u64> {
+    event
+        .raw
+        .get("sequence")
+        .and_then(value_as_u64)
+        .or_else(|| durable_event_sequence(event))
+        .filter(|sequence| (1..=i64::MAX as u64).contains(sequence))
+}
+
 fn is_internal_timer_event(event: &HistoryEvent) -> bool {
     matches!(
         event
@@ -23363,6 +23417,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
         error,
         Error::NonDeterministicReplay(_)
             | Error::UpdateReplayFault { .. }
+            | Error::SignalReplayFault { .. }
             | Error::Protocol(_)
             | Error::CancellationScopeExecutionUnavailable
             | Error::ContinueAsNewTargetUnsupported

@@ -1,0 +1,58 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-signal-committed-decode-condition-wake",
+  "protocol_version": "1.20",
+  "bindings": ["rust"],
+  "workflow": {
+    "type": "corpus.condition-immediate",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "ConditionWaitOpened",
+      "payload": {"condition_key": "ready", "sequence": 1}
+    },
+    {
+      "sequence": 4,
+      "event_type": "TimerScheduled",
+      "payload": {"timer_kind": "condition_timeout", "sequence": 1}
+    },
+    {
+      "sequence": 5,
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "commit",
+        "signal_name": "adjust",
+        "payload_codec": "avro",
+        "arguments": {"codec": "avro", "blob": "wwHioz3/VYAiNww="}
+      }
+    }
+  ],
+  "command_sequence": [],
+  "expected": {
+    "command_sequence": [],
+    "task_failure": {
+      "lease_owner": "regression-corpus-worker",
+      "workflow_task_attempt": 1,
+      "failure": {
+        "type": "RustWorkflowPayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "message": "The worker could not decode the recorded signal payload."
+      }
+    }
+  }
+}
