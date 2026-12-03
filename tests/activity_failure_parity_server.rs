@@ -4,8 +4,8 @@
 //! derive, serde_json, thiserror and tokio with macros, rt and time.
 
 use durable_workflow::{
-    decode_avro_value, json, ActivityError, ActivityOptions, ActivityRetryPolicy, AvroValue,
-    Client, Error, LocalActivityOptions, PayloadEnvelope, Value, Worker, WorkflowResultOptions,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, AvroValue, Client, Error,
+    LocalActivityOptions, PayloadEnvelope, Value, Worker, WorkflowResultOptions,
 };
 use serde::Deserialize;
 use std::{
@@ -228,8 +228,48 @@ async fn shared_application_failures_preserve_nested_classification() {
 #[derive(Deserialize)]
 struct StructureCase {
     name: String,
+    logical_values: usize,
+    max_depth: usize,
     expected: StructureAdmission,
     envelope: PayloadEnvelope,
+}
+
+impl StructureCase {
+    // Model the fixture's logical input so the worker is tested at its authoring
+    // boundary. The corresponding envelope is the oracle for admitted cases.
+    fn details(&self) -> AvroValue {
+        if self.name.starts_with("values-") {
+            return AvroValue::Map(
+                [
+                    (
+                        "a".into(),
+                        AvroValue::Array(vec![AvroValue::Null; self.logical_values - 103]),
+                    ),
+                    (
+                        "m".into(),
+                        AvroValue::Map(
+                            (0..100)
+                                .map(|index| (format!("k{index:03}"), AvroValue::Null))
+                                .collect(),
+                        ),
+                    ),
+                ]
+                .into(),
+            );
+        }
+        if self.max_depth == 1 {
+            return AvroValue::Array(vec![AvroValue::Null; self.logical_values - 1]);
+        }
+        (0..self.max_depth)
+            .rev()
+            .fold(AvroValue::Null, |value, depth| {
+                if self.name.starts_with("depth-") && depth % 2 == 1 {
+                    AvroValue::Map([("c".into(), value)].into())
+                } else {
+                    AvroValue::Array(vec![value])
+                }
+            })
+    }
 }
 
 #[derive(Clone, Copy, Deserialize)]
@@ -273,11 +313,10 @@ async fn local_failure_details_follow_the_native_v1_structure_boundaries() {
             async move {
                 let index = arguments[0].as_u64().unwrap() as usize;
                 calls[index].fetch_add(1, Ordering::SeqCst);
-                let details = decode_avro_value(&cases[index].envelope)?;
                 Err(
                     ActivityError::new("ledger.check_failed", "The ledger check failed")
                         .non_retryable(true)
-                        .with_details(details)
+                        .with_details(cases[index].details())
                         .into(),
                 )
             }
