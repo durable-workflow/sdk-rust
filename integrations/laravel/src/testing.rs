@@ -472,6 +472,9 @@ impl DurableWorkflowFake {
                     })
                 })
         });
+        if let Some(run) = &active {
+            Error::check_start_once_type(workflow_id, &run.workflow_type, workflow_type)?;
+        }
         let newly_started = active.is_none();
         let run = active.unwrap_or_else(|| {
             let started = new_start(

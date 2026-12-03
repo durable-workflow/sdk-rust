@@ -171,11 +171,12 @@ impl DurableWorkflow {
     /// Start a workflow with a stable ID or return its active run.
     ///
     /// The boolean is true when the Server creates a run. On reuse the
-    /// original input remains in effect. The Server refuses an ID whose run
-    /// has already closed.
+    /// original input remains in effect. An active run must have the requested
+    /// workflow type. The Server refuses an ID whose run has already closed.
     ///
     /// # Errors
-    /// Returns an error for an empty ID, a closed run, or a failed request.
+    /// Returns [`Error::WorkflowIdReservedForType`] for an active run of another
+    /// type, and an error for an empty ID, a closed run, or a failed request.
     pub async fn start_once<T: Serialize>(
         &self,
         workflow_id: &str,
@@ -198,9 +199,17 @@ impl DurableWorkflow {
                     )
                     .await
                     .map_err(|error| runtime_error(self.runtime.as_deref(), error))?;
+                let newly_started = receipt.outcome == WorkflowStartOutcome::StartedNew;
+                if !newly_started {
+                    Error::check_start_once_type(
+                        workflow_id,
+                        &receipt.workflow.workflow_type,
+                        workflow_type,
+                    )?;
+                }
                 Ok((
                     WorkflowInstance::started(receipt.workflow, self.runtime.clone()),
-                    receipt.outcome == WorkflowStartOutcome::StartedNew,
+                    newly_started,
                 ))
             }
             Backend::Fake(fake) => {

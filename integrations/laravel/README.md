@@ -163,8 +163,10 @@ instance for a workflow started elsewhere, such as in an earlier request. `Durab
 returns the SDK client for everything else.
 
 Use a stable ID with `start_once` for a form or webhook that may arrive twice.
-A duplicate returns the active run with `newly_started=false`. Its original
-input stays in effect. An already closed run returns a duplicate start error.
+A duplicate of the same workflow type returns the active run with `newly_started=false`
+and keeps its original input. An active run of another type returns
+`Error::WorkflowIdReservedForType`. An already closed run returns an SDK
+`Error::Http` with status 409, available through the integration error's `sdk()` accessor.
 Use `start_with` with `StartOptions` when the caller needs routing or deadlines.
 
 ## Send a signal from a link
