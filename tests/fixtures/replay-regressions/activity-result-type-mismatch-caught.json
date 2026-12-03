@@ -1,0 +1,68 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-activity-result-type-mismatch-caught",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.activity-result-type-mismatch",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "corpus.decode-recovery.map"
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ActivityStarted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "corpus.decode-recovery.map"
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "corpus.decode-recovery.map",
+        "payload_codec": "avro",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4EAjAKCHplcm8CMQoGb25lAA=="
+        }
+      }
+    }
+  ],
+  "command_sequence": [],
+  "expected": {
+    "command_sequence": [],
+    "task_failure": {
+      "lease_owner": "regression-corpus-worker",
+      "workflow_task_attempt": 1,
+      "failure": {
+        "type": "RustWorkflowPayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5
+      }
+    }
+  }
+}

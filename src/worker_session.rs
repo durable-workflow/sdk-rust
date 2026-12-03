@@ -1,7 +1,7 @@
 //! Worker-held session routing. Session memory is never durable workflow state.
 
 use crate::{
-    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, HandlerKind, HistoryEvent,
+    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, HistoryEvent,
     RequestProtocol, Result,
 };
 use serde::{Deserialize, Serialize};
@@ -753,11 +753,13 @@ impl ActivityCall {
     }
 
     /// Decode this activity result directly from the lossless Avro value.
+    ///
+    /// A remote result that cannot bind to `O` returns [`Error::ResultDecoding`]
+    /// and also fails the workflow task with `payload_type_mismatch`, whether or
+    /// not the workflow handles that error. See
+    /// [`PayloadTypeMismatch`](crate::PayloadTypeMismatch).
     pub async fn typed<O: serde::de::DeserializeOwned>(mut self) -> Result<O> {
-        let activity_type = self.activity_type.clone();
-        let result =
-            std::future::poll_fn(|cx| std::pin::Pin::new(&mut self).poll_avro_value(cx)).await?;
-        crate::decode_caller_result(result, HandlerKind::Activity, &activity_type)
+        self.bound_result().await
     }
 
     /// Return the lossless Avro result of this activity call.
