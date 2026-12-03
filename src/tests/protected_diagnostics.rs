@@ -178,3 +178,87 @@ async fn protected_entry_input_mismatch_withholds_the_input_value() {
     assert!(message.contains("\"typed\""), "{message}");
     assert!(message.contains("(u64,)"), "{message}");
 }
+
+const ACTIVITY_FAIL: &str = "/api/worker/activity-tasks/protected-activity/fail";
+
+/// One leased activity task whose single encrypted argument is the secret.
+fn activity_poll(path: &str, activity_type: &str) -> Option<(&'static str, String)> {
+    match path {
+        "/api/worker/activity-tasks/poll" => Some((
+            "200 OK",
+            json!({"task": {
+                "task_id": "protected-activity",
+                "activity_attempt_id": "protected-attempt",
+                "workflow_id": "wf",
+                "run_id": "run",
+                "activity_type": activity_type,
+                "payload_codec": "avro",
+                "arguments": protected(
+                    &AvroValue::Array(vec![AvroValue::String(SECRET.into())]),
+                    Boundary::ActivityInput,
+                ),
+                "attempt_number": 1,
+                "lease_owner": "protected-worker",
+            }})
+            .to_string(),
+        )),
+        ACTIVITY_FAIL => Some(("200 OK", json!({"recorded": true}).to_string())),
+        _ => None,
+    }
+}
+
+fn typed_activity_poll(path: &str) -> Option<(&'static str, String)> {
+    activity_poll(path, "probe.typed")
+}
+
+fn serde_activity_poll(path: &str) -> Option<(&'static str, String)> {
+    activity_poll(path, "probe.serde")
+}
+
+async fn activity_failure(response: ResponseOverride, worker: impl FnOnce(&mut Worker)) -> Value {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        response_override: Some(response),
+        ..Default::default()
+    });
+    let mut activity_worker = Worker::new(protected_client(&server), "queue")
+        .worker_id("protected-worker")
+        .poll_timeout(Duration::from_millis(10));
+    worker(&mut activity_worker);
+    activity_worker.run_once().await.unwrap();
+    server.request_body(ACTIVITY_FAIL)
+}
+
+#[tokio::test]
+async fn protected_activity_input_decode_failure_withholds_the_decrypted_value() {
+    let body = activity_failure(typed_activity_poll, |worker| {
+        worker.register_typed_activity("probe.typed", |_ctx, decision: Decision| async move {
+            Ok(format!("{decision:?}"))
+        });
+    })
+    .await;
+    assert_secret_withheld(&body);
+    let message = body["failure"]["message"].as_str().unwrap();
+    // The handler name and input type stay; the decoder text does not.
+    assert!(message.contains("\"probe.typed\""), "{message}");
+    assert!(message.contains("Decision"), "{message}");
+    assert_eq!(body["failure"]["type"], "ActivityCodecError");
+    assert_eq!(body["failure"]["non_retryable"], true);
+}
+
+#[tokio::test]
+async fn protected_activity_propagated_serde_error_withholds_the_decrypted_value() {
+    let body = activity_failure(serde_activity_poll, |worker| {
+        worker.register_activity("probe.serde", |_ctx, input| async move {
+            // An application decode passed up with `?`.
+            let (decision,): (Decision,) = serde_json::from_value(input)?;
+            Ok(json!(format!("{decision:?}")))
+        });
+    })
+    .await;
+    assert_secret_withheld(&body);
+    assert_eq!(
+        body["failure"]["message"],
+        format!("json error: {PROTECTED_DIAGNOSTIC}")
+    );
+    assert_eq!(body["failure"]["type"], "RustActivityFailure");
+}

@@ -11703,7 +11703,11 @@ impl Worker {
                 settlement
             }
             Err(error) => {
-                let failure = ActivityError::from_error(&error, "RustActivityFailure");
+                let failure = ActivityError::from_error(
+                    &error,
+                    "RustActivityFailure",
+                    self.client.protection_enabled(),
+                );
                 self.settle_activity_report(
                     ActivityReport::Failed,
                     &task_id,

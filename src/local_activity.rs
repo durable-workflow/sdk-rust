@@ -718,7 +718,8 @@ impl Worker {
 }
 
 fn local_error(error: Error) -> (String, String, bool, Option<&'static str>) {
-    let failure = crate::ActivityError::from_error(&error, "RustActivityError");
+    // Workers refuse local activities under payload protection.
+    let failure = crate::ActivityError::from_error(&error, "RustActivityError", false);
     (
         failure.message,
         failure.exception_type,

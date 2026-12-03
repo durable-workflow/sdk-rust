@@ -29,7 +29,14 @@ impl ActivityError {
         self
     }
 
-    pub(crate) fn from_error(error: &Error, fallback_type: &str) -> Self {
+    /// The failure an activity worker reports for `error`.
+    ///
+    /// An application's own [`ActivityError`], a recorded activity failure and
+    /// an unregistered activity keep their text. Every other message goes
+    /// through `reportable_error_message`, so with payload `protection` a
+    /// decoder, serde or encoder diagnostic that could quote a decrypted or
+    /// not-yet-encrypted value is replaced with fixed SDK text.
+    pub(crate) fn from_error(error: &Error, fallback_type: &str, protection: bool) -> Self {
         match error {
             Error::ActivityError(failure) => failure.clone(),
             Error::ActivityFailed(failure) => Self::new(
@@ -43,10 +50,15 @@ impl ActivityError {
             Error::Codec(_)
             | Error::HandlerType { .. }
             | Error::ArgumentEncoding { .. }
-            | Error::ResultDecoding { .. } => {
-                Self::new("ActivityCodecError", error.to_string()).non_retryable(true)
-            }
-            _ => Self::new(fallback_type, error.to_string()),
+            | Error::ResultDecoding { .. } => Self::new(
+                "ActivityCodecError",
+                crate::reportable_error_message(error, protection),
+            )
+            .non_retryable(true),
+            _ => Self::new(
+                fallback_type,
+                crate::reportable_error_message(error, protection),
+            ),
         }
         .validated()
     }
@@ -77,12 +89,44 @@ mod tests {
                 .non_retryable(non_retryable)
                 .into();
             for fallback in ["RustActivityFailure", "RustActivityError"] {
-                let failure = ActivityError::from_error(&error, fallback);
-                assert_eq!(failure.exception_type, "PaymentDeclined");
-                assert_eq!(failure.message, "card declined");
+                for protection in [false, true] {
+                    let failure = ActivityError::from_error(&error, fallback, protection);
+                    assert_eq!(failure.exception_type, "PaymentDeclined");
+                    assert_eq!(failure.message, "card declined");
+                    assert_eq!(failure.non_retryable, non_retryable);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn protection_withholds_decoder_text_but_not_application_failures() {
+        const VALUE: &str = "secret-4242";
+        let serde: Error = serde_json::from_value::<u64>(serde_json::json!(VALUE))
+            .unwrap_err()
+            .into();
+        let codec = Error::Codec(format!("avro_value_type_mismatch: {VALUE}"));
+        for (error, exception_type, non_retryable) in [
+            (&serde, "RustActivityFailure", false),
+            (&codec, "ActivityCodecError", true),
+        ] {
+            let open = ActivityError::from_error(error, "RustActivityFailure", false);
+            assert_eq!(open.message, error.to_string());
+            assert!(open.message.contains(VALUE));
+            let withheld = ActivityError::from_error(error, "RustActivityFailure", true);
+            assert!(!withheld.message.contains(VALUE), "{}", withheld.message);
+            assert!(withheld.message.contains(crate::PROTECTED_DIAGNOSTIC));
+            for failure in [&open, &withheld] {
+                assert_eq!(failure.exception_type, exception_type);
                 assert_eq!(failure.non_retryable, non_retryable);
             }
         }
+        // Application-owned text is never rewritten.
+        let unregistered = Error::ActivityNotRegistered("orders.charge".into());
+        assert_eq!(
+            ActivityError::from_error(&unregistered, "RustActivityFailure", true).message,
+            unregistered.to_string()
+        );
     }
 
     #[test]

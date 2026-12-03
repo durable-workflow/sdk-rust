@@ -52,9 +52,13 @@
 - With payload protection enabled, a worker no longer sends decoder, serde or
   encoder diagnostics to the Server, since they can quote a decrypted value
   (for example `Unknown variant ServerError-...`). This covers a
-  `fail_workflow` command for an uncaught error, a workflow-task failure, and
-  the `stack_trace` of a `payload_type_mismatch` fault. The diagnostic is
-  replaced with fixed text. The operation, handler or activity name, the Rust
+  `fail_workflow` command for an uncaught error, a workflow-task failure, the
+  `stack_trace` of a `payload_type_mismatch` fault, and an activity task
+  failure (an input that fails to decode, a result that fails to encode, or an
+  error a handler propagates). The diagnostic is replaced with fixed text. An
+  application's own `ActivityError` message is sent as written. Every
+  `Error::Codec` text is withheld, including SDK checks that quote no value,
+  because decoder output arrives in the same variant. The operation, handler or activity name, the Rust
   type name and the history sequence are kept. This matches how protected
   query and update failures are reported. Workers without payload protection
   send the same text as before.
