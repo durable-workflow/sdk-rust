@@ -775,14 +775,15 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
             8,
         ),
     ] {
-        let Err(Error::UpdateReplayFault { reason, sequence }) =
+        let Err(Error::UpdateReplayFault { sequence }) =
             worker.execute_workflow_task(make_task(events))
         else {
             panic!("expected an unreadable protected update to fault the recorded event");
         };
-        assert_eq!(reason, PAYLOAD_TYPE_MISMATCH);
         assert_eq!(sequence, Some(expected_sequence));
-        let reported = update_replay::task_failure(reason, sequence).to_string();
+        let failure = update_replay::task_failure(sequence);
+        assert_eq!(failure["reason"], PAYLOAD_TYPE_MISMATCH);
+        let reported = failure.to_string();
         assert!(!reported.contains("private fixture"));
         assert!(!reported.contains("other-key"));
     }

@@ -246,12 +246,11 @@ handler registered with `register_update_avro_value` can return
 Callers can read the accepted update's failure receipt with
 `Error::update_execution_failure()`.
 
-Keep update handlers deterministic and put external side effects in activities.
-A worker can replay a successful update against the history at its admission.
-Undecodable committed history or a missing update handler leaves the run open
-with a recoverable `payload_type_mismatch` or `update_handler_unavailable` task
-fault. A compatible worker can continue the same run. A different outcome for
-a recorded success is `recorded_command_detail_mismatch` and needs repair.
+Workflow replay reads committed arguments from history through
+`WorkflowContext::updates` or `updates_avro_value`. Update handlers run only
+for newly claimed updates. If a worker cannot decode committed arguments or
+results, it faults the workflow task with `payload_type_mismatch` and the
+history event sequence. A compatible worker can continue the same run.
 
 ### Update validators
 

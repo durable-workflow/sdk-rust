@@ -108,39 +108,25 @@ fn replay_keeps_the_readable_arguments_of_an_application_update_failure() {
     );
 }
 
-#[derive(Clone, Copy)]
-enum HandlerBehavior {
-    Compatible,
-    Incompatible,
-    HandlerError,
-    Panic,
-    InvalidResult,
-    Missing,
-}
-
 #[test]
-fn a_recorded_success_checks_input_and_outcome_at_the_admission_boundary() {
+fn replay_reads_committed_update_payloads_without_calling_the_handler() {
     let fixture = fixture();
     let id = fixture["input"]["committed_update"].as_str().unwrap();
-    let accepted_sequence = fixture["expected"]["committed_history"]["failure"]["sequence"]
+    let sequence = fixture["expected"]["committed_history"]["failure"]["sequence"]
         .as_u64()
         .unwrap();
     let accepted = update_event(
         "UpdateAccepted",
-        accepted_sequence,
+        sequence,
         json!({
             "update_id":id, "update_name":"record", "workflow_sequence":1,
             "arguments":encode_typed_envelope(&AvroValue::Array(vec![long_max()]), DEFAULT_CODEC).unwrap(),
         }),
     );
-    let applied = update_event(
-        "UpdateApplied",
-        accepted_sequence + 1,
-        accepted.payload.clone(),
-    );
+    let applied = update_event("UpdateApplied", sequence + 1, accepted.payload.clone());
     let completed = update_event(
         "UpdateCompleted",
-        accepted_sequence + 2,
+        sequence + 2,
         json!({
             "update_id":id, "update_name":"record",
             "result":encode_typed_envelope(&AvroValue::Long(i64::MAX), DEFAULT_CODEC).unwrap(),
@@ -148,86 +134,42 @@ fn a_recorded_success_checks_input_and_outcome_at_the_admission_boundary() {
     );
     let task = workflow_task(WORKFLOW, vec![accepted, applied, completed], DEFAULT_CODEC);
 
-    for (index, field) in [(0, "arguments"), (2, "result")] {
-        let mut incompatible = task.clone();
-        incompatible.history_events[index].payload[field]["codec"] = json!("synthetic-unsupported");
-        let Err(Error::UpdateReplayFault { reason, sequence }) =
-            test_worker().execute_workflow_task(incompatible)
-        else {
-            panic!("expected an unsupported update codec to fault the recorded event");
-        };
-        assert_eq!(reason, PAYLOAD_TYPE_MISMATCH);
-        assert_eq!(sequence, Some(accepted_sequence + index as u64));
-        assert!(!update_replay::task_failure(reason, sequence)
-            .to_string()
-            .contains("synthetic-unsupported"));
+    for register in [false, true] {
+        let mut worker = test_worker();
+        if register {
+            worker.register_update_avro_value(WORKFLOW, "record", |_, _| async {
+                panic!("a committed update's handler must not run on workflow replay")
+            });
+        }
+        let commands = worker.execute_workflow_task(task.clone()).unwrap();
+        assert_eq!(commands[0]["type"], "complete_workflow");
+        assert_eq!(
+            decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+            AvroValue::Long(1)
+        );
     }
 
-    for (behavior, expected) in [
-        (HandlerBehavior::Compatible, None),
-        (HandlerBehavior::Incompatible, Some(PAYLOAD_TYPE_MISMATCH)),
+    for (index, field, envelope) in [
         (
-            HandlerBehavior::HandlerError,
-            Some(update_replay::RECORDED_DETAIL_MISMATCH),
+            0,
+            "arguments",
+            json!({"codec":"synthetic-unsupported", "blob":"AA=="}),
         ),
-        (
-            HandlerBehavior::Panic,
-            Some(update_replay::RECORDED_DETAIL_MISMATCH),
-        ),
-        (
-            HandlerBehavior::InvalidResult,
-            Some(update_replay::RECORDED_DETAIL_MISMATCH),
-        ),
-        (
-            HandlerBehavior::Missing,
-            Some(update_replay::HANDLER_UNAVAILABLE),
-        ),
+        (2, "result", json!({"codec":"avro", "blob":"AA=="})),
     ] {
-        let mut worker = test_worker();
-        if !matches!(behavior, HandlerBehavior::Missing) {
-            worker.register_update_avro_value(
-                WORKFLOW,
-                "record",
-                move |context, arguments| async move {
-                    assert_eq!(
-                        context.history_events.last().unwrap().event_type,
-                        "UpdateAccepted"
-                    );
-                    match behavior {
-                        HandlerBehavior::Compatible => {
-                            let fields = arguments
-                                .deserialize::<Vec<BTreeMap<String, i64>>>()
-                                .map_err(|_| Error::UpdateArgumentDecode)?;
-                            Ok(AvroValue::Long(fields[0]["Value"]))
-                        }
-                        HandlerBehavior::Incompatible => {
-                            arguments
-                                .deserialize::<Vec<BTreeMap<String, BTreeMap<String, i64>>>>()
-                                .map_err(|_| Error::UpdateArgumentDecode)?;
-                            Ok(AvroValue::Null)
-                        }
-                        HandlerBehavior::HandlerError => {
-                            Err(Error::Codec("synthetic handler detail".into()))
-                        }
-                        HandlerBehavior::Panic => panic!("synthetic panic"),
-                        HandlerBehavior::InvalidResult => Ok(AvroValue::Double(f64::INFINITY)),
-                        HandlerBehavior::Missing => unreachable!(),
-                    }
-                },
-            );
-        }
-        let result = worker.execute_workflow_task(task.clone());
-        if let Some(expected) = expected {
-            let Err(Error::UpdateReplayFault { reason, sequence }) = result else {
-                panic!("expected a typed replay fault for {expected}");
-            };
-            assert_eq!(reason, expected);
-            let wire = update_replay::task_failure(reason, sequence);
-            assert_eq!(wire["sequence"], accepted_sequence);
-            assert_eq!(wire["reason"], expected);
-            assert!(!wire.to_string().contains("synthetic"));
-        } else {
-            assert_eq!(result.unwrap()[0]["type"], "complete_workflow");
-        }
+        let mut incompatible = task.clone();
+        incompatible.history_events[index].payload[field] = envelope;
+        let Err(Error::UpdateReplayFault { sequence: recorded }) =
+            test_worker().execute_workflow_task(incompatible)
+        else {
+            panic!("expected a structured fault for the unreadable committed update payload");
+        };
+        assert_eq!(recorded, Some(sequence + index as u64));
+        let fault = update_replay::task_failure(recorded);
+        assert_eq!(fault["reason"], PAYLOAD_TYPE_MISMATCH);
+        assert_eq!(
+            fault["message"],
+            "The worker could not decode the recorded update payload."
+        );
     }
 }

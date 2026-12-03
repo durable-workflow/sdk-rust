@@ -2,53 +2,13 @@
 //! Use the local_activity_server runtime variables. An installed consumer also
 //! copies fixtures/update-argument-decode-recovery-v1.json.
 
-use durable_workflow::interceptors::{
-    InterceptorFuture, WorkflowTaskInterceptorContext, WorkflowTaskNext, WorkflowTaskOutcome,
-};
-use durable_workflow::{
-    json, AvroValue, Client, Error, Result, Value, Worker, WorkerInterceptor, WorkflowResultOptions,
-};
-use std::{
-    collections::BTreeMap,
-    sync::{Arc, Mutex},
-    time::Duration,
-};
+use durable_workflow::{json, AvroValue, Client, Error, Value, Worker, WorkflowResultOptions};
+use std::{collections::BTreeMap, time::Duration};
 
 const WORKFLOW: &str = "cases.update-decode-recovery";
 const QUEUE_PREFIX: &str = "rust-update-decode";
 
-#[derive(Clone, Copy)]
-enum Handlers {
-    Compatible,
-    Incompatible,
-    Missing,
-}
-
-#[derive(Clone, Default)]
-struct Faults(Arc<Mutex<Vec<(String, String, String)>>>);
-
-impl WorkerInterceptor for Faults {
-    fn execute_workflow_task<'a>(
-        &'a self,
-        context: &'a WorkflowTaskInterceptorContext,
-        next: WorkflowTaskNext<'a>,
-    ) -> InterceptorFuture<'a, Result<WorkflowTaskOutcome>> {
-        Box::pin(async move {
-            let result = next.run().await;
-            if let Err(Error::WorkflowTaskFailed(failure)) = &result {
-                self.0.lock().unwrap().push((
-                    context.task_id().to_owned(),
-                    context.run_id().unwrap_or_default().to_owned(),
-                    failure.debug().to_owned(),
-                ));
-            }
-            result
-        })
-    }
-}
-
-fn worker(client: &Client, queue: &str, fixture: &Value, handlers: Handlers) -> (Worker, Faults) {
-    let faults = Faults::default();
+fn worker(client: &Client, queue: &str, fixture: &Value, register_updates: bool) -> Worker {
     let delay = Duration::from_secs(fixture["input"]["timer_delay_seconds"].as_u64().unwrap());
     let recorded = fixture["input"]["committed_update"]
         .as_str()
@@ -62,9 +22,7 @@ fn worker(client: &Client, queue: &str, fixture: &Value, handlers: Handlers) -> 
         .as_str()
         .unwrap()
         .to_owned();
-    let mut worker = Worker::new(client.clone(), queue)
-        .poll_timeout(Duration::from_millis(100))
-        .interceptor(faults.clone());
+    let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(100));
     worker.register_workflow(WORKFLOW, {
         let recorded = recorded.clone();
         let field = field.clone();
@@ -85,24 +43,16 @@ fn worker(client: &Client, queue: &str, fixture: &Value, handlers: Handlers) -> 
             }
         }
     });
-    if matches!(handlers, Handlers::Compatible) {
+    if register_updates {
         worker.register_update_avro_value(WORKFLOW, bad, |_, arguments| async move {
             arguments
                 .deserialize::<Vec<BTreeMap<String, BTreeMap<String, i64>>>>()
                 .map_err(|_| Error::UpdateArgumentDecode)?;
             Ok(AvroValue::Null)
         });
-    }
-    if !matches!(handlers, Handlers::Missing) {
         worker.register_update_avro_value(WORKFLOW, recorded, move |_, arguments| {
             let field = field.clone();
             async move {
-                if matches!(handlers, Handlers::Incompatible) {
-                    arguments
-                        .deserialize::<Vec<BTreeMap<String, BTreeMap<String, i64>>>>()
-                        .map_err(|_| Error::UpdateArgumentDecode)?;
-                    return Ok(AvroValue::Null);
-                }
                 let fields = arguments
                     .deserialize::<Vec<BTreeMap<String, i64>>>()
                     .map_err(|_| Error::UpdateArgumentDecode)?;
@@ -110,7 +60,7 @@ fn worker(client: &Client, queue: &str, fixture: &Value, handlers: Handlers) -> 
             }
         });
     }
-    (worker, faults)
+    worker
 }
 
 fn events(history: &Value) -> &[Value] {
@@ -131,7 +81,7 @@ async fn next_task(worker: &Worker) {
 
 #[tokio::test]
 #[ignore = "requires an isolated published Native Server"]
-async fn published_native_replays_update_argument_failures_and_resumes_the_same_run() {
+async fn published_native_settles_bad_input_and_replays_committed_update_history() {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1")
@@ -145,7 +95,7 @@ async fn published_native_replays_update_argument_failures_and_resumes_the_same_
         .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
         .build()
         .unwrap();
-    let (initial, initial_faults) = worker(&client, &name, &fixture, Handlers::Compatible);
+    let initial = worker(&client, &name, &fixture, true);
     initial.register().await.unwrap();
     let handle = client
         .start_workflow(WORKFLOW, &name, &name, json!([]))
@@ -184,7 +134,6 @@ async fn published_native_replays_update_argument_failures_and_resumes_the_same_
     assert_eq!(result, AvroValue::Long(i64::MAX));
     shutdown.send(()).unwrap();
     initial_run.await.unwrap().unwrap();
-    assert!(initial_faults.0.lock().unwrap().is_empty());
 
     let accepted_history = client.export_workflow_history(&name, run_id).await.unwrap();
     assert!(!events(&accepted_history)
@@ -205,38 +154,10 @@ async fn published_native_replays_update_argument_failures_and_resumes_the_same_
         "The worker could not decode the update arguments."
     );
 
-    for (mode, fixture_key) in [
-        (Handlers::Incompatible, "committed_history"),
-        (Handlers::Missing, "missing_handler"),
-    ] {
-        let (replacement, faults) = worker(&client, &name, &fixture, mode);
-        replacement.register().await.unwrap();
-        next_task(&replacement).await;
-        let faults = faults.0.lock().unwrap();
-        assert_eq!(faults.len(), 1);
-        assert!(!faults[0].0.is_empty());
-        assert_eq!(faults[0].1, run_id);
-        let failure = &fixture["expected"][fixture_key]["failure"];
-        assert!(
-            faults[0].2.contains(failure["reason"].as_str().unwrap()),
-            "{:?}",
-            faults[0]
-        );
-        assert!(faults[0]
-            .2
-            .contains(&format!("sequence: Some({})", failure["sequence"])));
-        drop(faults);
-        assert!(!client
-            .describe_workflow_run(&name, run_id)
-            .await
-            .unwrap()
-            .is_terminal());
-    }
-
-    let (compatible, recovered_faults) = worker(&client, &name, &fixture, Handlers::Compatible);
-    compatible.register().await.unwrap();
-    next_task(&compatible).await;
-    assert!(recovered_faults.0.lock().unwrap().is_empty());
+    // Cold replay consumes the committed arguments without an update callback.
+    let replacement = worker(&client, &name, &fixture, false);
+    replacement.register().await.unwrap();
+    next_task(&replacement).await;
     assert_eq!(
         handle
             .result(WorkflowResultOptions::default())

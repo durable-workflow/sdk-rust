@@ -438,13 +438,10 @@ pub enum Error {
     /// A claimed update's arguments cannot be decoded by its handler.
     #[error("the worker could not decode the update arguments")]
     UpdateArgumentDecode,
-    /// A committed update could not be replayed by this worker.
+    /// A committed update payload could not be decoded by this worker.
     #[non_exhaustive]
-    #[error("workflow update replay failed ({reason})")]
-    UpdateReplayFault {
-        reason: &'static str,
-        sequence: Option<u64>,
-    },
+    #[error("the worker could not decode the recorded update payload")]
+    UpdateReplayFault { sequence: Option<u64> },
     /// A recorded activity result could not bind to the workflow's declared
     /// Rust type, so the worker failed the workflow task. See
     /// [`PayloadTypeMismatch`].
@@ -10528,11 +10525,11 @@ impl Worker {
         );
     }
 
-    /// Register a synchronous, deterministic workflow update handler.
+    /// Register a synchronous workflow update handler.
     ///
-    /// A worker may call the handler again with the original history when it
-    /// verifies a committed update result. Keep external side effects in
-    /// activities.
+    /// The worker calls this handler when it executes a newly claimed update.
+    /// Workflows read committed arguments through [`WorkflowContext::updates`]
+    /// during replay.
     #[track_caller]
     pub fn register_update<F, Fut>(
         &mut self,
@@ -10567,9 +10564,8 @@ impl Worker {
         );
     }
 
-    /// Register a deterministic update handler on the lossless Avro Value surface.
+    /// Register an update handler on the lossless Avro Value surface.
     /// Return [`Error::UpdateArgumentDecode`] for an incompatible input shape.
-    /// The worker may call the handler again with the original history on replay.
     #[track_caller]
     pub fn register_update_avro_value<F, Fut>(
         &mut self,
@@ -11538,13 +11534,13 @@ impl Worker {
                             mismatch.task_failure(self.client.protection_enabled()),
                         )
                         .await
-                } else if let Error::UpdateReplayFault { reason, sequence } = &error {
+                } else if let Error::UpdateReplayFault { sequence } = &error {
                     self.client
                         .fail_workflow_task_with_failure(
                             task_id,
                             lease_owner,
                             attempt,
-                            update_replay::task_failure(reason, *sequence),
+                            update_replay::task_failure(*sequence),
                         )
                         .await
                 } else if matches!(
@@ -12845,9 +12841,6 @@ impl Worker {
         } else {
             None
         };
-        if self.workflows.contains_key(&task.workflow_type) {
-            self.verify_recorded_updates(&task)?;
-        }
         if let Some(update_id) = task
             .workflow_update_id
             .as_deref()
@@ -13238,14 +13231,11 @@ impl Worker {
             return Err(Error::WorkflowNotRegistered(task.workflow_type.clone()));
         }
 
-        let admission = task
-            .history_events
-            .iter()
-            .rposition(|event| update_replay::is_claimed_argument(task, event));
-        let history = admission.map_or(task.history_events.as_slice(), |index| {
-            &task.history_events[..=index]
+        let accepted = task.history_events.iter().rev().find_map(|event| {
+            (event.event_type == "UpdateAccepted"
+                && update_replay::event_id(event) == Some(update_id))
+            .then_some(&event.payload)
         });
-        let accepted = admission.map(|index| &task.history_events[index].payload);
         let update_name = accepted
             .and_then(|payload| payload.get("update_name"))
             .and_then(Value::as_str)
@@ -13280,7 +13270,7 @@ impl Worker {
         let Ok(arguments) = arguments else {
             return Ok(vec![update_replay::argument_decode_failure(update_id)]);
         };
-        let context = update_replay::context(task, history, update_id)?;
+        let context = update_replay::context(task, &task.history_events, update_id)?;
         match update_replay::poll_handler(handler, context, arguments) {
             Poll::Ready(Ok(result)) => Ok(vec![json!({
                 "type": "complete_update",

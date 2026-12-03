@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "rust-update-committed-result-missing",
+  "id": "rust-update-committed-result-unreadable",
   "protocol_version": "1.20",
   "bindings": ["rust"],
   "workflow": {
@@ -43,7 +43,8 @@
       "event_type": "UpdateCompleted",
       "payload": {
         "update_id": "update-committed",
-        "update_name": "inspect"
+        "update_name": "inspect",
+        "result": {"codec": "avro", "blob": "wwHioz3/VYAiNwQ="}
       }
     }
   ],
