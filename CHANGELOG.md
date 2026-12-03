@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.2.1
+
 ### Fixed
 
 - When a worker stops on HTTP 401 or 403, its diagnostic names the runtime
