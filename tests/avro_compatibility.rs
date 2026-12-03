@@ -5,7 +5,7 @@ use apache_avro::{
 };
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use durable_workflow::{
-    decode_avro_value, encode_avro_value, AvroValue, PayloadEnvelope,
+    decode_avro_value, encode_avro_value, encode_payload, AvroValue, PayloadEnvelope,
     AVRO_VALUE_SCHEMA_FINGERPRINT, AVRO_VALUE_SCHEMA_FINGERPRINT_HEX, AVRO_VALUE_SCHEMA_JSON,
     DEFAULT_CODEC,
 };
@@ -13,6 +13,52 @@ use durable_workflow::{
 const PACKAGED_AVRO_VALUE_SCHEMA_JSON: &str =
     include_str!("../schema/durable_workflow.protocol.Value.v1.avsc");
 const GOLDEN_FIXTURE_JSON: &str = include_str!("../schema/avro-value-v1-golden.json");
+
+#[test]
+fn php_rust_empty_collection_frame_preserves_wire_kinds_and_binds_typed_maps() {
+    // Byte-identical with the fixture shared by PHP and Rust.
+    let fixture: serde_json::Value =
+        serde_json::from_str(include_str!("fixtures/php-rust-empty-collections-v1.json")).unwrap();
+    let frame = PayloadEnvelope {
+        codec: DEFAULT_CODEC.to_owned(),
+        blob: fixture["wire_base64"].as_str().unwrap().to_owned(),
+    };
+    let value = decode_avro_value(&frame).unwrap();
+    let raw: serde_json::Value = value.clone().deserialize().unwrap();
+    assert_eq!(raw, fixture["arguments"]);
+    assert_eq!(encode_payload(&raw, DEFAULT_CODEC).unwrap().blob, frame.blob);
+
+    #[derive(serde::Deserialize, serde::Serialize)]
+    struct Nested {
+        list: Vec<String>,
+        map: BTreeMap<String, String>,
+        none: Option<String>,
+    }
+
+    type Map = BTreeMap<String, String>;
+    type Arguments = (Map, Map, Option<String>, Map, Nested);
+    let bound: Arguments = value.deserialize().unwrap();
+    assert_eq!(
+        serde_json::to_value(bound).unwrap(),
+        fixture["expected"]["rust"]["bound_arguments"]
+    );
+
+    let refusal = &fixture["nonempty_list_as_map"];
+    let list = decode_avro_value(&PayloadEnvelope {
+        codec: DEFAULT_CODEC.to_owned(),
+        blob: refusal["wire_base64"].as_str().unwrap().to_owned(),
+    })
+    .unwrap();
+    assert_eq!(
+        list.clone().deserialize::<serde_json::Value>().unwrap(),
+        refusal["value"]
+    );
+    assert!(list
+        .deserialize::<Map>()
+        .expect_err("a nonempty list must not bind to a map")
+        .to_string()
+        .contains(refusal["rust_error"].as_str().unwrap()));
+}
 
 fn cases() -> Vec<(&'static str, AvroValue, &'static str)> {
     vec![
