@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Fixed
+
+- On graceful worker shutdown, admitted remote activities retain their
+  existing lease and can record their original outcome before deregistration.
+  The worker stops polling and sending worker heartbeats as it starts the
+  25-second drain. Admitted activities can still renew their leases. (#441)
+
 ## 5.5.0
 
 ### Added

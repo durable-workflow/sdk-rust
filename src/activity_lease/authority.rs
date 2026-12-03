@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use std::future::Future;
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Mutex,
+    Arc, Mutex, OnceLock,
 };
 use std::time::Duration;
 use tokio::sync::{oneshot, Notify};
@@ -325,6 +325,7 @@ pub(crate) struct Authority {
     identity: Value,
     state: Mutex<State>,
     active: AtomicBool,
+    drain_deadline: OnceLock<Arc<OnceLock<Clock>>>,
     changed: Notify,
     /// Latest transient renewal failure, named in a release report.
     last_failure: Mutex<Option<String>>,
@@ -391,6 +392,7 @@ impl Authority {
                 requested,
             )?),
             active: AtomicBool::new(true),
+            drain_deadline: OnceLock::new(),
             changed: Notify::new(),
             last_failure: Mutex::new(None),
             release: Mutex::new(None),
@@ -405,13 +407,7 @@ impl Authority {
     }
 
     fn remaining(&self) -> Result<Duration> {
-        if !self.active.load(Ordering::SeqCst)
-            || self
-                .client
-                .worker_storage_admission
-                .as_ref()
-                .is_some_and(|value| value.stop.load(Ordering::SeqCst))
-        {
+        if !self.active.load(Ordering::SeqCst) || self.stopping() {
             return Err(self.invalidate("callback settled, claim lost or worker stopping"));
         }
         self.state
@@ -419,6 +415,28 @@ impl Authority {
             .map_err(|_| lost("claim state poisoned"))?
             .remaining()
             .map_err(|error| self.invalidate(&error.to_string()))
+    }
+
+    fn stopping(&self) -> bool {
+        self.client
+            .worker_storage_admission
+            .as_ref()
+            .is_some_and(|value| value.stop.load(Ordering::SeqCst))
+            && self
+                .drain_deadline
+                .get()
+                .and_then(|deadline| deadline.get())
+                .is_none()
+    }
+
+    /// After hydration, an admitted activity keeps its lease during graceful
+    /// drain. The poller bounds the drain and drops the claim on timeout.
+    pub(crate) fn admit(&self, drain_deadline: Option<&Arc<OnceLock<Clock>>>) -> Result<()> {
+        self.remaining()?;
+        if let Some(deadline) = drain_deadline {
+            self.drain_deadline.get_or_init(|| Arc::clone(deadline));
+        }
+        Ok(())
     }
 
     /// Time left on the acknowledged lease while this claim is still held.
@@ -490,7 +508,12 @@ impl Authority {
         tokio::pin!(operation);
         let stopped = async {
             match &self.client.worker_storage_admission {
-                Some(admission) => wait_for_worker_stop(&admission.stop).await,
+                Some(admission) => {
+                    wait_for_worker_stop(&admission.stop).await;
+                    if !self.stopping() {
+                        std::future::pending::<()>().await;
+                    }
+                }
                 None => std::future::pending::<()>().await,
             }
         };
@@ -502,7 +525,9 @@ impl Authority {
             let remaining = self.remaining()?;
             tokio::select! {
                 biased;
-                _ = &mut stopped => return Err(self.invalidate("worker stopping")),
+                _ = &mut stopped => {
+                    return Err(self.invalidate("worker stopping"));
+                }
                 _ = tokio::time::sleep(remaining) => { self.remaining()?; },
                 _ = &mut changed => { self.remaining()?; },
                 value = &mut operation => { self.remaining()?; return value; },

@@ -513,6 +513,89 @@ async fn managed_worker_stop_physically_drops_the_callback_before_any_terminal_p
 }
 
 #[tokio::test]
+async fn graceful_shutdown_keeps_an_admitted_activity_lease_until_completion() {
+    let server = server(replies);
+    let mut worker = worker(&server).max_concurrent_activity_tasks(1);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let callback_started = started.clone();
+    worker.register_activity("LeaseActivity", move |_context, _args| {
+        let callback_started = callback_started.clone();
+        async move {
+            callback_started.notify_one();
+            // Run past the initial 450 ms grant, so this completion requires
+            // the lease to remain renewable after shutdown begins.
+            tokio::time::sleep(Duration::from_millis(550)).await;
+            Ok(json!("finished while draining"))
+        }
+    });
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Box::pin(worker.run_until(started.notified())),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert_eq!(server.request_count(POLL), 1);
+    assert!(server.request_count(RENEW) >= 2);
+    assert_eq!(server.request_count(COMPLETE), 1);
+    assert_eq!(server.request_count(FAIL), 0);
+    let report = server.request_body(COMPLETE);
+    assert_eq!(report["lease_owner"], "lease-worker");
+    assert_eq!(report["activity_attempt_id"], "lease-attempt");
+    let paths = server.captured_paths();
+    assert!(paths
+        .last()
+        .unwrap()
+        .starts_with("/api/worker/registrations/"));
+}
+
+#[tokio::test]
+async fn graceful_shutdown_drops_a_stuck_leased_activity_at_the_drain_deadline() {
+    let server = server(replies);
+    let mut worker = worker(&server).max_concurrent_activity_tasks(1);
+    let started = Arc::new(tokio::sync::Notify::new());
+    let callback_started = started.clone();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let callback_dropped = dropped.clone();
+    worker.register_activity("LeaseActivity", move |_context, _args| {
+        let callback_started = callback_started.clone();
+        let callback_dropped = callback_dropped.clone();
+        async move {
+            let _guard = Dropped(callback_dropped);
+            callback_started.notify_one();
+            std::future::pending::<Result<Value>>().await
+        }
+    });
+    let shutdown_at = OnceLock::new();
+    let grace = Duration::from_millis(450);
+    let shutdown = async {
+        started.notified().await;
+        shutdown_at.set(tokio::time::Instant::now()).unwrap();
+    };
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        Box::pin(worker.run_until_with_drain(shutdown, grace)),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+
+    assert!(shutdown_at.get().unwrap().elapsed() >= grace);
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(server.request_count(POLL), 1);
+    assert_eq!(server.request_count(COMPLETE), 0);
+    assert_eq!(server.request_count(FAIL), 0);
+    let renewals = server.request_count(RENEW);
+    assert!(
+        renewals >= 2,
+        "the admitted callback kept its lease until the drain deadline"
+    );
+    tokio::time::sleep(Duration::from_millis(350)).await;
+    assert_eq!(server.request_count(RENEW), renewals);
+}
+
+#[tokio::test]
 async fn required_session_original_ttl_cannot_be_extended_by_an_activity_renewal() {
     fn changed_ttl(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
         if path == RENEW {
