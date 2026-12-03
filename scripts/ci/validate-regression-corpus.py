@@ -820,9 +820,12 @@ def _result_binding_refusal_assertions(
     if type(task["workflow_task_attempt"]) is not int or task["workflow_task_attempt"] < 1:
         raise CorpusError("result binding refusal workflow_task_attempt must be a positive integer")
     failure = _object(task["failure"], "result binding refusal failure")
-    if set(failure) != {"type", "reason", "sequence"}:
+    if not {"type", "reason", "sequence"} <= set(failure) <= {"type", "reason", "sequence", "message"}:
         raise CorpusError("result binding refusal must assert the failure type, reason and sequence")
     _string(failure["type"], "result binding refusal failure type")
+    if "message" in failure:
+        # The exact SDK-owned message: Servers scan it for repair markers.
+        _string(failure["message"], "result binding refusal failure message")
     if type(failure["sequence"]) is not int or failure["sequence"] < 1:
         raise CorpusError("result binding refusal sequence must be a positive integer history sequence")
     return dict(expected)
