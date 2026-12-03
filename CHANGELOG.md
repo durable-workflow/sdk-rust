@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Added
+
+- `WorkflowContext::wait_signal_as` and `signals_as` bind positional signal
+  arguments to Rust types. Incompatible recorded arguments produce a
+  recoverable task fault with the signal's history sequence. (#434)
+
 ### Fixed
 
 - If a worker cannot decode a committed signal payload, it faults the workflow

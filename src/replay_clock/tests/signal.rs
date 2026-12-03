@@ -1,5 +1,5 @@
 use super::*;
-use crate::ResumeSignal;
+use crate::{ResumeSignal, SignalArguments};
 
 const SIGNAL_TIME: &str = "2026-01-01T00:00:05.654321Z";
 
@@ -239,7 +239,10 @@ fn replay_now_signal_first_run_equals_replay_of_the_applied_record() {
         if resume {
             ctx.state.lock().unwrap().resume_signal = Some(ResumeSignal {
                 signal_name: "ready".into(),
-                arguments: vec![AvroValue::String("delivery-2".into())],
+                arguments: SignalArguments {
+                    values: vec![AvroValue::String("delivery-2".into())],
+                    history_sequence: None,
+                },
             });
         }
         let inner = ctx.clone();
@@ -313,7 +316,10 @@ fn replay_now_signal_task_resume_without_applied_record_keeps_the_prior_value() 
         let ctx = context(history);
         ctx.state.lock().unwrap().resume_signal = Some(ResumeSignal {
             signal_name: "ready".into(),
-            arguments: vec![AvroValue::String("task-delivery".into())],
+            arguments: SignalArguments {
+                values: vec![AvroValue::String("task-delivery".into())],
+                history_sequence: None,
+            },
         });
         let inner = ctx.clone();
         ready(

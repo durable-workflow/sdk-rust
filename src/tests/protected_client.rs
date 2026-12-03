@@ -670,6 +670,53 @@ fn protected_worker_refuses_scalar_and_cross_boundary_start_arguments() {
 }
 
 #[test]
+fn typed_protected_signal_binding_reports_a_fixed_fenced_fault() {
+    const WORKFLOW: &str = "typed-protected-signal";
+    let server = MockWorkerServer::start();
+    let signal = protected(
+        &AvroValue::Array(vec![AvroValue::String("private fixture".into())]),
+        Boundary::SignalInput,
+    );
+    let mut received = history_event(
+        "SignalReceived",
+        json!({"signal_id":"receipt", "signal_name":"adjust", "arguments":signal}),
+    );
+    received.raw.insert("sequence".into(), json!(4));
+    let mut task = workflow_task(WORKFLOW, vec![received], DEFAULT_CODEC);
+    task.arguments = Some(protected(
+        &AvroValue::Array(vec![]),
+        Boundary::WorkflowInput,
+    ));
+    let mut incompatible = Worker::new(client(&server, NAMESPACE, true), "queue");
+    incompatible.register_workflow(WORKFLOW, |context, _| async move {
+        context.signals_as::<(i64,)>("adjust")?;
+        Ok(json!("unreachable"))
+    });
+    let Err(Error::SignalReplayFault { sequence: Some(4) }) =
+        incompatible.execute_workflow_task(task.clone())
+    else {
+        panic!("expected the recorded protected signal's binding fault");
+    };
+    assert_eq!(
+        signal_replay_task_failure(Some(4)),
+        json!({
+            "type":"RustWorkflowPayloadTypeMismatch",
+            "reason":"payload_type_mismatch",
+            "message":"The worker could not decode the recorded signal payload.",
+            "sequence":4,
+        })
+    );
+
+    let mut compatible = Worker::new(client(&server, NAMESPACE, true), "queue");
+    compatible.register_workflow(WORKFLOW, |context, _| async move {
+        assert_eq!(context.signals_as::<(String,)>("adjust")?.len(), 1);
+        Ok(json!("read"))
+    });
+    let commands = compatible.execute_workflow_task(task).unwrap();
+    assert_eq!(commands[0]["type"], "complete_workflow");
+}
+
+#[test]
 fn protected_signal_replay_checks_the_recorded_event_before_the_claim_projection() {
     const WORKFLOW: &str = "protected-condition-signal";
     let server = MockWorkerServer::start();

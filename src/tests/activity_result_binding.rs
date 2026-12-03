@@ -396,12 +396,16 @@ fn local_activity_result_binding_errors_are_unchanged() {
         ..worker_call()
     };
     assert!(call.bind_result::<i64>(golden_map(), None).is_err());
-    assert!(call.ctx.take_payload_type_mismatch().unwrap().is_none());
+    assert!(call.ctx.take_payload_binding_fault().unwrap().is_none());
 
     // A history without canonical sequences still faults, without the field.
     let remote = worker_call();
     assert!(remote.bind_result::<i64>(golden_map(), None).is_err());
-    let mismatch = remote.ctx.take_payload_type_mismatch().unwrap().unwrap();
+    let Some(Error::PayloadTypeMismatch(mismatch)) =
+        remote.ctx.take_payload_binding_fault().unwrap()
+    else {
+        panic!("expected a recorded activity-result binding fault");
+    };
     assert_eq!(mismatch.sequence, None);
     assert!(mismatch.task_failure(false).get("sequence").is_none());
     assert_eq!(
@@ -411,12 +415,16 @@ fn local_activity_result_binding_errors_are_unchanged() {
             .len(),
         2
     );
-    assert!(remote.ctx.take_payload_type_mismatch().unwrap().is_none());
+    assert!(remote.ctx.take_payload_binding_fault().unwrap().is_none());
 
     // The first mismatch in a task is the one reported.
     assert!(remote.bind_result::<i64>(golden_map(), Some(5)).is_err());
     assert!(remote.bind_result::<bool>(golden_map(), Some(9)).is_err());
-    let mismatch = remote.ctx.take_payload_type_mismatch().unwrap().unwrap();
+    let Some(Error::PayloadTypeMismatch(mismatch)) =
+        remote.ctx.take_payload_binding_fault().unwrap()
+    else {
+        panic!("expected a recorded activity-result binding fault");
+    };
     assert_eq!(
         (mismatch.sequence, mismatch.rust_type.as_str()),
         (Some(5), "i64")

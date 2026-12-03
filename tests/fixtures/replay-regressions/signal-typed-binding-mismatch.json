@@ -1,0 +1,70 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-signal-typed-binding-mismatch",
+  "protocol_version": "1.20",
+  "bindings": ["rust"],
+  "workflow": {
+    "type": "corpus.typed-signal-wait",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "SignalWaitOpened",
+      "payload": {"sequence": 1, "signal_name": "adjust", "signal_wait_id": "adjust-wait"}
+    },
+    {
+      "sequence": 4,
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "receipt", "signal_name": "adjust",
+        "arguments": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCCgZvbmUA"}
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "SignalApplied",
+      "payload": {
+        "sequence": 1, "signal_id": "receipt", "signal_name": "adjust",
+        "signal_wait_id": "adjust-wait",
+        "value": {"codec": "avro", "blob": "wwHioz3/VYAiNwwCCgZvbmUA"}
+      }
+    },
+    {
+      "sequence": 6,
+      "event_type": "TimerScheduled",
+      "payload": {"sequence": 2, "timer_id": "finish", "delay_seconds": 2}
+    },
+    {
+      "sequence": 7,
+      "event_type": "TimerFired",
+      "payload": {"sequence": 2, "timer_id": "finish", "delay_seconds": 2}
+    }
+  ],
+  "command_sequence": [],
+  "expected": {
+    "command_sequence": [],
+    "task_failure": {
+      "lease_owner": "regression-corpus-worker",
+      "workflow_task_attempt": 1,
+      "failure": {
+        "type": "RustWorkflowPayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 4,
+        "message": "The worker could not decode the recorded signal payload."
+      }
+    }
+  }
+}
