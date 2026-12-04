@@ -5,6 +5,9 @@ const RENEW: &str = "/api/worker/activity-tasks/lease-task/renew-lease";
 const COMPLETE: &str = "/api/worker/activity-tasks/lease-task/complete";
 const FAIL: &str = "/api/worker/activity-tasks/lease-task/fail";
 const HEARTBEAT: &str = "/api/worker/activity-tasks/lease-task/heartbeat";
+const ADMIT: &str = "/api/worker/activity-tasks/lease-task/admit";
+const RELEASE: &str = "/api/worker/activity-tasks/lease-task/release";
+const REGISTRATION: &str = "fedcba9876543210fedcba9876543210";
 
 fn timestamp(after: Duration) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + after;
@@ -70,6 +73,120 @@ fn server(overrides: RequestOverride) -> MockWorkerServer {
         concurrent_requests: true,
         ..MockWorkerBehavior::default()
     })
+}
+
+fn provisional_replies(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    let value = match path {
+        "/api/worker/register" => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert!(request["capabilities"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|flag| { flag == crate::activity_delivery::CAPABILITY }));
+            json!({"registered":true,"worker_id":"lease-worker","task_queue":"lease-queue",
+                "namespace":"named-test","registration_token":REGISTRATION,
+                "server_capabilities":{"activity_delivery_release_v1":{"supported":true,"version":1}}})
+        }
+        POLL => {
+            let mut wire = delivery();
+            wire["task"]["admission_required"] = json!(true);
+            wire["task"]["lease_expires_at"] = json!(timestamp(Duration::from_secs(10)));
+            wire
+        }
+        ADMIT | RELEASE => {
+            let request: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(
+                request,
+                json!({"activity_attempt_id":"lease-attempt",
+                "lease_owner":"lease-worker","registration_token":REGISTRATION})
+            );
+            json!({"task_id":"lease-task","activity_attempt_id":"lease-attempt",
+                "lease_owner":"lease-worker","outcome":if path == ADMIT {"admitted"} else {"released"},
+                "attempt_number":1,"lease_expires_at":timestamp(Duration::from_secs(10)),"deadlines":{}})
+        }
+        RENEW => {
+            let mut wire = renewal();
+            wire["lease_expires_at"] = json!(timestamp(Duration::from_secs(15)));
+            wire
+        }
+        _ => return replies(path, body, number),
+    };
+    Some(("200 OK", value.to_string()))
+}
+
+#[tokio::test]
+async fn provisional_activity_retries_the_same_admission_before_running_once() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(provisional_replies),
+        drop_request: Some(|path, number| path == ADMIT && number == 1),
+        concurrent_requests: true,
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = worker(&server);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&ran);
+    worker.register_activity("LeaseActivity", move |_ctx, _args| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(true)) }
+    });
+
+    worker.register().await.unwrap();
+    worker.poll_activity_once().await.unwrap();
+
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_identical_requests(&server, ADMIT, 2);
+    let paths = server.captured_paths();
+    let order = |path| paths.iter().position(|value| value == path).unwrap();
+    assert!(order(POLL) < order(ADMIT));
+    assert!(order(ADMIT) < order(RENEW));
+    assert!(order(RENEW) < order(COMPLETE));
+    assert_eq!(server.request_count(RELEASE), 0);
+}
+
+#[tokio::test]
+async fn draining_worker_releases_a_provisional_delivery_without_starting_it() {
+    static HOLD: std::sync::LazyLock<(Mutex<bool>, std::sync::Condvar)> =
+        std::sync::LazyLock::new(|| (Mutex::new(true), std::sync::Condvar::new()));
+    let server = server(|path, body, number| {
+        if path == POLL {
+            let (guard, timeout) = HOLD
+                .1
+                .wait_timeout_while(HOLD.0.lock().unwrap(), Duration::from_secs(4), |held| *held)
+                .unwrap();
+            assert!(!timeout.timed_out() && !*guard);
+        }
+        provisional_replies(path, body, number)
+    });
+    let mut worker = worker(&server);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&ran);
+    worker.register_activity("LeaseActivity", move |_ctx, _args| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(true)) }
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    worker.run_stop = Some(Arc::clone(&stop));
+    worker.register().await.unwrap();
+    let poll = tokio::spawn(async move { worker.poll_activity_once().await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.request_count(POLL) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    *HOLD.0.lock().unwrap() = false;
+    HOLD.1.notify_one();
+
+    poll.await.unwrap().unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    assert_eq!(server.request_count(RELEASE), 1);
+    assert_eq!(server.request_count(ADMIT), 0);
+    assert_eq!(server.request_count(RENEW), 0);
+    assert_eq!(server.request_count(COMPLETE), 0);
+    assert_eq!(server.request_count(FAIL), 0);
 }
 
 #[tokio::test]
