@@ -32,7 +32,7 @@ cd orders
 cargo add durable-workflow-laravel
 ```
 
-Laravel integration 0.4.0 re-exports Durable Workflow Rust SDK 5.2.0 or later in the 5.x
+Laravel integration 0.5.0 re-exports Durable Workflow Rust SDK 5.6.0 or later in the 5.x
 series as `durable_workflow_laravel::durable_workflow`. A new major release of the core SDK
 would be a breaking change for the integration. Import `durable_workflow_laravel::prelude::*`
 for the common workflow, activity and handler types.
@@ -41,18 +41,17 @@ The optional `payload-protection`, `telemetry` and `metrics-prometheus` features
 corresponding core SDK features. For example, run
 `cargo add durable-workflow-laravel --features payload-protection`.
 
-The scaffold already includes `laravel-rust` with a `0.1` requirement and
-`serde` with `derive`. Cargo selects the framework version required by the
-integration and keeps the app's framework features. For the published
-integration 0.4.0, that framework version is 0.1.4. If your app pins an exact
-framework version, match it to the integration version you install.
+Integration 0.5.0 requires Laravel for Rust 0.2.0. If your scaffold or existing app
+uses a `0.1` requirement, update it to `=0.2.0` and keep the app's framework features.
+The integration needs the same Laravel for Rust version as the application so both
+can share provider and container types.
 
 ### App dependencies
 
 In a manually created app, add these dependencies if needed.
 
 ```sh
-cargo add laravel-rust@0.1 --rename laravel
+cargo add laravel-rust@=0.2.0 --rename laravel
 cargo add serde --features derive
 ```
 
