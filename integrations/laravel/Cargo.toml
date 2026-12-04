@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow-laravel"
-version = "0.4.1"
+version = "0.5.0"
 edition = "2024"
 # The Rust version that the pinned Laravel for Rust release requires. The core
 # SDK keeps its own MSRV.
@@ -18,7 +18,7 @@ include = ["/src/**", "/examples/**", "/tests/support/app.rs", "/Cargo.toml", "/
 publish = ["crates-io"]
 
 # A standalone package with its own lock, so the core SDK's lock, MSRV and
-# dependency graph never include the 0.1.x Laravel crates.
+# dependency graph never include the Laravel crates.
 [workspace]
 
 [features]
@@ -30,7 +30,7 @@ metrics-prometheus = ["durable-workflow/metrics-prometheus"]
 # The path builds against this checkout. The published crate requires this
 # registry version.
 durable-workflow = { version = "5.6.0", path = "../..", default-features = false }
-# Laravel for Rust is 0.1.x and expects API churn: pin the exact release.
+# Laravel for Rust is pre-1.0 and expects API churn. Pin the exact release.
 # .github/workflows/laravel-rust-canary.yml tests the newest release daily.
 # `laravel-rust` pins `laravel-rust-workflow` and its other crates to the same version.
 laravel = { package = "laravel-rust", version = "=0.2.0", default-features = false }

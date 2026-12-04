@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.0
+
+### Changed
+
+- Requires Laravel for Rust 0.2.0. Update the application's `laravel-rust`
+  requirement to `=0.2.0` and keep the framework features it already uses.
+
 ## 0.4.1
 
 ### Changed
