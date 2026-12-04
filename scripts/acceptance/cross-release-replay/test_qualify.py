@@ -11,6 +11,42 @@ import run
 
 
 class ReleaseReplayTest(unittest.TestCase):
+    def test_fixture_plan_uses_retained_runtime_and_disallows_downgrade(self):
+        predecessor = qualify.artifact("5.6.0", "a" * 64)
+        retained = {"artifact": predecessor, "runtime": qualify.native_runtime(1)}
+        self.assertEqual(qualify.fixture_plan(retained, predecessor, 1), (1,))
+        self.assertEqual(qualify.fixture_plan(retained, predecessor, 2), (1, 2))
+        retained["fixture_version"] = 2
+        with self.assertRaisesRegex(RuntimeError, "Native pin"):
+            qualify.fixture_plan(retained, predecessor, 2)
+        retained["runtime"] = qualify.native_runtime(2)
+        self.assertEqual(qualify.fixture_plan(retained, predecessor, 2), (2,))
+        with self.assertRaisesRegex(RuntimeError, "cannot move backward"):
+            qualify.fixture_plan(retained, predecessor, 1)
+
+    def test_update_wait_removes_drive_only_for_fixture_two(self):
+        ident = {"workflow_id": "workflow", "run_id": "run"}
+        wake = {"history_events": [
+            {"type": "UpdateCompleted"},
+            {"type": "ConditionWaitSatisfied"},
+        ]}
+        for version in ("1", "2"):
+            with (
+                self.subTest(version=version),
+                patch.object(run, "invoke", return_value=ident) as invoke,
+                patch.object(run, "wait_export", side_effect=[{}, wake]),
+            ):
+                run.prepare("fixture", {run.FIXTURE_VERSION: version}, "update-wait")
+                commands = [call.args[2] for call in invoke.call_args_list]
+                self.assertEqual(commands, ["start", "update", "signal"] if version == "1" else ["start", "update"])
+        wake["history_events"].insert(1, {"type": "SignalReceived"})
+        with (
+            patch.object(run, "invoke", return_value=ident),
+            patch.object(run, "wait_export", side_effect=[{}, wake]),
+            self.assertRaisesRegex(RuntimeError, "before any signal"),
+        ):
+            run.prepare("fixture", {run.FIXTURE_VERSION: "2"}, "update-wait")
+
     def test_registry_selects_closest_lower_non_yanked_stable(self):
         rows = [
             {"name": qualify.PACKAGE, "vers": version, "yanked": yanked, "cksum": digit * 64}
@@ -53,10 +89,10 @@ class ReleaseReplayTest(unittest.TestCase):
             "commands": [{"type": "complete_workflow", "result": payload}],
         }
         with patch.object(run, "invoke", return_value=report):
-            run.assert_replay("fixture", Path("history.json"), expected)
+            run.assert_replay("fixture", Path("history.json"), expected, {})
             report["after_checkpoint_activity"]["arguments"] = {"codec": "avro", "blob": "Yg=="}
             with self.assertRaisesRegex(RuntimeError, "changed post-checkpoint decisions"):
-                run.assert_replay("fixture", Path("history.json"), expected)
+                run.assert_replay("fixture", Path("history.json"), expected, {})
 
     def test_reorder_report_maps_the_sdk_sequence_to_the_recorded_event(self):
         history = {"history_events": [
@@ -92,7 +128,9 @@ class ReleaseReplayTest(unittest.TestCase):
             run.write_json(contract, {"families": [family]})
             retained = root / "retained"
             retained.mkdir()
-            run.write_json(retained / "manifest.json", {"cases": {family: baseline}})
+            run.write_json(retained / "manifest.json", {
+                "cases": {family: baseline}, "controls": {run.REORDER: {"expected": {}}},
+            })
             argv = [
                 "run", "--image", "fixture", "--contract", str(contract), "--out", str(root / "output"),
                 "--first", str(root / "predecessor"), "--second", str(root / "candidate"),
@@ -110,7 +148,7 @@ class ReleaseReplayTest(unittest.TestCase):
                 patch.object(run, "decision_record", side_effect=[baseline, baseline, changed, changed]),
                 patch.object(run, "assert_retained_replay"),
                 patch.object(run, "assert_replay"),
-                patch.object(run, "run_reorder"),
+                patch.object(run, "run_reorder", return_value={}),
             ):
                 with self.assertRaisesRegex(RuntimeError, "second single-activity differs from the retained"):
                     run.main()

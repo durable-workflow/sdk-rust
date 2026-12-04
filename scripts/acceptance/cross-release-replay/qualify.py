@@ -20,8 +20,10 @@ PACKAGE = "durable-workflow"
 REGISTRY = "crates.io"
 INDEX = "https://index.crates.io/du/ra/durable-workflow"
 REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
-NATIVE_VERSION = "3.35.0"
-NATIVE_INDEX = "sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"
+NATIVE_PINS = {
+    1: ("3.35.0", "sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"),
+    2: ("3.35.1", "sha256:3803f4807b3028b7d935a9155c0b1b516ada210affc09a416b2bb7f82df036b4"),
+}
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
 RELEASE = re.compile(STABLE.pattern + r"(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?")
 
@@ -109,7 +111,23 @@ def build(directory, package, path=None):
     return binary
 
 
-def retain_capture(capture, output, contract, package, revision, predecessor):
+def native_runtime(fixture_version):
+    version, index = NATIVE_PINS[fixture_version]
+    return {"kind": "native", "backend": "sqlite", "version": version, "image_index": index}
+
+
+def fixture_plan(retained_manifest, predecessor, target_version):
+    retained_version = retained_manifest.get("fixture_version", 1)
+    if type(retained_version) is not int or retained_version not in NATIVE_PINS:
+        raise RuntimeError("retained predecessor fixture version is unsupported")
+    if retained_manifest["artifact"] != predecessor or retained_manifest["runtime"] != native_runtime(retained_version):
+        raise RuntimeError("retained predecessor identity differs from the registry or Native pin")
+    if retained_version > target_version:
+        raise RuntimeError("fixture version cannot move backward")
+    return (retained_version, target_version) if retained_version != target_version else (target_version,)
+
+
+def retain_capture(capture, output, contract, package, revision, predecessor, fixture_version):
     policy = json.loads(contract.read_text())
     output.mkdir(parents=True)
     cases = {}
@@ -134,7 +152,8 @@ def retain_capture(capture, output, contract, package, revision, predecessor):
         "artifact": package,
         "source_revision": revision,
         "predecessor": predecessor,
-        "runtime": {"kind": "native", "backend": "sqlite", "version": NATIVE_VERSION, "image_index": NATIVE_INDEX},
+        "runtime": native_runtime(fixture_version),
+        **({"fixture_version": fixture_version} if fixture_version != 1 else {}),
         "cases": cases,
         "controls": {control: {
             "sha256": digest(output / name),
@@ -151,6 +170,7 @@ def main():
     parser.add_argument("--checksum", required=True)
     parser.add_argument("--archive", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--fixture-version", type=int, choices=NATIVE_PINS, default=1)
     args = parser.parse_args()
     version = RELEASE.fullmatch(args.version)
     if not (version and re.fullmatch("[a-f0-9]{40}", args.revision) and re.fullmatch("[a-f0-9]{64}", args.checksum)):
@@ -165,33 +185,50 @@ def main():
         predecessor = registry_predecessor(tuple(map(int, version.groups())), map(json.loads, index))
     retained = corpus / "sets" / "rust" / PACKAGE / predecessor["version"] / "sqlite"
     retained_manifest = json.loads((retained / "manifest.json").read_text())
-    if retained_manifest["artifact"] != predecessor or retained_manifest["runtime"]["image_index"] != NATIVE_INDEX:
-        raise RuntimeError("retained predecessor identity differs from the registry or Native pin")
+    comparisons = fixture_plan(retained_manifest, predecessor, args.fixture_version)
     with tempfile.TemporaryDirectory(prefix="sdk-rust-release-pair-") as temporary:
         stage = Path(temporary)
         path = unpack_candidate(args.archive, candidate, args.revision, stage)
         older = build(stage / "predecessor", predecessor)
         newer = build(stage / "candidate", candidate, path)
-        output.mkdir(parents=True)
+        evidence = []
+        for fixture_version in comparisons:
+            runtime = native_runtime(fixture_version)
+            capture = stage / f"capture-{fixture_version}"
+            retained_args = ["--retained", str(retained)] if fixture_version == comparisons[0] else []
+            subprocess.run([
+                sys.executable, str(HERE / "run.py"),
+                "--image", "ghcr.io/durable-workflow/server@" + runtime["image_index"],
+                "--fixture-version", str(fixture_version),
+                "--first", str(older), "--second", str(newer),
+                "--contract", str(contract), "--out", str(capture), *retained_args,
+            ], check=True, timeout=180)
+            evidence.append({
+                "fixture_version": fixture_version, "runtime": runtime,
+                "used_retained_predecessor": bool(retained_args),
+            })
+
+        for comparison in evidence:
+            fixture_version = comparison["fixture_version"]
+            capture = stage / f"capture-{fixture_version}"
+            receipt_root = "receipts" if fixture_version == args.fixture_version else "previous-fixture-receipts"
+            for direction in ("first", "second"):
+                receipts = output / receipt_root / direction
+                receipts.mkdir(parents=True)
+                for file in (capture / direction).glob("*.receipt.json"):
+                    shutil.copyfile(file, receipts / file.name)
+        retain_capture(
+            stage / f"capture-{args.fixture_version}" / "second", output / "set", contract,
+            candidate, args.revision, predecessor, args.fixture_version,
+        )
+        target_runtime = native_runtime(args.fixture_version)
         write_json(output / "identity.json", {
             "candidate": candidate, "candidate_revision": args.revision,
             "predecessor": predecessor, "predecessor_revision": retained_manifest["source_revision"],
-            "native_version": NATIVE_VERSION, "native_index": NATIVE_INDEX,
+            "native_version": target_runtime["version"], "native_index": target_runtime["image_index"],
             "retained_manifest_sha256": digest(retained / "manifest.json"),
+            "comparisons": evidence,
         })
-        subprocess.run([
-            sys.executable, str(HERE / "run.py"),
-            "--image", "ghcr.io/durable-workflow/server@" + NATIVE_INDEX,
-            "--first", str(older), "--second", str(newer),
-            "--contract", str(contract), "--retained", str(retained),
-            "--out", str(stage / "capture"),
-        ], check=True, timeout=180)
-        retain_capture(stage / "capture" / "second", output / "set", contract, candidate, args.revision, predecessor)
-        for direction in ("first", "second"):
-            receipts = output / "receipts" / direction
-            receipts.mkdir(parents=True)
-            for file in (stage / "capture" / direction).glob("*.receipt.json"):
-                shutil.copyfile(file, receipts / file.name)
 
 
 if __name__ == "__main__":

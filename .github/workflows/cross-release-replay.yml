@@ -49,7 +49,7 @@ jobs:
             --corpus replay-corpus/conformance/cross-release-replay \
             --version 5.5.0 --revision ea48fa7e03e878238d996588f7ad7ae05fa5298f \
             --checksum 5ab5feb37be7084d05676d009a94ea5f0cc9ca3763ed20465ac73a614d956513 \
-            --archive published.crate --out replay-evidence
+            --archive published.crate --fixture-version 2 --out replay-evidence
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
           name: rust-sdk-5.4.0-5.5.0-cross-release-replay

@@ -109,6 +109,7 @@ fn configured_worker(
     offline_activity: Option<OfflineActivity>,
 ) -> Worker {
     let mut worker = Worker::new(client, QUEUE).poll_timeout(Duration::from_secs(1));
+    let legacy_update_wakeup = env::var("DW_REPLAY_FIXTURE_VERSION").as_deref() != Ok("2");
     for activity in [ECHO, SECOND, AFTER_CHECKPOINT] {
         worker.register_activity(activity, |_, args| async move { Ok(args[0].clone()) });
     }
@@ -125,7 +126,7 @@ fn configured_worker(
         });
         let signals: &[&str] = match family {
             "signal-wait" => &["input", "resume"],
-            "update-wait" => &["drive", "resume"],
+            "update-wait" if legacy_update_wakeup => &["drive", "resume"],
             _ => &["resume"],
         };
         worker
