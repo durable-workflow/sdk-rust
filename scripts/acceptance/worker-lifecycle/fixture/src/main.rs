@@ -41,16 +41,24 @@ async fn run_worker(
         .poll_timeout(Duration::from_secs(1))
         .max_concurrent_activity_tasks(1)
         .cooperative_cancellation(mode == "cancel" || mode == "cancel-driver");
-    if matches!(mode, "driver" | "cancel-driver" | "failure-driver") {
+    if matches!(
+        mode,
+        "driver" | "cancel-driver" | "failure-driver" | "single-attempt-driver"
+    ) {
         let cancel = mode == "cancel-driver";
         let observe_failure = mode == "failure-driver";
+        let attempts = if mode == "single-attempt-driver" {
+            1
+        } else {
+            2
+        };
         let queue = queue.to_owned();
         worker.register_workflow(WORKFLOW, move |ctx, _| {
             let queue = queue.clone();
             async move {
-                let options = ActivityOptions::new()
-                    .task_queue(queue)
-                    .retry_policy(ActivityRetryPolicy::new(2).backoff_intervals([Duration::ZERO]));
+                let options = ActivityOptions::new().task_queue(queue).retry_policy(
+                    ActivityRetryPolicy::new(attempts).backoff_intervals([Duration::ZERO]),
+                );
                 let options = if cancel {
                     options.cancellation_policy(CancellationPolicy::WaitCancellationCompleted)
                 } else {
