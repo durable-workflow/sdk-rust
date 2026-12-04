@@ -19,6 +19,7 @@ from uuid import uuid4
 
 NATIVE = "ghcr.io/durable-workflow/server@sha256:"
 REORDER = "reorder-after-restart"
+FIXTURE_VERSION = "DW_REPLAY_FIXTURE_VERSION"
 FAMILY_TRIGGER = {
     "signal-wait": ("signal", "input", "SignalWaitOpened"),
     "update-wait": ("update", "record", "ConditionWaitOpened"),
@@ -173,12 +174,18 @@ def prepare(binary, env, family):
             invoke(binary, env, command, run["workflow_id"], run["run_id"], name)
         else:
             invoke(binary, env, command, run["workflow_id"])
-            # An update can settle on its dedicated task. A signal makes the
-            # workflow evaluate the condition, which reads the committed update.
-            invoke(binary, env, "signal", run["workflow_id"], run["run_id"], "drive")
+            if env[FIXTURE_VERSION] == "1":
+                # Preserve the wakeup used by the retained 3.35.0 histories.
+                invoke(binary, env, "signal", run["workflow_id"], run["run_id"], "drive")
     prefix = wait_export(binary, env, run, lambda events: any(
         event_is(event, "SignalWaitOpened", "resume") for event in events
     ))
+    if family == "update-wait" and env[FIXTURE_VERSION] == "2":
+        wake_events = [event_kind(event) for event in prefix["history_events"] if event_kind(event) in (
+            "UpdateCompleted", "ConditionWaitSatisfied", "SignalReceived",
+        )]
+        if wake_events != ["UpdateCompleted", "ConditionWaitSatisfied"]:
+            raise RuntimeError("the committed update must satisfy the condition before any signal")
     return run, prefix
 
 
@@ -275,8 +282,8 @@ def decision_record(export, binary, env):
     }
 
 
-def assert_replay(binary, history, expected):
-    report = invoke(binary, {}, "replay", str(history))
+def assert_replay(binary, history, expected, fixture_env):
+    report = invoke(binary, fixture_env, "replay", str(history))
     commands = [{"type": "complete_workflow", "result": expected["terminal"]["result"]}]
     after_checkpoint = [
         command for decision in expected["decisions"]
@@ -297,15 +304,15 @@ def checked_history(directory, filename, digest):
     return path
 
 
-def assert_retained_replay(binary, directory, retained, families):
+def assert_retained_replay(binary, directory, retained, families, fixture_env):
     for family in families:
         expected = retained["cases"][family]
         history = checked_history(directory, f"{family}.json", expected["sha256"])
-        assert_replay(binary, history, expected)
+        assert_replay(binary, history, expected, fixture_env)
     control = retained["controls"][REORDER]
     path = checked_history(directory, f"controls/{REORDER}.json", control["sha256"])
     history = json.loads(path.read_text())
-    actual = reorder_mismatch(history, invoke(binary, {}, "replay", str(path)).get("failure"))
+    actual = reorder_mismatch(history, invoke(binary, fixture_env, "replay", str(path)).get("failure"))
     if actual != control["expected"]:
         raise RuntimeError("offline refusal differs from the retained diagnostic")
 
@@ -355,17 +362,15 @@ def reorder_mismatch(history, failure):
     }
 
 
-def run_reorder(producer, consumer, env, directory, retained=None):
+def run_reorder(producer, consumer, env, directory, fixture_env):
     with worker(producer, env) as (first_worker, _):
         run, prefix = prepare(producer, env, REORDER)
     control, expected, replacement = reorder_control(prefix)
-    if retained is not None and retained["controls"][REORDER]["expected"] != expected:
-        raise RuntimeError("the reordered delivery disagrees with the retained diagnostic")
     control_directory = directory / "controls"
     control_directory.mkdir()
     path = control_directory / f"{REORDER}.json"
     write_json(path, control)
-    offline = reorder_mismatch(control, invoke(consumer, {}, "replay", str(path)).get("failure"))
+    offline = reorder_mismatch(control, invoke(consumer, fixture_env, "replay", str(path)).get("failure"))
     with tempfile.TemporaryDirectory(prefix="sdk-rust-reorder-value-") as temporary:
         value = Path(temporary) / "result.json"
         write_json(value, replacement)
@@ -391,6 +396,7 @@ def run_reorder(producer, consumer, env, directory, retained=None):
         "expected": expected, "offline": offline, "live": live,
     })
     print(f"{directory.name} {REORDER}: offline and restarted worker refused", flush=True)
+    return expected
 
 
 def main():
@@ -401,15 +407,22 @@ def main():
     parser.add_argument("--first", type=Path, required=True)
     parser.add_argument("--second", type=Path, required=True)
     parser.add_argument("--retained", type=Path)
+    parser.add_argument("--fixture-version", type=int, choices=(1, 2), default=1)
     args = parser.parse_args()
     families = json.loads(args.contract.read_text())["families"]
     binaries = [args.first.resolve(), args.second.resolve()]
+    fixture_env = {FIXTURE_VERSION: str(args.fixture_version)}
     retained = None
     if args.retained:
         retained = json.loads((args.retained / "manifest.json").read_text())
-        assert_retained_replay(binaries[1], args.retained, retained, families)
+        if retained.get("fixture_version", 1) != args.fixture_version:
+            raise RuntimeError("retained set and runner use different fixture versions")
+        assert_retained_replay(binaries[1], args.retained, retained, families, fixture_env)
     args.out.mkdir(parents=True, exist_ok=True)
-    with native(args.image) as env:
+    reference = retained["cases"] if retained else None
+    reference_reorder = retained["controls"][REORDER]["expected"] if retained else None
+    with native(args.image) as native_env:
+        env = {**native_env, **fixture_env}
         for index, binary in enumerate(binaries):
             peer = binaries[1 - index]
             directory = args.out / ("first" if index == 0 else "second")
@@ -422,13 +435,14 @@ def main():
                     history = directory / f"{family}.json"
                     write_json(history, export)
                     baseline[family] = decision_record(export, binary, env)
-                    if retained and any(
-                        baseline[family][field] != retained["cases"][family][field]
+                    if reference is not None and any(
+                        baseline[family][field] != reference[family][field]
                         for field in ("checkpoint_history_sequence", "decisions", "terminal")
                     ):
-                        raise RuntimeError(f"{directory.name} {family} differs from the retained predecessor decisions")
+                        source = "retained" if retained else "published"
+                        raise RuntimeError(f"{directory.name} {family} differs from the {source} predecessor decisions")
                     write_json(directory / f"{family}.decisions.json", baseline[family])
-                    assert_replay(peer, history, baseline[family])
+                    assert_replay(peer, history, baseline[family], fixture_env)
                 pending = {family: prepare(binary, env, family) for family in families}
             with worker(peer, env) as (replacement, _):
                 if producer == replacement:
@@ -456,7 +470,12 @@ def main():
                         "checkpoint_history_sequence": record["checkpoint_history_sequence"],
                     })
                     print(f"{directory.name} {family}: offline and restarted worker passed", flush=True)
-            run_reorder(binary, peer, env, directory, retained)
+            reorder = run_reorder(binary, peer, env, directory, fixture_env)
+            if reference_reorder is not None and reorder != reference_reorder:
+                raise RuntimeError("reordered delivery changed the predecessor diagnostic")
+            if reference is None:
+                reference = baseline
+                reference_reorder = reorder
 
 
 if __name__ == "__main__":

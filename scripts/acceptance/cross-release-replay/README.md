@@ -8,7 +8,8 @@ before building either worker. Each Cargo build uses two jobs.
 
 Each direction replays the opposite worker's history offline and restarts a
 live run with the opposite worker after the producer commits a signal wait.
-Both producers' complete decision records must match the retained predecessor.
+Both producers' complete decision records must match the retained predecessor
+when qualifying its fixture version.
 The driver compares the original history prefix, the activity input observed
 during offline replay and the terminal Avro result. The ordered activity
 control delivers the second result at the first recorded position in the
@@ -27,10 +28,18 @@ python3 scripts/acceptance/cross-release-replay/qualify.py \
   --corpus "$CORPUS_CHECKOUT/conformance/cross-release-replay" \
   --version "$RELEASE_TAG" --revision "$RELEASE_COMMIT" \
   --checksum "$CRATE_SHA256" --archive "$APPROVED_CRATE" \
-  --out "$REPLAY_EVIDENCE"
+  --fixture-version 2 --out "$REPLAY_EVIDENCE"
 ```
 
-The runner uses a pinned Native image, a loopback endpoint, a synthetic
+When the retained predecessor uses version 1 and the release selects version
+2, both exact crates first qualify against the retained histories on Native
+3.35.0, then qualify against each other's histories and decisions on Native
+3.35.1. The version 2 update completes the condition wait before any signal.
+The release evidence includes receipts for both comparisons and a version 2
+candidate set. Future releases with a version 2 predecessor qualify against
+its retained version 2 histories.
+
+The runner uses pinned Native images, a loopback endpoint, a synthetic
 credential and a disposable SQLite store. The output includes the package
 identities, the candidate set and the original-run receipts for both worker
 directions. Each reorder receipt records the four portable fields separately
