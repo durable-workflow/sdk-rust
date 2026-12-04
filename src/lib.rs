@@ -6179,6 +6179,7 @@ impl Client {
         );
         let claim = if lease.is_none() {
             activity_hydration::HydrationClaim::from_poll(&wire, worker_id, self)?
+                .map(|claim| claim.with_admission(admission_confirmed))
         } else {
             None
         };

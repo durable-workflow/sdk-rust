@@ -190,6 +190,50 @@ async fn draining_worker_releases_a_provisional_delivery_without_starting_it() {
 }
 
 #[tokio::test]
+async fn acknowledged_admission_drains_when_shutdown_begins_in_flight() {
+    static HOLD: std::sync::LazyLock<(Mutex<bool>, std::sync::Condvar)> =
+        std::sync::LazyLock::new(|| (Mutex::new(true), std::sync::Condvar::new()));
+    let server = server(|path, body, number| {
+        if path == ADMIT {
+            let (guard, timeout) = HOLD
+                .1
+                .wait_timeout_while(HOLD.0.lock().unwrap(), Duration::from_secs(4), |held| *held)
+                .unwrap();
+            assert!(!timeout.timed_out() && !*guard);
+        }
+        provisional_replies(path, body, number)
+    });
+    let mut worker = worker(&server);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&ran);
+    worker.register_activity("LeaseActivity", move |_ctx, _args| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(true)) }
+    });
+    let stop = Arc::new(AtomicBool::new(false));
+    worker.run_stop = Some(Arc::clone(&stop));
+    let worker = worker.with_storage_admission(Arc::clone(&stop));
+    worker.register().await.unwrap();
+    let poll = tokio::spawn(async move { worker.poll_activity_once().await });
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while server.request_count(ADMIT) == 0 {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 0);
+    stop.store(true, Ordering::SeqCst);
+    *HOLD.0.lock().unwrap() = false;
+    HOLD.1.notify_one();
+
+    poll.await.unwrap().unwrap();
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(server.request_count(RELEASE), 0);
+    assert_eq!(server.request_count(COMPLETE), 1);
+}
+
+#[tokio::test]
 async fn advertised_activity_renewal_does_not_discover_on_the_hot_path() {
     let server = server(replies);
     let mut worker = worker(&server);
