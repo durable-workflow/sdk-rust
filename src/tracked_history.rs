@@ -108,6 +108,42 @@ struct Page {
     next_history_page_token: Option<String>,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct Observation {
+    pub(super) last_history_sequence: u64,
+    #[serde(rename = "workflow_task_turns")]
+    pub(super) turns: Vec<WorkflowTaskTurn>,
+    #[serde(rename = "workflow_task_turn_inputs")]
+    pub(super) applications: Vec<WorkflowTaskInput>,
+}
+
+impl Observation {
+    pub(super) fn read(wire: &Value, events: &[HistoryEvent]) -> Result<Option<Self>> {
+        if wire.get("workflow_task_turns").is_none()
+            && wire.get("workflow_task_turn_inputs").is_none()
+        {
+            return Ok(None);
+        }
+        if wire
+            .get("workflow_task_pending_input")
+            .is_some_and(|pending| !pending.is_null())
+        {
+            return Err(invalid(
+                "a read-only observation cannot carry a pending input",
+            ));
+        }
+        let observation =
+            Self::deserialize(wire).map_err(|_| invalid("invalid workflow turn observation"))?;
+        validate_projection(
+            events,
+            &observation.turns,
+            &observation.applications,
+            observation.last_history_sequence,
+        )?;
+        Ok(Some(observation))
+    }
+}
+
 impl Client {
     /// Read all streams for a claim obtained by an already negotiated 1.24 worker.
     ///
@@ -251,55 +287,15 @@ impl TrackedWorkflowTaskHistory {
     }
 
     fn validate(&mut self, refreshed: bool) -> Result<()> {
-        if self.events.len() as u64 != self.last_history_sequence
-            || self.events.iter().enumerate().any(|(index, event)| {
-                event.event_type.is_empty()
-                    || event.raw.get("sequence").and_then(Value::as_u64) != Some(index as u64 + 1)
-            })
-        {
-            return Err(invalid("history is not complete through the pinned cut"));
-        }
         if self.turns.last() != Some(&self.current_turn) {
             return Err(invalid("history does not end at the original open turn"));
         }
-        let mut previous_end = 0;
-        for (index, turn) in self.turns.iter().enumerate() {
-            let end = turn
-                .history_end_sequence
-                .unwrap_or(self.last_history_sequence);
-            if turn.turn_sequence != index as u64 + 1
-                || turn.history_start_sequence < previous_end
-                || turn.history_start_sequence > end
-                || end > self.last_history_sequence
-                || (turn.history_end_sequence.is_none() && index + 1 != self.turns.len())
-            {
-                return Err(invalid(
-                    "history contains inconsistent logical turn boundaries",
-                ));
-            }
-            previous_end = end;
-        }
-
-        let mut previous_application = 0;
-        for input in &self.applications {
-            let turn = input
-                .turn_sequence
-                .checked_sub(1)
-                .and_then(|index| usize::try_from(index).ok())
-                .and_then(|index| self.turns.get(index))
-                .ok_or_else(|| invalid("an input names an absent turn"))?;
-            if input.history_sequence <= previous_application
-                || input.history_sequence
-                    > turn
-                        .history_end_sequence
-                        .unwrap_or(self.last_history_sequence)
-            {
-                return Err(invalid(
-                    "an input is out of order or beyond its applying turn",
-                ));
-            }
-            previous_application = input.history_sequence;
-        }
+        validate_projection(
+            &self.events,
+            &self.turns,
+            &self.applications,
+            self.last_history_sequence,
+        )?;
         if let Some(pending) = self.pending_input {
             let event = &self.events[(pending.history_sequence - 1) as usize];
             let signal = match event.event_type.as_str() {
@@ -338,7 +334,59 @@ impl TrackedWorkflowTaskHistory {
     }
 }
 
-fn signal_id(event: &HistoryEvent) -> Option<&str> {
+fn validate_projection(
+    events: &[HistoryEvent],
+    turns: &[WorkflowTaskTurn],
+    applications: &[WorkflowTaskInput],
+    head: u64,
+) -> Result<()> {
+    if turns.is_empty() {
+        return Err(invalid("the projection has no logical workflow turns"));
+    }
+    if events.len() as u64 != head
+        || events.iter().enumerate().any(|(index, event)| {
+            event.event_type.is_empty()
+                || event.raw.get("sequence").and_then(Value::as_u64) != Some(index as u64 + 1)
+        })
+    {
+        return Err(invalid("history is not complete through the pinned cut"));
+    }
+    let mut previous_end = 0;
+    for (index, turn) in turns.iter().enumerate() {
+        let end = turn.history_end_sequence.unwrap_or(head);
+        if turn.turn_sequence != index as u64 + 1
+            || turn.history_start_sequence < previous_end
+            || turn.history_start_sequence > end
+            || end > head
+            || (turn.history_end_sequence.is_none() && index + 1 != turns.len())
+        {
+            return Err(invalid(
+                "history contains inconsistent logical turn boundaries",
+            ));
+        }
+        previous_end = end;
+    }
+    let mut previous_application = 0;
+    for input in applications {
+        let turn = input
+            .turn_sequence
+            .checked_sub(1)
+            .and_then(|index| usize::try_from(index).ok())
+            .and_then(|index| turns.get(index))
+            .ok_or_else(|| invalid("an input names an absent turn"))?;
+        if input.history_sequence <= previous_application
+            || input.history_sequence > turn.history_end_sequence.unwrap_or(head)
+        {
+            return Err(invalid(
+                "an input is out of order or beyond its applying turn",
+            ));
+        }
+        previous_application = input.history_sequence;
+    }
+    Ok(())
+}
+
+pub(super) fn signal_id(event: &HistoryEvent) -> Option<&str> {
     let field = match event.event_type.as_str() {
         "SignalReceived" | "SignalApplied" => "signal_id",
         "ConditionWaitSatisfied" => "workflow_signal_id",
@@ -351,7 +399,7 @@ fn signal_id(event: &HistoryEvent) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-fn valid_change_id(id: &str) -> bool {
+pub(super) fn valid_change_id(id: &str) -> bool {
     !id.is_empty() && id.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\0']) == id
 }
 

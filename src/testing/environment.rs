@@ -131,6 +131,7 @@ impl WorkflowEnvironment {
             worker.task_queue = queue.clone();
         }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
+        worker.tracked_replay = history.tracked_replay();
         let (decision, sequence, continuation_consumed) = match worker
             .prepare_workflow_task_execution(history.task.clone(), None)?
         {

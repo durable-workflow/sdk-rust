@@ -277,6 +277,75 @@ async fn pending_history_and_terminal_result_changes_have_distinct_outcomes() {
 }
 
 #[tokio::test]
+async fn tracked_exports_cold_replay_marked_and_unmarked_workflows() {
+    let mut candidate = WorkflowEnvironment::new().unwrap();
+    candidate.register_workflow("pricing", |ctx, _| async move {
+        ctx.sleep(Duration::from_secs(2)).await?;
+        let changed = ctx.patched("pricing-v2")?;
+        assert_eq!(ctx.patched("pricing-v2")?, changed);
+        Ok(json!(changed))
+    });
+    for marked in [false, true] {
+        let mut producer = WorkflowEnvironment::new().unwrap();
+        producer.register_workflow("pricing", move |ctx, _| async move {
+            ctx.sleep(Duration::from_secs(2)).await?;
+            Ok(json!(marked && ctx.patched("pricing-v2")?))
+        });
+        assert_eq!(
+            producer.run_workflow("pricing", ()).await.unwrap(),
+            json!(marked)
+        );
+        let mut bundle = producer.last_history().unwrap().export();
+        let events = bundle["history_events"].as_array_mut().unwrap();
+        for (index, event) in events.iter_mut().enumerate() {
+            event["sequence"] = json!(index + 1);
+        }
+        assert_eq!(events[2]["event_type"], "TimerFired");
+        if marked {
+            assert_eq!(events[3]["event_type"], "VersionMarkerRecorded");
+            events[3]["payload"]["staged_workflow_patch"] = json!(true);
+        }
+        let head = events.len();
+        bundle["schema_version"] = json!(3);
+        bundle["workflow"]["last_history_sequence"] = json!(head);
+        bundle["workflow_task_turns"] = json!([
+            {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2},
+            {"turn_sequence": 2, "history_start_sequence": 3, "history_end_sequence": head},
+        ]);
+        bundle["workflow_task_turn_inputs"] = json!([{"history_sequence": 3, "turn_sequence": 2}]);
+        if marked {
+            assert!(matches!(
+                WorkflowHistory::from_tracked_export(bundle.clone(), &[]),
+                Err(Error::UnsupportedStagedWorkflowPatch {
+                    recorded_version: 1,
+                    ..
+                })
+            ));
+        }
+        let imported =
+            WorkflowHistory::from_tracked_export(bundle.clone(), &["pricing-v2"]).unwrap();
+        assert_eq!(imported.export(), bundle);
+        let report = candidate.replay(&imported).unwrap();
+        assert!(report.completed);
+        assert_eq!(report.commands.len(), 1);
+        assert_eq!(report.commands[0]["type"], "complete_workflow");
+
+        // A snapshot can include the timer fire before a worker has applied it.
+        bundle["history_events"].as_array_mut().unwrap().truncate(3);
+        bundle["history_complete"] = json!(false);
+        bundle["workflow"]["last_history_sequence"] = json!(3);
+        bundle["workflow_task_turns"][1]["history_end_sequence"] = json!(null);
+        bundle["workflow_task_turn_inputs"] = json!([]);
+        let before_application =
+            WorkflowHistory::from_tracked_export(bundle.clone(), &["pricing-v2"]).unwrap();
+        assert_eq!(before_application.export(), bundle);
+        let pending = candidate.replay(&before_application).unwrap();
+        assert!(!pending.completed);
+        assert!(pending.commands.is_empty());
+    }
+}
+
+#[tokio::test]
 async fn legacy_offline_replay_refuses_to_discard_tracked_turns() {
     let mut env = two_activities("alpha", "beta");
     env.run_workflow("two", ()).await.unwrap();

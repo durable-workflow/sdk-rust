@@ -382,6 +382,11 @@ pub use nexus::{
 pub enum Error {
     #[error("replay time is unavailable without a supported authoritative consumed boundary")]
     ReplayClockUnavailable,
+    #[error("recorded staged workflow patch is unsupported by this worker")]
+    UnsupportedStagedWorkflowPatch {
+        change_id: String,
+        recorded_version: i32,
+    },
     #[error("transport error: {0}")]
     Transport(#[from] reqwest::Error),
     #[error(
@@ -9625,6 +9630,7 @@ pub struct Worker {
     signal_external_workflow_supported: Arc<AtomicBool>,
     condition_input_order_supported: Arc<AtomicBool>,
     ordered_condition_claim: condition_input_order::Claim,
+    tracked_replay: Option<Arc<workflow_turn_replay::Replay>>,
     interceptors: Arc<[interceptors::RegisteredInterceptor]>,
 }
 
@@ -9682,6 +9688,7 @@ impl Worker {
             signal_external_workflow_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
+            tracked_replay: None,
             interceptors: Arc::new([]),
         }
     }
@@ -13093,6 +13100,7 @@ impl Worker {
         workflow_state.condition_resolution_claim =
             self.ordered_condition_claim.resolution_clock.clone();
         workflow_state.condition_resolution_passed = passed_marked_waits;
+        workflow_state.turn_replay = self.tracked_replay.as_deref().cloned();
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -13232,6 +13240,15 @@ impl Worker {
         // published, even when workflow code handled the binding error.
         if let Some(error) = ctx.take_payload_binding_fault()? {
             return Err(error);
+        }
+        if let Some(turn) = ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .turn_replay
+            .as_ref()
+        {
+            turn.verify_completion()?;
         }
         if !ctx
             .state
@@ -15875,6 +15892,19 @@ impl RecordedContinueAsNew {
 }
 
 impl WorkflowState {
+    fn consume_turn_signal(
+        &mut self,
+        receipt: Option<u64>,
+        parallel_path: &[ParallelGroupMetadata],
+    ) -> Result<()> {
+        if parallel_path.is_empty() {
+            if let Some(turn) = self.turn_replay.as_mut() {
+                turn.consume_signal(receipt)?;
+            }
+        }
+        Ok(())
+    }
+
     fn record_version(&mut self, change_id: &str, version: i32, min: i32, max: i32) {
         self.replay_clock.unavailable();
         self.commands.push(json!({
@@ -20123,6 +20153,13 @@ impl Future for ConditionWaitCall {
             // Only the logical wait's final physical result moves the replay
             // clock; an orphaned earlier timeout in a reopen chain does not.
             if let (Some(result), Some(sequence)) = (result, previous_sequence) {
+                if !pending_delivery && self.parallel_group_path.is_empty() {
+                    if let Some(turn) = state.turn_replay.as_mut() {
+                        if let Err(error) = turn.consume_condition(sequence) {
+                            return Poll::Ready(Err(error));
+                        }
+                    }
+                }
                 state.consume_condition_result(
                     sequence,
                     result == ConditionWaitResult::Satisfied,
@@ -21173,6 +21210,11 @@ impl SignalCall {
                     }
                     state.command_cursor += 1;
                     if let Some(value) = value {
+                        if let Err(error) = state
+                            .consume_turn_signal(value.history_sequence, &self.parallel_group_path)
+                        {
+                            return Poll::Ready(Err(error));
+                        }
                         state.consume_signal_delivery(Some(sequence), &self.parallel_group_path);
                         return Poll::Ready(Ok(value));
                     }
@@ -21185,6 +21227,12 @@ impl SignalCall {
                             .resume_signal
                             .take()
                             .expect("matching resume signal is present");
+                        if let Err(error) = state.consume_turn_signal(
+                            signal.arguments.history_sequence,
+                            &self.parallel_group_path,
+                        ) {
+                            return Poll::Ready(Err(error));
+                        }
                         state.consume_signal_delivery(None, &self.parallel_group_path);
                         return Poll::Ready(Ok(signal.arguments));
                     }
@@ -21227,6 +21275,11 @@ impl SignalCall {
                 .resume_signal
                 .take()
                 .expect("matching resume signal is present");
+            if let Err(error) = state
+                .consume_turn_signal(signal.arguments.history_sequence, &self.parallel_group_path)
+            {
+                return Poll::Ready(Err(error));
+            }
             state.consume_signal_delivery(None, &self.parallel_group_path);
             return Poll::Ready(Ok(signal.arguments));
         }

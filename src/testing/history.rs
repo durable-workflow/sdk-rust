@@ -6,6 +6,7 @@ use crate::{
     Result, Value, WorkflowTask, DEFAULT_CODEC,
 };
 use serde::Serialize;
+use std::sync::Arc;
 
 /// Recorded workflow input and history, independent of a live Server.
 #[derive(Clone, Debug)]
@@ -13,6 +14,13 @@ pub struct WorkflowHistory {
     pub(super) task: WorkflowTask,
     pub(super) task_queue: Option<String>,
     pub(super) replay_clock: Option<Value>,
+    tracked: Option<TrackedExport>,
+}
+
+#[derive(Clone, Debug)]
+struct TrackedExport {
+    bundle: Value,
+    replay: Arc<crate::workflow_turn_replay::Replay>,
 }
 
 /// Wire revision to request for a portable workflow history export.
@@ -59,10 +67,54 @@ impl WorkflowHistory {
     /// Import a `dw workflow:history-export` or SDK export bundle.
     /// Payloads must be present and resolved; redacted/pruned input is refused.
     pub fn from_export(export: Value) -> Result<Self> {
+        require_untracked_history(&export)?;
+        Self::decode_export(&export)
+    }
+
+    /// Import a Native revision 3 history and declare the staged decisions
+    /// supported by the workflow code that will replay it.
+    pub fn from_tracked_export(export: Value, supported_patch_ids: &[&str]) -> Result<Self> {
+        if export["schema_version"].as_u64() != Some(HistoryExportRevision::WorkflowTurns.number())
+        {
+            return Err(invalid("tracked replay requires history export revision 3"));
+        }
+        let declared = crate::workflow_turn_replay::declared_ids(supported_patch_ids)?;
+        let mut history = Self::decode_export(&export)?;
+        let observation = crate::tracked_history::Observation::read(
+            &json!({
+                "last_history_sequence": export["workflow"]["last_history_sequence"],
+                "workflow_task_turns": export["workflow_task_turns"],
+                "workflow_task_turn_inputs": export["workflow_task_turn_inputs"],
+            }),
+            history.events(),
+        )?
+        .ok_or_else(|| invalid("tracked export requires a committed turn projection"))?;
+        let replay = crate::workflow_turn_replay::Replay::from_observation(
+            history.events(),
+            &observation,
+            &declared,
+        )?;
+        history
+            .task
+            .history_events
+            .retain(|event| !replay.defers_observation(event));
+        history.tracked = Some(TrackedExport {
+            bundle: export,
+            replay: Arc::new(replay),
+        });
+        Ok(history)
+    }
+
+    pub(super) fn tracked_replay(&self) -> Option<Arc<crate::workflow_turn_replay::Replay>> {
+        self.tracked
+            .as_ref()
+            .map(|tracked| Arc::clone(&tracked.replay))
+    }
+
+    fn decode_export(export: &Value) -> Result<Self> {
         if export["schema"] != "durable-workflow.v2.history-export" {
             return Err(invalid("expected durable-workflow.v2.history-export"));
         }
-        require_untracked_history(&export)?;
         if export
             .pointer("/redaction/paths")
             .and_then(Value::as_array)
@@ -206,6 +258,7 @@ impl WorkflowHistory {
             task,
             task_queue,
             replay_clock: None,
+            tracked: None,
         })
     }
 
@@ -245,6 +298,9 @@ impl WorkflowHistory {
 
     /// Produce a portable self-contained export of this test history.
     pub fn export(&self) -> Value {
+        if let Some(tracked) = &self.tracked {
+            return tracked.bundle.clone();
+        }
         json!({"schema":"durable-workflow.v2.history-export",
             "history_complete":self.events().iter().any(|event|matches!(event.event_type.as_str(),"WorkflowCompleted"|"WorkflowFailed"|"WorkflowContinuedAsNew")),
             "workflow":{"instance_id":self.task.workflow_id,"run_id":self.task.run_id,
