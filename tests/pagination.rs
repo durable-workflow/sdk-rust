@@ -1,4 +1,7 @@
-use durable_workflow::{json, Client, Error, Value, WorkflowHistoryOptions, WorkflowListOptions};
+use durable_workflow::{
+    json, testing::HistoryExportRevision, Client, Error, Value, WorkflowHistoryOptions,
+    WorkflowListOptions,
+};
 use std::sync::{Arc, Mutex};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
@@ -105,6 +108,55 @@ fn query(request: &Request) -> std::collections::BTreeMap<String, String> {
         .query_pairs()
         .into_owned()
         .collect()
+}
+
+#[tokio::test]
+async fn history_export_revision_uses_control_plane_and_refuses_downgrade() {
+    let server = Server::start(|index, _| {
+        let version = if index == 1 { 3 } else { 2 };
+        (
+            200,
+            json!({"schema_version":version,"workflow_task_turns":[]}),
+        )
+    })
+    .await;
+    let client = server.client();
+    let export = client
+        .export_workflow_history("order/one", "run/one")
+        .await
+        .unwrap();
+    assert_eq!(export["schema_version"], 2);
+
+    let tracked = HistoryExportRevision::WorkflowTurns;
+    let export = client
+        .export_workflow_history_with_revision("order/one", "run/one", tracked)
+        .await
+        .unwrap();
+    assert_eq!(export["schema_version"], 3);
+    assert!(matches!(
+        client
+            .export_workflow_history_with_revision("order/one", "run/one", tracked)
+            .await,
+        Err(Error::Codec(reason)) if reason.contains("export revision 3")
+    ));
+    client
+        .export_workflow_history_with_revision(
+            "order/one",
+            "run/one",
+            HistoryExportRevision::Legacy,
+        )
+        .await
+        .unwrap();
+
+    let observed = server.requests.lock().unwrap();
+    let export_path = "/api/workflows/order%2Fone/runs/run%2Fone/history/export";
+    assert_eq!(observed[0].path, export_path);
+    assert_eq!(observed[1].path, format!("{export_path}?schema_version=3"));
+    assert_eq!(observed[2].path, observed[1].path);
+    assert_eq!(observed[3].path, format!("{export_path}?schema_version=2"));
+    assert!(observed.iter().all(|request| request.control_plane
+        && request.worker_protocol.is_none()
+        && request.namespace == "orders"));
 }
 
 fn tracked_event(sequence: u64, kind: &str, payload: Value) -> Value {

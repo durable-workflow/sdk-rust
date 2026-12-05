@@ -5,7 +5,7 @@ mod history;
 mod runner;
 
 pub use environment::{ReplayReport, WorkflowEnvironment};
-pub use history::WorkflowHistory;
+pub use history::{HistoryExportRevision, WorkflowHistory};
 
 /// A testing input or execution limit that prevents a trustworthy result.
 #[derive(Clone, Debug, thiserror::Error, PartialEq, Eq)]

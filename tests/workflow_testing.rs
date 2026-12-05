@@ -277,6 +277,31 @@ async fn pending_history_and_terminal_result_changes_have_distinct_outcomes() {
 }
 
 #[tokio::test]
+async fn legacy_offline_replay_refuses_to_discard_tracked_turns() {
+    let mut env = two_activities("alpha", "beta");
+    env.run_workflow("two", ()).await.unwrap();
+    let mut export = env.last_history().unwrap().export();
+    export["schema_version"] = json!(3);
+    export["workflow_task_turns"] = json!([]);
+    export["workflow_task_turn_inputs"] = json!([]);
+    assert!(WorkflowHistory::from_export(export.clone()).is_ok());
+
+    export["workflow_task_turns"] = json!([{
+        "turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2
+    }]);
+    assert!(matches!(
+        WorkflowHistory::from_export(export.clone()),
+        Err(Error::Testing(TestingError::InvalidHistory(reason)))
+            if reason.contains("logical workflow turns")
+    ));
+    assert!(matches!(
+        WorkflowHistory::from_history("two", (), export),
+        Err(Error::Testing(TestingError::InvalidHistory(reason)))
+            if reason.contains("logical workflow turns")
+    ));
+}
+
+#[tokio::test]
 async fn redacted_payloads_new_local_commands_and_unsupported_simulations_are_refused() {
     let mut env = two_activities("alpha", "beta");
     env.run_workflow("two", ()).await.unwrap();

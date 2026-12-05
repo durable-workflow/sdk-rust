@@ -15,8 +15,44 @@ pub struct WorkflowHistory {
     pub(super) replay_clock: Option<Value>,
 }
 
+/// Wire revision to request for a portable workflow history export.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum HistoryExportRevision {
+    /// Legacy replay bundle used by Python, Rust, PHP and Go clients.
+    Legacy,
+    /// Native bundle that preserves logical turns and applied inputs.
+    WorkflowTurns,
+}
+
+impl HistoryExportRevision {
+    fn number(self) -> u64 {
+        match self {
+            Self::Legacy => 2,
+            Self::WorkflowTurns => 3,
+        }
+    }
+}
+
 fn invalid(message: &str) -> crate::Error {
     TestingError::InvalidHistory(message.into()).into()
+}
+
+fn require_untracked_history(history: &Value) -> Result<()> {
+    if ["workflow_task_turns", "workflow_task_turn_inputs"]
+        .iter()
+        .any(|&field| {
+            history
+                .get(field)
+                .is_some_and(|entries| !entries.as_array().is_some_and(Vec::is_empty))
+        })
+        || history.get("workflow_task_open_turn").is_some()
+    {
+        return Err(invalid(
+            "offline replay cannot apply logical workflow turns",
+        ));
+    }
+    Ok(())
 }
 
 impl WorkflowHistory {
@@ -26,6 +62,7 @@ impl WorkflowHistory {
         if export["schema"] != "durable-workflow.v2.history-export" {
             return Err(invalid("expected durable-workflow.v2.history-export"));
         }
+        require_untracked_history(&export)?;
         if export
             .pointer("/redaction/paths")
             .and_then(Value::as_array)
@@ -101,6 +138,7 @@ impl WorkflowHistory {
         input: T,
         history: Value,
     ) -> Result<Self> {
+        require_untracked_history(&history)?;
         if history
             .get("next_page_token")
             .is_some_and(|token| !token.is_null() && token.as_str() != Some(""))
@@ -217,19 +255,54 @@ impl WorkflowHistory {
 }
 
 impl Client {
-    /// Download a replay bundle, hydrating runtime payload references before
-    /// returning it so replay itself does not need a Server connection.
+    /// Download a history bundle using the Server's default export revision.
     pub async fn export_workflow_history(&self, workflow_id: &str, run_id: &str) -> Result<Value> {
-        self.request_json(
-            reqwest::Method::GET,
-            &format!(
-                "/workflows/{}/runs/{}/history/export",
-                path_segment("workflow_id", workflow_id)?,
-                path_segment("run_id", run_id)?
-            ),
-            RequestProtocol::ControlPlane,
-            Option::<&Value>::None,
-        )
-        .await
+        self.download_workflow_history(workflow_id, run_id, None)
+            .await
+    }
+
+    /// Request an exact bundle revision. Use `WorkflowTurns` to retrieve the
+    /// turn projection for a tracked Native run.
+    pub async fn export_workflow_history_with_revision(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        revision: HistoryExportRevision,
+    ) -> Result<Value> {
+        self.download_workflow_history(workflow_id, run_id, Some(revision))
+            .await
+    }
+
+    async fn download_workflow_history(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        revision: Option<HistoryExportRevision>,
+    ) -> Result<Value> {
+        let mut path = format!(
+            "/workflows/{}/runs/{}/history/export",
+            path_segment("workflow_id", workflow_id)?,
+            path_segment("run_id", run_id)?
+        );
+        if let Some(revision) = revision {
+            path.push_str(&format!("?schema_version={}", revision.number()));
+        }
+        let bundle: Value = self
+            .request_json(
+                reqwest::Method::GET,
+                &path,
+                RequestProtocol::ControlPlane,
+                Option::<&Value>::None,
+            )
+            .await?;
+        if let Some(revision) = revision {
+            if bundle["schema_version"].as_u64() != Some(revision.number()) {
+                return Err(crate::Error::Codec(format!(
+                    "the server did not return history export revision {}",
+                    revision.number()
+                )));
+            }
+        }
+        Ok(bundle)
     }
 }
