@@ -140,6 +140,7 @@ fn tracked_claim() -> Value {
     claim["lease_owner"] = json!("worker-1");
     claim["workflow_task_turn"] = tracked_turn(2, 3, None);
     claim["workflow_task_pending_input"] = json!({"history_sequence":4,"turn_sequence":2});
+    claim["staged_workflow_patch_state"] = json!({"turn_sequence":2,"states":{"rate":"inactive"}});
     claim
 }
 
@@ -220,6 +221,10 @@ async fn tracked_history_refresh_replaces_a_pending_signal_with_its_committed_ap
     assert_eq!(history.last_history_sequence, 5);
     assert_eq!(history.applications.len(), 2);
     assert!(history.pending_input.is_none());
+    assert_eq!(
+        history.staged_patch_state.unwrap().states["rate"],
+        durable_workflow::tracked_history::StagedPatchReadiness::Inactive,
+    );
 }
 
 #[tokio::test]
@@ -246,6 +251,30 @@ async fn tracked_history_refuses_cross_attempt_pages_and_missing_sticky_prefixes
         .unwrap_err();
     assert!(error.to_string().contains("changed the claim snapshot"));
     assert_eq!(server.count(), 1);
+}
+
+#[tokio::test]
+async fn tracked_history_rejects_missing_boundaries_and_wrong_patch_turn_before_transport() {
+    let server = Server::start(|_, _| (500, Value::Null)).await;
+    let client = server.client();
+    let mut missing_end = tracked_claim();
+    missing_end["workflow_task_turn"]
+        .as_object_mut()
+        .unwrap()
+        .remove("history_end_sequence");
+    assert!(client
+        .tracked_workflow_task_history(&missing_end, &[], None)
+        .await
+        .is_err());
+
+    let mut wrong_turn = tracked_claim();
+    wrong_turn["staged_workflow_patch_state"]["turn_sequence"] = json!(1);
+    let error = client
+        .tracked_workflow_task_history(&wrong_turn, &[], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("staged patch state"));
+    assert_eq!(server.count(), 0);
 }
 
 #[tokio::test]

@@ -1,26 +1,48 @@
 //! A protocol 1.24 claim's pinned events, logical turns, and input applications.
 
 use crate::{path_segment, Client, Error, HistoryEvent, RequestProtocol, Result};
-use serde::{Deserialize, Deserializer};
+use serde::Deserialize;
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) const WORKER_PROTOCOL: &str = "1.24";
 const MAX_HISTORY_PAGES: usize = 128;
 
 /// A logical turn, bounded by run history sequences.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "WireTurn")]
 pub struct WorkflowTaskTurn {
     pub turn_sequence: u64,
     pub history_start_sequence: u64,
-    #[serde(deserialize_with = "optional_sequence")]
     pub history_end_sequence: Option<u64>,
 }
 
-fn optional_sequence<'de, D: Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<Option<u64>, D::Error> {
-    Option::deserialize(deserializer)
+#[derive(Deserialize)]
+struct WireTurn {
+    turn_sequence: u64,
+    history_start_sequence: u64,
+    history_end_sequence: TurnEnd,
+}
+
+// The wire contract distinguishes a present null from a missing boundary.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TurnEnd {
+    Closed(u64),
+    Open(()),
+}
+
+impl From<WireTurn> for WorkflowTaskTurn {
+    fn from(turn: WireTurn) -> Self {
+        Self {
+            turn_sequence: turn.turn_sequence,
+            history_start_sequence: turn.history_start_sequence,
+            history_end_sequence: match turn.history_end_sequence {
+                TurnEnd::Closed(sequence) => Some(sequence),
+                TurnEnd::Open(()) => None,
+            },
+        }
+    }
 }
 
 /// A durable or pending input's association with a logical turn.
@@ -28,6 +50,22 @@ fn optional_sequence<'de, D: Deserializer<'de>>(
 pub struct WorkflowTaskInput {
     pub history_sequence: u64,
     pub turn_sequence: u64,
+}
+
+/// The producer's frozen readiness for a patch in this claim.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedPatchReadiness {
+    Unready,
+    Inactive,
+    Active,
+}
+
+/// The staged decisions offered to this open turn, retained across refreshes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct StagedWorkflowPatchState {
+    pub turn_sequence: u64,
+    pub states: BTreeMap<String, StagedPatchReadiness>,
 }
 
 /// The complete history streams for one leased workflow task snapshot.
@@ -42,6 +80,7 @@ pub struct TrackedWorkflowTaskHistory {
     pub turns: Vec<WorkflowTaskTurn>,
     pub applications: Vec<WorkflowTaskInput>,
     pub pending_input: Option<WorkflowTaskInput>,
+    pub staged_patch_state: Option<StagedWorkflowPatchState>,
 }
 
 #[derive(Deserialize)]
@@ -52,6 +91,8 @@ struct Claim {
     workflow_task_turn: WorkflowTaskTurn,
     #[serde(default)]
     workflow_task_pending_input: Option<WorkflowTaskInput>,
+    #[serde(default)]
+    staged_workflow_patch_state: Option<StagedWorkflowPatchState>,
     #[serde(default)]
     history_after_sequence: u64,
 }
@@ -99,6 +140,18 @@ impl Client {
         {
             return Err(invalid("invalid claim identity or open turn"));
         }
+        if claim
+            .staged_workflow_patch_state
+            .as_ref()
+            .is_some_and(|patches| {
+                patches.turn_sequence != current_turn.turn_sequence
+                    || patches.states.keys().any(|id| !valid_change_id(id))
+            })
+        {
+            return Err(invalid(
+                "staged patch state does not belong to the open turn",
+            ));
+        }
 
         let path = format!(
             "/worker/workflow-tasks/{}/history",
@@ -114,6 +167,7 @@ impl Client {
             turns: Vec::new(),
             applications: Vec::new(),
             pending_input,
+            staged_patch_state: claim.staged_workflow_patch_state,
         };
         let mut token = if let Some(token) = refresh_page_token {
             if token.is_empty() || !cached_prefix.is_empty() {
@@ -295,6 +349,10 @@ fn signal_id(event: &HistoryEvent) -> Option<&str> {
         .get(field)?
         .as_str()
         .filter(|id| !id.is_empty())
+}
+
+fn valid_change_id(id: &str) -> bool {
+    !id.is_empty() && id.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\0']) == id
 }
 
 fn invalid(reason: &str) -> Error {
