@@ -381,6 +381,126 @@ async fn verify_native_parallel_timer_application(selection: bool) {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated Native Server with grouped workflow turn inputs enabled"]
+async fn native_worker_replays_both_coalesced_activity_group_inputs() {
+    assert_eq!(
+        std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!(
+        "rust-staged-activity-groups-{}",
+        durable_workflow::Uuid::new_v4()
+    );
+    let mut worker = Worker::new(client.clone(), &queue)
+        .worker_id(&queue)
+        .poll_timeout(Duration::from_millis(10))
+        .supported_patch_ids(&["pricing"])
+        .unwrap();
+    worker.register_workflow("staged-activity-groups", |ctx, _| async move {
+        let first = ctx.parallel(vec![
+            ParallelOperation::activity("echo", json!([1])),
+            ParallelOperation::activity("echo", json!([2])),
+        ]);
+        let second = ctx.parallel(vec![
+            ParallelOperation::activity("echo", json!([3])),
+            ParallelOperation::activity("echo", json!([4])),
+        ]);
+        tokio::try_join!(biased; first, second)?;
+        Ok(json!(ctx.patched("pricing")?))
+    });
+    assert_eq!(
+        worker.register().await.unwrap().protocol_version.as_deref(),
+        Some("1.24")
+    );
+    activate_pricing_patch(&endpoint, &token, &queue).await;
+    let activity_worker = format!("{queue}-activity");
+    client
+        .register_worker(&activity_worker, &queue, vec![], vec!["echo".into()], 1, 1)
+        .await
+        .unwrap();
+    let run = client
+        .start_workflow("staged-activity-groups", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+
+    // Finish both groups before the workflow worker polls the successor.
+    for _ in 0..4 {
+        let task = client
+            .poll_activity_task(&activity_worker, &queue, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .expect("all four activities were scheduled");
+        client
+            .complete_activity_task(
+                &task.task_id,
+                task.activity_attempt_id.as_deref().unwrap(),
+                task.lease_owner.as_deref().unwrap(),
+                1,
+                &task.payload_codec,
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(run.describe().await.unwrap().is_terminal());
+    assert_eq!(
+        run.result(WorkflowResultOptions::default()).await.unwrap(),
+        json!(true)
+    );
+
+    let export = client
+        .export_workflow_history_with_revision(
+            &run.workflow_id,
+            run.run_id.as_deref().unwrap(),
+            HistoryExportRevision::WorkflowTurns,
+        )
+        .await
+        .unwrap();
+    let events = export["history_events"].as_array().unwrap();
+    let mut group_closures = std::collections::BTreeMap::new();
+    for event in events
+        .iter()
+        .filter(|event| event["type"] == "ActivityCompleted")
+    {
+        group_closures.insert(
+            event["payload"]["parallel_group_id"].as_str().unwrap(),
+            event["sequence"].as_u64().unwrap(),
+        );
+    }
+    let mut closures: Vec<_> = group_closures.into_values().collect();
+    closures.sort_unstable();
+    assert_eq!(closures.len(), 2);
+    assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        export["workflow_task_turn_inputs"],
+        json!(closures
+            .into_iter()
+            .map(|sequence| { json!({"history_sequence": sequence, "turn_sequence": 2}) })
+            .collect::<Vec<_>>())
+    );
+    assert!(events
+        .iter()
+        .any(|event| event["type"] == "VersionMarkerRecorded"
+            && event["payload"]["change_id"] == "pricing"
+            && event["payload"]["version"] == 1
+            && event["payload"]["staged_workflow_patch"] == true));
+    let history = WorkflowHistory::from_tracked_export(export, &["pricing"]).unwrap();
+    assert!(
+        WorkflowEnvironment::from_worker(worker)
+            .replay(&history)
+            .unwrap()
+            .completed
+    );
+}
+
+#[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn published_server_history_export_replays_offline_and_detects_changed_activity() {
     assert_eq!(
