@@ -19643,6 +19643,17 @@ impl ActivityCall {
                         Ok(false) => {}
                         Err(error) => return Poll::Ready(Err(error)),
                     }
+                    if outcome.is_some()
+                        && !self.local
+                        && self.parallel_group_path.is_empty()
+                        && !matches!(&outcome, Some(Err(failure)) if failure.kind == ActivityFailureKind::Cancelled)
+                    {
+                        if let Some(turn) = state.turn_replay.as_mut() {
+                            if let Err(error) = turn.consume_activity(sequence) {
+                                return Poll::Ready(Err(error));
+                            }
+                        }
+                    }
                     state.command_cursor += 1;
                     if let Some(outcome) = outcome {
                         state.consume_replay_sequence(sequence, &self.parallel_group_path);
@@ -24783,22 +24794,47 @@ mod tests {
 
     #[test]
     fn tracked_timer_advances_patch_replay_only_when_its_result_is_consumed() {
+        tracked_result_advances_patch_turn(false);
+    }
+
+    #[test]
+    fn tracked_activity_advances_patch_replay_only_when_its_result_is_consumed() {
+        tracked_result_advances_patch_turn(true);
+    }
+
+    fn tracked_result_advances_patch_turn(activity: bool) {
         use crate::tracked_history::{
             StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
             WorkflowTaskInput, WorkflowTaskTurn,
         };
 
-        let mut events = vec![
-            history_event("WorkflowStarted", json!({})),
-            history_event(
-                "TimerScheduled",
-                json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
-            ),
-            history_event(
-                "TimerFired",
-                json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
-            ),
-        ];
+        let mut events = vec![history_event("WorkflowStarted", json!({}))];
+        if activity {
+            events.extend([
+                history_event(
+                    "ActivityScheduled",
+                    json!({"sequence":1,"activity_type":"example"}),
+                ),
+                history_event(
+                    "ActivityCompleted",
+                    json!({
+                        "sequence":1, "activity_type":"example",
+                        "result": encode_value_envelope(&json!(7), DEFAULT_CODEC).unwrap(),
+                    }),
+                ),
+            ]);
+        } else {
+            events.extend([
+                history_event(
+                    "TimerScheduled",
+                    json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
+                ),
+                history_event(
+                    "TimerFired",
+                    json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
+                ),
+            ]);
+        }
         for (index, event) in events.iter_mut().enumerate() {
             event.raw.insert("sequence".into(), json!(index + 1));
         }
@@ -24842,12 +24878,20 @@ mod tests {
         assert!(!ctx.patched("legacy").unwrap());
         assert!(ctx.take_commands().unwrap().is_empty());
 
-        let mut sleep = Box::pin(ctx.sleep(Duration::from_secs(5)));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(
-            sleep.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(()))
-        ));
+        if activity {
+            let mut call = Box::pin(ctx.activity("example", json!([])));
+            assert!(matches!(
+                call.as_mut().poll(&mut task_context),
+                Poll::Ready(Ok(value)) if value == json!(7)
+            ));
+        } else {
+            let mut sleep = Box::pin(ctx.sleep(Duration::from_secs(5)));
+            assert!(matches!(
+                sleep.as_mut().poll(&mut task_context),
+                Poll::Ready(Ok(()))
+            ));
+        }
         assert!(!ctx.patched("legacy").unwrap());
         assert!(ctx.patched("fresh").unwrap());
         assert!(!ctx.patched("inactive").unwrap());

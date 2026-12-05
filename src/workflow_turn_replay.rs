@@ -11,6 +11,7 @@ pub(super) struct Replay {
     inputs: BTreeMap<u64, usize>,
     consumed: BTreeSet<u64>,
     timers: BTreeMap<u64, u64>,
+    activities: BTreeMap<u64, u64>,
     markers: BTreeMap<u64, u64>,
     patches: BTreeMap<String, StagedPatchReadiness>,
 }
@@ -40,11 +41,13 @@ impl Replay {
             }
         }
         let mut timers = BTreeMap::new();
+        let mut activities = BTreeMap::new();
         let mut markers = BTreeMap::new();
         for event in &history.events {
             let index = match event.event_type.as_str() {
                 "VersionMarkerRecorded" => &mut markers,
                 "TimerFired" if !is_internal_timer_event(event) => &mut timers,
+                "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" => &mut activities,
                 _ => continue,
             };
             let Some(sequence) = durable_event_sequence(event) else {
@@ -66,6 +69,7 @@ impl Replay {
             inputs: input_turns,
             consumed: BTreeSet::new(),
             timers,
+            activities,
             markers,
             patches,
         })
@@ -77,6 +81,14 @@ impl Replay {
             .get(&sequence)
             .copied()
             .ok_or_else(|| fault(None, "a completed timer has no recorded history position"))?;
+        self.consume_input(history_sequence)
+    }
+
+    pub(super) fn consume_activity(&mut self, sequence: u64) -> Result<()> {
+        let history_sequence =
+            self.activities.get(&sequence).copied().ok_or_else(|| {
+                fault(None, "a settled activity has no recorded history position")
+            })?;
         self.consume_input(history_sequence)
     }
 
