@@ -181,7 +181,7 @@ impl Registration {
             .await
             .map_err(|error| self.redact_token(error))?;
         if receipt["worker_id"] != worker_id
-            || receipt["registration_token"] != &*self.token
+            || receipt["registration_token"].as_str() != Some(self.token.as_ref())
             || receipt["outcome"] != "deregistered"
         {
             return Err(Error::WorkerLoop(
