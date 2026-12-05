@@ -1701,12 +1701,16 @@ one matching historical marker per call and never skips an intervening activity,
 timer or side effect. Conflicting recorded versions and unsupported current
 ranges remain replay errors.
 
-For a staged rollout on Native Server, declare the patch before running the
-worker and keep both branches in the workflow:
+For a staged rollout on Native Server, declare the patch when configuring the
+worker and keep both branches in the workflow.
 
-```rust
-let mut worker = Worker::new(client, "orders")
+```rust,no_run
+use durable_workflow::{Client, Worker};
+# fn configure(client: Client) -> durable_workflow::Result<Worker> {
+let worker = Worker::new(client, "orders")
     .supported_patch_ids(&["pricing-v2"])?;
+# Ok(worker)
+# }
 ```
 
 1. Stage `pricing-v2` on the enrolled queue. Deploy workers that declare it

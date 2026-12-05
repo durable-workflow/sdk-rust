@@ -2,7 +2,7 @@
 use durable_workflow::{
     json,
     testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
-    Client, Error, UpdateRejection, Worker, WorkflowResultOptions,
+    Client, Error, ParallelOperation, UpdateRejection, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
 
@@ -207,25 +207,7 @@ async fn native_cooperative_scope_keeps_the_staged_marker_in_the_same_turn() {
     });
     let registration = worker.register().await.unwrap();
     assert_eq!(registration.protocol_version.as_deref(), Some("1.24"));
-    let control = reqwest::Client::new();
-    for suffix in ["", "/activate"] {
-        let response = control
-            .post(format!(
-                "{endpoint}/api/task-queues/{queue}/staged-workflow-patches{suffix}"
-            ))
-            .bearer_auth(&token)
-            .header("X-Namespace", "default")
-            .header("X-Durable-Workflow-Control-Plane-Version", "2")
-            .json(&json!({"change_id":"pricing"}))
-            .send()
-            .await
-            .unwrap();
-        assert!(
-            response.status().is_success(),
-            "patch setup returned {}",
-            response.status()
-        );
-    }
+    activate_pricing_patch(&endpoint, &token, &queue).await;
 
     let handle = client
         .start_workflow("staged-scope", &queue, &queue, json!([]))
@@ -261,6 +243,114 @@ async fn native_cooperative_scope_keeps_the_staged_marker_in_the_same_turn() {
         .unwrap();
     assert_eq!(scope["payload"]["sequence"], 2);
     assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 1);
+    let history = WorkflowHistory::from_tracked_export(export, &["pricing"]).unwrap();
+    assert!(
+        WorkflowEnvironment::from_worker(worker)
+            .replay(&history)
+            .unwrap()
+            .completed
+    );
+}
+
+async fn activate_pricing_patch(endpoint: &str, token: &str, queue: &str) {
+    let control = reqwest::Client::new();
+    for suffix in ["", "/activate"] {
+        let response = control
+            .post(format!(
+                "{endpoint}/api/task-queues/{queue}/staged-workflow-patches{suffix}"
+            ))
+            .bearer_auth(token)
+            .header("X-Namespace", "default")
+            .header("X-Durable-Workflow-Control-Plane-Version", "2")
+            .json(&json!({"change_id":"pricing"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "patch setup returned {}",
+            response.status()
+        );
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+async fn native_timer_group_consumes_the_producers_applying_input() {
+    assert_eq!(
+        std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
+        Ok("1"),
+    );
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!("rust-staged-group-{}", durable_workflow::Uuid::new_v4());
+    let mut worker = Worker::new(client.clone(), &queue)
+        .worker_id(&queue)
+        .poll_timeout(Duration::from_millis(10))
+        .supported_patch_ids(&["pricing"])
+        .unwrap();
+    worker.register_workflow("staged-group", |ctx, _| async move {
+        ctx.parallel(vec![
+            ParallelOperation::timer(Duration::from_secs(1)),
+            ParallelOperation::timer(Duration::from_secs(2)),
+        ])
+        .await?;
+        Ok(json!(ctx.patched("pricing")?))
+    });
+    assert_eq!(
+        worker.register().await.unwrap().protocol_version.as_deref(),
+        Some("1.24")
+    );
+    activate_pricing_patch(&endpoint, &token, &queue).await;
+
+    let run = client
+        .start_workflow("staged-group", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while !run.describe().await.unwrap().is_terminal() {
+            worker.run_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        run.result(WorkflowResultOptions::default()).await.unwrap(),
+        json!(true)
+    );
+
+    let export = client
+        .export_workflow_history_with_revision(
+            &run.workflow_id,
+            run.run_id.as_deref().unwrap(),
+            HistoryExportRevision::WorkflowTurns,
+        )
+        .await
+        .unwrap();
+    let events = export["history_events"].as_array().unwrap();
+    let timers: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "TimerFired")
+        .collect();
+    assert_eq!(timers.len(), 2);
+    assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        export["workflow_task_turn_inputs"],
+        json!([
+            {"history_sequence":timers[1]["sequence"], "turn_sequence":2},
+        ])
+    );
+    let markers: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "VersionMarkerRecorded")
+        .collect();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["payload"]["version"], 1);
     let history = WorkflowHistory::from_tracked_export(export, &["pricing"]).unwrap();
     assert!(
         WorkflowEnvironment::from_worker(worker)

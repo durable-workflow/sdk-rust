@@ -527,6 +527,23 @@ impl Replay {
         self.consume_input(history_sequence)
     }
 
+    /// A timer barrier may resume with the application of its last member.
+    /// Consume only timer events the producer bound to a turn.
+    pub(super) fn consume_parallel_timers(&mut self, timers: &[u64]) -> Result<bool> {
+        let mut applications: Vec<_> = timers
+            .iter()
+            .filter_map(|sequence| {
+                let event = self.timers.get(sequence)?;
+                self.inputs.get(event).map(|turn| (*turn, *event))
+            })
+            .collect();
+        applications.sort_unstable();
+        for &(_, event) in &applications {
+            self.consume_input(event)?;
+        }
+        Ok(!applications.is_empty())
+    }
+
     pub(super) fn consume_activity(&mut self, sequence: u64) -> Result<()> {
         let Some(history_sequence) = self.activities.get(&sequence).copied() else {
             return Err(self

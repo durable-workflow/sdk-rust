@@ -18110,6 +18110,16 @@ impl ParallelCall {
             .iter()
             .map(|leaf| leaf.sequence)
             .collect::<Vec<_>>();
+        if let Some(turn) = state.turn_replay.as_mut() {
+            if self
+                .leaves
+                .iter()
+                .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)))
+                && !turn.consume_parallel_timers(&sequences)?
+            {
+                return Poll::Pending;
+            }
+        }
         state.consume_replay_group(&sequences, None);
         Poll::Ready(Ok(()))
     }
