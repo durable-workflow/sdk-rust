@@ -15,6 +15,7 @@ pub(super) struct HydrationClaim {
     deadline: SystemTime,
     expires: tokio::time::Instant,
     live_observation: bool,
+    admitted: bool,
 }
 
 fn abandoned(message: &str) -> Error {
@@ -82,17 +83,24 @@ impl HydrationClaim {
             deadline,
             expires,
             live_observation: client.worker_protocol_version == WorkerProtocolVersion::V120,
+            admitted: false,
         }))
+    }
+
+    pub(super) fn with_admission(mut self, admitted: bool) -> Self {
+        self.admitted = admitted;
+        self
     }
 
     fn check_local(&self, client: &Client) -> Result<()> {
         if self.namespace != client.namespace {
             return Err(abandoned("authenticated namespace changed"));
         }
-        if client
-            .worker_storage_admission
-            .as_ref()
-            .is_some_and(|value| value.stop.load(Ordering::SeqCst))
+        if !self.admitted
+            && client
+                .worker_storage_admission
+                .as_ref()
+                .is_some_and(|value| value.stop.load(Ordering::SeqCst))
         {
             return Err(Error::WorkerLoop(STOPPED.to_owned()));
         }
@@ -127,9 +135,9 @@ impl HydrationClaim {
             return loading.await;
         };
         let stopped = async {
-            match &client.worker_storage_admission {
-                Some(value) => wait_for_worker_stop(&value.stop).await,
-                None => std::future::pending::<()>().await,
+            match (&client.worker_storage_admission, claim.admitted) {
+                (Some(value), false) => wait_for_worker_stop(&value.stop).await,
+                _ => std::future::pending::<()>().await,
             }
         };
         let protected = async {
