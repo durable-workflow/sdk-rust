@@ -381,9 +381,29 @@ fn validate_projection(
                 "an input is out of order or beyond its applying turn",
             ));
         }
+        if !is_application_event(&events[(input.history_sequence - 1) as usize].event_type) {
+            return Err(invalid(
+                "an applied input references a non-application event",
+            ));
+        }
         previous_application = input.history_sequence;
     }
     Ok(())
+}
+
+pub(super) fn is_application_event(kind: &str) -> bool {
+    matches!(
+        kind,
+        "TimerFired"
+            | "ActivityCompleted"
+            | "ActivityFailed"
+            | "ActivityTimedOut"
+            | "SignalApplied"
+            | "ConditionWaitSatisfied"
+            | "ConditionWaitTimedOut"
+            | "UpdateApplied"
+            | "UpdateCompleted"
+    )
 }
 
 pub(super) fn signal_id(event: &HistoryEvent) -> Option<&str> {

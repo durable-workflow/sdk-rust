@@ -1,8 +1,9 @@
 //! Track the logical turn reached by consumption of durable inputs.
 
 use crate::tracked_history::{
-    signal_id, valid_change_id, Observation, StagedPatchReadiness, StagedWorkflowPatchState,
-    TrackedWorkflowTaskHistory, WorkflowTaskInput, WorkflowTaskTurn, WORKER_PROTOCOL,
+    is_application_event, signal_id, valid_change_id, Observation, StagedPatchReadiness,
+    StagedWorkflowPatchState, TrackedWorkflowTaskHistory, WorkflowTaskInput, WorkflowTaskTurn,
+    WORKER_PROTOCOL,
 };
 use crate::{
     durable_event_sequence, is_internal_timer_event, path_segment, Client, Error, HistoryEvent,
@@ -354,18 +355,7 @@ impl Replay {
                 .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| events.get(index))
                 .ok_or_else(|| fault(Some(input.history_sequence), "applied input has no event"))?;
-            if !matches!(
-                event.event_type.as_str(),
-                "TimerFired"
-                    | "ActivityCompleted"
-                    | "ActivityFailed"
-                    | "ActivityTimedOut"
-                    | "SignalApplied"
-                    | "ConditionWaitSatisfied"
-                    | "ConditionWaitTimedOut"
-                    | "UpdateApplied"
-                    | "UpdateCompleted"
-            ) {
+            if !is_application_event(&event.event_type) {
                 return Err(fault(
                     Some(input.history_sequence),
                     "an applied input references a non-application event",
