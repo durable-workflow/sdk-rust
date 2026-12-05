@@ -73,6 +73,7 @@ mod worker_payload;
 mod worker_session;
 mod workflow_hydration;
 mod workflow_logging;
+mod workflow_turn_replay;
 pub use update_validation::{
     UpdateRejection, UpdateValidatorRejected, UPDATE_VALIDATION_WORKER_FAILED,
     UPDATE_VALIDATOR_REJECTED,
@@ -15216,6 +15217,16 @@ impl WorkflowContext {
         min_supported: i32,
         max_supported: i32,
     ) -> Result<i32> {
+        self.select_version(change_id, min_supported, max_supported, false)
+    }
+
+    fn select_version(
+        &self,
+        change_id: impl Into<String>,
+        min_supported: i32,
+        max_supported: i32,
+        staged: bool,
+    ) -> Result<i32> {
         let change_id = change_id.into();
         if change_id.trim().is_empty() {
             return Err(Error::NonDeterministicReplay(ReplayFailure::new(
@@ -15240,6 +15251,7 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let tracked = state.turn_replay.as_ref();
         if let Some((version, sequence)) = state.version_markers.get(&change_id).copied() {
             if let Some(RecordedCommand::VersionMarker {
                 sequence: alias_sequence,
@@ -15247,7 +15259,9 @@ impl WorkflowContext {
                 version: alias_version,
             }) = state.recorded_commands.get(state.command_cursor)
             {
-                if alias_change_id == &change_id {
+                if alias_change_id == &change_id
+                    && tracked.is_none_or(|turn| turn.marker_is_in_current_turn(*alias_sequence))
+                {
                     if *alias_version != version {
                         return Err(invalid_recorded_history(
                             "version_marker_conflict",
@@ -15275,7 +15289,22 @@ impl WorkflowContext {
             return Ok(version);
         }
 
-        if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
+        let recorded = state.recorded_commands.get(state.command_cursor).cloned();
+        if let Some(turn) = tracked.filter(|turn| staged && turn.has_patch(&change_id)) {
+            let recorded_here = matches!(&recorded, Some(RecordedCommand::VersionMarker {
+                sequence, change_id: recorded_change, ..
+            }) if recorded_change == &change_id && turn.marker_is_in_current_turn(*sequence));
+            if !recorded_here {
+                let (version, record) = turn.patch_decision(&change_id);
+                if record {
+                    state.record_version(&change_id, version, min_supported, max_supported);
+                }
+                state.version_markers.insert(change_id, (version, 0));
+                return Ok(version);
+            }
+        }
+
+        if let Some(recorded) = recorded {
             return match recorded {
                 RecordedCommand::VersionMarker {
                     sequence,
@@ -15283,6 +15312,15 @@ impl WorkflowContext {
                     version,
                     ..
                 } => {
+                    if tracked.is_some_and(|turn| !turn.marker_is_in_current_turn(sequence)) {
+                        return Err(invalid_recorded_history(
+                            "workflow_turn_mismatch",
+                            sequence,
+                            "a marker from the active replay turn",
+                            "a marker from another turn",
+                            "the version marker was reached in a different logical turn",
+                        ));
+                    }
                     if recorded_change_id != change_id {
                         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                             "version_change_id_mismatch",
@@ -15334,14 +15372,7 @@ impl WorkflowContext {
         }
 
         let version = max_supported;
-        state.replay_clock.unavailable();
-        state.commands.push(json!({
-            "type": "record_version_marker",
-            "change_id": change_id,
-            "version": version,
-            "min_supported": min_supported,
-            "max_supported": max_supported,
-        }));
+        state.record_version(&change_id, version, min_supported, max_supported);
         // Sequence numbers are assigned by the server. Zero identifies a marker
         // selected in this uncommitted decision batch for duplicate-call checks.
         state.version_markers.insert(change_id, (version, 0));
@@ -15350,12 +15381,12 @@ impl WorkflowContext {
 
     /// Record or replay the standard `-1` (legacy) / `1` (patched) marker.
     pub fn patched(&self, change_id: impl Into<String>) -> Result<bool> {
-        Ok(self.get_version(change_id, -1, 1)? == 1)
+        Ok(self.select_version(change_id, -1, 1, true)? == 1)
     }
 
     /// Keep a patch marker in history after the legacy branch has been removed.
     pub fn deprecate_patch(&self, change_id: impl Into<String>) -> Result<()> {
-        self.get_version(change_id, -1, 1).map(|_| ())
+        self.select_version(change_id, -1, 1, true).map(|_| ())
     }
 
     /// Merge non-indexed workflow memo metadata through durable history.
@@ -15725,6 +15756,7 @@ struct WorkflowState {
     next_signal_positions: HashMap<String, usize>,
     matched_recorded_pending: bool,
     version_markers: HashMap<String, (i32, u64)>,
+    turn_replay: Option<workflow_turn_replay::Replay>,
     workflow_command_identity: String,
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
@@ -15843,6 +15875,17 @@ impl RecordedContinueAsNew {
 }
 
 impl WorkflowState {
+    fn record_version(&mut self, change_id: &str, version: i32, min: i32, max: i32) {
+        self.replay_clock.unavailable();
+        self.commands.push(json!({
+            "type": "record_version_marker",
+            "change_id": change_id,
+            "version": version,
+            "min_supported": min,
+            "max_supported": max,
+        }));
+    }
+
     fn authorize_parallel_policies(&mut self, policies: parallel_policy::Policies) -> Result<()> {
         self.recorded_parallel_policies.check_supported(policies)?;
         self.parallel_policies = policies;
@@ -16148,6 +16191,7 @@ impl WorkflowState {
             next_signal_positions: HashMap::new(),
             matched_recorded_pending: false,
             version_markers: HashMap::new(),
+            turn_replay: None,
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
             message_stream_messages: HashMap::new(),
@@ -19813,6 +19857,13 @@ impl TimerCall {
                         }
                         Ok(false) => {}
                         Err(error) => return Poll::Ready(Err(error)),
+                    }
+                    if fired && self.parallel_group_path.is_empty() {
+                        if let Some(turn) = state.turn_replay.as_mut() {
+                            if let Err(error) = turn.consume_timer(sequence) {
+                                return Poll::Ready(Err(error));
+                            }
+                        }
                     }
                     state.command_cursor += 1;
                     if fired {
@@ -24728,6 +24779,84 @@ mod tests {
             payload,
             raw: HashMap::new(),
         }
+    }
+
+    #[test]
+    fn tracked_timer_advances_patch_replay_only_when_its_result_is_consumed() {
+        use crate::tracked_history::{
+            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
+            WorkflowTaskInput, WorkflowTaskTurn,
+        };
+
+        let mut events = vec![
+            history_event("WorkflowStarted", json!({})),
+            history_event(
+                "TimerScheduled",
+                json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
+            ),
+            history_event(
+                "TimerFired",
+                json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
+            ),
+        ];
+        for (index, event) in events.iter_mut().enumerate() {
+            event.raw.insert("sequence".into(), json!(index + 1));
+        }
+        let current_turn = WorkflowTaskTurn {
+            turn_sequence: 2,
+            history_start_sequence: 3,
+            history_end_sequence: None,
+        };
+        let history = TrackedWorkflowTaskHistory {
+            task_id: "task".into(),
+            workflow_task_attempt: 1,
+            last_history_sequence: 3,
+            current_turn,
+            events,
+            turns: vec![
+                WorkflowTaskTurn {
+                    turn_sequence: 1,
+                    history_start_sequence: 1,
+                    history_end_sequence: Some(2),
+                },
+                current_turn,
+            ],
+            applications: Vec::new(),
+            pending_input: Some(WorkflowTaskInput {
+                history_sequence: 3,
+                turn_sequence: 2,
+            }),
+            staged_patch_state: Some(StagedWorkflowPatchState {
+                turn_sequence: 2,
+                states: BTreeMap::from([
+                    ("legacy".into(), StagedPatchReadiness::Active),
+                    ("fresh".into(), StagedPatchReadiness::Active),
+                    ("inactive".into(), StagedPatchReadiness::Inactive),
+                ]),
+            }),
+        };
+        let ctx = workflow_context(history.events.clone());
+        let declared = BTreeSet::from(["legacy".into(), "fresh".into(), "inactive".into()]);
+        ctx.state.lock().unwrap().turn_replay =
+            Some(workflow_turn_replay::Replay::from_claim(&history, &declared).unwrap());
+        assert!(!ctx.patched("legacy").unwrap());
+        assert!(ctx.take_commands().unwrap().is_empty());
+
+        let mut sleep = Box::pin(ctx.sleep(Duration::from_secs(5)));
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        assert!(matches!(
+            sleep.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(()))
+        ));
+        assert!(!ctx.patched("legacy").unwrap());
+        assert!(ctx.patched("fresh").unwrap());
+        assert!(!ctx.patched("inactive").unwrap());
+        let commands = ctx.take_commands().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["change_id"], "fresh");
+        assert_eq!(commands[0]["version"], 1);
+        assert_eq!(commands[1]["change_id"], "inactive");
+        assert_eq!(commands[1]["version"], -1);
     }
 
     fn parallel_path_entry(
