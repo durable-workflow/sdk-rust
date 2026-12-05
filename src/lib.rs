@@ -18115,9 +18115,14 @@ impl ParallelCall {
                 .leaves
                 .iter()
                 .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)))
-                && !turn.consume_timer_applications(&sequences)?
+                || self
+                    .leaves
+                    .iter()
+                    .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)))
             {
-                return Poll::Pending;
+                if !turn.consume_group_applications(&sequences)? {
+                    return Poll::Pending;
+                }
             }
         }
         state.consume_replay_group(&sequences, None);
@@ -18903,7 +18908,7 @@ impl Future for SelectCall {
             }
             if member.kind == "timer" {
                 if let Some(turn) = &mut state.turn_replay {
-                    if !turn.consume_timer_applications(&[resolution.sequence])? {
+                    if !turn.consume_group_applications(&[resolution.sequence])? {
                         return Poll::Pending;
                     }
                 }
@@ -25198,6 +25203,7 @@ mod tests {
                 history_sequence: 3,
                 turn_sequence: 2,
             }),
+            pending_group_inputs: Vec::new(),
             staged_patch_state: Some(StagedWorkflowPatchState {
                 turn_sequence: 2,
                 states: BTreeMap::from([

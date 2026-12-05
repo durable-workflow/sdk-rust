@@ -80,6 +80,7 @@ pub struct TrackedWorkflowTaskHistory {
     pub turns: Vec<WorkflowTaskTurn>,
     pub applications: Vec<WorkflowTaskInput>,
     pub pending_input: Option<WorkflowTaskInput>,
+    pub pending_group_inputs: Vec<WorkflowTaskInput>,
     pub staged_patch_state: Option<StagedWorkflowPatchState>,
 }
 
@@ -93,6 +94,8 @@ pub(super) struct ClaimSnapshot {
     workflow_task_turn: WorkflowTaskTurn,
     #[serde(default)]
     workflow_task_pending_input: Option<WorkflowTaskInput>,
+    #[serde(default)]
+    workflow_task_pending_group_inputs: Vec<WorkflowTaskInput>,
     #[serde(default)]
     staged_workflow_patch_state: Option<StagedWorkflowPatchState>,
     #[serde(default)]
@@ -131,6 +134,19 @@ impl ClaimSnapshot {
                 "staged patch state does not belong to the open turn",
             ));
         }
+        let mut pending_positions = BTreeSet::new();
+        if let Some(input) = claim.workflow_task_pending_input {
+            pending_positions.insert(input.history_sequence);
+        }
+        for input in &claim.workflow_task_pending_group_inputs {
+            if input.turn_sequence != turn.turn_sequence
+                || input.history_sequence == 0
+                || input.history_sequence > turn.history_start_sequence
+                || !pending_positions.insert(input.history_sequence)
+            {
+                return Err(invalid("invalid pending group application"));
+            }
+        }
         Ok(claim)
     }
 }
@@ -165,6 +181,9 @@ impl Observation {
         if wire
             .get("workflow_task_pending_input")
             .is_some_and(|pending| !pending.is_null())
+            || wire
+                .get("workflow_task_pending_group_inputs")
+                .is_some_and(|pending| !pending.as_array().is_some_and(Vec::is_empty))
         {
             return Err(invalid(
                 "a read-only observation cannot carry a pending input",
@@ -239,6 +258,7 @@ impl Client {
             turns: Vec::new(),
             applications: Vec::new(),
             pending_input: claim.workflow_task_pending_input,
+            pending_group_inputs: claim.workflow_task_pending_group_inputs.clone(),
             staged_patch_state: claim.staged_workflow_patch_state.clone(),
         };
         let mut token = if let Some(token) = refresh_page_token {
@@ -368,8 +388,49 @@ impl TrackedWorkflowTaskHistory {
                 }
             }
         }
+        let mut pending_groups = BTreeSet::new();
+        let mut retained = Vec::new();
+        for &pending in &self.pending_group_inputs {
+            let event = &self.events[(pending.history_sequence - 1) as usize];
+            let group = successful_activity_group(event).ok_or_else(|| {
+                invalid("pending group application must name a completed activity in the group")
+            })?;
+            if !pending_groups.insert(group) {
+                return Err(invalid("a group has more than one pending application"));
+            }
+            let applied = self
+                .applications
+                .binary_search_by_key(&pending.history_sequence, |input| input.history_sequence)
+                .ok();
+            match applied {
+                Some(index) if refreshed && self.applications[index] == pending => {}
+                Some(_) => {
+                    return Err(invalid(
+                        "pending group input conflicts with a recorded application",
+                    ))
+                }
+                None => retained.push(pending),
+            }
+        }
+        self.pending_group_inputs = retained;
         Ok(())
     }
+}
+
+fn successful_activity_group(event: &HistoryEvent) -> Option<&str> {
+    if event.event_type != "ActivityCompleted" {
+        return None;
+    }
+    let groups = event.payload["parallel_group_path"].as_array()?;
+    let outer = groups.first()?;
+    if !groups.iter().all(|group| {
+        group["parallel_group_kind"] == "activity" && group["parallel_group_mode"] != "select"
+    }) {
+        return None;
+    }
+    outer["parallel_group_id"]
+        .as_str()
+        .filter(|id| !id.is_empty())
 }
 
 fn validate_projection(

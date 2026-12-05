@@ -292,7 +292,10 @@ impl Replay {
             &history.events,
             &history.turns,
             &history.applications,
-            history.pending_input,
+            history
+                .pending_input
+                .into_iter()
+                .chain(history.pending_group_inputs.iter().copied()),
             Some(state),
             declared,
         )
@@ -307,7 +310,7 @@ impl Replay {
             events,
             &observation.turns,
             &observation.applications,
-            None,
+            std::iter::empty(),
             None,
             declared,
         )
@@ -341,7 +344,7 @@ impl Replay {
         events: &[HistoryEvent],
         turns: &[WorkflowTaskTurn],
         applications: &[WorkflowTaskInput],
-        pending: Option<WorkflowTaskInput>,
+        pending: impl IntoIterator<Item = WorkflowTaskInput>,
         frozen: Option<&StagedWorkflowPatchState>,
         declared: &BTreeSet<String>,
     ) -> Result<Self> {
@@ -397,7 +400,7 @@ impl Replay {
             }
             input_turns.insert(input.history_sequence, (input.turn_sequence - 1) as usize);
         }
-        if let Some(input) = pending {
+        for input in pending {
             input_turns.insert(input.history_sequence, (input.turn_sequence - 1) as usize);
         }
         let mut patches: BTreeMap<_, _> = declared
@@ -527,13 +530,16 @@ impl Replay {
         self.consume_input(history_sequence)
     }
 
-    /// Group and selection results consume only timer events the producer
-    /// bound to a turn.
-    pub(super) fn consume_timer_applications(&mut self, timers: &[u64]) -> Result<bool> {
-        let mut applications: Vec<_> = timers
+    /// Group and selection results consume only outcomes the producer bound
+    /// to a turn.
+    pub(super) fn consume_group_applications(&mut self, sequences: &[u64]) -> Result<bool> {
+        let mut applications: Vec<_> = sequences
             .iter()
             .filter_map(|sequence| {
-                let event = self.timers.get(sequence)?;
+                let event = self
+                    .timers
+                    .get(sequence)
+                    .or_else(|| self.activities.get(sequence))?;
                 self.inputs.get(event).map(|turn| (*turn, *event))
             })
             .collect();
@@ -733,6 +739,7 @@ mod tests {
             ],
             applications: Vec::new(),
             pending_input: None,
+            pending_group_inputs: Vec::new(),
             staged_patch_state: Some(StagedWorkflowPatchState {
                 turn_sequence: 2,
                 states: BTreeMap::new(),

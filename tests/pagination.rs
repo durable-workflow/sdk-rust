@@ -280,6 +280,57 @@ async fn tracked_history_refresh_replaces_a_pending_signal_with_its_committed_ap
 }
 
 #[tokio::test]
+async fn tracked_history_refresh_retains_unapplied_group_wakes() {
+    let completed = |sequence, group| {
+        tracked_event(
+            sequence,
+            "ActivityCompleted",
+            json!({
+                "parallel_group_path":[{"parallel_group_id":group,"parallel_group_kind":"activity"}],
+            }),
+        )
+    };
+    let events = vec![event(1), completed(2, "first"), completed(3, "second")];
+    let open = tracked_turn(2, 3, None);
+    let turns = vec![tracked_turn(1, 1, Some(1)), open.clone()];
+    let first = json!({"history_sequence":2, "turn_sequence":2});
+    let second = json!({"history_sequence":3, "turn_sequence":2});
+    let mut claim = tracked_page(3, events.clone(), turns.clone(), vec![], None);
+    claim["lease_owner"] = json!("worker-1");
+    claim["workflow_task_turn"] = open;
+    claim["workflow_task_pending_group_inputs"] = json!([first, second]);
+
+    let server = Server::start(move |_, _| {
+        (
+            200,
+            tracked_page(3, events.clone(), turns.clone(), vec![first.clone()], None),
+        )
+    })
+    .await;
+    let initial = server
+        .client()
+        .tracked_workflow_task_history(&claim, &[], None)
+        .await
+        .unwrap();
+    assert_eq!(initial.pending_group_inputs.len(), 2);
+    let recovered = server
+        .client()
+        .tracked_workflow_task_history(&claim, &[], Some("retained"))
+        .await
+        .unwrap();
+    assert_eq!(recovered.applications[0].history_sequence, 2);
+    assert_eq!(recovered.pending_group_inputs[0].history_sequence, 3);
+    assert_eq!(recovered.pending_group_inputs.len(), 1);
+
+    claim["workflow_task_pending_group_inputs"][1]["history_sequence"] = json!(2);
+    assert!(server
+        .client()
+        .tracked_workflow_task_history(&claim, &[], None)
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn tracked_history_refuses_cross_attempt_pages_and_missing_sticky_prefixes() {
     let server = Server::start(|_, _| {
         let mut page = tracked_page(4, vec![], vec![], vec![], None);
