@@ -1701,6 +1701,34 @@ one matching historical marker per call and never skips an intervening activity,
 timer or side effect. Conflicting recorded versions and unsupported current
 ranges remain replay errors.
 
+For a staged rollout on Native Server, declare the patch before running the
+worker and keep both branches in the workflow:
+
+```rust
+let mut worker = Worker::new(client, "orders")
+    .supported_patch_ids(&["pricing-v2"])?;
+```
+
+1. Stage `pricing-v2` on the enrolled queue. Deploy workers that declare it
+   and use `ctx.patched("pricing-v2")?` to select the new branch. When the
+   queue is mixed, a fresh decision follows the legacy branch without
+   writing a marker. When the queue is ready and inactive, it records
+   the legacy decision.
+2. Activate the change on that queue once all live workflow pollers support
+   it. Subsequent ready claims can record the new branch. Existing histories
+   replay their recorded decisions across worker restarts. The worker
+   releases a claim with a staged marker it does not support so a compatible
+   worker can resume it.
+3. Use the version-usage view to check for open runs that still need the legacy
+   branch. Keep `ctx.deprecate_patch("pricing-v2")?` at the original decision
+   site when retiring the branch, and remove that marker call after the
+   histories that need it have aged out of the replay window.
+
+The worker negotiates protocol 1.24 and staged patches at registration. For a
+server that does not acknowledge the capability, the worker uses its existing
+protocol and keeps declared, unmarked changes on the legacy branch. See the
+[staged patch control-plane and replay contract](https://github.com/durable-workflow/workflow/blob/main/docs/architecture/staged-workflow-patches.md).
+
 ### Recovering from Server outages
 
 `run` and `run_until` outlive transient Server outages by default, such as a

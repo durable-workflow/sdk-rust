@@ -6508,7 +6508,11 @@ impl Client {
                 .strip_prefix("/worker/workflow-tasks/")
                 .and_then(|path| path.split_once('/'))
                 .is_some_and(|(task, operation)| {
-                    !task.is_empty() && matches!(operation, "history" | "complete" | "fail")
+                    !task.is_empty()
+                        && matches!(
+                            operation,
+                            "history" | "complete" | "fail" | "cancellation-scopes/checkpoint"
+                        )
                 });
         if tracked_history
             && (self.worker_protocol_version != WorkerProtocolVersion::V120
@@ -13199,8 +13203,21 @@ impl Worker {
 
     fn prepare_workflow_task_execution(
         &self,
+        task: WorkflowTask,
+        observation: Option<&CancellationRequest>,
+    ) -> Result<PreparedWorkflowTask> {
+        self.prepare_workflow_task_from_history(
+            task,
+            observation,
+            cancellation_scope::HistorySource::Worker,
+        )
+    }
+
+    fn prepare_workflow_task_from_history(
+        &self,
         mut task: WorkflowTask,
         observation: Option<&CancellationRequest>,
+        scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         if (self.allow_cancellation_scope_authoring || self.allow_cancellation_scope_delivery)
             && !self.cooperative_cancellation_enabled
@@ -13221,13 +13238,14 @@ impl Worker {
             }
         }
         validated?;
-        self.prepare_projected_workflow_task_execution(task, observation)
+        self.prepare_projected_workflow_task_execution(task, observation, scope_history)
     }
 
     fn prepare_projected_workflow_task_execution(
         &self,
         task: WorkflowTask,
         observation: Option<&CancellationRequest>,
+        scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
@@ -13274,7 +13292,7 @@ impl Worker {
             .workflows
             .get(&task.workflow_type)
             .ok_or_else(|| Error::WorkflowNotRegistered(task.workflow_type.clone()))?;
-        let passed_marked_waits = self.passed_marked_waits(&task, observation);
+        let passed_marked_waits = self.passed_marked_waits(&task, observation, scope_history);
         let input = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
         let resume_signal = decode_resume_signal(&task)?;
         let history_budget = WorkflowHistoryBudget {
@@ -13301,6 +13319,7 @@ impl Worker {
             CancellationScopeAllowance {
                 authoring: self.allow_cancellation_scope_authoring,
                 delivery: self.allow_cancellation_scope_delivery,
+                history: scope_history,
             },
         )?;
         workflow_state.authorize_parallel_policies(parallel_policy::Policies(
@@ -13366,6 +13385,7 @@ impl Worker {
         &self,
         task: &WorkflowTask,
         observation: Option<&CancellationRequest>,
+        scope_history: cancellation_scope::HistorySource,
     ) -> HashSet<String> {
         let claim = &self.ordered_condition_claim.resolution_clock;
         if !claim.authoring || claim.probe || observation.is_some() {
@@ -13395,7 +13415,7 @@ impl Worker {
             context,
             mut future,
             ..
-        }) = probing.prepare_projected_workflow_task_execution(prefix, None)
+        }) = probing.prepare_projected_workflow_task_execution(prefix, None, scope_history)
         else {
             return HashSet::new();
         };
@@ -15971,6 +15991,7 @@ fn is_authored_command_open_event(event: &HistoryEvent) -> bool {
 struct CancellationScopeAllowance {
     authoring: bool,
     delivery: bool,
+    history: cancellation_scope::HistorySource,
 }
 
 #[derive(Debug)]
@@ -16241,6 +16262,7 @@ impl WorkflowState {
             CancellationScopeAllowance {
                 authoring: allow_cancellation_scope_authoring,
                 delivery: false,
+                history: cancellation_scope::HistorySource::Worker,
             },
         )
     }
@@ -16257,6 +16279,7 @@ impl WorkflowState {
         let CancellationScopeAllowance {
             authoring: allow_cancellation_scope_authoring,
             delivery: allow_cancellation_scope_delivery,
+            history: scope_history,
         } = scopes;
         // The history budget counts every committed event, including any
         // the run's close recorded.
@@ -16268,9 +16291,10 @@ impl WorkflowState {
             allow_cancellation_scope_delivery,
         )?;
         let scopes = if allow_cancellation_scope_authoring {
-            cancellation_scope::CancellationScopeHistory::read(
+            cancellation_scope::CancellationScopeHistory::read_from(
                 &history,
                 run_id.as_deref().unwrap_or_default(),
+                scope_history,
             )?
         } else {
             cancellation_scope::CancellationScopeHistory::default()

@@ -83,10 +83,12 @@ pub struct TrackedWorkflowTaskHistory {
     pub staged_patch_state: Option<StagedWorkflowPatchState>,
 }
 
-#[derive(Deserialize)]
-struct Claim {
-    #[serde(flatten)]
-    page: Page,
+/// The part of the original claim that a retained refresh must preserve.
+#[derive(Clone, Debug, Deserialize)]
+pub(super) struct ClaimSnapshot {
+    task_id: String,
+    workflow_task_attempt: u64,
+    last_history_sequence: u64,
     lease_owner: String,
     workflow_task_turn: WorkflowTaskTurn,
     #[serde(default)]
@@ -95,6 +97,42 @@ struct Claim {
     staged_workflow_patch_state: Option<StagedWorkflowPatchState>,
     #[serde(default)]
     history_after_sequence: u64,
+}
+
+impl ClaimSnapshot {
+    pub(super) fn read(wire: &Value) -> Result<Self> {
+        let claim = Self::deserialize(wire)
+            .map_err(|_| invalid("invalid initial workflow turn projection"))?;
+        let turn = claim.workflow_task_turn;
+        let head = claim.last_history_sequence;
+        if claim.task_id.is_empty()
+            || claim.lease_owner.is_empty()
+            || claim.workflow_task_attempt == 0
+            || turn.turn_sequence == 0
+            || turn.history_end_sequence.is_some()
+            || turn.history_start_sequence > head
+            || claim.workflow_task_pending_input.is_some_and(|input| {
+                input.history_sequence == 0
+                    || input.history_sequence > head
+                    || input.turn_sequence != turn.turn_sequence
+            })
+        {
+            return Err(invalid("invalid claim identity or open turn"));
+        }
+        if claim
+            .staged_workflow_patch_state
+            .as_ref()
+            .is_some_and(|patches| {
+                patches.turn_sequence != turn.turn_sequence
+                    || patches.states.keys().any(|id| !valid_change_id(id))
+            })
+        {
+            return Err(invalid(
+                "staged patch state does not belong to the open turn",
+            ));
+        }
+        Ok(claim)
+    }
 }
 
 #[derive(Deserialize)]
@@ -156,54 +194,52 @@ impl Client {
         cached_prefix: &[HistoryEvent],
         refresh_page_token: Option<&str>,
     ) -> Result<TrackedWorkflowTaskHistory> {
-        let claim = Claim::deserialize(claim)
+        let snapshot = ClaimSnapshot::read(claim)?;
+        let page = Page::deserialize(claim)
             .map_err(|_| invalid("invalid initial workflow turn projection"))?;
-        let attempt = claim.page.workflow_task_attempt;
-        let head = claim.page.last_history_sequence;
-        let current_turn = claim.workflow_task_turn;
-        let pending_input = claim.workflow_task_pending_input;
-        if claim.page.task_id.is_empty()
-            || claim.lease_owner.is_empty()
-            || attempt == 0
-            || current_turn.turn_sequence == 0
-            || current_turn.history_end_sequence.is_some()
-            || current_turn.history_start_sequence > head
-            || pending_input.is_some_and(|input| {
-                input.history_sequence == 0
-                    || input.history_sequence > head
-                    || input.turn_sequence != current_turn.turn_sequence
-            })
-        {
-            return Err(invalid("invalid claim identity or open turn"));
-        }
-        if claim
-            .staged_workflow_patch_state
-            .as_ref()
-            .is_some_and(|patches| {
-                patches.turn_sequence != current_turn.turn_sequence
-                    || patches.states.keys().any(|id| !valid_change_id(id))
-            })
-        {
-            return Err(invalid(
-                "staged patch state does not belong to the open turn",
-            ));
-        }
+        self.read_tracked_workflow_task_history(
+            &snapshot,
+            Some(page),
+            cached_prefix,
+            refresh_page_token,
+        )
+        .await
+    }
+
+    pub(super) async fn refresh_tracked_workflow_task_history(
+        &self,
+        claim: &ClaimSnapshot,
+        token: &str,
+    ) -> Result<TrackedWorkflowTaskHistory> {
+        self.read_tracked_workflow_task_history(claim, None, &[], Some(token))
+            .await
+    }
+
+    async fn read_tracked_workflow_task_history(
+        &self,
+        claim: &ClaimSnapshot,
+        initial_page: Option<Page>,
+        cached_prefix: &[HistoryEvent],
+        refresh_page_token: Option<&str>,
+    ) -> Result<TrackedWorkflowTaskHistory> {
+        let attempt = claim.workflow_task_attempt;
+        let head = claim.last_history_sequence;
 
         let path = format!(
             "/worker/workflow-tasks/{}/history",
-            path_segment("task_id", &claim.page.task_id)?
+            path_segment("task_id", &claim.task_id)?
         );
         let refreshed = refresh_page_token.is_some();
         let mut history = TrackedWorkflowTaskHistory {
-            task_id: claim.page.task_id.clone(),
+            task_id: claim.task_id.clone(),
             workflow_task_attempt: attempt,
             last_history_sequence: head,
-            current_turn,
+            current_turn: claim.workflow_task_turn,
             events: Vec::new(),
             turns: Vec::new(),
             applications: Vec::new(),
-            pending_input,
-            staged_patch_state: claim.staged_workflow_patch_state,
+            pending_input: claim.workflow_task_pending_input,
+            staged_patch_state: claim.staged_workflow_patch_state.clone(),
         };
         let mut token = if let Some(token) = refresh_page_token {
             if token.is_empty() || !cached_prefix.is_empty() {
@@ -219,7 +255,9 @@ impl Client {
                 return Err(invalid("the claim requires its full sticky event prefix"));
             }
             history.events.extend_from_slice(cached_prefix);
-            history.append(claim.page)?
+            history.append(
+                initial_page.ok_or_else(|| invalid("missing initial claim history page"))?,
+            )?
         };
 
         let mut requested = BTreeSet::new();

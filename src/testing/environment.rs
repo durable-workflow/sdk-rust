@@ -132,8 +132,13 @@ impl WorkflowEnvironment {
         }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();
+        let scope_history = if worker.tracked_replay.is_some() {
+            crate::cancellation_scope::HistorySource::PortableExport
+        } else {
+            crate::cancellation_scope::HistorySource::Worker
+        };
         let (decision, sequence, continuation_consumed) = match worker
-            .prepare_workflow_task_execution(history.task.clone(), None)?
+            .prepare_workflow_task_from_history(history.task.clone(), None, scope_history)?
         {
             crate::PreparedWorkflowTask::Decision(decision) => (decision, 1, false),
             crate::PreparedWorkflowTask::Execution {

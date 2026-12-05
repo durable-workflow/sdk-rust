@@ -251,7 +251,7 @@ impl Worker {
 }
 
 impl Client {
-    async fn load_tracked_history(
+    pub(super) async fn load_tracked_history(
         &self,
         task: &WorkflowTask,
         wire: &Value,
@@ -949,6 +949,126 @@ mod tests {
         assert_eq!(complete.2["commands"][0]["change_id"], "pricing");
         assert_eq!(complete.2["commands"][0]["version"], 1);
         assert_eq!(complete.2["commands"][1]["type"], "complete_workflow");
+    }
+
+    #[tokio::test]
+    async fn cooperative_worker_replays_a_staged_prefix_and_scope_in_one_claim() {
+        use sha2::{Digest, Sha256};
+
+        let turn =
+            json!({"turn_sequence":1,"history_start_sequence":1,"history_end_sequence":null});
+        let start = json!({
+            "id":"start", "sequence":1, "event_type":"WorkflowStarted",
+            "namespace":"default", "payload":{},
+        });
+        let marker = json!({
+            "id":"marker", "sequence":2, "event_type":"VersionMarkerRecorded",
+            "namespace":"default", "payload":{"sequence":1, "change_id":"pricing",
+                "version":1, "min_supported":-1, "max_supported":1, "staged_workflow_patch":true},
+        });
+        let opening = json!({
+            "id":"opening", "sequence":3, "event_type":"CancellationScopeOpened",
+            "namespace":"default", "payload":{"schema":"durable-workflow.cancellation-scope/v1",
+                "workflow_run_id":"run", "sequence":2, "scope_id":"scope", "parent_scope_id":"root",
+                "shield_parent":false},
+        });
+        let history = |events: Vec<Value>| {
+            json!({
+                "task_id":"task-now", "workflow_task_attempt":7, "last_history_sequence":events.len(),
+                "history_events":events, "workflow_task_turns":[turn],
+                "workflow_task_turn_inputs":[], "next_history_page_token":null,
+            })
+        };
+        let command = r#"[{"change_id":"pricing","max_supported":1,"min_supported":-1,"type":"record_version_marker","version":1}]"#;
+        let fingerprint = format!("{:x}", Sha256::digest(command.as_bytes()));
+        let checkpoint = json!({
+            "checkpointed":true, "duplicate":false, "reason":null, "task_id":"task-now",
+            "workflow_run_id":"run", "workflow_task_attempt":7, "lease_owner":"worker",
+            "checkpoint_id":"rust-version-prefix-1", "start_sequence":1, "next_sequence":2,
+            "fingerprint":fingerprint, "created_task_ids":[], "history_refresh_page_token":"cut-two",
+        });
+        let open = json!({
+            "task_id":"task-now", "workflow_run_id":"run", "lease_owner":"worker",
+            "workflow_task_attempt":7, "sequence":2, "scope_id":"scope", "parent_scope_id":"root",
+            "shield_parent":false, "opened":true, "duplicate":false, "claim_released":false,
+            "created_task_ids":[], "reason":null, "history_event_id":"opening",
+            "history_refresh_page_token":"cut-three",
+        });
+        for invalid_cut in [false, true] {
+            let mut after_checkpoint = history(vec![start.clone(), marker.clone()]);
+            if invalid_cut {
+                after_checkpoint["workflow_task_attempt"] = json!(8);
+            }
+            let mut responses = vec![
+                (200, staged_poll(turn.clone(), vec![start.clone()])),
+                (200, checkpoint.clone()),
+                (200, after_checkpoint),
+            ];
+            if !invalid_cut {
+                responses.extend([
+                    (200, open.clone()),
+                    (
+                        200,
+                        history(vec![start.clone(), marker.clone(), opening.clone()]),
+                    ),
+                    (200, json!({})),
+                    (
+                        200,
+                        json!({"recorded":true,"workflow_task_attempt":7,"outcome":"completed"}),
+                    ),
+                ]);
+            }
+            let (url, requests) = server(responses).await;
+            let mut worker = Worker::new(Client::new(url).unwrap(), "queue")
+                .worker_id("worker")
+                .cooperative_cancellation(true)
+                .candidate_cancellation_scope_authoring(true);
+            *worker.staged_registration.lock().unwrap() =
+                workflow_turn_replay::Registration::confirm(
+                    &staged_registration("1.24"),
+                    "worker",
+                    "default",
+                    "queue",
+                    Arc::new(BTreeSet::from(["pricing".to_owned()])),
+                )
+                .unwrap();
+            worker.register_workflow("Test", |ctx, _| async move {
+                assert!(ctx.patched("pricing")?);
+                ctx.cancellation_scope(false, |_| async { Ok(json!("active")) })
+                    .await
+            });
+            let result = worker.poll_cooperative_workflow_once().await;
+            let requests = requests.await.unwrap();
+            assert_eq!(
+                result.is_err(),
+                invalid_cut,
+                "{result:?}, requests: {:?}",
+                requests
+                    .iter()
+                    .map(|request| &request.0)
+                    .collect::<Vec<_>>()
+            );
+            assert_eq!(requests[0].1, "1.24");
+            assert!(requests[1].0.ends_with("/cancellation-scopes/checkpoint"));
+            assert_eq!(requests[1].1, "1.24");
+            assert_eq!(
+                requests[1].2["commands"],
+                serde_json::from_str::<Value>(command).unwrap()
+            );
+            assert_eq!(requests[2].1, "1.24");
+            assert_eq!(requests[2].2["next_history_page_token"], "cut-two");
+            assert_eq!(requests[2].2["workflow_task_attempt"], 7);
+            if !invalid_cut {
+                assert!(requests[3].0.ends_with("/cancellation-scopes/open"));
+                assert_eq!(requests[4].1, "1.24");
+                assert_eq!(requests[4].2["next_history_page_token"], "cut-three");
+                assert!(requests[5].0.ends_with("/cluster/info"));
+                assert!(requests[6].0.ends_with("/complete"));
+                assert_eq!(requests[6].1, "1.24");
+                assert_eq!(requests[6].2["commands"].as_array().unwrap().len(), 1);
+                assert_eq!(requests[6].2["commands"][0]["type"], "complete_workflow");
+            }
+        }
     }
 
     #[tokio::test]

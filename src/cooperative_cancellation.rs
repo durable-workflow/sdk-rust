@@ -1,9 +1,16 @@
 use super::*;
 use crate::interceptors::CoreProgress;
+use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const CONTROL_BUDGET: Duration = Duration::from_secs(5);
 const MAX_REFRESH_PAGES: usize = 128;
+
+#[derive(Clone, Copy)]
+enum CooperativePollMode {
+    Explicit,
+    Managed { tracked: bool },
+}
 
 pub(super) fn assert_cancellation_scope_replay_supported(
     events: &[HistoryEvent],
@@ -84,6 +91,203 @@ pub struct CooperativeWorkflowTask {
     cancellation_request: Option<CancellationRequest>,
     sticky_snapshot: Option<sticky_worker::StickySnapshot>,
     verified_payloads: runtime_payloads::VerifiedPayloads,
+    tracked: Option<CooperativeTrackedClaim>,
+}
+
+#[derive(Clone, Debug)]
+struct CooperativeTrackedClaim {
+    snapshot: tracked_history::ClaimSnapshot,
+    history: tracked_history::TrackedWorkflowTaskHistory,
+}
+
+struct StagedScopePrefix<'a> {
+    start: u64,
+    boundary: u64,
+    commands: &'a [Value],
+}
+
+impl<'a> StagedScopePrefix<'a> {
+    fn before_boundary(
+        decision: &'a WorkflowTaskDecision,
+        tracked: &CooperativeTrackedClaim,
+    ) -> Option<Self> {
+        let boundary = decision
+            .cancellation_scope_opening
+            .as_ref()
+            .map(|opening| opening.sequence)
+            .or_else(|| {
+                decision
+                    .cancellation_scope_delivery
+                    .as_ref()
+                    .map(|delivery| delivery.boundary.sequence)
+            })?;
+        let commands = &decision.commands;
+        let frozen = tracked.history.staged_patch_state.as_ref()?;
+        if commands.is_empty()
+            || commands.len() > 100
+            || decision.condition_resolution_confirmation.is_some()
+            || !decision.message_stream_cursors.is_empty()
+            || !decision.message_stream_waits.is_empty()
+            || commands.iter().any(|command| {
+                let readiness = command["change_id"]
+                    .as_str()
+                    .and_then(|id| frozen.states.get(id));
+                command["type"] != "record_version_marker"
+                    || command["min_supported"] != -1
+                    || command["max_supported"] != 1
+                    || !matches!(
+                        (readiness, command["version"].as_i64()),
+                        (Some(tracked_history::StagedPatchReadiness::Active), Some(1))
+                            | (
+                                Some(tracked_history::StagedPatchReadiness::Inactive),
+                                Some(-1)
+                            )
+                    )
+            })
+        {
+            return None;
+        }
+        let start = boundary
+            .checked_sub(commands.len() as u64)
+            .filter(|start| *start > 0)?;
+        Some(Self {
+            start,
+            boundary,
+            commands,
+        })
+    }
+
+    async fn checkpoint(
+        &self,
+        client: &Client,
+        task: &WorkflowTask,
+        tracked: &CooperativeTrackedClaim,
+    ) -> Result<tracked_history::TrackedWorkflowTaskHistory> {
+        let (owner, run_id) = cancellation_claim(task)?;
+        let checkpoint_id = format!("rust-version-prefix-{}", self.start);
+        let sorted: Vec<BTreeMap<&str, &Value>> = self
+            .commands
+            .iter()
+            .map(|command| {
+                command
+                    .as_object()
+                    .expect("version marker is an object")
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value))
+                    .collect()
+            })
+            .collect();
+        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted)?));
+        let body = json!({
+            "checkpoint_id":checkpoint_id, "start_sequence":self.start,
+            "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
+            "commands":self.commands,
+        });
+        let path = format!(
+            "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
+            percent_encode_path_segment(&task.task_id)
+        );
+        tokio::time::timeout(CONTROL_BUDGET, async {
+            let send = || {
+                client.request_json::<Value, _>(
+                    reqwest::Method::POST,
+                    &path,
+                    RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL),
+                    Some(&body),
+                )
+            };
+            let receipt = match send().await {
+                Err(error) if worker_operation_is_retryable(&error) => send().await?,
+                result => result?,
+            };
+            if receipt["checkpointed"] != true
+                || receipt["duplicate"].as_bool().is_none()
+                || receipt.get("reason") != Some(&Value::Null)
+                || receipt["task_id"] != task.task_id
+                || receipt["workflow_run_id"] != run_id
+                || receipt["workflow_task_attempt"] != task.workflow_task_attempt
+                || receipt["lease_owner"] != owner
+                || receipt["checkpoint_id"] != checkpoint_id
+                || receipt["start_sequence"] != self.start
+                || receipt["next_sequence"] != self.boundary
+                || receipt["fingerprint"] != fingerprint
+                || receipt["created_task_ids"] != json!([])
+            {
+                return Err(invalid(
+                    "checkpoint did not prove the original version marker prefix",
+                ));
+            }
+            let token = text(&receipt, "history_refresh_page_token")?;
+            let history = client
+                .refresh_tracked_workflow_task_history(&tracked.snapshot, token)
+                .await?;
+            let appended = history
+                .events
+                .get(tracked.history.events.len()..)
+                .unwrap_or_default();
+            for (index, command) in self.commands.iter().enumerate() {
+                let sequence = self.start + index as u64;
+                if !appended.iter().any(|event| {
+                    event.event_type == "VersionMarkerRecorded"
+                        && event.payload["sequence"] == sequence
+                        && event.payload["staged_workflow_patch"] == true
+                        && ["change_id", "version", "min_supported", "max_supported"]
+                            .iter()
+                            .all(|key| event.payload[*key] == command[*key])
+                }) {
+                    return Err(invalid(
+                        "checkpoint history omitted the original version marker",
+                    ));
+                }
+            }
+            Ok(history)
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
+    }
+}
+
+impl CooperativeTrackedClaim {
+    fn advance(
+        &mut self,
+        refreshed: tracked_history::TrackedWorkflowTaskHistory,
+        declared: &BTreeSet<String>,
+    ) -> Result<workflow_turn_replay::Replay> {
+        if refreshed.events.len() < self.history.events.len()
+            || refreshed
+                .events
+                .iter()
+                .zip(&self.history.events)
+                .any(|(new, old)| {
+                    new.event_type != old.event_type
+                        || new.payload != old.payload
+                        || new.raw != old.raw
+                })
+            || refreshed.turns != self.history.turns
+            || self.history.applications.iter().any(|input| {
+                refreshed
+                    .applications
+                    .binary_search_by_key(&input.history_sequence, |row| row.history_sequence)
+                    .ok()
+                    .is_none_or(|index| refreshed.applications[index] != *input)
+            })
+            || refreshed.applications.iter().any(|input| {
+                input.turn_sequence != self.history.current_turn.turn_sequence
+                    && self
+                        .history
+                        .applications
+                        .binary_search_by_key(&input.history_sequence, |row| row.history_sequence)
+                        .is_err()
+            })
+        {
+            return Err(invalid(
+                "retained checkpoint changed the verified workflow history",
+            ));
+        }
+        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared)?;
+        self.history = refreshed;
+        Ok(replay)
+    }
 }
 
 impl CooperativeWorkflowTask {
@@ -1307,7 +1511,7 @@ impl Client {
             timeout,
             &unique_request_id("rust-workflow-poll"),
             1,
-            false,
+            CooperativePollMode::Explicit,
         )
         .await
     }
@@ -1319,7 +1523,7 @@ impl Client {
         timeout: Duration,
         poll_request_id: &str,
         transport_retries: usize,
-        managed: bool,
+        mode: CooperativePollMode,
     ) -> Result<CooperativeWorkflowTaskPoll> {
         if worker_id.trim().is_empty()
             || task_queue.trim().is_empty()
@@ -1340,11 +1544,17 @@ impl Client {
             "build_id":self.worker_build_id,
         });
         let deadline = tokio::time::Instant::now() + budget;
+        let tracked = matches!(mode, CooperativePollMode::Managed { tracked: true });
+        let protocol = if tracked {
+            RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
+        } else {
+            RequestProtocol::Worker("1.20")
+        };
         let mut value: Value = tokio::time::timeout(
             budget,
             self.poll_request_json_unresolved(
                 "/worker/workflow-tasks/poll",
-                RequestProtocol::Worker("1.20"),
+                protocol,
                 &body,
                 budget,
                 transport_retries,
@@ -1392,10 +1602,26 @@ impl Client {
                     cancellation_request,
                     sticky_snapshot: None,
                     verified_payloads,
+                    tracked: None,
                 };
-                if self.sticky_cache.is_some() {
+                let task_wire = &value["task"];
+                if task_wire.get("workflow_task_turn").is_some() {
+                    if !tracked {
+                        return Err(invalid(
+                            "tracked workflow claim requires acknowledged protocol 1.24",
+                        ));
+                    }
+                    let snapshot = tracked_history::ClaimSnapshot::read(task_wire)?;
+                    let (history, sticky_snapshot) = self
+                        .load_tracked_history(&claim.task, task_wire, worker_id)
+                        .await?;
+                    claim.task.history_events = history.events.clone();
+                    claim.task.next_history_page_token = None;
+                    claim.sticky_snapshot = sticky_snapshot;
+                    claim.tracked = Some(CooperativeTrackedClaim { snapshot, history });
+                } else if self.sticky_cache.is_some() {
                     claim.sticky_snapshot = Some(
-                        self.load_sticky_history(&mut claim.task, &value["task"], worker_id)
+                        self.load_sticky_history(&mut claim.task, task_wire, worker_id)
                             .await?,
                     );
                 } else {
@@ -1412,7 +1638,7 @@ impl Client {
                 server_capabilities: response.server_capabilities,
             })
         });
-        let (mut loaded, pending) = if managed {
+        let (mut loaded, pending) = if matches!(mode, CooperativePollMode::Managed { .. }) {
             loading.await?
         } else {
             tokio::time::timeout_at(deadline, loading)
@@ -2043,6 +2269,11 @@ impl Worker {
     }
 
     pub(super) async fn poll_cooperative_workflow_once(&self) -> Result<ManagedPollOutcome> {
+        let registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
         let mut poll_metrics = self.metrics.worker(false, "workflow", &self.task_queue);
         let poll_request_id = unique_request_id("rust-workflow-poll");
         let response = self
@@ -2053,7 +2284,9 @@ impl Worker {
                     self.poll_timeout,
                     &poll_request_id,
                     0,
-                    true,
+                    CooperativePollMode::Managed {
+                        tracked: registration.is_some(),
+                    },
                 )
             })
             .await;
@@ -2079,33 +2312,76 @@ impl Worker {
         task_metrics.outcome("failed");
         // Anchor the immutable cleanup deadline once, before replay. Deferring
         // completion must not grant another cleanup budget on each retry.
-        let mut completion_worker = None;
-        if let (Some(request), Some(_)) = (
+        let mut completion_worker = self.clone();
+        if let (Some(request), Some(admission)) = (
             claim.cancellation_request.as_ref(),
-            self.client.worker_storage_admission.as_ref(),
+            completion_worker.client.worker_storage_admission.as_mut(),
         ) {
-            let mut worker = self.clone();
-            let admission = worker.client.worker_storage_admission.as_mut().unwrap();
             let deadline = wire_time::parse_instant(&request.cleanup_deadline_at)
                 .ok_or_else(|| invalid("invalid original cleanup deadline"))?;
             let monotonic_now = tokio::time::Instant::now();
             let now = wire_time::now().ok_or(Error::Timeout)?;
             let remaining = wire_time::until(deadline, now).unwrap_or(Duration::ZERO);
             admission.workflow_completion_retry_deadline = Some(monotonic_now + remaining);
-            completion_worker = Some(worker);
         }
+        let initial_replay = claim
+            .tracked
+            .as_ref()
+            .map(|tracked| {
+                let registration = registration.as_ref().ok_or_else(|| {
+                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                })?;
+                workflow_turn_replay::Replay::from_claim(&tracked.history, &registration.declared)
+            })
+            .transpose();
         // An uncertain observation, delivery or canonical refresh cannot become
         // an application failure or be published as a workflow-task decision.
         let context = self.workflow_task_interceptor_context(&claim.task);
-        let decision = match self
-            .intercept_workflow_task_tracked(
-                context,
-                self.replay_cooperative_workflow_claim(&claim),
-            )
-            .await
-        {
+        let replay = match initial_replay {
+            Ok(initial) => {
+                completion_worker.tracked_replay = initial.map(Arc::new);
+                self.intercept_workflow_task_tracked(
+                    context,
+                    completion_worker
+                        .replay_cooperative_workflow_claim(&claim, registration.as_ref()),
+                )
+                .await
+            }
+            Err(error) => (Err(error), CoreProgress::NotStarted),
+        };
+        let decision = match replay {
             (Ok(Some(decision)), _) => Ok(decision),
             (Ok(None), _) => return Ok(ManagedPollOutcome::Handled),
+            (
+                Err(Error::UnsupportedStagedWorkflowPatch {
+                    change_id,
+                    recorded_version,
+                }),
+                _,
+            ) => {
+                let registration = registration.as_ref().ok_or_else(|| {
+                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                })?;
+                self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
+                match registration
+                    .release_workflow(&self.client, &claim.task, &change_id, recorded_version)
+                    .await
+                {
+                    Ok(()) => task_metrics.outcome("released"),
+                    Err(error)
+                        if workflow_task_report_is_settled(
+                            &error,
+                            &claim.task.task_id,
+                            claim.task.workflow_task_attempt,
+                            claim.task.run_id.as_deref(),
+                        ) =>
+                    {
+                        task_metrics.outcome("expired")
+                    }
+                    Err(error) => return Err(error),
+                }
+                return Ok(ManagedPollOutcome::Handled);
+            }
             // An interceptor failure after a completed replay, or before the
             // replay began, fails only this workflow task; nothing is recorded.
             // A replay dropped partway through a delivery stays uncertain.
@@ -2119,8 +2395,6 @@ impl Worker {
         let (owner, _) = cancellation_claim(&claim.task)?;
         let task_outcome = crate::metrics::workflow_task_outcome(decision.as_ref().ok());
         let settled = completion_worker
-            .as_ref()
-            .unwrap_or(self)
             .settle_workflow_task_decision(
                 &claim.task.task_id,
                 owner,
@@ -2140,9 +2414,10 @@ impl Worker {
     async fn replay_cooperative_workflow_claim(
         &self,
         claim: &CooperativeWorkflowTask,
+        registration: Option<&workflow_turn_replay::Registration>,
     ) -> Result<Option<WorkflowTaskDecision>> {
-        let mut claimed_worker = self.clone();
-        claimed_worker.ordered_condition_claim = claim.ordered_condition_claim.clone();
+        let mut worker = self.clone();
+        worker.ordered_condition_claim = claim.ordered_condition_claim.clone();
         let mut verified_payloads = claim.verified_payloads.clone();
         let (owner, run_id) = cancellation_claim(&claim.task)?;
         if owner != self.worker_id {
@@ -2151,88 +2426,52 @@ impl Worker {
             ));
         }
         let mut task = claim.task.clone();
-        let Some(observation) = claim.cancellation_request.as_ref() else {
+        let mut tracked = claim.tracked.clone();
+        let observation = claim.cancellation_request.as_ref();
+        if let Some(observation) = observation {
+            worker
+                .refresh_cooperative_history(
+                    &mut task,
+                    observation,
+                    &mut tracked,
+                    registration,
+                    &mut verified_payloads,
+                )
+                .await?;
+        } else {
             let canonical = CancellationHistory::from_events(&task.history_events, run_id, None)?;
             if canonical.request.is_some() {
                 return Err(invalid(
                     "cooperative replay omitted its original pending observation",
                 ));
             }
-            for _ in 0..1000 {
-                let mut decision = claimed_worker.execute_workflow_task_decision(task.clone())?;
-                if decision.confirm_before_claim_boundary() {
-                    return Ok(Some(decision));
-                }
-                if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
-                    if !decision.commands.is_empty() {
-                        decision.cancellation_scope_delivery = None;
-                        return Ok(Some(decision));
-                    }
-                    let mut budget = CancellationScopeDeliveryBudget::new();
-                    budget.restrict_instant(intent.context.deadline_instant())?;
-                    let prepared = self
-                        .client
-                        .prepare_cancellation_scope_on_claim(
-                            &task,
-                            &intent.context,
-                            &intent.boundary,
-                            &budget,
-                        )
-                        .await?;
-                    budget.restrict_instant(prepared.authority_deadline_instant())?;
-                    let delivered = self
-                        .client
-                        .deliver_cancellation_scope_on_claim(&task, &prepared, &budget)
-                        .await?;
-                    task.history_events = delivered.history().to_vec();
-                    task.total_history_events = None;
-                    task.history_size_bytes = None;
-                    continue;
-                }
-                let Some(opening) = decision.cancellation_scope_opening.as_ref() else {
-                    return Ok(Some(decision));
-                };
-                if !decision.commands.is_empty() {
-                    decision.cancellation_scope_opening = None;
-                    return Ok(Some(decision));
-                }
-                let receipt = self
-                    .client
-                    .open_cancellation_scope_on_claim(
-                        &task,
-                        opening.sequence,
-                        &opening.parent_scope_id,
-                        opening.shield_parent,
-                    )
-                    .await?;
-                task.history_events = receipt.history().to_vec();
-                task.total_history_events = None;
-                task.history_size_bytes = None;
-            }
-            return Err(invalid(
-                "workflow exceeded the canonical scope opening replay limit",
-            ));
-        };
-        task.history_events = self
-            .client
-            .refresh_workflow_cancellation_history_with_cache(
-                &claim.task,
-                observation,
-                &mut verified_payloads,
-            )
-            .await?;
+        }
+
         for _ in 0..1000 {
-            // Count the actual refreshed snapshot. Its byte budget was not
-            // remeasured, so do not expose the old snapshot's size as current.
-            task.total_history_events = None;
-            task.history_size_bytes = None;
-            let mut decision = claimed_worker.execute_workflow_task_decision_with_cancellation(
-                task.clone(),
-                Some(observation),
-            )?;
+            let mut decision = match observation {
+                Some(observation) => worker.execute_workflow_task_decision_with_cancellation(
+                    task.clone(),
+                    Some(observation),
+                )?,
+                None => worker.execute_workflow_task_decision(task.clone())?,
+            };
             if decision.confirm_before_claim_boundary() {
                 return Ok(Some(decision));
             }
+            if let (None, Some(tracked)) = (observation, tracked.as_mut()) {
+                if let Some(prefix) = StagedScopePrefix::before_boundary(&decision, tracked) {
+                    let history = prefix.checkpoint(&self.client, &task, tracked).await?;
+                    worker.apply_cooperative_refresh(
+                        &mut task,
+                        Some(tracked),
+                        registration,
+                        Some(history),
+                        Vec::new,
+                    )?;
+                    continue;
+                }
+            }
+            let snapshot = tracked.as_ref().map(|tracked| &tracked.snapshot);
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
                 if !decision.commands.is_empty() {
                     decision.cancellation_scope_delivery = None;
@@ -2240,30 +2479,62 @@ impl Worker {
                 }
                 let mut budget = CancellationScopeDeliveryBudget::new();
                 budget.restrict_instant(intent.context.deadline_instant())?;
-                let prepared = self
+                let (prepared, _) = self
                     .client
-                    .prepare_cancellation_scope_on_claim(
+                    .prepare_cancellation_scope_with_history(
                         &task,
                         &intent.context,
                         &intent.boundary,
                         &budget,
+                        snapshot,
                     )
                     .await?;
                 budget.restrict_instant(prepared.authority_deadline_instant())?;
-                let delivered = self
+                let (delivered, history) = self
                     .client
-                    .deliver_cancellation_scope_on_claim(&task, &prepared, &budget)
+                    .deliver_cancellation_scope_with_history(&task, &prepared, &budget, snapshot)
                     .await?;
-                task.history_events = delivered.history().to_vec();
+                worker.apply_cooperative_refresh(
+                    &mut task,
+                    tracked.as_mut(),
+                    registration,
+                    history,
+                    || delivered.history().to_vec(),
+                )?;
                 continue;
             }
+            let Some(observation) = observation else {
+                let Some(opening) = decision.cancellation_scope_opening.as_ref() else {
+                    return Ok(Some(decision));
+                };
+                if !decision.commands.is_empty() {
+                    decision.cancellation_scope_opening = None;
+                    return Ok(Some(decision));
+                }
+                let (receipt, history) = self
+                    .client
+                    .open_cancellation_scope_with_history(
+                        &task,
+                        opening.sequence,
+                        &opening.parent_scope_id,
+                        opening.shield_parent,
+                        snapshot,
+                    )
+                    .await?;
+                worker.apply_cooperative_refresh(
+                    &mut task,
+                    tracked.as_mut(),
+                    registration,
+                    history,
+                    || receipt.history().to_vec(),
+                )?;
+                continue;
+            };
             let Some(intent) = decision.cancellation_delivery.as_ref() else {
                 return Ok(Some(decision));
             };
             if !decision.commands.is_empty() {
-                // Native permits delivery only at/before its next durable call.
-                // Commit earlier commands first. Completion releases this claim
-                // and its successor replays their durable results before delivery.
+                // Commit earlier commands before delivering at the next durable call.
                 decision.cancellation_delivery = None;
                 return Ok(Some(decision));
             }
@@ -2283,11 +2554,12 @@ impl Worker {
                 Ok(CancellationDeliveryReply::Delivered(_)) => None,
                 Err(error) => Some(error),
             };
-            task.history_events = self
-                .client
-                .refresh_workflow_cancellation_history_with_cache(
-                    &claim.task,
+            worker
+                .refresh_cooperative_history(
+                    &mut task,
                     observation,
+                    &mut tracked,
+                    registration,
                     &mut verified_payloads,
                 )
                 .await?;
@@ -2302,8 +2574,80 @@ impl Worker {
             }
         }
         Err(invalid(
-            "workflow replay did not converge on its canonical cancellation delivery",
+            "workflow replay did not converge on its canonical cancellation boundary",
         ))
+    }
+
+    async fn refresh_cooperative_history(
+        &mut self,
+        task: &mut WorkflowTask,
+        observation: &CancellationRequest,
+        tracked: &mut Option<CooperativeTrackedClaim>,
+        registration: Option<&workflow_turn_replay::Registration>,
+        verified_payloads: &mut runtime_payloads::VerifiedPayloads,
+    ) -> Result<()> {
+        if let Some(tracked) = tracked {
+            let (_, run_id) = cancellation_claim(task)?;
+            observation.validate_observation()?;
+            let token = observation
+                .history_refresh_page_token
+                .as_deref()
+                .ok_or_else(|| invalid("cooperative observation is missing its history cursor"))?;
+            let history = tokio::time::timeout(
+                CONTROL_BUDGET,
+                self.client
+                    .refresh_tracked_workflow_task_history(&tracked.snapshot, token),
+            )
+            .await
+            .map_err(|_| Error::Timeout)??;
+            CancellationHistory::from_events(&history.events, run_id, Some(observation))?;
+            self.apply_cooperative_refresh(
+                task,
+                Some(tracked),
+                registration,
+                Some(history),
+                Vec::new,
+            )
+        } else {
+            let legacy = self
+                .client
+                .refresh_workflow_cancellation_history_with_cache(
+                    task,
+                    observation,
+                    verified_payloads,
+                )
+                .await?;
+            self.apply_cooperative_refresh(task, None, None, None, || legacy)
+        }
+    }
+
+    fn apply_cooperative_refresh(
+        &mut self,
+        task: &mut WorkflowTask,
+        tracked: Option<&mut CooperativeTrackedClaim>,
+        registration: Option<&workflow_turn_replay::Registration>,
+        history: Option<tracked_history::TrackedWorkflowTaskHistory>,
+        legacy: impl FnOnce() -> Vec<HistoryEvent>,
+    ) -> Result<()> {
+        task.history_events = match (tracked, history) {
+            (Some(tracked), Some(history)) => {
+                let registration = registration.ok_or_else(|| {
+                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                })?;
+                self.tracked_replay =
+                    Some(Arc::new(tracked.advance(history, &registration.declared)?));
+                tracked.history.events.clone()
+            }
+            (None, None) => legacy(),
+            _ => {
+                return Err(invalid(
+                    "retained refresh changed the negotiated workflow history protocol",
+                ))
+            }
+        };
+        task.total_history_events = None;
+        task.history_size_bytes = None;
+        Ok(())
     }
 }
 

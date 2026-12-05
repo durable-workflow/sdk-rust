@@ -21,6 +21,7 @@ async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
         .unwrap();
     let queue = format!("rust-staged-replay-{}", durable_workflow::Uuid::new_v4());
     let mut worker = Worker::new(client.clone(), &queue)
+        .worker_id(&queue)
         .poll_timeout(Duration::from_millis(10))
         .supported_patch_ids(&["pricing", "discount"])
         .unwrap();
@@ -170,6 +171,97 @@ async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
         ]
     );
     let history = WorkflowHistory::from_tracked_export(bundle, &["pricing", "discount"]).unwrap();
+    assert!(
+        WorkflowEnvironment::from_worker(worker)
+            .replay(&history)
+            .unwrap()
+            .completed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+async fn native_cooperative_scope_keeps_the_staged_marker_in_the_same_turn() {
+    assert_eq!(
+        std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
+        Ok("1"),
+    );
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!("rust-scope-{}", durable_workflow::Uuid::new_v4());
+    let mut worker = Worker::new(client.clone(), &queue)
+        .worker_id(&queue)
+        .poll_timeout(Duration::from_millis(10))
+        .cooperative_cancellation(true)
+        .candidate_cancellation_scope_authoring(true)
+        .supported_patch_ids(&["pricing"])
+        .unwrap();
+    worker.register_workflow("staged-scope", |ctx, _| async move {
+        let pricing = ctx.patched("pricing")?;
+        ctx.cancellation_scope(false, |_| async move { Ok(json!(pricing)) })
+            .await
+    });
+    let registration = worker.register().await.unwrap();
+    assert_eq!(registration.protocol_version.as_deref(), Some("1.24"));
+    let control = reqwest::Client::new();
+    for suffix in ["", "/activate"] {
+        let response = control
+            .post(format!(
+                "{endpoint}/api/task-queues/{queue}/staged-workflow-patches{suffix}"
+            ))
+            .bearer_auth(&token)
+            .header("X-Namespace", "default")
+            .header("X-Durable-Workflow-Control-Plane-Version", "2")
+            .json(&json!({"change_id":"pricing"}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "patch setup returned {}",
+            response.status()
+        );
+    }
+
+    let handle = client
+        .start_workflow("staged-scope", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(handle.describe().await.unwrap().is_terminal());
+    assert_eq!(
+        handle
+            .result(WorkflowResultOptions::default())
+            .await
+            .unwrap(),
+        json!(true)
+    );
+    let export = client
+        .export_workflow_history_with_revision(
+            &handle.workflow_id,
+            handle.run_id.as_deref().unwrap(),
+            HistoryExportRevision::WorkflowTurns,
+        )
+        .await
+        .unwrap();
+    let events = export["history_events"].as_array().unwrap();
+    let markers: Vec<_> = events
+        .iter()
+        .filter(|event| event["type"] == "VersionMarkerRecorded")
+        .collect();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(markers[0]["payload"]["staged_workflow_patch"], true);
+    let scope = events
+        .iter()
+        .find(|event| event["type"] == "CancellationScopeOpened")
+        .unwrap();
+    assert_eq!(scope["payload"]["sequence"], 2);
+    assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 1);
+    let history = WorkflowHistory::from_tracked_export(export, &["pricing"]).unwrap();
     assert!(
         WorkflowEnvironment::from_worker(worker)
             .replay(&history)

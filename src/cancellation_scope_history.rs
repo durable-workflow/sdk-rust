@@ -1447,6 +1447,22 @@ impl Client {
         boundary: &CancellationDelivery,
         budget: &CancellationScopeDeliveryBudget,
     ) -> Result<CancellationScopeDeliveryReceipt> {
+        self.prepare_cancellation_scope_with_history(task, context, boundary, budget, None)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    pub(super) async fn prepare_cancellation_scope_with_history(
+        &self,
+        task: &WorkflowTask,
+        context: &ScopedCancellationContext,
+        boundary: &CancellationDelivery,
+        budget: &CancellationScopeDeliveryBudget,
+        tracked: Option<&tracked_history::ClaimSnapshot>,
+    ) -> Result<(
+        CancellationScopeDeliveryReceipt,
+        Option<tracked_history::TrackedWorkflowTaskHistory>,
+    )> {
         budget.remaining()?;
         let run = task.run_id.as_deref().unwrap_or_default();
         let committed = CommittedCancellationScopeHistory::read(
@@ -1468,7 +1484,7 @@ impl Client {
                 "scope preparation lacks its original pending request on this claim",
             ));
         }
-        self.cancellation_scope_boundary_on_claim(task, context, boundary, None, budget)
+        self.cancellation_scope_boundary_on_claim(task, context, boundary, None, budget, tracked)
             .await
     }
 
@@ -1480,12 +1496,28 @@ impl Client {
         original: &CancellationScopeDeliveryReceipt,
         budget: &CancellationScopeDeliveryBudget,
     ) -> Result<CancellationScopeDeliveryReceipt> {
+        self.deliver_cancellation_scope_with_history(task, original, budget, None)
+            .await
+            .map(|(receipt, _)| receipt)
+    }
+
+    pub(super) async fn deliver_cancellation_scope_with_history(
+        &self,
+        task: &WorkflowTask,
+        original: &CancellationScopeDeliveryReceipt,
+        budget: &CancellationScopeDeliveryBudget,
+        tracked: Option<&tracked_history::ClaimSnapshot>,
+    ) -> Result<(
+        CancellationScopeDeliveryReceipt,
+        Option<tracked_history::TrackedWorkflowTaskHistory>,
+    )> {
         self.cancellation_scope_boundary_on_claim(
             task,
             original.context(),
             original.boundary(),
             Some(original),
             budget,
+            tracked,
         )
         .await
     }
@@ -1497,7 +1529,11 @@ impl Client {
         boundary: &CancellationDelivery,
         original: Option<&CancellationScopeDeliveryReceipt>,
         budget: &CancellationScopeDeliveryBudget,
-    ) -> Result<CancellationScopeDeliveryReceipt> {
+        tracked: Option<&tracked_history::ClaimSnapshot>,
+    ) -> Result<(
+        CancellationScopeDeliveryReceipt,
+        Option<tracked_history::TrackedWorkflowTaskHistory>,
+    )> {
         let (owner, run) = cooperative_cancellation::cancellation_claim(task)?;
         let workflow = task.workflow_id.as_deref().unwrap_or_default();
         if [
@@ -1572,7 +1608,17 @@ impl Client {
                 receipt["history_event_id"] = json!(original.unwrap().preparation_history_event_id());
             }
             let committed = delivering && !pending;
-            let mut token = Some(CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, committed)?.to_owned());
+            let first = CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, committed)?;
+            if let Some(claim) = tracked {
+                let history = self.refresh_tracked_workflow_task_history(claim, first).await?;
+                let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history.events.clone(), &expected, committed)?;
+                if let Some(original) = original { proved.assert_original_preparation(original)?; }
+                budget.remaining()?;
+                if !pending { return Ok((proved, Some(history))); }
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+            let mut token = Some(first.to_owned());
             let mut seen = BTreeSet::new();
             let mut history = Vec::new();
             while let Some(current) = token.take() {
@@ -1600,7 +1646,7 @@ impl Client {
             let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history, &expected, committed)?;
             if let Some(original) = original { proved.assert_original_preparation(original)?; }
             budget.remaining()?;
-            if !pending { return Ok(proved); }
+            if !pending { return Ok((proved, None)); }
             // Yield so the activity supervisor can stop and acknowledge the
             // original callback while this workflow retains its hosting claim.
             tokio::time::sleep(Duration::from_millis(100)).await;
