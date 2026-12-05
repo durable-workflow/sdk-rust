@@ -18115,7 +18115,7 @@ impl ParallelCall {
                 .leaves
                 .iter()
                 .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)))
-                && !turn.consume_parallel_timers(&sequences)?
+                && !turn.consume_timer_applications(&sequences)?
             {
                 return Poll::Pending;
             }
@@ -18900,6 +18900,13 @@ impl Future for SelectCall {
                 .collect::<Vec<_>>();
             if let Err(error) = validate_selection_cancellations_for_handles(&state, &handles) {
                 return Poll::Ready(Err(error));
+            }
+            if member.kind == "timer" {
+                if let Some(turn) = &mut state.turn_replay {
+                    if !turn.consume_timer_applications(&[resolution.sequence])? {
+                        return Poll::Pending;
+                    }
+                }
             }
             state.selection_marker_cursor += 1;
             (handles, resolution)

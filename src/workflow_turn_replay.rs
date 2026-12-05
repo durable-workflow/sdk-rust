@@ -527,9 +527,9 @@ impl Replay {
         self.consume_input(history_sequence)
     }
 
-    /// A timer barrier may resume with the application of its last member.
-    /// Consume only timer events the producer bound to a turn.
-    pub(super) fn consume_parallel_timers(&mut self, timers: &[u64]) -> Result<bool> {
+    /// Group and selection results consume only timer events the producer
+    /// bound to a turn.
+    pub(super) fn consume_timer_applications(&mut self, timers: &[u64]) -> Result<bool> {
         let mut applications: Vec<_> = timers
             .iter()
             .filter_map(|sequence| {

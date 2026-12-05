@@ -277,6 +277,16 @@ async fn activate_pricing_patch(endpoint: &str, token: &str, queue: &str) {
 #[tokio::test]
 #[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
 async fn native_timer_group_consumes_the_producers_applying_input() {
+    verify_native_parallel_timer_application(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+async fn native_timer_selection_consumes_the_producers_applying_input() {
+    verify_native_parallel_timer_application(true).await;
+}
+
+async fn verify_native_parallel_timer_application(selection: bool) {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1"),
@@ -293,12 +303,22 @@ async fn native_timer_group_consumes_the_producers_applying_input() {
         .poll_timeout(Duration::from_millis(10))
         .supported_patch_ids(&["pricing"])
         .unwrap();
-    worker.register_workflow("staged-group", |ctx, _| async move {
-        ctx.parallel(vec![
-            ParallelOperation::timer(Duration::from_secs(1)),
-            ParallelOperation::timer(Duration::from_secs(2)),
-        ])
-        .await?;
+    worker.register_workflow("staged-group", move |ctx, _| async move {
+        if selection {
+            let outcome = ctx
+                .select(vec![
+                    ParallelOperation::activity("unpolled", json!([])),
+                    ParallelOperation::timer(Duration::from_secs(1)),
+                ])
+                .await?;
+            assert_eq!(outcome.index, 1);
+        } else {
+            ctx.parallel(vec![
+                ParallelOperation::timer(Duration::from_secs(1)),
+                ParallelOperation::timer(Duration::from_secs(2)),
+            ])
+            .await?;
+        }
         Ok(json!(ctx.patched("pricing")?))
     });
     assert_eq!(
@@ -337,12 +357,12 @@ async fn native_timer_group_consumes_the_producers_applying_input() {
         .iter()
         .filter(|event| event["type"] == "TimerFired")
         .collect();
-    assert_eq!(timers.len(), 2);
+    assert_eq!(timers.len(), if selection { 1 } else { 2 });
     assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 2);
     assert_eq!(
         export["workflow_task_turn_inputs"],
         json!([
-            {"history_sequence":timers[1]["sequence"], "turn_sequence":2},
+        {"history_sequence":timers.last().unwrap()["sequence"], "turn_sequence":2},
         ])
     );
     let markers: Vec<_> = events
