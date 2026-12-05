@@ -10,6 +10,7 @@ struct Request {
     path: String,
     namespace: String,
     control_plane: bool,
+    worker_protocol: Option<String>,
 }
 struct Server {
     url: String,
@@ -54,6 +55,7 @@ impl Server {
                     control_plane: headers
                         .get("x-durable-workflow-control-plane-version")
                         .is_some_and(|v| v == "2"),
+                    worker_protocol: headers.get("x-durable-workflow-protocol-version").cloned(),
                 };
                 let index = {
                     let mut requests = observed.lock().unwrap();
@@ -103,6 +105,147 @@ fn query(request: &Request) -> std::collections::BTreeMap<String, String> {
         .query_pairs()
         .into_owned()
         .collect()
+}
+
+fn tracked_event(sequence: u64, kind: &str, payload: Value) -> Value {
+    json!({"sequence":sequence,"event_type":kind,"payload":payload})
+}
+
+fn tracked_turn(ordinal: u64, start: u64, end: Option<u64>) -> Value {
+    json!({"turn_sequence":ordinal,"history_start_sequence":start,"history_end_sequence":end})
+}
+
+fn tracked_page(
+    head: u64,
+    events: Vec<Value>,
+    turns: Vec<Value>,
+    inputs: Vec<Value>,
+    token: Option<&str>,
+) -> Value {
+    json!({
+        "task_id":"task-1", "workflow_task_attempt":2, "last_history_sequence":head,
+        "history_events":events, "workflow_task_turns":turns, "workflow_task_turn_inputs":inputs,
+        "next_history_page_token":token,
+    })
+}
+
+fn tracked_claim() -> Value {
+    let mut claim = tracked_page(
+        4,
+        vec![event(1), tracked_event(2, "TimerScheduled", json!({}))],
+        vec![tracked_turn(1, 1, Some(2))],
+        vec![],
+        Some("opaque-events"),
+    );
+    claim["lease_owner"] = json!("worker-1");
+    claim["workflow_task_turn"] = tracked_turn(2, 3, None);
+    claim["workflow_task_pending_input"] = json!({"history_sequence":4,"turn_sequence":2});
+    claim
+}
+
+#[tokio::test]
+async fn tracked_history_joins_independently_paged_streams_on_protocol_1_24() {
+    let server = Server::start(|index, request| {
+        assert_eq!(request.path, "/api/worker/workflow-tasks/task-1/history");
+        assert_eq!(request.namespace, "orders");
+        assert_eq!(request.worker_protocol.as_deref(), Some("1.24"));
+        let page = match index {
+            0 => tracked_page(
+                4,
+                vec![
+                    tracked_event(3, "TimerFired", json!({})),
+                    tracked_event(4, "SignalReceived", json!({"signal_id":"sig-1"})),
+                ],
+                vec![tracked_turn(2, 3, None)],
+                vec![],
+                Some("opaque-applications"),
+            ),
+            1 => tracked_page(
+                4,
+                vec![],
+                vec![],
+                vec![json!({"history_sequence":3,"turn_sequence":2})],
+                None,
+            ),
+            _ => panic!("unexpected page request"),
+        };
+        (200, page)
+    })
+    .await;
+
+    let history = server
+        .client()
+        .tracked_workflow_task_history(&tracked_claim(), &[], None)
+        .await
+        .unwrap();
+    assert_eq!(server.count(), 2);
+    assert_eq!(history.workflow_task_attempt, 2);
+    assert_eq!(history.last_history_sequence, 4);
+    assert_eq!(history.events.len(), 4);
+    assert_eq!(history.turns.len(), 2);
+    assert_eq!(history.applications[0].history_sequence, 3);
+    assert_eq!(history.pending_input.unwrap().history_sequence, 4);
+}
+
+#[tokio::test]
+async fn tracked_history_refresh_replaces_a_pending_signal_with_its_committed_application() {
+    let server = Server::start(|_, _| {
+        (
+            200,
+            tracked_page(
+                5,
+                vec![
+                    event(1),
+                    tracked_event(2, "TimerScheduled", json!({})),
+                    tracked_event(3, "TimerFired", json!({})),
+                    tracked_event(4, "SignalReceived", json!({"signal_id":"sig-1"})),
+                    tracked_event(5, "SignalApplied", json!({"signal_id":"sig-1"})),
+                ],
+                vec![tracked_turn(1, 1, Some(2)), tracked_turn(2, 3, None)],
+                vec![
+                    json!({"history_sequence":3,"turn_sequence":2}),
+                    json!({"history_sequence":5,"turn_sequence":2}),
+                ],
+                None,
+            ),
+        )
+    })
+    .await;
+    let history = server
+        .client()
+        .tracked_workflow_task_history(&tracked_claim(), &[], Some("retained-cut"))
+        .await
+        .unwrap();
+    assert_eq!(server.count(), 1);
+    assert_eq!(history.last_history_sequence, 5);
+    assert_eq!(history.applications.len(), 2);
+    assert!(history.pending_input.is_none());
+}
+
+#[tokio::test]
+async fn tracked_history_refuses_cross_attempt_pages_and_missing_sticky_prefixes() {
+    let server = Server::start(|_, _| {
+        let mut page = tracked_page(4, vec![], vec![], vec![], None);
+        page["workflow_task_attempt"] = json!(3);
+        (200, page)
+    })
+    .await;
+    let client = server.client();
+    let mut sticky = tracked_claim();
+    sticky["history_after_sequence"] = json!(1);
+    let missing_prefix = client
+        .tracked_workflow_task_history(&sticky, &[], None)
+        .await
+        .unwrap_err();
+    assert!(missing_prefix.to_string().contains("sticky event prefix"));
+    assert_eq!(server.count(), 0);
+
+    let error = client
+        .tracked_workflow_task_history(&tracked_claim(), &[], None)
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("changed the claim snapshot"));
+    assert_eq!(server.count(), 1);
 }
 
 #[tokio::test]
