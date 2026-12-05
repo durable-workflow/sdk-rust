@@ -184,9 +184,13 @@ duplicate returns the original event. The report covers the managed callback
 future. Detached threads, processes and downstream effects need their own
 cooperating cancellation and fencing.
 
-Connected source qualification accepts an optional exact `native_commit` in
-addition to `server_commit`. The Native checkout is mounted read-only while the
-image retains its published Composer authority. The source lane verifies the
+Connected source qualification builds the historical Laravel Server selected by
+the exact `server_commit`. The checkout must contain its Dockerfile, Composer
+files and Artisan before the build starts.
+[Archived Laravel Server source](https://github.com/durable-workflow/server/tree/e52fea43a70b490598732e27fabaf275bc823e24)
+
+An optional exact `native_commit` selects the read-only workflow source overlay
+while the image retains its published Composer authority. The source lane verifies the
 durable receipt for callbacks with and without application heartbeats,
 duplicates, the original deadline and stale result refusal. Actions retains all
 three source identities and scenario history. This does not qualify a published
