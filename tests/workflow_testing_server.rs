@@ -1,10 +1,127 @@
 //! Installed/export acceptance against an isolated published Server.
 use durable_workflow::{
     json,
-    testing::{WorkflowEnvironment, WorkflowHistory},
+    testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
     Client, Error, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
+    assert_eq!(
+        std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
+        Ok("1"),
+    );
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!("rust-staged-replay-{}", durable_workflow::Uuid::new_v4());
+    let mut worker = Worker::new(client.clone(), &queue)
+        .poll_timeout(Duration::from_millis(10))
+        .supported_patch_ids(&["pricing", "discount"])
+        .unwrap();
+    worker.register_workflow("staged-replay", |ctx, _| async move {
+        let pricing = ctx.patched("pricing")?;
+        let discount = ctx.patched("discount")?;
+        ctx.sleep(Duration::from_secs(1)).await?;
+        let replayed_pricing = ctx.patched("pricing")?;
+        let replayed_discount = ctx.patched("discount")?;
+        Ok(json!([
+            pricing,
+            discount,
+            replayed_pricing,
+            replayed_discount
+        ]))
+    });
+    let registration = worker.register().await.unwrap();
+    assert_eq!(registration.protocol_version.as_deref(), Some("1.24"));
+
+    let control = reqwest::Client::new();
+    let stage = format!("{endpoint}/api/task-queues/{queue}/staged-workflow-patches");
+    for (path, change_id) in [
+        (stage.clone(), "pricing"),
+        (stage.clone(), "discount"),
+        (format!("{stage}/activate"), "pricing"),
+    ] {
+        let response = control
+            .post(path)
+            .bearer_auth(&token)
+            .header("X-Namespace", "default")
+            .header("X-Durable-Workflow-Control-Plane-Version", "2")
+            .json(&json!({"change_id": change_id}))
+            .send()
+            .await
+            .unwrap();
+        assert!(
+            response.status().is_success(),
+            "operator request for {change_id} returned {}",
+            response.status()
+        );
+    }
+
+    let handle = client
+        .start_workflow("staged-replay", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let watcher = handle.clone();
+    tokio::time::timeout(
+        Duration::from_secs(45),
+        worker.run_until(async move {
+            while !watcher.describe().await.unwrap().is_terminal() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(
+        handle
+            .result(WorkflowResultOptions::default())
+            .await
+            .unwrap(),
+        json!([true, false, true, false]),
+    );
+    let bundle = client
+        .export_workflow_history_with_revision(
+            &handle.workflow_id,
+            handle.run_id.as_deref().unwrap(),
+            HistoryExportRevision::WorkflowTurns,
+        )
+        .await
+        .unwrap();
+    let decisions: Vec<_> = bundle["history_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "VersionMarkerRecorded")
+        .map(|event| {
+            (
+                &event["payload"]["change_id"],
+                &event["payload"]["version"],
+                &event["payload"]["staged_workflow_patch"],
+            )
+        })
+        .collect();
+    assert_eq!(
+        decisions,
+        [
+            (&json!("pricing"), &json!(1), &json!(true)),
+            (&json!("discount"), &json!(-1), &json!(true)),
+        ]
+    );
+    let history = WorkflowHistory::from_tracked_export(bundle, &["pricing", "discount"]).unwrap();
+    assert!(
+        WorkflowEnvironment::from_worker(worker)
+            .replay(&history)
+            .unwrap()
+            .completed
+    );
+}
 
 #[tokio::test]
 #[ignore = "requires isolated published Server"]

@@ -2,13 +2,184 @@
 
 use crate::tracked_history::{
     signal_id, valid_change_id, Observation, StagedPatchReadiness, StagedWorkflowPatchState,
-    TrackedWorkflowTaskHistory, WorkflowTaskInput, WorkflowTaskTurn,
+    TrackedWorkflowTaskHistory, WorkflowTaskInput, WorkflowTaskTurn, WORKER_PROTOCOL,
 };
 use crate::{
-    durable_event_sequence, is_internal_timer_event, Error, HistoryEvent, ReplayFailure, Result,
-    Value,
+    durable_event_sequence, is_internal_timer_event, path_segment, Client, Error, HistoryEvent,
+    ReplayFailure, RequestProtocol, Result, Value, WorkerDeregistrationEnvelope, WorkflowTask,
 };
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
+
+const CAPABILITIES: [&str; 2] = ["workflow_task_turns", "staged_workflow_patches"];
+const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
+
+#[derive(Clone)]
+pub(super) struct Registration {
+    pub(super) token: Arc<str>,
+    pub(super) declared: Arc<BTreeSet<String>>,
+}
+
+pub(super) struct Claim {
+    pub(super) registration: Registration,
+    pub(super) replay: Result<Replay>,
+}
+
+pub(super) fn supports_staged_turns(values: &Value) -> bool {
+    CAPABILITIES.iter().all(|&name| {
+        values[name]["supported"] == true
+            && values[name]["minimum_protocol_version"] == WORKER_PROTOCOL
+    })
+}
+
+pub(super) fn add_registration_offer(body: &mut Value, change_ids: &BTreeSet<String>) {
+    for name in CAPABILITIES {
+        body["capability_manifest"][name] = serde_json::json!({
+            "supported": true,
+            "minimum_protocol_version": WORKER_PROTOCOL,
+        });
+    }
+    body["supported_patch_ids"] = serde_json::json!(change_ids);
+}
+
+impl Registration {
+    pub(super) fn confirm(
+        response: &Value,
+        worker_id: &str,
+        namespace: &str,
+        queue: &str,
+        declared: Arc<BTreeSet<String>>,
+    ) -> Result<Option<Self>> {
+        if response["registered"] != true
+            || response["worker_id"] != worker_id
+            || response["task_queue"] != queue
+            || response["runtime"] != "rust"
+            || !response["namespace"]
+                .as_str()
+                .is_some_and(|value| value.eq_ignore_ascii_case(namespace))
+        {
+            return Err(Error::WorkerLoop(
+                "invalid staged workflow registration receipt".into(),
+            ));
+        }
+        if response["protocol_version"] != WORKER_PROTOCOL
+            || !supports_staged_turns(&response["server_capabilities"])
+        {
+            return Ok(None);
+        }
+        let token = response["registration_token"]
+            .as_str()
+            .filter(|value| {
+                value.len() == 32
+                    && value
+                        .bytes()
+                        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            })
+            .ok_or_else(|| {
+                Error::WorkerLoop("invalid staged workflow registration token receipt".into())
+            })?;
+        Ok(Some(Self {
+            token: Arc::from(token),
+            declared,
+        }))
+    }
+
+    pub(super) async fn release_workflow(
+        &self,
+        client: &Client,
+        task: &WorkflowTask,
+        change_id: &str,
+        recorded_version: i32,
+    ) -> Result<()> {
+        let task_id = &task.task_id;
+        let run_id = task
+            .run_id
+            .as_deref()
+            .ok_or_else(|| Error::WorkerLoop("staged workflow claim has no run ID".into()))?;
+        let owner = task
+            .lease_owner
+            .as_deref()
+            .ok_or_else(|| Error::WorkerLoop("staged workflow claim has no lease owner".into()))?;
+        let attempt = task.workflow_task_attempt;
+        let body = serde_json::json!({
+            "lease_owner": owner,
+            "workflow_task_attempt": attempt,
+            "registration_token": &*self.token,
+            "failure": {
+                "reason": UNSUPPORTED_PATCH_REASON,
+                "type": "worker_incompatibility",
+                "message": "Worker lacks support for this patch.",
+                "change_id": change_id,
+                "recorded_version": recorded_version,
+            },
+        });
+        let path = format!(
+            "/worker/workflow-tasks/{}/fail",
+            path_segment("task_id", task_id)?
+        );
+        let receipt: Value = client
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                RequestProtocol::Worker(WORKER_PROTOCOL),
+                Some(&body),
+            )
+            .await
+            .map_err(|error| self.redact_token(error))?;
+        if receipt["task_id"] != task_id.as_str()
+            || receipt["run_id"] != run_id
+            || receipt["workflow_task_attempt"].as_u64() != Some(attempt)
+            || receipt["outcome"] != "released"
+            || receipt["recorded"] != true
+            || receipt["reason"] != UNSUPPORTED_PATCH_REASON
+        {
+            return Err(Error::WorkerLoop(
+                "invalid staged workflow release receipt".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) async fn deregister(
+        &self,
+        client: &Client,
+        worker_id: &str,
+    ) -> Result<WorkerDeregistrationEnvelope> {
+        let path = format!(
+            "/worker/registrations/{}/deregister",
+            path_segment("worker_id", worker_id)?,
+        );
+        let body = serde_json::json!({"registration_token": &*self.token});
+        let receipt: Value = client
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                RequestProtocol::DefaultWorker,
+                Some(&body),
+            )
+            .await
+            .map_err(|error| self.redact_token(error))?;
+        if receipt["worker_id"] != worker_id
+            || receipt["registration_token"] != &*self.token
+            || receipt["outcome"] != "deregistered"
+        {
+            return Err(Error::WorkerLoop(
+                "invalid staged worker deregistration receipt".into(),
+            ));
+        }
+        Ok(serde_json::from_value(receipt)?)
+    }
+
+    fn redact_token(&self, error: Error) -> Error {
+        match error {
+            Error::Http { status, body } => Error::Http {
+                status,
+                body: body.replace(&*self.token, "[redacted]"),
+            },
+            error => error,
+        }
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct Replay {

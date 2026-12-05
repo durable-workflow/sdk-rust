@@ -5250,8 +5250,10 @@ impl Client {
             workflow_command_contracts,
             None,
             parallel_policy::Policies::default(),
+            None,
         )
         .await
+        .map(|(response, _)| response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5267,7 +5269,11 @@ impl Client {
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
         group_policies: parallel_policy::Policies,
-    ) -> Result<RegisterWorkerResponse> {
+        staged_offer: Option<Arc<BTreeSet<String>>>,
+    ) -> Result<(
+        RegisterWorkerResponse,
+        Option<workflow_turn_replay::Registration>,
+    )> {
         let target_support = Arc::new(AtomicBool::new(false));
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.insert(worker_id.to_owned(), Arc::clone(&target_support));
@@ -5363,20 +5369,44 @@ impl Client {
             body["capability_manifest"][parallel_policy::CAPABILITY] = group_policies.descriptor();
         }
 
-        let response: Value = self
-            .request_json(
+        let register = async |body: &Value| -> Result<Value> {
+            self.request_json(
                 reqwest::Method::POST,
                 "/worker/register",
                 RequestProtocol::DefaultWorker,
-                Some(&body),
+                Some(body),
             )
-            .await?;
+            .await
+        };
+        let (response, staged_registration) = if let Some(change_ids) = staged_offer {
+            let mut offered_body = body.clone();
+            workflow_turn_replay::add_registration_offer(&mut offered_body, &change_ids);
+            let offered_receipt = register(&offered_body).await?;
+            let registration = workflow_turn_replay::Registration::confirm(
+                &offered_receipt,
+                worker_id,
+                &self.namespace,
+                task_queue,
+                change_ids,
+            )?;
+            match registration {
+                Some(accepted) => (offered_receipt, Some(accepted)),
+                None => (register(&body).await?, None),
+            }
+        } else {
+            (register(&body).await?, None)
+        };
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
         }
         if self.sticky_cache.is_some() {
-            self.confirm_sticky_registration(&response, worker_id, task_queue)
-                .await?;
+            self.confirm_sticky_registration(
+                &response,
+                worker_id,
+                task_queue,
+                staged_registration.as_ref(),
+            )
+            .await?;
         }
         if self.local_activities_enabled || self.worker_sessions_enabled {
             let compatible = response["registered"].as_bool() == Some(true)
@@ -5410,8 +5440,9 @@ impl Client {
                 if response["registered"] == true
                     && response["worker_id"].as_str() == Some(worker_id)
                 {
-                    if let Err(deregistration) =
-                        self.deregister_worker_registration(worker_id).await
+                    if let Err(deregistration) = self
+                        .deregister_workflow_registration(worker_id, staged_registration.as_ref())
+                        .await
                     {
                         return Err(Error::WorkerShutdown {
                             primary: Box::new(error),
@@ -5450,8 +5481,9 @@ impl Client {
                 if response["registered"].as_bool() == Some(true)
                     && response["worker_id"].as_str() == Some(worker_id)
                 {
-                    if let Err(deregistration) =
-                        self.deregister_worker_registration(worker_id).await
+                    if let Err(deregistration) = self
+                        .deregister_workflow_registration(worker_id, staged_registration.as_ref())
+                        .await
                     {
                         return Err(Error::WorkerShutdown {
                             primary: Box::new(error),
@@ -5483,7 +5515,10 @@ impl Client {
                 && response["namespace"].as_str() == Some(self.namespace.as_str())
                 && response["task_queue"].as_str() == Some(task_queue)
             {
-                if let Err(deregistration) = self.deregister_worker_registration(worker_id).await {
+                if let Err(deregistration) = self
+                    .deregister_workflow_registration(worker_id, staged_registration.as_ref())
+                    .await
+                {
                     return Err(Error::WorkerShutdown {
                         primary: Box::new(error),
                         deregistration: Box::new(deregistration),
@@ -5508,7 +5543,7 @@ impl Client {
                 .is_some_and(|minor| minor >= 21);
         let response = serde_json::from_value(response)?;
         target_support.store(target_confirmed, Ordering::SeqCst);
-        Ok(response)
+        Ok((response, staged_registration))
     }
 
     fn worker_supports_continue_as_new_target(&self, worker_id: &str) -> bool {
@@ -5532,8 +5567,19 @@ impl Client {
         &self,
         worker_id: &str,
     ) -> Result<WorkerDeregistrationEnvelope> {
+        self.deregister_workflow_registration(worker_id, None).await
+    }
+
+    async fn deregister_workflow_registration(
+        &self,
+        worker_id: &str,
+        staged: Option<&workflow_turn_replay::Registration>,
+    ) -> Result<WorkerDeregistrationEnvelope> {
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.remove(worker_id);
+        }
+        if let Some(staged) = staged {
+            return staged.deregister(self, worker_id).await;
         }
         let path = format!(
             "/worker/registrations/{}",
@@ -5887,6 +5933,7 @@ impl Client {
             Vec::new(),
             Vec::new(),
             None,
+            None,
         )
         .await
     }
@@ -5902,6 +5949,7 @@ impl Client {
         message_stream_cursors: Vec<Value>,
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
+        workflow_protocol: Option<&'static str>,
     ) -> Result<Value> {
         let target_supported = self.worker_supports_continue_as_new_target(lease_owner);
         let mut continuation = false;
@@ -5990,7 +6038,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             &path,
-            RequestProtocol::Worker(protocol_version),
+            RequestProtocol::Worker(workflow_protocol.unwrap_or(protocol_version)),
             Some(&body),
         )
         .await
@@ -6455,16 +6503,20 @@ impl Client {
             protocol,
             RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
         );
+        let tracked_workflow_route = path == "/worker/workflow-tasks/poll"
+            || path
+                .strip_prefix("/worker/workflow-tasks/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(task, operation)| {
+                    !task.is_empty() && matches!(operation, "history" | "complete" | "fail")
+                });
         if tracked_history
             && (self.worker_protocol_version != WorkerProtocolVersion::V120
                 || method != reqwest::Method::POST
-                || !path
-                    .strip_prefix("/worker/workflow-tasks/")
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(task, operation)| !task.is_empty() && operation == "history"))
+                || !tracked_workflow_route)
         {
             return Err(Error::WorkerLoop(
-                "tracked history requires a compatible 1.20 worker and the claim history endpoint"
+                "protocol 1.24 requires a compatible 1.20 worker and a tracked workflow task endpoint"
                     .into(),
             ));
         }
@@ -9630,6 +9682,8 @@ pub struct Worker {
     signal_external_workflow_supported: Arc<AtomicBool>,
     condition_input_order_supported: Arc<AtomicBool>,
     ordered_condition_claim: condition_input_order::Claim,
+    staged_patch_ids: Option<Arc<BTreeSet<String>>>,
+    staged_registration: Arc<Mutex<Option<workflow_turn_replay::Registration>>>,
     tracked_replay: Option<Arc<workflow_turn_replay::Replay>>,
     interceptors: Arc<[interceptors::RegisteredInterceptor]>,
 }
@@ -9688,6 +9742,8 @@ impl Worker {
             signal_external_workflow_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
+            staged_patch_ids: None,
+            staged_registration: Arc::new(Mutex::new(None)),
             tracked_replay: None,
             interceptors: Arc::new([]),
         }
@@ -9716,6 +9772,7 @@ impl Worker {
         self.query_authority_confirmed = Arc::new(AtomicBool::new(false));
         self.update_validation_confirmed = Arc::new(AtomicBool::new(false));
         self.confirmed_parallel_policies = Arc::new(AtomicU8::new(0));
+        self.staged_registration = Arc::new(Mutex::new(None));
         self.client.reset_sticky_cache();
         self.sessions = Arc::new(Mutex::new(HashMap::new()));
         self
@@ -9724,6 +9781,14 @@ impl Worker {
     pub fn poll_timeout(mut self, timeout: Duration) -> Self {
         self.poll_timeout = timeout;
         self
+    }
+
+    /// Declare the staged workflow patch IDs this worker can replay.
+    /// An empty list opts in to workflow turns with no supported staged patches.
+    pub fn supported_patch_ids(mut self, ids: &[&str]) -> Result<Self> {
+        self.staged_patch_ids = Some(Arc::new(workflow_turn_replay::declared_ids(ids)?));
+        self.staged_registration = Arc::new(Mutex::new(None));
+        Ok(self)
     }
 
     /// Opt in to execution spans using application-owned OpenTelemetry providers.
@@ -10762,6 +10827,11 @@ impl Worker {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
         self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
+        *self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
+        let staged_offer = self.discover_staged_workflow_patches().await?;
         let group_policies = self.discover_parallel_group_policies().await?;
         self.nexus_registration_confirmed
             .store(false, Ordering::SeqCst);
@@ -10890,7 +10960,7 @@ impl Worker {
                 )
                 .await;
         }
-        let response = self
+        let (response, staged_registration) = self
             .client
             .register_worker_with_definition_fingerprints(
                 &self.worker_id,
@@ -10961,8 +11031,13 @@ impl Worker {
                         .collect(),
                 ),
                 group_policies,
+                staged_offer,
             )
             .await?;
+        *self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = staged_registration;
         if response.registered {
             self.confirmed_parallel_policies
                 .store(group_policies.0, Ordering::SeqCst);
@@ -11001,6 +11076,32 @@ impl Worker {
             Ordering::SeqCst,
         );
         Ok(response)
+    }
+
+    async fn discover_staged_workflow_patches(&self) -> Result<Option<Arc<BTreeSet<String>>>> {
+        let Some(ids) = self.staged_patch_ids.as_ref().filter(|_| {
+            self.client.worker_protocol_version == WorkerProtocolVersion::V120
+                && !self.workflows.is_empty()
+        }) else {
+            return Ok(None);
+        };
+        let discovery: Value = self
+            .client
+            .retry_cluster_info(|| {
+                self.client
+                    .request_json_unresolved_with_timeout::<Value, Value>(
+                        reqwest::Method::GET,
+                        "/cluster/info",
+                        RequestProtocol::DefaultWorker,
+                        None,
+                        Duration::from_secs(5),
+                    )
+            })
+            .await?;
+        Ok(workflow_turn_replay::supports_staged_turns(
+            &discovery["worker_protocol"]["server_capabilities"],
+        )
+        .then(|| Arc::clone(ids)))
     }
 
     /// Run until shutdown or a terminal worker error occurs.
@@ -11123,6 +11224,11 @@ impl Worker {
             )));
         }
         let registered_worker_id = registration.worker_id.clone();
+        let staged_registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
         let primary = self
             .run_registered_until(stop, registration, on_registered)
             .await;
@@ -11142,8 +11248,20 @@ impl Worker {
             .store(false, Ordering::SeqCst);
         let deregistration = self
             .client
-            .deregister_worker_registration(&registered_worker_id)
+            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref())
             .await;
+        if let Some(retired) = staged_registration.as_ref() {
+            let mut active = self
+                .staged_registration
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            if active
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.token, &retired.token))
+            {
+                *active = None;
+            }
+        }
         self.sticky_registration_confirmed
             .store(false, Ordering::SeqCst);
         self.client.clear_sticky_cache()?;
@@ -11411,7 +11529,7 @@ impl Worker {
         if matches!(response, Err(Error::WorkflowHydrationFaultSettled)) {
             return Ok(ManagedPollOutcome::Handled);
         }
-        let Some((response, snapshot, pending_input)) =
+        let Some((response, snapshot, pending_input, tracked)) =
             self.settle_worker_poll_response(response).await?
         else {
             return Ok(ManagedPollOutcome::Idle);
@@ -11444,19 +11562,60 @@ impl Worker {
 
         let mut claimed_worker = self.clone();
         claimed_worker.ordered_condition_claim = pending_input;
-        let decision = match claimed_worker
-            .execute_workflow_with_local_activities(task, local_failure_details_limit)
-            .await
-        {
-            Ok(Some(decision)) => Ok(decision),
-            Ok(None) => {
-                task_metrics.outcome("expired");
-                return Ok(ManagedPollOutcome::Handled);
+        let tracked_replay = if let Some(claim) = tracked {
+            match claim.replay {
+                Ok(replay) => Ok(Some(Arc::new(replay))),
+                Err(Error::UnsupportedStagedWorkflowPatch {
+                    change_id,
+                    recorded_version,
+                }) => {
+                    self.discard_sticky_snapshot(snapshot.as_ref())?;
+                    let result = claim
+                        .registration
+                        .release_workflow(&self.client, &task, &change_id, recorded_version)
+                        .await;
+                    match result {
+                        Ok(()) => {
+                            task_metrics.outcome("released");
+                        }
+                        Err(error)
+                            if workflow_task_report_is_settled(
+                                &error,
+                                &task_id,
+                                attempt,
+                                run_id.as_deref(),
+                            ) =>
+                        {
+                            task_metrics.outcome("expired");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    return Ok(ManagedPollOutcome::Handled);
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(None)
+        };
+        let decision = match tracked_replay {
+            Ok(replay) => {
+                claimed_worker.tracked_replay = replay;
+                match claimed_worker
+                    .execute_workflow_with_local_activities(task, local_failure_details_limit)
+                    .await
+                {
+                    Ok(Some(decision)) => Ok(decision),
+                    Ok(None) => {
+                        task_metrics.outcome("expired");
+                        return Ok(ManagedPollOutcome::Handled);
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         };
         let task_outcome = metrics::workflow_task_outcome(decision.as_ref().ok());
-        let settled = self
+        let settled = claimed_worker
             .settle_workflow_task_decision(
                 &task_id,
                 &lease_owner,
@@ -11535,6 +11694,10 @@ impl Worker {
         memo_updates_supported: bool,
         snapshot: Option<sticky_worker::StickySnapshot>,
     ) -> Result<ManagedPollOutcome> {
+        let protocol = self
+            .tracked_replay
+            .as_ref()
+            .map(|_| tracked_history::WORKER_PROTOCOL);
         let reported = match decision {
             Ok(decision)
                 if decision.cancellation_delivery.is_some()
@@ -11558,7 +11721,7 @@ impl Worker {
                     )
                     .await
             }
-            Ok(decision) if decision.commands.is_empty() => {
+            Ok(decision) if decision.commands.is_empty() && protocol.is_none() => {
                 // .github#525 (server#1424 rules 1, 6 and 10): the engines record
                 // a bare confirmation, so the next claim replays the settled
                 // wait. A Server that still requires a command refuses it with
@@ -11575,6 +11738,7 @@ impl Worker {
                             Some(wait),
                             Vec::new(),
                             Vec::new(),
+                            None,
                             None,
                         )
                         .await
@@ -11624,6 +11788,7 @@ impl Worker {
                         decision.message_stream_cursors,
                         decision.message_stream_waits,
                         sticky_claim,
+                        protocol,
                     )
                     .await
                 {
@@ -13101,6 +13266,9 @@ impl Worker {
             self.ordered_condition_claim.resolution_clock.clone();
         workflow_state.condition_resolution_passed = passed_marked_waits;
         workflow_state.turn_replay = self.tracked_replay.as_deref().cloned();
+        workflow_state
+            .staged_patch_ids
+            .clone_from(&self.staged_patch_ids);
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -15320,6 +15488,19 @@ impl WorkflowContext {
                 return Ok(version);
             }
         }
+        if tracked.is_none()
+            && staged
+            && state
+                .staged_patch_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&change_id))
+            && !matches!(&recorded, Some(RecordedCommand::VersionMarker {
+                change_id: recorded_change, ..
+            }) if recorded_change == &change_id)
+        {
+            state.version_markers.insert(change_id, (-1, 0));
+            return Ok(-1);
+        }
 
         if let Some(recorded) = recorded {
             return match recorded {
@@ -15774,6 +15955,7 @@ struct WorkflowState {
     matched_recorded_pending: bool,
     version_markers: HashMap<String, (i32, u64)>,
     turn_replay: Option<workflow_turn_replay::Replay>,
+    staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     workflow_command_identity: String,
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
@@ -16222,6 +16404,7 @@ impl WorkflowState {
             matched_recorded_pending: false,
             version_markers: HashMap::new(),
             turn_replay: None,
+            staged_patch_ids: None,
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
             message_stream_messages: HashMap::new(),

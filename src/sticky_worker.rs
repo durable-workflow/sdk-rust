@@ -78,8 +78,14 @@ impl Worker {
         PollWorkflowTaskResponse,
         Option<StickySnapshot>,
         condition_input_order::Claim,
+        Option<workflow_turn_replay::Claim>,
     )> {
-        if self.client.sticky_cache.is_none() {
+        let registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
+        if self.client.sticky_cache.is_none() && registration.is_none() {
             return self
                 .client
                 .poll_workflow_task_response_with_request_id(
@@ -90,16 +96,21 @@ impl Worker {
                     0,
                 )
                 .await
-                .map(|(response, pending)| (response, None, pending));
+                .map(|(response, pending)| (response, None, pending, None));
         }
         let body = json!({"worker_id":self.worker_id,"task_queue":self.task_queue,
             "poll_request_id":poll_request_id,"timeout_seconds":long_poll_timeout_seconds(self.poll_timeout),
             "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE,"build_id":self.client.worker_build_id});
+        let protocol = if registration.is_some() {
+            RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
+        } else {
+            RequestProtocol::DefaultWorker
+        };
         let mut wire: Value = self
             .client
             .poll_request_json_unresolved(
                 "/worker/workflow-tasks/poll",
-                RequestProtocol::DefaultWorker,
+                protocol,
                 &body,
                 self.poll_timeout + Duration::from_secs(5),
                 0,
@@ -120,16 +131,46 @@ impl Worker {
                 )
                 .await?;
             let mut response: PollWorkflowTaskResponse = serde_json::from_value(wire.clone())?;
-            let snapshot = if let Some(task) = response.task.as_mut() {
-                Some(
+            let (snapshot, tracked) = if let Some(task) = response.task.as_mut() {
+                let task_wire = &wire["task"];
+                if task_wire.get("workflow_task_turn").is_some() {
+                    let registration = registration.ok_or_else(|| {
+                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                    })?;
+                    let (history, snapshot) = self
+                        .client
+                        .load_tracked_history(task, task_wire, &self.worker_id)
+                        .await?;
+                    let replay =
+                        workflow_turn_replay::Replay::from_claim(&history, &registration.declared);
+                    task.history_events = history.events;
+                    task.next_history_page_token = None;
+                    (
+                        snapshot,
+                        Some(workflow_turn_replay::Claim {
+                            registration,
+                            replay,
+                        }),
+                    )
+                } else if self.client.sticky_cache.is_some() {
+                    (
+                        Some(
+                            self.client
+                                .load_sticky_history(task, task_wire, &self.worker_id)
+                                .await?,
+                        ),
+                        None,
+                    )
+                } else {
                     self.client
-                        .load_sticky_history(task, &wire["task"], &self.worker_id)
-                        .await?,
-                )
+                        .fetch_remaining_workflow_history(&self.worker_id, task)
+                        .await?;
+                    (None, None)
+                }
             } else {
-                None
+                (None, None)
             };
-            Ok((response, snapshot, pending))
+            Ok((response, snapshot, pending, tracked))
         })
         .await?;
         if loaded.0.task.is_some() {
@@ -210,6 +251,90 @@ impl Worker {
 }
 
 impl Client {
+    async fn load_tracked_history(
+        &self,
+        task: &WorkflowTask,
+        wire: &Value,
+        worker_id: &str,
+    ) -> Result<(
+        tracked_history::TrackedWorkflowTaskHistory,
+        Option<StickySnapshot>,
+    )> {
+        if task.lease_owner.as_deref() != Some(worker_id) {
+            return Err(invalid(
+                "tracked poll changed the worker's actual lease owner",
+            ));
+        }
+        let after = wire["history_after_sequence"].as_u64().unwrap_or(0);
+        let key = self
+            .sticky_cache
+            .as_ref()
+            .map(|_| self.sticky_key(task))
+            .transpose()?;
+        let prefix: Vec<HistoryEvent> = match (&self.sticky_cache, key.as_ref(), after) {
+            (Some(cache), Some(key), after) if after > 0 => {
+                let prefix = cache
+                    .lock()
+                    .map_err(|_| Error::WorkflowStatePoisoned)?
+                    .lookup(key, Instant::now())
+                    .map(|(history, _)| history);
+                match prefix {
+                    Some(history) if history.len() as u64 == after => {
+                        serde_json::from_value(Value::Array(history))?
+                    }
+                    _ => Vec::new(),
+                }
+            }
+            _ => Vec::new(),
+        };
+        let refresh = (after > 0 && prefix.is_empty()).then(|| {
+            wire["history_refresh_page_token"]
+                .as_str()
+                .filter(|token| !token.is_empty())
+                .unwrap_or("MA==")
+        });
+        let history = self
+            .tracked_workflow_task_history(wire, &prefix, refresh)
+            .await?;
+        if let Some(cache) = self.sticky_cache.as_ref() {
+            cache
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?
+                .record_replay(after > 0 && refresh.is_none(), refresh.is_some());
+        }
+        let snapshot = key
+            .map(|key| {
+                serde_json::to_value(&history.events)
+                    .and_then(serde_json::from_value)
+                    .map(|events| StickySnapshot {
+                        key,
+                        history: events,
+                        resume: None,
+                    })
+            })
+            .transpose()?;
+        Ok((history, snapshot))
+    }
+
+    fn sticky_key(&self, task: &WorkflowTask) -> Result<CacheKey> {
+        Ok(CacheKey {
+            workflow_id: task
+                .workflow_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("workflow ID is missing"))?,
+            run_id: task
+                .run_id
+                .clone()
+                .filter(|id| !id.is_empty())
+                .ok_or_else(|| invalid("run ID is missing"))?,
+            build_id: self
+                .worker_build_id
+                .clone()
+                .unwrap_or_else(|| SDK_VERSION.into()),
+        })
+    }
+
     pub(super) fn reset_sticky_cache(&mut self) {
         self.sticky_cache = self.sticky_cache.as_ref().map(|cache| {
             // Only immutable, validated options are copied from a poisoned cache.
@@ -236,6 +361,7 @@ impl Client {
         response: &Value,
         worker_id: &str,
         queue: &str,
+        staged: Option<&workflow_turn_replay::Registration>,
     ) -> Result<()> {
         let accepted = response["registered"] == true
             && response["worker_id"].as_str() == Some(worker_id)
@@ -265,7 +391,10 @@ impl Client {
         self.clear_sticky_cache()?;
         let error = Error::WorkerLoop("sticky_registration_unconfirmed: Server must acknowledge this worker, namespace, queue, build and sticky capability".into());
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
-            if let Err(deregistration) = self.deregister_worker_registration(worker_id).await {
+            if let Err(deregistration) = self
+                .deregister_workflow_registration(worker_id, staged)
+                .await
+            {
                 return Err(Error::WorkerShutdown {
                     primary: Box::new(error),
                     deregistration: Box::new(deregistration),
@@ -286,22 +415,7 @@ impl Client {
         {
             return Err(invalid("poll changed the worker's actual owner or attempt"));
         }
-        let key = CacheKey {
-            workflow_id: task
-                .workflow_id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| invalid("workflow ID is missing"))?,
-            run_id: task
-                .run_id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| invalid("run ID is missing"))?,
-            build_id: self
-                .worker_build_id
-                .clone()
-                .unwrap_or_else(|| SDK_VERSION.into()),
-        };
+        let key = self.sticky_key(task)?;
         let inline: Vec<Value> =
             serde_json::from_value(serde_json::to_value(&task.history_events)?)?;
         let mode = wire["sticky_replay_mode"].as_str();
@@ -646,6 +760,209 @@ mod tests {
         (1..=count).map(|sequence| json!({"event_type":if sequence == 1 {"WorkflowStarted"} else {"SideEffectRecorded"},
             "sequence":sequence,"payload":{"identity":sequence}})).collect()
     }
+
+    fn staged_capabilities() -> Value {
+        json!({
+            "workflow_task_turns": {"supported": true, "minimum_protocol_version": "1.24"},
+            "staged_workflow_patches": {"supported": true, "minimum_protocol_version": "1.24"},
+        })
+    }
+
+    fn staged_registration(protocol: &str) -> Value {
+        json!({
+            "registered": true, "worker_id": "worker", "namespace": "default",
+            "task_queue": "queue", "runtime": "rust", "protocol_version": protocol,
+            "registration_token": "00000000000000000000000000000000",
+            "server_capabilities": staged_capabilities(),
+        })
+    }
+
+    fn staged_poll(turn: Value, events: Vec<Value>) -> Value {
+        let mut task = wire(events.clone(), events.len(), "cold");
+        task["history_events"] = Value::Array(events);
+        task["last_history_sequence"] = task["total_history_events"].clone();
+        task["workflow_task_turn"] = turn.clone();
+        task["workflow_task_turns"] = json!([turn]);
+        task["workflow_task_turn_inputs"] = json!([]);
+        task["staged_workflow_patch_state"] = json!({
+            "turn_sequence": task["workflow_task_turn"]["turn_sequence"],
+            "states": {"pricing": "active"},
+        });
+        task["next_history_page_token"] = Value::Null;
+        json!({"task": task, "protocol_version": "1.24"})
+    }
+
+    #[tokio::test]
+    async fn managed_worker_negotiates_tracks_and_completes_at_protocol_124() {
+        let turn =
+            json!({"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": null});
+        let mut poll = staged_poll(turn.clone(), history(1));
+        poll["task"]["workflow_task_turns"] = json!([]);
+        poll["task"]["next_history_page_token"] = json!("turns-page");
+        let next = json!({
+            "task_id": "task-now", "workflow_task_attempt": 7, "last_history_sequence": 1,
+            "history_events": [], "workflow_task_turns": [turn], "workflow_task_turn_inputs": [],
+            "next_history_page_token": null,
+        });
+        let heartbeat = json!({
+            "task_id": "task-now", "workflow_task_attempt": 7, "lease_owner": "worker",
+            "renewed": true, "reason": null, "task_status": "leased", "run_status": "running",
+            "lease_expires_at": "2099-01-01T00:00:00Z",
+        });
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": staged_capabilities()}}),
+            ),
+            (200, staged_registration("1.24")),
+            (200, poll),
+            (200, heartbeat.clone()),
+            (200, next),
+            (200, heartbeat),
+            (200, json!({})),
+            (
+                200,
+                json!({"recorded":true,"workflow_task_attempt":7,"outcome":"completed"}),
+            ),
+        ])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue")
+            .worker_id("worker")
+            .supported_patch_ids(&["pricing"])
+            .unwrap();
+        worker.register_workflow("Test", |ctx, _| async move {
+            Ok(json!(ctx.patched("pricing")?))
+        });
+        worker.register().await.unwrap();
+        assert!(matches!(
+            worker.poll_workflow_once_reserved().await.unwrap(),
+            ManagedPollOutcome::Handled
+        ));
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[1].0, "/api/worker/register");
+        assert_eq!(requests[1].1, "1.20");
+        assert_eq!(requests[1].2["supported_patch_ids"], json!(["pricing"]));
+        assert_eq!(requests[2].1, "1.24");
+        let history = requests
+            .iter()
+            .find(|(path, _, _)| path.ends_with("/history"))
+            .unwrap();
+        assert_eq!(history.1, "1.24");
+        assert_eq!(history.2["next_history_page_token"], "turns-page");
+        let complete = requests
+            .iter()
+            .find(|(path, _, _)| path.ends_with("/complete"))
+            .unwrap();
+        assert_eq!(complete.1, "1.24");
+        assert_eq!(complete.2["commands"][0]["change_id"], "pricing");
+        assert_eq!(complete.2["commands"][0]["version"], 1);
+        assert_eq!(complete.2["commands"][1]["type"], "complete_workflow");
+    }
+
+    #[tokio::test]
+    async fn managed_worker_releases_unknown_patch_before_running_user_code() {
+        let first =
+            json!({"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2});
+        let next =
+            json!({"turn_sequence": 2, "history_start_sequence": 2, "history_end_sequence": null});
+        let mut events = history(1);
+        events.push(json!({
+            "event_type": "VersionMarkerRecorded", "sequence": 2,
+            "payload":{"sequence":1, "change_id":"pricing", "version":1,
+                       "min_supported":-1, "max_supported":1, "staged_workflow_patch":true},
+        }));
+        let mut poll = staged_poll(next.clone(), events);
+        poll["task"]["workflow_task_turns"] = json!([first, next]);
+        poll["task"]["staged_workflow_patch_state"]["states"] = json!({"pricing":"unready"});
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": staged_capabilities()}}),
+            ),
+            (200, staged_registration("1.24")),
+            (200, poll),
+            (
+                200,
+                json!({
+                    "task_id":"task-now", "run_id":"run", "workflow_task_attempt":7,
+                    "outcome":"released", "recorded":true, "reason":"unsupported_workflow_patch",
+                }),
+            ),
+        ])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue")
+            .worker_id("worker")
+            .supported_patch_ids(&[])
+            .unwrap();
+        worker.register_workflow("Test", |_, _| async move {
+            panic!("unsupported patch reached the workflow")
+        });
+        worker.register().await.unwrap();
+        assert!(matches!(
+            worker.poll_workflow_once_reserved().await.unwrap(),
+            ManagedPollOutcome::Handled
+        ));
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[3].0, "/api/worker/workflow-tasks/task-now/fail");
+        assert_eq!(requests[3].1, "1.24");
+        let body = &requests[3].2;
+        assert!(body["registration_token"]
+            .as_str()
+            .is_some_and(|token| token.len() == 32));
+        assert_eq!(body["workflow_task_attempt"], 7);
+        assert_eq!(body["lease_owner"], "worker");
+        assert_eq!(body["failure"]["change_id"], "pricing");
+        assert_eq!(body["failure"]["recorded_version"], 1);
+        assert_eq!(body["failure"]["reason"], "unsupported_workflow_patch");
+    }
+
+    #[tokio::test]
+    async fn managed_worker_falls_back_when_the_staged_offer_is_declined() {
+        let mut task = wire(history(1), 1, "cold");
+        task["next_history_page_token"] = Value::Null;
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": staged_capabilities()}}),
+            ),
+            (200, staged_registration("1.20")),
+            (
+                200,
+                json!({"registered":true,"worker_id":"worker","protocol_version":"1.20"}),
+            ),
+            (200, json!({"task": task, "protocol_version":"1.20"})),
+            (200, json!({})),
+            (
+                200,
+                json!({"recorded":true,"workflow_task_attempt":7,"outcome":"completed"}),
+            ),
+        ])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue")
+            .worker_id("worker")
+            .supported_patch_ids(&["pricing"])
+            .unwrap();
+        worker.register_workflow("Test", |ctx, _| async move {
+            assert!(!ctx.patched("pricing")?);
+            Ok(json!("legacy"))
+        });
+        worker.register().await.unwrap();
+        assert!(matches!(
+            worker.poll_workflow_once_reserved().await.unwrap(),
+            ManagedPollOutcome::Handled
+        ));
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[1].2["supported_patch_ids"], json!(["pricing"]));
+        assert!(requests[2].2.get("supported_patch_ids").is_none());
+        assert!(requests[2].2["capability_manifest"]
+            .get("workflow_task_turns")
+            .is_none());
+        assert_eq!(requests[3].1, "1.20");
+        let commands = requests.last().unwrap().2["commands"].as_array().unwrap();
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["type"], "complete_workflow");
+    }
+
     fn wire(inline: Vec<Value>, total: usize, mode: &str) -> Value {
         json!({"task_id":"task-now","workflow_id":"workflow","run_id":"run","workflow_type":"Test",
             "workflow_task_attempt":7,"lease_owner":"worker","payload_codec":"avro",
@@ -866,6 +1183,7 @@ mod tests {
                 Vec::new(),
                 Vec::new(),
                 claim,
+                None,
             )
             .await
             .unwrap();
