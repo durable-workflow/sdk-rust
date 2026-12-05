@@ -12352,7 +12352,7 @@ impl Worker {
         // rebuild's entry unattested.
         let replay_entry = replay_clock::attestation(&wire["task"]);
         let protected_offer = self.check_protected_query_offer(&wire["task"]);
-        let response: PollQueryTaskResponse = serde_json::from_value(wire)?;
+        let response = PollQueryTaskResponse::deserialize(&wire)?;
         if response.outcome().should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
@@ -12369,6 +12369,40 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
+        let registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
+        let observed = workflow_turn_replay::observed_replay(
+            registration.as_ref(),
+            &wire["task"],
+            &task.history_events,
+        );
+        drop(wire);
+        if let (
+            Some(registration),
+            Err(Error::UnsupportedStagedWorkflowPatch {
+                change_id,
+                recorded_version,
+            }),
+        ) = (registration.as_ref(), &observed)
+        {
+            let released = query_authority::Authority::protect(
+                authority.as_ref(),
+                self,
+                registration.release_query(&self.client, &task, change_id, *recorded_version),
+            )
+            .await;
+            if let Ok(result) = released {
+                match result {
+                    Ok(()) => task_metrics.outcome("released"),
+                    Err(error) if query_task_rejection_is_final(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(ManagedPollOutcome::Handled);
+        }
 
         let execution = query_authority::Authority::protect(authority.as_ref(), self, async {
             protected_offer.map_err(|_| {
@@ -12378,7 +12412,16 @@ impl Worker {
                     "QueryPayloadDecodeFailed",
                 )
             })?;
-            self.execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
+            let mut worker = self.clone();
+            worker.tracked_replay = observed.map_err(|error| {
+                QueryTaskExecutionFailure::new(
+                    "query_workflow_state_unavailable",
+                    error.to_string(),
+                    "QueryWorkflowStateUnavailable",
+                )
+            })?;
+            worker
+                .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
                 .await
         })
         .await;
@@ -12816,6 +12859,10 @@ impl Worker {
                 "QueryWorkflowStateUnavailable",
             )
         })?;
+        if let Some(replay) = self.tracked_replay.as_ref() {
+            task.history_events
+                .retain(|event| !replay.defers_observation(event));
+        }
         let signal_events = query_signal_events(&task).map_err(|error| {
             QueryTaskExecutionFailure::new(
                 "query_workflow_state_unavailable",
@@ -12885,6 +12932,10 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
+                replayed_state.turn_replay = self.tracked_replay.as_deref().cloned();
+                replayed_state
+                    .staged_patch_ids
+                    .clone_from(&self.staged_patch_ids);
                 replayed_state
                     .authorize_parallel_policies(parallel_policy::Policies(
                         self.confirmed_parallel_policies.load(Ordering::SeqCst),
@@ -12930,18 +12981,26 @@ impl Worker {
                         })?;
                     invocation.future.as_mut().poll(&mut cx)
                 };
-                if workflow_context
-                    .state
-                    .lock()
-                    .map_err(|_| {
+                let read_unattested_entry = {
+                    let replayed_state = workflow_context.state.lock().map_err(|_| {
                         QueryTaskExecutionFailure::new(
                             "query_workflow_state_unavailable",
                             "workflow state poisoned",
                             "QueryWorkflowStateUnavailable",
                         )
-                    })?
-                    .read_unattested_replay_entry()
-                {
+                    })?;
+                    if let Some(turn) = replayed_state.turn_replay.as_ref() {
+                        turn.verify_completion().map_err(|error| {
+                            QueryTaskExecutionFailure::new(
+                                "query_workflow_state_unavailable",
+                                error.to_string(),
+                                "QueryWorkflowStateUnavailable",
+                            )
+                        })?;
+                    }
+                    replayed_state.read_unattested_replay_entry()
+                };
+                if read_unattested_entry {
                     // A tolerant body would otherwise answer from state the
                     // workflow task never computed.
                     return Err(QueryTaskExecutionFailure::new(

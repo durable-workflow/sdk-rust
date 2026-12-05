@@ -792,6 +792,98 @@ mod tests {
         json!({"task": task, "protocol_version": "1.24"})
     }
 
+    fn staged_observation() -> Value {
+        json!({
+            "workflow_id":"workflow", "run_id":"run", "workflow_type":"Test",
+            "lease_owner":"worker", "payload_codec":"avro", "last_history_sequence":2,
+            "history_events":[
+                {"sequence":1,"event_type":"WorkflowStarted"},
+                {"sequence":2,"event_type":"VersionMarkerRecorded","payload":{
+                    "sequence":1,"change_id":"pricing","version":1,"min_supported":-1,
+                    "max_supported":1,"staged_workflow_patch":true
+                }},
+            ],
+            "workflow_task_turns":[
+                {"turn_sequence":1,"history_start_sequence":1,"history_end_sequence":2},
+            ],
+            "workflow_task_turn_inputs":[],
+        })
+    }
+
+    #[tokio::test]
+    async fn managed_worker_releases_query_for_an_unsupported_staged_patch() {
+        let mut task = staged_observation();
+        task["query_task_id"] = json!("query");
+        task["query_task_attempt"] = json!(4);
+        task["query_name"] = json!("pricing");
+        let (url, requests) = server(vec![
+            (200, json!({"task": task})),
+            (
+                200,
+                json!({"query_task_id":"query","query_task_attempt":4,
+                "outcome":"released","reason":"unsupported_workflow_patch","recorded":true}),
+            ),
+        ])
+        .await;
+        let worker = Worker::new(Client::new(url).unwrap(), "queue").worker_id("worker");
+        *worker.staged_registration.lock().unwrap() = workflow_turn_replay::Registration::confirm(
+            &staged_registration("1.24"),
+            "worker",
+            "default",
+            "queue",
+            Arc::default(),
+        )
+        .unwrap();
+        assert!(matches!(
+            worker.poll_query_once().await.unwrap(),
+            ManagedPollOutcome::Handled
+        ));
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[1].0, "/api/worker/query-tasks/query/fail");
+        assert_eq!(requests[1].2["query_task_attempt"], 4);
+        assert_eq!(
+            requests[1].2["failure"]["reason"],
+            "unsupported_workflow_patch"
+        );
+        assert_eq!(requests[1].2["failure"]["change_id"], "pricing");
+        assert!(requests[1].2["registration_token"].is_string());
+    }
+
+    #[tokio::test]
+    async fn managed_worker_attests_a_tracked_update_validation_approval() {
+        let mut task = staged_observation();
+        task["update_validation_task_id"] = json!("validation");
+        task["update_validation_attempt"] = json!(5);
+        task["update_name"] = json!("save");
+        task["update_arguments"] = encode_value_envelope(&json!([]), DEFAULT_CODEC).unwrap();
+        let (url, requests) = server(vec![(
+            200,
+            json!({"update_validation_task_id":"validation","update_validation_attempt":5,
+                "outcome":"approved","recorded":true}),
+        )])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue").worker_id("worker");
+        *worker.staged_registration.lock().unwrap() = workflow_turn_replay::Registration::confirm(
+            &staged_registration("1.24"),
+            "worker",
+            "default",
+            "queue",
+            Arc::new(BTreeSet::from(["pricing".to_owned()])),
+        )
+        .unwrap();
+        worker.register_workflow("Test", |_, _| async { Ok(json!(null)) });
+        worker.register_update("Test", "save", |_, _| async { Ok(json!(null)) });
+        worker.register_update_validator("Test", "save", |_, _| Ok(()));
+        worker.execute_update_validation_task(task).await;
+        let requests = requests.await.unwrap();
+        assert_eq!(
+            requests[0].0,
+            "/api/worker/update-validation-tasks/validation/approve"
+        );
+        assert_eq!(requests[0].2["update_validation_attempt"], 5);
+        assert!(requests[0].2["registration_token"].is_string());
+    }
+
     #[tokio::test]
     async fn managed_worker_negotiates_tracks_and_completes_at_protocol_124() {
         let turn =

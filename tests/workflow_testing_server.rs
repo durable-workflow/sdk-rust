@@ -2,7 +2,7 @@
 use durable_workflow::{
     json,
     testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
-    Client, Error, Worker, WorkflowResultOptions,
+    Client, Error, UpdateRejection, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
 
@@ -24,19 +24,42 @@ async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
         .poll_timeout(Duration::from_millis(10))
         .supported_patch_ids(&["pricing", "discount"])
         .unwrap();
-    worker.register_workflow("staged-replay", |ctx, _| async move {
-        let pricing = ctx.patched("pricing")?;
-        let discount = ctx.patched("discount")?;
-        ctx.sleep(Duration::from_secs(1)).await?;
-        let replayed_pricing = ctx.patched("pricing")?;
-        let replayed_discount = ctx.patched("discount")?;
-        Ok(json!([
-            pricing,
-            discount,
-            replayed_pricing,
-            replayed_discount
-        ]))
+    worker.register_replayed_workflow(
+        "staged-replay",
+        || false,
+        |ctx, _, state| async move {
+            let pricing = ctx.patched("pricing")?;
+            let discount = ctx.patched("discount")?;
+            state.update(|value| *value = pricing)?;
+            ctx.sleep(Duration::from_secs(5)).await?;
+            let replayed_pricing = ctx.patched("pricing")?;
+            let replayed_discount = ctx.patched("discount")?;
+            Ok(json!([
+                pricing,
+                discount,
+                replayed_pricing,
+                replayed_discount
+            ]))
+        },
+    );
+    worker.register_replayed_query(
+        "staged-replay",
+        "pricing",
+        |_, state: std::sync::Arc<bool>, _| async move { Ok(json!(*state)) },
+    );
+    worker.register_update("staged-replay", "review", |_, _| async {
+        panic!("a rejected update must not reach its handler")
     });
+    worker.register_replayed_update_validator(
+        "staged-replay",
+        "review",
+        |_, pricing: std::sync::Arc<bool>, _| {
+            assert!(*pricing);
+            Err(UpdateRejection::new(
+                "pricing change has already been activated",
+            ))
+        },
+    );
     let registration = worker.register().await.unwrap();
     assert_eq!(registration.protocol_version.as_deref(), Some("1.24"));
 
@@ -67,6 +90,38 @@ async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
         .start_workflow("staged-replay", &queue, &queue, json!([]))
         .await
         .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    let querying = handle.clone();
+    let query = tokio::spawn(async move { querying.query("pricing", json!([])).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !query.is_finished() {
+            worker.run_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(query.await.unwrap().unwrap(), json!(true));
+    let updating = handle.clone();
+    let update = tokio::spawn(async move { updating.update("review", json!([]), None).await });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !update.is_finished() {
+            worker.run_once().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let rejection = update
+        .await
+        .unwrap()
+        .unwrap_err()
+        .update_validator_rejection()
+        .unwrap();
+    assert_eq!(
+        rejection.message,
+        "pricing change has already been activated"
+    );
     let watcher = handle.clone();
     tokio::time::timeout(
         Duration::from_secs(45),

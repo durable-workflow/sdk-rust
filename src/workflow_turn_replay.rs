@@ -6,13 +6,14 @@ use crate::tracked_history::{
 };
 use crate::{
     durable_event_sequence, is_internal_timer_event, path_segment, Client, Error, HistoryEvent,
-    ReplayFailure, RequestProtocol, Result, Value, WorkerDeregistrationEnvelope, WorkflowTask,
+    QueryTask, ReplayFailure, RequestProtocol, Result, Value, WorkerDeregistrationEnvelope,
+    WorkflowTask, QUERY_TASK_MINIMUM_WORKER_PROTOCOL_VERSION,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const CAPABILITIES: [&str; 2] = ["workflow_task_turns", "staged_workflow_patches"];
-const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
+pub(super) const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
 
 #[derive(Clone)]
 pub(super) struct Registration {
@@ -23,6 +24,21 @@ pub(super) struct Registration {
 pub(super) struct Claim {
     pub(super) registration: Registration,
     pub(super) replay: Result<Replay>,
+}
+
+pub(super) fn observed_replay(
+    registration: Option<&Registration>,
+    wire: &Value,
+    events: &[HistoryEvent],
+) -> Result<Option<Arc<Replay>>> {
+    let Some(observation) = Observation::read(wire, events)? else {
+        return Ok(None);
+    };
+    let registration = registration.ok_or_else(|| {
+        Error::WorkerLoop("tracked workflow observation requires acknowledged protocol 1.24".into())
+    })?;
+    Replay::from_observation(events, &observation, &registration.declared)
+        .map(|replay| Some(Arc::new(replay)))
 }
 
 pub(super) fn supports_staged_turns(values: &Value) -> bool {
@@ -40,6 +56,16 @@ pub(super) fn add_registration_offer(body: &mut Value, change_ids: &BTreeSet<Str
         });
     }
     body["supported_patch_ids"] = serde_json::json!(change_ids);
+}
+
+pub(super) fn unsupported_patch_failure(change_id: &str, recorded_version: i32) -> Value {
+    serde_json::json!({
+        "reason": UNSUPPORTED_PATCH_REASON,
+        "type": "worker_incompatibility",
+        "message": "Worker lacks support for this patch.",
+        "change_id": change_id,
+        "recorded_version": recorded_version,
+    })
 }
 
 impl Registration {
@@ -105,13 +131,7 @@ impl Registration {
             "lease_owner": owner,
             "workflow_task_attempt": attempt,
             "registration_token": &*self.token,
-            "failure": {
-                "reason": UNSUPPORTED_PATCH_REASON,
-                "type": "worker_incompatibility",
-                "message": "Worker lacks support for this patch.",
-                "change_id": change_id,
-                "recorded_version": recorded_version,
-            },
+            "failure": unsupported_patch_failure(change_id, recorded_version),
         });
         let path = format!(
             "/worker/workflow-tasks/{}/fail",
@@ -170,7 +190,52 @@ impl Registration {
         Ok(serde_json::from_value(receipt)?)
     }
 
-    fn redact_token(&self, error: Error) -> Error {
+    pub(super) async fn release_query(
+        &self,
+        client: &Client,
+        task: &QueryTask,
+        change_id: &str,
+        recorded_version: i32,
+    ) -> Result<()> {
+        let task_id = &task.query_task_id;
+        let owner = task
+            .lease_owner
+            .as_deref()
+            .ok_or_else(|| Error::WorkerLoop("staged query claim has no lease owner".into()))?;
+        let attempt = task.query_task_attempt;
+        let body = serde_json::json!({
+            "lease_owner": owner,
+            "query_task_attempt": attempt,
+            "registration_token": &*self.token,
+            "failure": unsupported_patch_failure(change_id, recorded_version),
+        });
+        let path = format!(
+            "/worker/query-tasks/{}/fail",
+            path_segment("query_task_id", task_id)?
+        );
+        let receipt: Value = client
+            .request_json(
+                reqwest::Method::POST,
+                &path,
+                RequestProtocol::Worker(QUERY_TASK_MINIMUM_WORKER_PROTOCOL_VERSION),
+                Some(&body),
+            )
+            .await
+            .map_err(|error| self.redact_token(error))?;
+        if receipt["query_task_id"] != task_id.as_str()
+            || receipt["query_task_attempt"].as_u64() != Some(attempt)
+            || receipt["outcome"] != "released"
+            || receipt["recorded"] != true
+            || receipt["reason"] != UNSUPPORTED_PATCH_REASON
+        {
+            return Err(Error::WorkerLoop(
+                "invalid staged query release receipt".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn redact_token(&self, error: Error) -> Error {
         match error {
             Error::Http { status, body } => Error::Http {
                 status,
@@ -281,6 +346,7 @@ impl Replay {
     ) -> Result<Self> {
         let mut input_turns = BTreeMap::new();
         let mut signal_applications = BTreeMap::new();
+        let mut update_applications = BTreeMap::new();
         for input in applications {
             let event = input
                 .history_sequence
@@ -316,6 +382,29 @@ impl Replay {
                     ));
                 }
             }
+            if matches!(
+                event.event_type.as_str(),
+                "UpdateApplied" | "UpdateCompleted"
+            ) {
+                let id = event.payload["update_id"]
+                    .as_str()
+                    .filter(|id| !id.is_empty())
+                    .ok_or_else(|| {
+                        fault(
+                            Some(input.history_sequence),
+                            "an update application has no update ID",
+                        )
+                    })?;
+                if update_applications
+                    .insert(id, input.history_sequence)
+                    .is_some()
+                {
+                    return Err(fault(
+                        Some(input.history_sequence),
+                        "an update has two applying events",
+                    ));
+                }
+            }
             input_turns.insert(input.history_sequence, (input.turn_sequence - 1) as usize);
         }
         if let Some(input) = pending {
@@ -338,6 +427,7 @@ impl Replay {
         let mut activities = BTreeMap::new();
         let mut markers = BTreeMap::new();
         let mut signal_receipts = BTreeMap::new();
+        let mut update_receipts = BTreeMap::new();
         let mut condition_applications = BTreeMap::new();
         let mut staged_ids = BTreeSet::new();
         for event in events {
@@ -363,11 +453,27 @@ impl Replay {
                 "SignalApplied" if input_turns.contains_key(&history_sequence) => {
                     signal_receipts.insert(history_sequence, history_sequence);
                 }
+                "UpdateAccepted" => {
+                    if let Some(application) = event.payload["update_id"]
+                        .as_str()
+                        .and_then(|id| update_applications.get(id))
+                    {
+                        update_receipts.insert(history_sequence, *application);
+                    }
+                }
                 "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
                     let application = if input_turns.contains_key(&history_sequence) {
                         Some(history_sequence)
                     } else {
-                        signal_id(event).and_then(|id| signal_applications.get(id).copied())
+                        signal_id(event)
+                            .and_then(|id| signal_applications.get(id).copied())
+                            .or_else(|| {
+                                let receipt = event.payload["input_receipt_sequence"].as_u64()?;
+                                signal_receipts
+                                    .get(&receipt)
+                                    .or_else(|| update_receipts.get(&receipt))
+                                    .copied()
+                            })
                     };
                     if let (Some(command), Some(application)) =
                         (durable_event_sequence(event), application)
