@@ -46,6 +46,12 @@ landing.write_text(html)
 # presentation from the rendered page while keeping the verified crate intact.
 crate_home = Path('target/stable-docs/durable_workflow/index.html')
 reference = crate_home.read_text()
+reference = reference.replace(
+    'Use the SDK with a self-hosted Durable Workflow Server or a managed Durable\n'
+    'Workflow Cloud namespace. Your workers remain ordinary Rust processes and\n'
+    'scale independently from the runtime.',
+    'Use the SDK with a self-hosted Durable Workflow Server. Rust workers scale independently from Server.',
+)
 reference = re.sub(
     r'<p>For a provisioned Cloud namespace,[^<]*</p>\s*'
     r'<div class="example-wrap"><pre class="language-sh"><code>'
