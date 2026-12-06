@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.8.0
+
+### Added
+
+- Rust workers can declare staged workflow patches with `Worker::supported_patch_ids`.
+  On a Native queue with workflow-turn enrollment, the worker negotiates
+  protocol 1.24 and replays the recorded patch decision at its logical turn.
+  Compatible workers can resume marked work after a restart. (#465, #469)
+- Revision 3 offline replay uses the recorded workflow turns and applied inputs.
+  Managed queries and update validators use the same committed history
+  boundaries as workflow replay. (#469)
+
 ## 5.7.0
 
 ### Added
