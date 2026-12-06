@@ -41,6 +41,21 @@ landing = Path('target/stable-docs/index.html')
 html = landing.read_text().replace('Stable release</strong>', f"Stable release {identity['version']}</strong>")
 html = re.sub(r'(https://github.com/durable-workflow/sdk-rust/blob/)[^/]+(/examples/)', rf"\g<1>{identity['source_revision']}\2", html)
 landing.write_text(html)
+
+# The crate root incorporates its published README. Remove the retired service
+# presentation from the rendered page while keeping the verified crate intact.
+crate_home = Path('target/stable-docs/durable_workflow/index.html')
+reference = crate_home.read_text()
+reference = re.sub(
+    r'<p>For a provisioned Cloud namespace,[^<]*</p>\s*'
+    r'<div class="example-wrap"><pre class="language-sh"><code>'
+    r'DURABLE_WORKFLOW_RUNTIME_URL=https://cloud\.durable-workflow\.com/[^<]*'
+    r'</code></pre></div>\s*'
+    r'<p>The namespace runtime URL is already complete\. Do not append another <code>/api</code>\.</p>\s*',
+    '',
+    reference,
+).replace('<li><a href="https://cloud.durable-workflow.com/early-access">Cloud early access</a></li>\n', '')
+crate_home.write_text(reference)
 PY
 python3 scripts/ci/test-docs-identity.py
 python3 scripts/ci/prepare-docs-identity.py --stable
