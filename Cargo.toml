@@ -2,7 +2,7 @@
 name = "durable-workflow"
 version = "5.9.0"
 edition = "2021"
-description = "Rust client and worker SDK for Durable Workflow Cloud and self-hosted Server"
+description = "Rust client and worker SDK for Durable Workflow Server"
 license = "MIT"
 repository = "https://github.com/durable-workflow/sdk-rust"
 homepage = "https://rust.durable-workflow.com/"
