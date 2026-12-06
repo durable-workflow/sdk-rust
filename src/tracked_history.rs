@@ -393,7 +393,9 @@ impl TrackedWorkflowTaskHistory {
         for &pending in &self.pending_group_inputs {
             let event = &self.events[(pending.history_sequence - 1) as usize];
             let group = activity_wake_group(event).ok_or_else(|| {
-                invalid("pending group application must name a terminal activity outcome in the group")
+                invalid(
+                    "pending group application must name a terminal activity outcome in the group",
+                )
             })?;
             if !pending_groups.insert(group) {
                 return Err(invalid("a group has more than one pending application"));

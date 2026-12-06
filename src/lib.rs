@@ -18096,9 +18096,8 @@ impl ParallelCall {
         } else if !failures.is_empty() {
             let mut failures = failures.into_iter();
             let failure = match state.turn_replay.as_ref().filter(|_| self.activity_only()) {
-                Some(turn) => failures.find(|(index, _)| {
-                    turn.has_activity_application(self.leaves[*index].sequence)
-                }),
+                Some(turn) => failures
+                    .find(|(index, _)| turn.has_activity_application(self.leaves[*index].sequence)),
                 None => failures.next(),
             };
             return match failure {
@@ -18120,7 +18119,9 @@ impl ParallelCall {
                 .leaves
                 .iter()
                 .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)));
-            if (timer_group || self.activity_only()) && !turn.consume_group_applications(&sequences)? {
+            if (timer_group || self.activity_only())
+                && !turn.consume_group_applications(&sequences)?
+            {
                 return Poll::Pending;
             }
         }
@@ -18137,12 +18138,19 @@ impl ParallelCall {
     ) -> Poll<Result<()>> {
         let failed = &self.leaves[index];
         let tracked_activity_group = self.activity_only();
-        if let Some(turn) = state.turn_replay.as_mut().filter(|_| tracked_activity_group) {
+        if let Some(turn) = state
+            .turn_replay
+            .as_mut()
+            .filter(|_| tracked_activity_group)
+        {
             if !turn.consume_group_applications(&[failed.sequence])? {
                 return Poll::Pending;
             }
         }
-        let tracked = state.turn_replay.as_ref().filter(|_| tracked_activity_group);
+        let tracked = state
+            .turn_replay
+            .as_ref()
+            .filter(|_| tracked_activity_group);
         let completed = self
             .leaves
             .iter()
