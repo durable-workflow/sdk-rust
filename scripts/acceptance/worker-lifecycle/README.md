@@ -5,7 +5,7 @@ an application failure is ready to report. Additional cells cover recovery of a
 held poll reply, lease expiry, a worker's fenced release, a late report refusal,
 and canonical cancellation. The runner uses the shared receipt
 validator at durable-workflow/.github commit
-`fe82fd46f1c8b10652d28a1e067d2f2a67995631` and starts a disposable Native 3.35.0
+`89e5f56ab52eacb396cae6e29d3cd4a5acb321d6` and starts a disposable Native 3.35.0
 container. It records original attempt identity, callback count, durable
 outcomes and elapsed time.
 
@@ -43,6 +43,13 @@ marker. [SDK implementation](../../../src/cooperative_cancellation.rs)
 
 For a released crate, pin the new registry version and compare its
 archive SHA-256 with Cargo.lock before running the same command.
+
+With a published Native release that supports provisional delivery, run a
+separate `--case shutdown_provisional_delivery` using `--native-image` with
+that release's immutable image index. The runner reads its reported version.
+The activity has one allowed application attempt. The receipt checks that the
+draining worker releases the held delivery and that a replacement completes
+the same run on attempt one.
 
 The Laravel for Rust console command uses `Worker::run_until` for SIGTERM
 and resolves its managed worker from this crate. The fix is picked up when

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: durable-workflow/.github
-          ref: fe82fd46f1c8b10652d28a1e067d2f2a67995631
+          ref: 89e5f56ab52eacb396cae6e29d3cd4a5acb321d6
           path: lifecycle-corpus
           sparse-checkout: |
             conformance/lifecycle
