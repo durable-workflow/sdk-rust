@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.9.1
+
+### Fixed
+
+- Offline replay rejects unsupported or malformed declared history export
+  revisions before invoking workflow code. Existing unversioned histories
+  remain supported. (#477)
+
+### Documentation
+
+- The package and API reference describe self-hosted Durable Workflow Server.
+  (#478, #479, #480)
+
 ## 5.9.0
 
 ### Added
