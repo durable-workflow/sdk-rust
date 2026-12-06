@@ -2,7 +2,8 @@
 use durable_workflow::{
     json,
     testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
-    Client, Error, ParallelOperation, UpdateRejection, Worker, WorkflowResultOptions,
+    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, Client, Error, ParallelOperation,
+    UpdateRejection, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
 
@@ -503,6 +504,16 @@ async fn native_worker_replays_both_coalesced_activity_group_inputs() {
 #[tokio::test]
 #[ignore = "requires isolated Native Server with fail-fast grouped workflow turn inputs enabled"]
 async fn native_worker_replays_the_recorded_activity_group_failure() {
+    replay_terminal_activity_group(false).await;
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server with terminal timeouts in grouped workflow turn inputs"]
+async fn native_worker_replays_the_recorded_activity_group_timeout() {
+    replay_terminal_activity_group(true).await;
+}
+
+async fn replay_terminal_activity_group(times_out: bool) {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1")
@@ -522,11 +533,17 @@ async fn native_worker_replays_the_recorded_activity_group_failure() {
         .poll_timeout(Duration::from_millis(10))
         .supported_patch_ids(&["pricing"])
         .unwrap();
-    worker.register_workflow("staged-group-failure", |ctx, _| async move {
+    worker.register_workflow("staged-group-failure", move |ctx, _| async move {
+        let mut options = ActivityOptions::new();
+        if times_out {
+            options = options
+                .start_to_close_timeout(Duration::from_secs(2))
+                .retry_policy(ActivityRetryPolicy::new(1));
+        }
         let result = ctx
             .parallel(vec![
                 ParallelOperation::activity("succeed", json!([])),
-                ParallelOperation::activity("fail", json!([])),
+                ParallelOperation::activity_with_options("fail", options, json!([])),
             ])
             .await;
         let Err(Error::ParallelFailed(failure)) = result else {
@@ -534,6 +551,15 @@ async fn native_worker_replays_the_recorded_activity_group_failure() {
         };
         let Error::ActivityFailed(cause) = *failure.cause else {
             panic!("the parallel failure should keep the typed activity cause");
+        };
+        let outcome = if times_out {
+            assert_eq!(cause.kind, ActivityFailureKind::TimedOut);
+            cause
+                .timeout_kind
+                .expect("a timeout should record its kind")
+        } else {
+            assert_eq!(cause.kind, ActivityFailureKind::Failed);
+            cause.message
         };
         let completed: Vec<_> = failure
             .completed
@@ -543,7 +569,7 @@ async fn native_worker_replays_the_recorded_activity_group_failure() {
         Ok(json!({
             "member": failure.member_path,
             "completed": completed,
-            "message": cause.message,
+            "outcome": outcome,
             "active": ctx.patched("pricing")?,
         }))
     });
@@ -590,22 +616,35 @@ async fn native_worker_replays_the_recorded_activity_group_failure() {
         )
         .await
         .unwrap();
-    let failed = &tasks["fail"];
-    client
-        .fail_activity_task(
-            &failed.task_id,
-            failed.activity_attempt_id.as_deref().unwrap(),
-            failed.lease_owner.as_deref().unwrap(),
-            "terminal group member",
-            true,
-        )
+    let (event_type, expected_outcome) = if times_out {
+        // Leave the second activity running until its own deadline closes it.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while worker.run_once().await.unwrap() == 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
         .await
-        .unwrap();
-    assert_eq!(worker.run_once().await.unwrap(), 1);
+        .expect("the terminal timeout should wake the workflow");
+        ("ActivityTimedOut", "start_to_close")
+    } else {
+        let failed = &tasks["fail"];
+        client
+            .fail_activity_task(
+                &failed.task_id,
+                failed.activity_attempt_id.as_deref().unwrap(),
+                failed.lease_owner.as_deref().unwrap(),
+                "terminal group member",
+                true,
+            )
+            .await
+            .unwrap();
+        assert_eq!(worker.run_once().await.unwrap(), 1);
+        ("ActivityFailed", "terminal group member")
+    };
     assert!(run.describe().await.unwrap().is_terminal());
     assert_eq!(
         run.result(WorkflowResultOptions::default()).await.unwrap(),
-        json!({"member":[1],"completed":[[0]],"message":"terminal group member","active":true})
+        json!({"member":[1],"completed":[[0]],"outcome":expected_outcome,"active":true})
     );
 
     let export = client
@@ -620,7 +659,7 @@ async fn native_worker_replays_the_recorded_activity_group_failure() {
         .as_array()
         .unwrap()
         .iter()
-        .filter(|event| event["type"] == "ActivityFailed")
+        .filter(|event| event["type"] == event_type)
         .collect();
     assert_eq!(failures.len(), 1);
     assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 2);
