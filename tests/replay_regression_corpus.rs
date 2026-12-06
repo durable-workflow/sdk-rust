@@ -556,7 +556,10 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == "corpus.history-limit-refusal" {
         return execute_history_limit_refusal_fixture(fixture).await;
     }
-    if workflow_type == "corpus.tracked-history-attempt-fence" {
+    if matches!(
+        workflow_type,
+        "corpus.tracked-history-attempt-fence" | "corpus.tracked-history-application-event"
+    ) {
         return execute_tracked_history_fixture(fixture).await;
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
@@ -2051,11 +2054,14 @@ async fn execute_tracked_history_fixture(fixture: &Value) -> Result<Value, Strin
     let mut server_task = claim.clone();
     server_task[TRACKED_HISTORY_PAGE] = fixture["workflow"]["continuation"].clone();
     let server = FixtureServer::start(server_task, 0, None);
-    let error = Client::new(server.base_url())
+    let history = Client::new(server.base_url())
         .map_err(|error| error.to_string())?
         .tracked_workflow_task_history(&claim, &[], None)
-        .await
-        .expect_err("a page from a different attempt must fail closed");
+        .await;
+    let error = match history {
+        Err(error) => error,
+        Ok(_) => return Err("the tracked history reader admitted an invalid projection".into()),
+    };
     let request = server
         .request_body(&path)
         .ok_or_else(|| "tracked history reader did not request the continuation".to_string())?;

@@ -116,6 +116,46 @@ fn provisional_replies(path: &str, body: &str, number: usize) -> Option<(&'stati
 }
 
 #[tokio::test]
+async fn staged_workflow_registration_keeps_provisional_activity_admission() {
+    let server = server(|path, body, number| {
+        let staged_capabilities = json!({
+            "workflow_task_turns": {"supported": true, "minimum_protocol_version": "1.24"},
+            "staged_workflow_patches": {"supported": true, "minimum_protocol_version": "1.24"},
+            "activity_delivery_release_v1": {"supported": true, "version": 1},
+        });
+        match path {
+            "/api/cluster/info" => Some((
+                "200 OK",
+                json!({"worker_protocol": {"server_capabilities": staged_capabilities}})
+                    .to_string(),
+            )),
+            "/api/worker/register" => {
+                let request: Value = serde_json::from_str(body).unwrap();
+                assert_eq!(request["supported_patch_ids"], json!(["pricing"]));
+                let (status, response) = provisional_replies(path, body, number).unwrap();
+                let mut response: Value = serde_json::from_str(&response).unwrap();
+                response["runtime"] = json!("rust");
+                response["protocol_version"] = json!("1.24");
+                response["server_capabilities"] = staged_capabilities;
+                Some((status, response.to_string()))
+            }
+            _ => provisional_replies(path, body, number),
+        }
+    });
+    let mut worker = worker(&server).supported_patch_ids(&["pricing"]).unwrap();
+    worker.register_workflow("StagedPricing", |_, _| async { Ok(json!(true)) });
+    worker.register_activity("LeaseActivity", |_, _| async { Ok(json!(true)) });
+
+    let registration = worker.register().await.unwrap();
+    assert_eq!(registration.protocol_version.as_deref(), Some("1.24"));
+    assert!(worker.staged_registration.lock().unwrap().is_some());
+    worker.poll_activity_once().await.unwrap();
+
+    assert_eq!(server.request_count(ADMIT), 1);
+    assert_eq!(server.request_count(COMPLETE), 1);
+}
+
+#[tokio::test]
 async fn provisional_activity_retries_the_same_admission_before_running_once() {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
         request_override: Some(provisional_replies),

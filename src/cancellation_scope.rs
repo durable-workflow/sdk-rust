@@ -32,6 +32,12 @@ pub(super) struct CancellationScopeHistory {
     pub memberships: BTreeMap<u64, String>,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum HistorySource {
+    Worker,
+    PortableExport,
+}
+
 fn invalid_history(detail: &str) -> Error {
     invalid_recorded_history(
         "invalid_cancellation_scope_history",
@@ -56,6 +62,14 @@ fn starts_with_workflow_start(events: &[HistoryEvent]) -> bool {
 
 impl CancellationScopeHistory {
     pub fn read(events: &[HistoryEvent], run_id: &str) -> Result<Self> {
+        Self::read_from(events, run_id, HistorySource::Worker)
+    }
+
+    pub(super) fn read_from(
+        events: &[HistoryEvent],
+        run_id: &str,
+        source: HistorySource,
+    ) -> Result<Self> {
         let has_scopes = events
             .iter()
             .any(|event| event.event_type == "CancellationScopeOpened");
@@ -67,7 +81,11 @@ impl CancellationScopeHistory {
         let mut history = Self::default();
         let mut event_ids = BTreeSet::new();
         let mut scopes = BTreeMap::new();
-        let mut namespace: Option<&str> = None;
+        let namespace = events.first().and_then(|event| event.raw.get("namespace"));
+        // A portable export describes a single run and omits per-event
+        // namespaces. The Worker API must still provide them on every event.
+        let omits_namespace =
+            matches!(source, HistorySource::PortableExport) && namespace.is_none();
         let mut last_event_sequence = 0;
         let mut last_opening = 0;
         for event in events {
@@ -84,14 +102,16 @@ impl CancellationScopeHistory {
                     .and_then(Value::as_u64)
                     .filter(|value| *value > last_event_sequence && *value <= MAX_SCOPE_SEQUENCE)
                     .ok_or_else(|| invalid_history("canonical event order changed"))?;
-                let incoming_namespace = event
-                    .raw
-                    .get("namespace")
-                    .and_then(Value::as_str)
-                    .filter(|value| identity(value))
-                    .ok_or_else(|| invalid_history("missing canonical namespace"))?;
+                let incoming_namespace = event.raw.get("namespace");
+                if !omits_namespace
+                    && !incoming_namespace
+                        .and_then(Value::as_str)
+                        .is_some_and(identity)
+                {
+                    return Err(invalid_history("missing canonical namespace"));
+                }
                 if !event_ids.insert(event_id)
-                    || namespace.is_some_and(|previous| previous != incoming_namespace)
+                    || namespace != incoming_namespace
                     || !event.payload.is_object()
                     || event.event_type.trim().is_empty()
                 {
@@ -99,7 +119,6 @@ impl CancellationScopeHistory {
                         "canonical event identity, namespace or payload changed",
                     ));
                 }
-                namespace = Some(incoming_namespace);
                 last_event_sequence = sequence;
             }
             let payload = &event.payload;
@@ -537,6 +556,28 @@ impl Client {
         parent_scope_id: &str,
         shield_parent: bool,
     ) -> Result<CancellationScopeOpenReceipt> {
+        self.open_cancellation_scope_with_history(
+            task,
+            sequence,
+            parent_scope_id,
+            shield_parent,
+            None,
+        )
+        .await
+        .map(|(receipt, _)| receipt)
+    }
+
+    pub(super) async fn open_cancellation_scope_with_history(
+        &self,
+        task: &WorkflowTask,
+        sequence: u64,
+        parent_scope_id: &str,
+        shield_parent: bool,
+        tracked: Option<&tracked_history::ClaimSnapshot>,
+    ) -> Result<(
+        CancellationScopeOpenReceipt,
+        Option<tracked_history::TrackedWorkflowTaskHistory>,
+    )> {
         let (owner, run_id) = cooperative_cancellation::cancellation_claim(task)?;
         if [
             task.task_id.as_str(),
@@ -570,7 +611,15 @@ impl Client {
                 Err(error) if worker_operation_is_retryable(&error) => request().await?,
                 result => result?,
             };
-            let mut token = Some(CancellationScopeOpenReceipt::acknowledge(&receipt, &expected)?.to_owned());
+            let first = CancellationScopeOpenReceipt::acknowledge(&receipt, &expected)?;
+            if let Some(claim) = tracked {
+                let history = self.refresh_tracked_workflow_task_history(claim, first).await?;
+                let events = history.events.iter().map(serde_json::to_value)
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                let proved = CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)?;
+                return Ok((proved, Some(history)));
+            }
+            let mut token = Some(first.to_owned());
             let mut seen = BTreeSet::new();
             let mut events = Vec::new();
             while let Some(current) = token.take() {
@@ -594,6 +643,7 @@ impl Client {
                 events.extend(batch.iter().cloned());
             }
             CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)
+                .map(|proved| (proved, None))
         }).await.map_err(|_| Error::Timeout)?
     }
 }

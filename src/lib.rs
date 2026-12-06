@@ -74,6 +74,7 @@ mod worker_payload;
 mod worker_session;
 mod workflow_hydration;
 mod workflow_logging;
+mod workflow_turn_replay;
 pub use update_validation::{
     UpdateRejection, UpdateValidatorRejected, UPDATE_VALIDATION_WORKER_FAILED,
     UPDATE_VALIDATOR_REJECTED,
@@ -382,6 +383,11 @@ pub use nexus::{
 pub enum Error {
     #[error("replay time is unavailable without a supported authoritative consumed boundary")]
     ReplayClockUnavailable,
+    #[error("recorded staged workflow patch is unsupported by this worker")]
+    UnsupportedStagedWorkflowPatch {
+        change_id: String,
+        recorded_version: i32,
+    },
     #[error("transport error: {0}")]
     Transport(#[from] reqwest::Error),
     #[error(
@@ -5245,9 +5251,10 @@ impl Client {
             workflow_command_contracts,
             None,
             parallel_policy::Policies::default(),
+            None,
         )
         .await
-        .map(|(registration, _)| registration)
+        .map(|(response, _)| response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5263,10 +5270,8 @@ impl Client {
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
         group_policies: parallel_policy::Policies,
-    ) -> Result<(
-        RegisterWorkerResponse,
-        Option<activity_delivery::Registration>,
-    )> {
+        staged_offer: Option<Arc<BTreeSet<String>>>,
+    ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
         let target_support = Arc::new(AtomicBool::new(false));
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.insert(worker_id.to_owned(), Arc::clone(&target_support));
@@ -5362,20 +5367,44 @@ impl Client {
             body["capability_manifest"][parallel_policy::CAPABILITY] = group_policies.descriptor();
         }
 
-        let response: Value = self
-            .request_json(
+        let register = async |body: &Value| -> Result<Value> {
+            self.request_json(
                 reqwest::Method::POST,
                 "/worker/register",
                 RequestProtocol::DefaultWorker,
-                Some(&body),
+                Some(body),
             )
-            .await?;
+            .await
+        };
+        let (response, staged_registration) = if let Some(change_ids) = staged_offer {
+            let mut offered_body = body.clone();
+            workflow_turn_replay::add_registration_offer(&mut offered_body, &change_ids);
+            let offered_receipt = register(&offered_body).await?;
+            let registration = workflow_turn_replay::Registration::confirm(
+                &offered_receipt,
+                worker_id,
+                &self.namespace,
+                task_queue,
+                change_ids,
+            )?;
+            match registration {
+                Some(accepted) => (offered_receipt, Some(accepted)),
+                None => (register(&body).await?, None),
+            }
+        } else {
+            (register(&body).await?, None)
+        };
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
         }
         if self.sticky_cache.is_some() {
-            self.confirm_sticky_registration(&response, worker_id, task_queue)
-                .await?;
+            self.confirm_sticky_registration(
+                &response,
+                worker_id,
+                task_queue,
+                staged_registration.as_ref(),
+            )
+            .await?;
         }
         if self.local_activities_enabled || self.worker_sessions_enabled {
             let compatible = response["registered"].as_bool() == Some(true)
@@ -5409,8 +5438,9 @@ impl Client {
                 if response["registered"] == true
                     && response["worker_id"].as_str() == Some(worker_id)
                 {
-                    if let Err(deregistration) =
-                        self.deregister_worker_registration(worker_id).await
+                    if let Err(deregistration) = self
+                        .deregister_workflow_registration(worker_id, staged_registration.as_ref())
+                        .await
                     {
                         return Err(Error::WorkerShutdown {
                             primary: Box::new(error),
@@ -5449,8 +5479,9 @@ impl Client {
                 if response["registered"].as_bool() == Some(true)
                     && response["worker_id"].as_str() == Some(worker_id)
                 {
-                    if let Err(deregistration) =
-                        self.deregister_worker_registration(worker_id).await
+                    if let Err(deregistration) = self
+                        .deregister_workflow_registration(worker_id, staged_registration.as_ref())
+                        .await
                     {
                         return Err(Error::WorkerShutdown {
                             primary: Box::new(error),
@@ -5482,7 +5513,10 @@ impl Client {
                 && response["namespace"].as_str() == Some(self.namespace.as_str())
                 && response["task_queue"].as_str() == Some(task_queue)
             {
-                if let Err(deregistration) = self.deregister_worker_registration(worker_id).await {
+                if let Err(deregistration) = self
+                    .deregister_workflow_registration(worker_id, staged_registration.as_ref())
+                    .await
+                {
                     return Err(Error::WorkerShutdown {
                         primary: Box::new(error),
                         deregistration: Box::new(deregistration),
@@ -5520,7 +5554,13 @@ impl Client {
         };
         let response = serde_json::from_value(response)?;
         target_support.store(target_confirmed, Ordering::SeqCst);
-        Ok((response, delivery))
+        Ok((
+            response,
+            WorkerRegistrationCapabilities {
+                staged_workflow: staged_registration,
+                activity_delivery: delivery,
+            },
+        ))
     }
 
     fn worker_supports_continue_as_new_target(&self, worker_id: &str) -> bool {
@@ -5544,8 +5584,19 @@ impl Client {
         &self,
         worker_id: &str,
     ) -> Result<WorkerDeregistrationEnvelope> {
+        self.deregister_workflow_registration(worker_id, None).await
+    }
+
+    async fn deregister_workflow_registration(
+        &self,
+        worker_id: &str,
+        staged: Option<&workflow_turn_replay::Registration>,
+    ) -> Result<WorkerDeregistrationEnvelope> {
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.remove(worker_id);
+        }
+        if let Some(staged) = staged {
+            return staged.deregister(self, worker_id).await;
         }
         let path = format!(
             "/worker/registrations/{}",
@@ -5899,6 +5950,7 @@ impl Client {
             Vec::new(),
             Vec::new(),
             None,
+            None,
         )
         .await
     }
@@ -5914,6 +5966,7 @@ impl Client {
         message_stream_cursors: Vec<Value>,
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
+        workflow_protocol: Option<&'static str>,
     ) -> Result<Value> {
         let target_supported = self.worker_supports_continue_as_new_target(lease_owner);
         let mut continuation = false;
@@ -6002,7 +6055,7 @@ impl Client {
         self.request_json(
             reqwest::Method::POST,
             &path,
-            RequestProtocol::Worker(protocol_version),
+            RequestProtocol::Worker(workflow_protocol.unwrap_or(protocol_version)),
             Some(&body),
         )
         .await
@@ -6506,16 +6559,24 @@ impl Client {
             protocol,
             RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
         );
+        let tracked_workflow_route = path == "/worker/workflow-tasks/poll"
+            || path
+                .strip_prefix("/worker/workflow-tasks/")
+                .and_then(|path| path.split_once('/'))
+                .is_some_and(|(task, operation)| {
+                    !task.is_empty()
+                        && matches!(
+                            operation,
+                            "history" | "complete" | "fail" | "cancellation-scopes/checkpoint"
+                        )
+                });
         if tracked_history
             && (self.worker_protocol_version != WorkerProtocolVersion::V120
                 || method != reqwest::Method::POST
-                || !path
-                    .strip_prefix("/worker/workflow-tasks/")
-                    .and_then(|path| path.split_once('/'))
-                    .is_some_and(|(task, operation)| !task.is_empty() && operation == "history"))
+                || !tracked_workflow_route)
         {
             return Err(Error::WorkerLoop(
-                "tracked history requires a compatible 1.20 worker and the claim history endpoint"
+                "protocol 1.24 requires a compatible 1.20 worker and a tracked workflow task endpoint"
                     .into(),
             ));
         }
@@ -9014,6 +9075,11 @@ pub struct RegisterWorkerResponse {
     pub server_capabilities: Option<Value>,
 }
 
+struct WorkerRegistrationCapabilities {
+    staged_workflow: Option<workflow_turn_replay::Registration>,
+    activity_delivery: Option<activity_delivery::Registration>,
+}
+
 /// Result of gracefully removing a worker-plane registration.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct WorkerDeregistrationEnvelope {
@@ -9682,6 +9748,9 @@ pub struct Worker {
     signal_external_workflow_supported: Arc<AtomicBool>,
     condition_input_order_supported: Arc<AtomicBool>,
     ordered_condition_claim: condition_input_order::Claim,
+    staged_patch_ids: Option<Arc<BTreeSet<String>>>,
+    staged_registration: Arc<Mutex<Option<workflow_turn_replay::Registration>>>,
+    tracked_replay: Option<Arc<workflow_turn_replay::Replay>>,
     interceptors: Arc<[interceptors::RegisteredInterceptor]>,
 }
 
@@ -9740,6 +9809,9 @@ impl Worker {
             signal_external_workflow_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
+            staged_patch_ids: None,
+            staged_registration: Arc::new(Mutex::new(None)),
+            tracked_replay: None,
             interceptors: Arc::new([]),
         }
     }
@@ -9768,6 +9840,7 @@ impl Worker {
         self.query_authority_confirmed = Arc::new(AtomicBool::new(false));
         self.update_validation_confirmed = Arc::new(AtomicBool::new(false));
         self.confirmed_parallel_policies = Arc::new(AtomicU8::new(0));
+        self.staged_registration = Arc::new(Mutex::new(None));
         self.client.reset_sticky_cache();
         self.sessions = Arc::new(Mutex::new(HashMap::new()));
         self
@@ -9776,6 +9849,14 @@ impl Worker {
     pub fn poll_timeout(mut self, timeout: Duration) -> Self {
         self.poll_timeout = timeout;
         self
+    }
+
+    /// Declare the staged workflow patch IDs this worker can replay.
+    /// An empty list opts in to workflow turns with no supported staged patches.
+    pub fn supported_patch_ids(mut self, ids: &[&str]) -> Result<Self> {
+        self.staged_patch_ids = Some(Arc::new(workflow_turn_replay::declared_ids(ids)?));
+        self.staged_registration = Arc::new(Mutex::new(None));
+        Ok(self)
     }
 
     /// Opt in to execution spans using application-owned OpenTelemetry providers.
@@ -10814,6 +10895,11 @@ impl Worker {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
         self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
+        *self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
+        let staged_offer = self.discover_staged_workflow_patches().await?;
         let group_policies = self.discover_parallel_group_policies().await?;
         self.nexus_registration_confirmed
             .store(false, Ordering::SeqCst);
@@ -10942,7 +11028,7 @@ impl Worker {
                 )
                 .await;
         }
-        let (response, activity_delivery) = self
+        let (response, negotiated) = self
             .client
             .register_worker_with_definition_fingerprints(
                 &self.worker_id,
@@ -11015,12 +11101,17 @@ impl Worker {
                         .collect(),
                 ),
                 group_policies,
+                staged_offer,
             )
             .await?;
         *self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = negotiated.staged_workflow;
+        *self
             .activity_delivery_registration
             .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = activity_delivery;
+            .map_err(|_| Error::WorkflowStatePoisoned)? = negotiated.activity_delivery;
         if response.registered {
             self.confirmed_parallel_policies
                 .store(group_policies.0, Ordering::SeqCst);
@@ -11059,6 +11150,32 @@ impl Worker {
             Ordering::SeqCst,
         );
         Ok(response)
+    }
+
+    async fn discover_staged_workflow_patches(&self) -> Result<Option<Arc<BTreeSet<String>>>> {
+        let Some(ids) = self.staged_patch_ids.as_ref().filter(|_| {
+            self.client.worker_protocol_version == WorkerProtocolVersion::V120
+                && !self.workflows.is_empty()
+        }) else {
+            return Ok(None);
+        };
+        let discovery: Value = self
+            .client
+            .retry_cluster_info(|| {
+                self.client
+                    .request_json_unresolved_with_timeout::<Value, Value>(
+                        reqwest::Method::GET,
+                        "/cluster/info",
+                        RequestProtocol::DefaultWorker,
+                        None,
+                        Duration::from_secs(5),
+                    )
+            })
+            .await?;
+        Ok(workflow_turn_replay::supports_staged_turns(
+            &discovery["worker_protocol"]["server_capabilities"],
+        )
+        .then(|| Arc::clone(ids)))
     }
 
     /// Run until shutdown or a terminal worker error occurs.
@@ -11181,6 +11298,11 @@ impl Worker {
             )));
         }
         let registered_worker_id = registration.worker_id.clone();
+        let staged_registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
         let primary = self
             .run_registered_until(stop, registration, on_registered)
             .await;
@@ -11203,8 +11325,20 @@ impl Worker {
         }
         let deregistration = self
             .client
-            .deregister_worker_registration(&registered_worker_id)
+            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref())
             .await;
+        if let Some(retired) = staged_registration.as_ref() {
+            let mut active = self
+                .staged_registration
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            if active
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(&current.token, &retired.token))
+            {
+                *active = None;
+            }
+        }
         self.sticky_registration_confirmed
             .store(false, Ordering::SeqCst);
         self.client.clear_sticky_cache()?;
@@ -11472,7 +11606,7 @@ impl Worker {
         if matches!(response, Err(Error::WorkflowHydrationFaultSettled)) {
             return Ok(ManagedPollOutcome::Handled);
         }
-        let Some((response, snapshot, pending_input)) =
+        let Some((response, snapshot, pending_input, tracked)) =
             self.settle_worker_poll_response(response).await?
         else {
             return Ok(ManagedPollOutcome::Idle);
@@ -11505,19 +11639,60 @@ impl Worker {
 
         let mut claimed_worker = self.clone();
         claimed_worker.ordered_condition_claim = pending_input;
-        let decision = match claimed_worker
-            .execute_workflow_with_local_activities(task, local_failure_details_limit)
-            .await
-        {
-            Ok(Some(decision)) => Ok(decision),
-            Ok(None) => {
-                task_metrics.outcome("expired");
-                return Ok(ManagedPollOutcome::Handled);
+        let tracked_replay = if let Some(claim) = tracked {
+            match claim.replay {
+                Ok(replay) => Ok(Some(Arc::new(replay))),
+                Err(Error::UnsupportedStagedWorkflowPatch {
+                    change_id,
+                    recorded_version,
+                }) => {
+                    self.discard_sticky_snapshot(snapshot.as_ref())?;
+                    let result = claim
+                        .registration
+                        .release_workflow(&self.client, &task, &change_id, recorded_version)
+                        .await;
+                    match result {
+                        Ok(()) => {
+                            task_metrics.outcome("released");
+                        }
+                        Err(error)
+                            if workflow_task_report_is_settled(
+                                &error,
+                                &task_id,
+                                attempt,
+                                run_id.as_deref(),
+                            ) =>
+                        {
+                            task_metrics.outcome("expired");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    return Ok(ManagedPollOutcome::Handled);
+                }
+                Err(error) => Err(error),
+            }
+        } else {
+            Ok(None)
+        };
+        let decision = match tracked_replay {
+            Ok(replay) => {
+                claimed_worker.tracked_replay = replay;
+                match claimed_worker
+                    .execute_workflow_with_local_activities(task, local_failure_details_limit)
+                    .await
+                {
+                    Ok(Some(decision)) => Ok(decision),
+                    Ok(None) => {
+                        task_metrics.outcome("expired");
+                        return Ok(ManagedPollOutcome::Handled);
+                    }
+                    Err(error) => Err(error),
+                }
             }
             Err(error) => Err(error),
         };
         let task_outcome = metrics::workflow_task_outcome(decision.as_ref().ok());
-        let settled = self
+        let settled = claimed_worker
             .settle_workflow_task_decision(
                 &task_id,
                 &lease_owner,
@@ -11596,6 +11771,10 @@ impl Worker {
         memo_updates_supported: bool,
         snapshot: Option<sticky_worker::StickySnapshot>,
     ) -> Result<ManagedPollOutcome> {
+        let protocol = self
+            .tracked_replay
+            .as_ref()
+            .map(|_| tracked_history::WORKER_PROTOCOL);
         let reported = match decision {
             Ok(decision)
                 if decision.cancellation_delivery.is_some()
@@ -11619,7 +11798,7 @@ impl Worker {
                     )
                     .await
             }
-            Ok(decision) if decision.commands.is_empty() => {
+            Ok(decision) if decision.commands.is_empty() && protocol.is_none() => {
                 // .github#525 (server#1424 rules 1, 6 and 10): the engines record
                 // a bare confirmation, so the next claim replays the settled
                 // wait. A Server that still requires a command refuses it with
@@ -11636,6 +11815,7 @@ impl Worker {
                             Some(wait),
                             Vec::new(),
                             Vec::new(),
+                            None,
                             None,
                         )
                         .await
@@ -11685,6 +11865,7 @@ impl Worker {
                         decision.message_stream_cursors,
                         decision.message_stream_waits,
                         sticky_claim,
+                        protocol,
                     )
                     .await
                 {
@@ -12278,7 +12459,7 @@ impl Worker {
         // rebuild's entry unattested.
         let replay_entry = replay_clock::attestation(&wire["task"]);
         let protected_offer = self.check_protected_query_offer(&wire["task"]);
-        let response: PollQueryTaskResponse = serde_json::from_value(wire)?;
+        let response = PollQueryTaskResponse::deserialize(&wire)?;
         if response.outcome().should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
@@ -12295,6 +12476,40 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
+        let registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
+        let observed = workflow_turn_replay::observed_replay(
+            registration.as_ref(),
+            &wire["task"],
+            &task.history_events,
+        );
+        drop(wire);
+        if let (
+            Some(registration),
+            Err(Error::UnsupportedStagedWorkflowPatch {
+                change_id,
+                recorded_version,
+            }),
+        ) = (registration.as_ref(), &observed)
+        {
+            let released = query_authority::Authority::protect(
+                authority.as_ref(),
+                self,
+                registration.release_query(&self.client, &task, change_id, *recorded_version),
+            )
+            .await;
+            if let Ok(result) = released {
+                match result {
+                    Ok(()) => task_metrics.outcome("released"),
+                    Err(error) if query_task_rejection_is_final(&error) => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            return Ok(ManagedPollOutcome::Handled);
+        }
 
         let execution = query_authority::Authority::protect(authority.as_ref(), self, async {
             protected_offer.map_err(|_| {
@@ -12304,7 +12519,16 @@ impl Worker {
                     "QueryPayloadDecodeFailed",
                 )
             })?;
-            self.execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
+            let mut worker = self.clone();
+            worker.tracked_replay = observed.map_err(|error| {
+                QueryTaskExecutionFailure::new(
+                    "query_workflow_state_unavailable",
+                    error.to_string(),
+                    "QueryWorkflowStateUnavailable",
+                )
+            })?;
+            worker
+                .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
                 .await
         })
         .await;
@@ -12742,6 +12966,10 @@ impl Worker {
                 "QueryWorkflowStateUnavailable",
             )
         })?;
+        if let Some(replay) = self.tracked_replay.as_ref() {
+            task.history_events
+                .retain(|event| !replay.defers_observation(event));
+        }
         let signal_events = query_signal_events(&task).map_err(|error| {
             QueryTaskExecutionFailure::new(
                 "query_workflow_state_unavailable",
@@ -12811,6 +13039,10 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
+                replayed_state.turn_replay = self.tracked_replay.as_deref().cloned();
+                replayed_state
+                    .staged_patch_ids
+                    .clone_from(&self.staged_patch_ids);
                 replayed_state
                     .authorize_parallel_policies(parallel_policy::Policies(
                         self.confirmed_parallel_policies.load(Ordering::SeqCst),
@@ -12856,18 +13088,26 @@ impl Worker {
                         })?;
                     invocation.future.as_mut().poll(&mut cx)
                 };
-                if workflow_context
-                    .state
-                    .lock()
-                    .map_err(|_| {
+                let read_unattested_entry = {
+                    let replayed_state = workflow_context.state.lock().map_err(|_| {
                         QueryTaskExecutionFailure::new(
                             "query_workflow_state_unavailable",
                             "workflow state poisoned",
                             "QueryWorkflowStateUnavailable",
                         )
-                    })?
-                    .read_unattested_replay_entry()
-                {
+                    })?;
+                    if let Some(turn) = replayed_state.turn_replay.as_ref() {
+                        turn.verify_completion().map_err(|error| {
+                            QueryTaskExecutionFailure::new(
+                                "query_workflow_state_unavailable",
+                                error.to_string(),
+                                "QueryWorkflowStateUnavailable",
+                            )
+                        })?;
+                    }
+                    replayed_state.read_unattested_replay_entry()
+                };
+                if read_unattested_entry {
                     // A tolerant body would otherwise answer from state the
                     // workflow task never computed.
                     return Err(QueryTaskExecutionFailure::new(
@@ -13066,8 +13306,21 @@ impl Worker {
 
     fn prepare_workflow_task_execution(
         &self,
+        task: WorkflowTask,
+        observation: Option<&CancellationRequest>,
+    ) -> Result<PreparedWorkflowTask> {
+        self.prepare_workflow_task_from_history(
+            task,
+            observation,
+            cancellation_scope::HistorySource::Worker,
+        )
+    }
+
+    fn prepare_workflow_task_from_history(
+        &self,
         mut task: WorkflowTask,
         observation: Option<&CancellationRequest>,
+        scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         if (self.allow_cancellation_scope_authoring || self.allow_cancellation_scope_delivery)
             && !self.cooperative_cancellation_enabled
@@ -13088,13 +13341,14 @@ impl Worker {
             }
         }
         validated?;
-        self.prepare_projected_workflow_task_execution(task, observation)
+        self.prepare_projected_workflow_task_execution(task, observation, scope_history)
     }
 
     fn prepare_projected_workflow_task_execution(
         &self,
         task: WorkflowTask,
         observation: Option<&CancellationRequest>,
+        scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
@@ -13141,7 +13395,7 @@ impl Worker {
             .workflows
             .get(&task.workflow_type)
             .ok_or_else(|| Error::WorkflowNotRegistered(task.workflow_type.clone()))?;
-        let passed_marked_waits = self.passed_marked_waits(&task, observation);
+        let passed_marked_waits = self.passed_marked_waits(&task, observation, scope_history);
         let input = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
         let resume_signal = decode_resume_signal(&task)?;
         let history_budget = WorkflowHistoryBudget {
@@ -13168,6 +13422,7 @@ impl Worker {
             CancellationScopeAllowance {
                 authoring: self.allow_cancellation_scope_authoring,
                 delivery: self.allow_cancellation_scope_delivery,
+                history: scope_history,
             },
         )?;
         workflow_state.authorize_parallel_policies(parallel_policy::Policies(
@@ -13191,6 +13446,10 @@ impl Worker {
         workflow_state.condition_resolution_claim =
             self.ordered_condition_claim.resolution_clock.clone();
         workflow_state.condition_resolution_passed = passed_marked_waits;
+        workflow_state.turn_replay = self.tracked_replay.as_deref().cloned();
+        workflow_state
+            .staged_patch_ids
+            .clone_from(&self.staged_patch_ids);
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -13229,6 +13488,7 @@ impl Worker {
         &self,
         task: &WorkflowTask,
         observation: Option<&CancellationRequest>,
+        scope_history: cancellation_scope::HistorySource,
     ) -> HashSet<String> {
         let claim = &self.ordered_condition_claim.resolution_clock;
         if !claim.authoring || claim.probe || observation.is_some() {
@@ -13258,7 +13518,7 @@ impl Worker {
             context,
             mut future,
             ..
-        }) = probing.prepare_projected_workflow_task_execution(prefix, None)
+        }) = probing.prepare_projected_workflow_task_execution(prefix, None, scope_history)
         else {
             return HashSet::new();
         };
@@ -13330,6 +13590,15 @@ impl Worker {
         // published, even when workflow code handled the binding error.
         if let Some(error) = ctx.take_payload_binding_fault()? {
             return Err(error);
+        }
+        if let Some(turn) = ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .turn_replay
+            .as_ref()
+        {
+            turn.verify_completion()?;
         }
         if !ctx
             .state
@@ -15315,6 +15584,16 @@ impl WorkflowContext {
         min_supported: i32,
         max_supported: i32,
     ) -> Result<i32> {
+        self.select_version(change_id, min_supported, max_supported, false)
+    }
+
+    fn select_version(
+        &self,
+        change_id: impl Into<String>,
+        min_supported: i32,
+        max_supported: i32,
+        staged: bool,
+    ) -> Result<i32> {
         let change_id = change_id.into();
         if change_id.trim().is_empty() {
             return Err(Error::NonDeterministicReplay(ReplayFailure::new(
@@ -15339,6 +15618,7 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let tracked = state.turn_replay.as_ref();
         if let Some((version, sequence)) = state.version_markers.get(&change_id).copied() {
             if let Some(RecordedCommand::VersionMarker {
                 sequence: alias_sequence,
@@ -15346,7 +15626,9 @@ impl WorkflowContext {
                 version: alias_version,
             }) = state.recorded_commands.get(state.command_cursor)
             {
-                if alias_change_id == &change_id {
+                if alias_change_id == &change_id
+                    && tracked.is_none_or(|turn| turn.marker_is_in_current_turn(*alias_sequence))
+                {
                     if *alias_version != version {
                         return Err(invalid_recorded_history(
                             "version_marker_conflict",
@@ -15374,7 +15656,35 @@ impl WorkflowContext {
             return Ok(version);
         }
 
-        if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
+        let recorded = state.recorded_commands.get(state.command_cursor).cloned();
+        if let Some(turn) = tracked.filter(|turn| staged && turn.has_patch(&change_id)) {
+            let recorded_here = matches!(&recorded, Some(RecordedCommand::VersionMarker {
+                sequence, change_id: recorded_change, ..
+            }) if recorded_change == &change_id && turn.marker_is_in_current_turn(*sequence));
+            if !recorded_here {
+                let (version, record) = turn.patch_decision(&change_id);
+                if record {
+                    state.record_version(&change_id, version, min_supported, max_supported);
+                }
+                state.version_markers.insert(change_id, (version, 0));
+                return Ok(version);
+            }
+        }
+        if tracked.is_none()
+            && staged
+            && state
+                .staged_patch_ids
+                .as_ref()
+                .is_some_and(|ids| ids.contains(&change_id))
+            && !matches!(&recorded, Some(RecordedCommand::VersionMarker {
+                change_id: recorded_change, ..
+            }) if recorded_change == &change_id)
+        {
+            state.version_markers.insert(change_id, (-1, 0));
+            return Ok(-1);
+        }
+
+        if let Some(recorded) = recorded {
             return match recorded {
                 RecordedCommand::VersionMarker {
                     sequence,
@@ -15382,6 +15692,15 @@ impl WorkflowContext {
                     version,
                     ..
                 } => {
+                    if tracked.is_some_and(|turn| !turn.marker_is_in_current_turn(sequence)) {
+                        return Err(invalid_recorded_history(
+                            "workflow_turn_mismatch",
+                            sequence,
+                            "a marker from the active replay turn",
+                            "a marker from another turn",
+                            "the version marker was reached in a different logical turn",
+                        ));
+                    }
                     if recorded_change_id != change_id {
                         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                             "version_change_id_mismatch",
@@ -15433,14 +15752,7 @@ impl WorkflowContext {
         }
 
         let version = max_supported;
-        state.replay_clock.unavailable();
-        state.commands.push(json!({
-            "type": "record_version_marker",
-            "change_id": change_id,
-            "version": version,
-            "min_supported": min_supported,
-            "max_supported": max_supported,
-        }));
+        state.record_version(&change_id, version, min_supported, max_supported);
         // Sequence numbers are assigned by the server. Zero identifies a marker
         // selected in this uncommitted decision batch for duplicate-call checks.
         state.version_markers.insert(change_id, (version, 0));
@@ -15449,12 +15761,12 @@ impl WorkflowContext {
 
     /// Record or replay the standard `-1` (legacy) / `1` (patched) marker.
     pub fn patched(&self, change_id: impl Into<String>) -> Result<bool> {
-        Ok(self.get_version(change_id, -1, 1)? == 1)
+        Ok(self.select_version(change_id, -1, 1, true)? == 1)
     }
 
     /// Keep a patch marker in history after the legacy branch has been removed.
     pub fn deprecate_patch(&self, change_id: impl Into<String>) -> Result<()> {
-        self.get_version(change_id, -1, 1).map(|_| ())
+        self.select_version(change_id, -1, 1, true).map(|_| ())
     }
 
     /// Merge non-indexed workflow memo metadata through durable history.
@@ -15782,6 +16094,7 @@ fn is_authored_command_open_event(event: &HistoryEvent) -> bool {
 struct CancellationScopeAllowance {
     authoring: bool,
     delivery: bool,
+    history: cancellation_scope::HistorySource,
 }
 
 #[derive(Debug)]
@@ -15824,6 +16137,8 @@ struct WorkflowState {
     next_signal_positions: HashMap<String, usize>,
     matched_recorded_pending: bool,
     version_markers: HashMap<String, (i32, u64)>,
+    turn_replay: Option<workflow_turn_replay::Replay>,
+    staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     workflow_command_identity: String,
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
@@ -15942,6 +16257,30 @@ impl RecordedContinueAsNew {
 }
 
 impl WorkflowState {
+    fn consume_turn_signal(
+        &mut self,
+        receipt: Option<u64>,
+        parallel_path: &[ParallelGroupMetadata],
+    ) -> Result<()> {
+        if parallel_path.is_empty() {
+            if let Some(turn) = self.turn_replay.as_mut() {
+                turn.consume_signal(receipt)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn record_version(&mut self, change_id: &str, version: i32, min: i32, max: i32) {
+        self.replay_clock.unavailable();
+        self.commands.push(json!({
+            "type": "record_version_marker",
+            "change_id": change_id,
+            "version": version,
+            "min_supported": min,
+            "max_supported": max,
+        }));
+    }
+
     fn authorize_parallel_policies(&mut self, policies: parallel_policy::Policies) -> Result<()> {
         self.recorded_parallel_policies.check_supported(policies)?;
         self.parallel_policies = policies;
@@ -16026,6 +16365,7 @@ impl WorkflowState {
             CancellationScopeAllowance {
                 authoring: allow_cancellation_scope_authoring,
                 delivery: false,
+                history: cancellation_scope::HistorySource::Worker,
             },
         )
     }
@@ -16042,6 +16382,7 @@ impl WorkflowState {
         let CancellationScopeAllowance {
             authoring: allow_cancellation_scope_authoring,
             delivery: allow_cancellation_scope_delivery,
+            history: scope_history,
         } = scopes;
         // The history budget counts every committed event, including any
         // the run's close recorded.
@@ -16053,9 +16394,10 @@ impl WorkflowState {
             allow_cancellation_scope_delivery,
         )?;
         let scopes = if allow_cancellation_scope_authoring {
-            cancellation_scope::CancellationScopeHistory::read(
+            cancellation_scope::CancellationScopeHistory::read_from(
                 &history,
                 run_id.as_deref().unwrap_or_default(),
+                scope_history,
             )?
         } else {
             cancellation_scope::CancellationScopeHistory::default()
@@ -16247,6 +16589,8 @@ impl WorkflowState {
             next_signal_positions: HashMap::new(),
             matched_recorded_pending: false,
             version_markers: HashMap::new(),
+            turn_replay: None,
+            staged_patch_ids: None,
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
             message_stream_messages: HashMap::new(),
@@ -17850,15 +18194,23 @@ impl ParallelCall {
                 }
             }
             if let Some((ordinal, index, error)) = ordered.into_iter().min_by_key(|entry| entry.0) {
-                return Poll::Ready(Err(self.failed_group(
-                    &mut state,
-                    index,
-                    error,
-                    Some(ordinal),
-                )));
+                return self.failed_group(&mut state, index, error, Some(ordinal));
             }
-        } else if let Some((index, error)) = failures.into_iter().next() {
-            return Poll::Ready(Err(self.failed_group(&mut state, index, error, None)));
+        } else if !failures.is_empty() {
+            let mut failures = failures.into_iter();
+            let failure = match state.turn_replay.as_ref() {
+                Some(turn) if self.activity_only() => failures.find(|(index, _)| {
+                    turn.has_group_outcome_application(self.leaves[*index].sequence)
+                }),
+                Some(turn) if self.child_only() => failures.min_by_key(|(index, _)| {
+                    !turn.has_group_outcome_application(self.leaves[*index].sequence)
+                }),
+                _ => failures.next(),
+            };
+            return match failure {
+                Some((index, error)) => self.failed_group(&mut state, index, error, None),
+                None => Poll::Pending,
+            };
         }
 
         if pending {
@@ -17869,6 +18221,17 @@ impl ParallelCall {
             .iter()
             .map(|leaf| leaf.sequence)
             .collect::<Vec<_>>();
+        if let Some(turn) = state.turn_replay.as_mut() {
+            let timer_group = self
+                .leaves
+                .iter()
+                .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)));
+            if (timer_group || self.activity_only())
+                && !turn.consume_group_applications(&sequences)?
+            {
+                return Poll::Pending;
+            }
+        }
         state.consume_replay_group(&sequences, None);
         Poll::Ready(Ok(()))
     }
@@ -17879,17 +18242,28 @@ impl ParallelCall {
         index: usize,
         cause: Error,
         ordinal: Option<u64>,
-    ) -> Error {
+    ) -> Poll<Result<()>> {
         let failed = &self.leaves[index];
+        let tracked_group = self.activity_only()
+            || (self.child_only()
+                && matches!(&cause, Error::ChildWorkflowFailed(failure)
+                    if failure.kind == ChildWorkflowFailureKind::Cancelled));
+        if let Some(turn) = state.turn_replay.as_mut().filter(|_| tracked_group) {
+            if !turn.consume_group_applications(&[failed.sequence])? {
+                return Poll::Pending;
+            }
+        }
+        let tracked = state.turn_replay.as_ref().filter(|_| tracked_group);
         let completed = self
             .leaves
             .iter()
             .filter(|leaf| {
-                ordinal.is_none_or(|failure| {
-                    state
-                        .recorded_parallel_policies
-                        .completed_before(leaf.sequence, failure)
-                })
+                tracked.is_none_or(|turn| turn.group_outcome_is_visible(leaf.sequence))
+                    && ordinal.is_none_or(|failure| {
+                        state
+                            .recorded_parallel_policies
+                            .completed_before(leaf.sequence, failure)
+                    })
             })
             .filter_map(|leaf| {
                 leaf.result
@@ -17917,13 +18291,25 @@ impl ParallelCall {
             replay_clock::GroupFailure::Legacy(failed.sequence)
         };
         state.consume_replay_group(&sequences, Some(clock_failure));
-        Error::ParallelFailed(ParallelFailure {
+        Poll::Ready(Err(Error::ParallelFailed(ParallelFailure {
             group_id,
             member_path: failed.member_path.clone(),
             group_path: failed.group_path.clone(),
             completed,
             cause: Box::new(cause),
-        })
+        })))
+    }
+
+    fn activity_only(&self) -> bool {
+        self.leaves
+            .iter()
+            .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)))
+    }
+
+    fn child_only(&self) -> bool {
+        self.leaves
+            .iter()
+            .all(|leaf| matches!(leaf.call, ParallelLeafCall::ChildWorkflow(_)))
     }
 
     fn poll_avro_value(
@@ -18649,6 +19035,13 @@ impl Future for SelectCall {
                 .collect::<Vec<_>>();
             if let Err(error) = validate_selection_cancellations_for_handles(&state, &handles) {
                 return Poll::Ready(Err(error));
+            }
+            if member.kind == "timer" {
+                if let Some(turn) = &mut state.turn_replay {
+                    if !turn.consume_group_applications(&[resolution.sequence])? {
+                        return Poll::Pending;
+                    }
+                }
             }
             state.selection_marker_cursor += 1;
             (handles, resolution)
@@ -19698,6 +20091,17 @@ impl ActivityCall {
                         Ok(false) => {}
                         Err(error) => return Poll::Ready(Err(error)),
                     }
+                    if outcome.is_some()
+                        && !self.local
+                        && self.parallel_group_path.is_empty()
+                        && !matches!(&outcome, Some(Err(failure)) if failure.kind == ActivityFailureKind::Cancelled)
+                    {
+                        if let Some(turn) = state.turn_replay.as_mut() {
+                            if let Err(error) = turn.consume_activity(sequence) {
+                                return Poll::Ready(Err(error));
+                            }
+                        }
+                    }
                     state.command_cursor += 1;
                     if let Some(outcome) = outcome {
                         state.consume_replay_sequence(sequence, &self.parallel_group_path);
@@ -19912,6 +20316,13 @@ impl TimerCall {
                         }
                         Ok(false) => {}
                         Err(error) => return Poll::Ready(Err(error)),
+                    }
+                    if fired && self.parallel_group_path.is_empty() {
+                        if let Some(turn) = state.turn_replay.as_mut() {
+                            if let Err(error) = turn.consume_timer(sequence) {
+                                return Poll::Ready(Err(error));
+                            }
+                        }
                     }
                     state.command_cursor += 1;
                     if fired {
@@ -20160,6 +20571,13 @@ impl Future for ConditionWaitCall {
             // Only the logical wait's final physical result moves the replay
             // clock; an orphaned earlier timeout in a reopen chain does not.
             if let (Some(result), Some(sequence)) = (result, previous_sequence) {
+                if !pending_delivery && self.parallel_group_path.is_empty() {
+                    if let Some(turn) = state.turn_replay.as_mut() {
+                        if let Err(error) = turn.consume_condition(sequence) {
+                            return Poll::Ready(Err(error));
+                        }
+                    }
+                }
                 state.consume_condition_result(
                     sequence,
                     result == ConditionWaitResult::Satisfied,
@@ -21210,6 +21628,11 @@ impl SignalCall {
                     }
                     state.command_cursor += 1;
                     if let Some(value) = value {
+                        if let Err(error) = state
+                            .consume_turn_signal(value.history_sequence, &self.parallel_group_path)
+                        {
+                            return Poll::Ready(Err(error));
+                        }
                         state.consume_signal_delivery(Some(sequence), &self.parallel_group_path);
                         return Poll::Ready(Ok(value));
                     }
@@ -21222,6 +21645,12 @@ impl SignalCall {
                             .resume_signal
                             .take()
                             .expect("matching resume signal is present");
+                        if let Err(error) = state.consume_turn_signal(
+                            signal.arguments.history_sequence,
+                            &self.parallel_group_path,
+                        ) {
+                            return Poll::Ready(Err(error));
+                        }
                         state.consume_signal_delivery(None, &self.parallel_group_path);
                         return Poll::Ready(Ok(signal.arguments));
                     }
@@ -21264,6 +21693,11 @@ impl SignalCall {
                 .resume_signal
                 .take()
                 .expect("matching resume signal is present");
+            if let Err(error) = state
+                .consume_turn_signal(signal.arguments.history_sequence, &self.parallel_group_path)
+            {
+                return Poll::Ready(Err(error));
+            }
             state.consume_signal_delivery(None, &self.parallel_group_path);
             return Poll::Ready(Ok(signal.arguments));
         }
@@ -24826,6 +25260,309 @@ mod tests {
             event_type: event_type.to_string(),
             payload,
             raw: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn tracked_timer_advances_patch_replay_only_when_its_result_is_consumed() {
+        tracked_result_advances_patch_turn(false);
+    }
+
+    #[test]
+    fn tracked_activity_advances_patch_replay_only_when_its_result_is_consumed() {
+        tracked_result_advances_patch_turn(true);
+    }
+
+    fn tracked_result_advances_patch_turn(activity: bool) {
+        use crate::tracked_history::{
+            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
+            WorkflowTaskInput, WorkflowTaskTurn,
+        };
+
+        let mut events = vec![history_event("WorkflowStarted", json!({}))];
+        if activity {
+            events.extend([
+                history_event(
+                    "ActivityScheduled",
+                    json!({"sequence":1,"activity_type":"example"}),
+                ),
+                history_event(
+                    "ActivityCompleted",
+                    json!({
+                        "sequence":1, "activity_type":"example",
+                        "result": encode_value_envelope(&json!(7), DEFAULT_CODEC).unwrap(),
+                    }),
+                ),
+            ]);
+        } else {
+            events.extend([
+                history_event(
+                    "TimerScheduled",
+                    json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
+                ),
+                history_event(
+                    "TimerFired",
+                    json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
+                ),
+            ]);
+        }
+        for (index, event) in events.iter_mut().enumerate() {
+            event.raw.insert("sequence".into(), json!(index + 1));
+        }
+        let current_turn = WorkflowTaskTurn {
+            turn_sequence: 2,
+            history_start_sequence: 3,
+            history_end_sequence: None,
+        };
+        let history = TrackedWorkflowTaskHistory {
+            task_id: "task".into(),
+            workflow_task_attempt: 1,
+            last_history_sequence: 3,
+            current_turn,
+            events,
+            turns: vec![
+                WorkflowTaskTurn {
+                    turn_sequence: 1,
+                    history_start_sequence: 1,
+                    history_end_sequence: Some(2),
+                },
+                current_turn,
+            ],
+            applications: Vec::new(),
+            pending_input: Some(WorkflowTaskInput {
+                history_sequence: 3,
+                turn_sequence: 2,
+            }),
+            pending_group_inputs: Vec::new(),
+            staged_patch_state: Some(StagedWorkflowPatchState {
+                turn_sequence: 2,
+                states: BTreeMap::from([
+                    ("legacy".into(), StagedPatchReadiness::Active),
+                    ("fresh".into(), StagedPatchReadiness::Active),
+                    ("inactive".into(), StagedPatchReadiness::Inactive),
+                ]),
+            }),
+        };
+        let ctx = workflow_context(history.events.clone());
+        let declared = BTreeSet::from(["legacy".into(), "fresh".into(), "inactive".into()]);
+        ctx.state.lock().unwrap().turn_replay =
+            Some(workflow_turn_replay::Replay::from_claim(&history, &declared).unwrap());
+        assert!(!ctx.patched("legacy").unwrap());
+        assert!(ctx.take_commands().unwrap().is_empty());
+
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        if activity {
+            let mut call = Box::pin(ctx.activity("example", json!([])));
+            assert!(matches!(
+                call.as_mut().poll(&mut task_context),
+                Poll::Ready(Ok(value)) if value == json!(7)
+            ));
+        } else {
+            let mut sleep = Box::pin(ctx.sleep(Duration::from_secs(5)));
+            assert!(matches!(
+                sleep.as_mut().poll(&mut task_context),
+                Poll::Ready(Ok(()))
+            ));
+        }
+        assert!(!ctx.patched("legacy").unwrap());
+        assert!(ctx.patched("fresh").unwrap());
+        assert!(!ctx.patched("inactive").unwrap());
+        let commands = ctx.take_commands().unwrap();
+        assert_eq!(commands.len(), 2);
+        assert_eq!(commands[0]["change_id"], "fresh");
+        assert_eq!(commands[0]["version"], 1);
+        assert_eq!(commands[1]["change_id"], "inactive");
+        assert_eq!(commands[1]["version"], -1);
+    }
+
+    #[test]
+    fn tracked_fail_fast_group_uses_its_recorded_failure_and_advances_the_patch_turn() {
+        use crate::tracked_history::{
+            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
+            WorkflowTaskInput, WorkflowTaskTurn,
+        };
+
+        let member = |event, index, name| {
+            parallel_history_event(
+                event,
+                index as u64 + 1,
+                "activity_type",
+                name,
+                vec![parallel_path_entry("activity", 1, 2, index)],
+                None,
+            )
+        };
+        let mut events = vec![
+            history_event("WorkflowStarted", json!({})),
+            member("ActivityScheduled", 0, "late"),
+            member("ActivityScheduled", 1, "first-failure"),
+            member("ActivityFailed", 1, "first-failure"),
+            member("ActivityFailed", 0, "late"),
+        ];
+        for (index, event) in events.iter_mut().enumerate() {
+            event.raw.insert("sequence".into(), json!(index + 1));
+        }
+        let current_turn = WorkflowTaskTurn {
+            turn_sequence: 2,
+            history_start_sequence: 5,
+            history_end_sequence: None,
+        };
+        let application = WorkflowTaskInput {
+            history_sequence: 4,
+            turn_sequence: 2,
+        };
+        // An unbound outcome stays pending. A pending or checkpointed
+        // application selects the same failure before the patch is evaluated.
+        for (pending, applied) in [
+            (vec![], vec![]),
+            (vec![application], vec![]),
+            (vec![], vec![application]),
+        ] {
+            let bound = !pending.is_empty() || !applied.is_empty();
+            let history = TrackedWorkflowTaskHistory {
+                task_id: "task".into(),
+                workflow_task_attempt: 1,
+                last_history_sequence: 5,
+                current_turn,
+                events: events.clone(),
+                turns: vec![
+                    WorkflowTaskTurn {
+                        turn_sequence: 1,
+                        history_start_sequence: 1,
+                        history_end_sequence: Some(3),
+                    },
+                    current_turn,
+                ],
+                applications: applied,
+                pending_input: None,
+                pending_group_inputs: pending,
+                staged_patch_state: Some(StagedWorkflowPatchState {
+                    turn_sequence: 2,
+                    states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
+                }),
+            };
+            let ctx = workflow_context(history.events.clone());
+            let replay = workflow_turn_replay::Replay::from_claim(
+                &history,
+                &BTreeSet::from(["pricing".into()]),
+            )
+            .unwrap();
+            ctx.state.lock().unwrap().turn_replay = Some(replay);
+            let mut call = Box::pin(ctx.parallel(vec![
+                ParallelOperation::activity("late", json!([])),
+                ParallelOperation::activity("first-failure", json!([])),
+            ]));
+            let mut task_context = TaskContext::from_waker(noop_waker_ref());
+
+            let outcome = call.as_mut().poll(&mut task_context);
+            if bound {
+                let Poll::Ready(Err(Error::ParallelFailed(failure))) = outcome else {
+                    panic!("the recorded terminal member should fail its group");
+                };
+                assert_eq!(failure.member_path, [1]);
+                assert!(matches!(*failure.cause, Error::ActivityFailed(_)));
+            } else {
+                assert!(matches!(outcome, Poll::Pending));
+            }
+            assert_eq!(ctx.patched("pricing").unwrap(), bound);
+        }
+    }
+
+    #[test]
+    fn tracked_child_group_uses_the_cancellation_bound_to_the_applying_turn() {
+        use crate::tracked_history::{
+            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
+            WorkflowTaskInput, WorkflowTaskTurn,
+        };
+
+        let member = |event, index, name| {
+            parallel_history_event(
+                event,
+                index as u64 + 1,
+                "child_workflow_type",
+                name,
+                vec![parallel_path_entry("child", 1, 2, index)],
+                None,
+            )
+        };
+        let mut events = vec![
+            history_event("WorkflowStarted", json!({})),
+            member("ChildWorkflowScheduled", 0, "late-child"),
+            member("ChildWorkflowScheduled", 1, "first-child"),
+            member("ChildRunCancelled", 1, "first-child"),
+            member("ChildRunCancelled", 0, "late-child"),
+        ];
+        for (index, event) in events.iter_mut().enumerate() {
+            event.raw.insert("sequence".into(), json!(index + 1));
+        }
+        let current_turn = WorkflowTaskTurn {
+            turn_sequence: 2,
+            history_start_sequence: 4,
+            history_end_sequence: None,
+        };
+        let cancellation = WorkflowTaskInput {
+            history_sequence: 4,
+            turn_sequence: 2,
+        };
+        for (pending, applied) in [
+            (vec![], vec![]),
+            (vec![cancellation], vec![]),
+            (vec![], vec![cancellation]),
+        ] {
+            let bound = !pending.is_empty() || !applied.is_empty();
+            let history = TrackedWorkflowTaskHistory {
+                task_id: "task".into(),
+                workflow_task_attempt: 1,
+                last_history_sequence: 5,
+                current_turn,
+                events: events.clone(),
+                turns: vec![
+                    WorkflowTaskTurn {
+                        turn_sequence: 1,
+                        history_start_sequence: 1,
+                        history_end_sequence: Some(3),
+                    },
+                    current_turn,
+                ],
+                applications: applied,
+                pending_input: None,
+                pending_group_inputs: pending,
+                staged_patch_state: Some(StagedWorkflowPatchState {
+                    turn_sequence: 2,
+                    states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
+                }),
+            };
+            let ctx = workflow_context(history.events.clone());
+            ctx.state.lock().unwrap().turn_replay = Some(
+                workflow_turn_replay::Replay::from_claim(
+                    &history,
+                    &BTreeSet::from(["pricing".into()]),
+                )
+                .unwrap(),
+            );
+            let child = |name| {
+                ParallelOperation::child_workflow(
+                    name,
+                    ChildWorkflowOptions::new("child-workers"),
+                    json!([]),
+                )
+            };
+            let mut call = Box::pin(ctx.parallel(vec![child("late-child"), child("first-child")]));
+            let mut task_context = TaskContext::from_waker(noop_waker_ref());
+            let outcome = call.as_mut().poll(&mut task_context);
+            if bound {
+                let Poll::Ready(Err(Error::ParallelFailed(failure))) = outcome else {
+                    panic!("the bound child cancellation should settle its group");
+                };
+                assert_eq!(failure.member_path, [1]);
+                let Error::ChildWorkflowFailed(child) = *failure.cause else {
+                    panic!("the group should retain the typed child cancellation");
+                };
+                assert_eq!(child.kind, ChildWorkflowFailureKind::Cancelled);
+            } else {
+                assert!(matches!(outcome, Poll::Pending));
+            }
+            assert_eq!(ctx.patched("pricing").unwrap(), bound);
         }
     }
 
