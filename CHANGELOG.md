@@ -1,5 +1,20 @@
 # Changelog
 
+## 5.7.0
+
+### Added
+
+- Native workers can negotiate provisional remote activity delivery with
+  Native Server 3.39.0. When shutdown begins before admission, the worker can
+  release the delivery so a replacement continues the same activity on its
+  original application attempt. The SDK uses the ordinary delivery protocol
+  when the Server advertises the earlier capability set. (#453)
+
+- Rust clients can read snapshot-bound workflow task history on negotiated
+  protocol 1.24 claims. The reader checks that every page belongs to the same
+  task attempt and history cut. Clients can also request an explicit portable
+  history export revision. (#467, #468)
+
 ## 5.6.0
 
 ### Added
