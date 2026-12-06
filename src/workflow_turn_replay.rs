@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 const CAPABILITIES: [&str; 2] = ["workflow_task_turns", "staged_workflow_patches"];
+const GROUPED_INPUTS: &str = "grouped_workflow_turn_inputs";
 pub(super) const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
 
 #[derive(Clone)]
@@ -50,7 +51,7 @@ pub(super) fn supports_staged_turns(values: &Value) -> bool {
 }
 
 pub(super) fn add_registration_offer(body: &mut Value, change_ids: &BTreeSet<String>) {
-    for name in CAPABILITIES {
+    for name in CAPABILITIES.into_iter().chain([GROUPED_INPUTS]) {
         body["capability_manifest"][name] = serde_json::json!({
             "supported": true,
             "minimum_protocol_version": WORKER_PROTOCOL,
