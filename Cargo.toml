@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow"
-version = "5.8.0"
+version = "5.9.0"
 edition = "2021"
 description = "Rust client and worker SDK for Durable Workflow Cloud and self-hosted Server"
 license = "MIT"
@@ -29,7 +29,7 @@ include = [
 ]
 
 [package.metadata.durable-workflow]
-product-train = "5.8.0"
+product-train = "5.9.0"
 compatibility-authority = "protocol-manifests"
 supported-server-versions = "2.0.0"
 supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2" }
