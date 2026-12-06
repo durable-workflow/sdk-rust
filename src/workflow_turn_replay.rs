@@ -257,6 +257,7 @@ pub(super) struct Replay {
     input_fault: Option<ReplayFailure>,
     timers: BTreeMap<u64, u64>,
     activities: BTreeMap<u64, u64>,
+    grouped_children: BTreeMap<u64, u64>,
     signal_receipts: BTreeMap<u64, u64>,
     condition_applications: BTreeMap<u64, u64>,
     markers: BTreeMap<u64, u64>,
@@ -358,7 +359,7 @@ impl Replay {
                 .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| events.get(index))
                 .ok_or_else(|| fault(Some(input.history_sequence), "applied input has no event"))?;
-            if !is_application_event(&event.event_type) {
+            if !is_application_event(event) {
                 return Err(fault(
                     Some(input.history_sequence),
                     "an applied input references a non-application event",
@@ -418,6 +419,7 @@ impl Replay {
         }
         let mut timers = BTreeMap::new();
         let mut activities = BTreeMap::new();
+        let mut grouped_children = BTreeMap::new();
         let mut markers = BTreeMap::new();
         let mut signal_receipts = BTreeMap::new();
         let mut update_receipts = BTreeMap::new();
@@ -493,6 +495,15 @@ impl Replay {
                 "VersionMarkerRecorded" => &mut markers,
                 "TimerFired" if !is_internal_timer_event(event) => &mut timers,
                 "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" => &mut activities,
+                "ChildRunCompleted" | "ChildRunFailed" | "ChildRunCancelled"
+                | "ChildRunTerminated"
+                    if event.payload["parallel_group_path"]
+                        .as_array()
+                        .and_then(|path| path.first())
+                        .is_some_and(|group| group["parallel_group_kind"] == "child") =>
+                {
+                    &mut grouped_children
+                }
                 _ => continue,
             };
             let Some(sequence) = durable_event_sequence(event) else {
@@ -514,6 +525,7 @@ impl Replay {
             input_fault: None,
             timers,
             activities,
+            grouped_children,
             signal_receipts,
             condition_applications,
             markers,
@@ -539,7 +551,7 @@ impl Replay {
                 let event = self
                     .timers
                     .get(sequence)
-                    .or_else(|| self.activities.get(sequence))?;
+                    .or_else(|| self.group_outcome(sequence))?;
                 self.inputs.get(event).map(|turn| (*turn, *event))
             })
             .collect();
@@ -550,16 +562,20 @@ impl Replay {
         Ok(!applications.is_empty())
     }
 
-    pub(super) fn has_activity_application(&self, command_sequence: u64) -> bool {
-        self.activities
-            .get(&command_sequence)
+    pub(super) fn has_group_outcome_application(&self, command_sequence: u64) -> bool {
+        self.group_outcome(&command_sequence)
             .is_some_and(|event| self.inputs.contains_key(event))
     }
 
-    pub(super) fn activity_outcome_is_visible(&self, command_sequence: u64) -> bool {
-        self.activities
-            .get(&command_sequence)
+    pub(super) fn group_outcome_is_visible(&self, command_sequence: u64) -> bool {
+        self.group_outcome(&command_sequence)
             .is_some_and(|event| *event <= self.turns[self.current].history_start_sequence)
+    }
+
+    fn group_outcome(&self, command_sequence: &u64) -> Option<&u64> {
+        self.activities
+            .get(command_sequence)
+            .or_else(|| self.grouped_children.get(command_sequence))
     }
 
     pub(super) fn consume_activity(&mut self, sequence: u64) -> Result<()> {

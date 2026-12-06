@@ -2,8 +2,9 @@
 use durable_workflow::{
     json,
     testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
-    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, Client, Error, ParallelOperation,
-    UpdateRejection, Worker, WorkflowResultOptions,
+    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, ChildWorkflowFailureKind,
+    ChildWorkflowOptions, Client, Error, ParallelOperation, UpdateRejection, Worker,
+    WorkflowCommandOptions, WorkflowResultOptions,
 };
 use std::time::Duration;
 
@@ -493,6 +494,151 @@ async fn native_worker_replays_both_coalesced_activity_group_inputs() {
             && event["payload"]["version"] == 1
             && event["payload"]["staged_workflow_patch"] == true));
     let history = WorkflowHistory::from_tracked_export(export, &["pricing"]).unwrap();
+    assert!(
+        WorkflowEnvironment::from_worker(worker)
+            .replay(&history)
+            .unwrap()
+            .completed
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Native Server with terminal child cancellations in grouped workflow turn inputs"]
+async fn native_worker_replays_a_child_cancellation_coalesced_with_an_activity_group() {
+    assert_eq!(
+        std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
+        Ok("1"),
+    );
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!(
+        "rust-staged-child-cancellation-{}",
+        durable_workflow::Uuid::new_v4()
+    );
+    let mut worker = Worker::new(client.clone(), &queue)
+        .worker_id(&queue)
+        .poll_timeout(Duration::from_millis(10))
+        .supported_patch_ids(&["pricing"])
+        .unwrap();
+    worker.register_workflow("staged-child-cancellation", |ctx, _| async move {
+        let activities = ctx.parallel(vec![
+            ParallelOperation::activity("echo", json!([1])),
+            ParallelOperation::activity("echo", json!([2])),
+        ]);
+        let children = ctx.parallel(vec![
+            ParallelOperation::child_workflow(
+                "later-child",
+                ChildWorkflowOptions::new("separate-child-workers"),
+                json!([]),
+            ),
+            ParallelOperation::child_workflow(
+                "first-child",
+                ChildWorkflowOptions::new("separate-child-workers"),
+                json!([]),
+            ),
+        ]);
+        let (activities, children) = tokio::join!(biased; activities, children);
+        activities?;
+        let Err(Error::ParallelFailed(failure)) = children else {
+            panic!("the child group should settle with its recorded cancellation");
+        };
+        assert_eq!(failure.member_path, [1]);
+        let Error::ChildWorkflowFailed(child) = *failure.cause else {
+            panic!("the group should retain the typed child failure");
+        };
+        assert_eq!(child.kind, ChildWorkflowFailureKind::Cancelled);
+        Ok(json!(ctx.patched("pricing")?))
+    });
+    assert_eq!(
+        worker.register().await.unwrap().protocol_version.as_deref(),
+        Some("1.24")
+    );
+    activate_pricing_patch(&endpoint, &token, &queue).await;
+    let activity_worker = format!("{queue}-activity");
+    client
+        .register_worker(&activity_worker, &queue, vec![], vec!["echo".into()], 1, 1)
+        .await
+        .unwrap();
+    let run = client
+        .start_workflow("staged-child-cancellation", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    for _ in 0..2 {
+        let task = client
+            .poll_activity_task(&activity_worker, &queue, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .expect("both activities were scheduled");
+        client
+            .complete_activity_task(
+                &task.task_id,
+                task.activity_attempt_id.as_deref().unwrap(),
+                task.lease_owner.as_deref().unwrap(),
+                1,
+                &task.payload_codec,
+            )
+            .await
+            .unwrap();
+    }
+
+    let run_id = run.run_id.as_deref().unwrap();
+    let export = || {
+        client.export_workflow_history_with_revision(
+            &run.workflow_id,
+            run_id,
+            HistoryExportRevision::WorkflowTurns,
+        )
+    };
+    let started = export().await.unwrap();
+    for name in ["first-child", "later-child"] {
+        let child = &started["history_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| {
+                event["type"] == "ChildWorkflowScheduled"
+                    && event["payload"]["child_workflow_type"] == name
+            })
+            .unwrap()["payload"];
+        client
+            .cancel_workflow(
+                child["child_workflow_instance_id"].as_str().unwrap(),
+                WorkflowCommandOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(run.describe().await.unwrap().is_terminal());
+    assert_eq!(
+        run.result(WorkflowResultOptions::default()).await.unwrap(),
+        json!(true)
+    );
+
+    let completed = export().await.unwrap();
+    let events = completed["history_events"].as_array().unwrap();
+    let activity = events
+        .iter()
+        .rfind(|event| event["type"] == "ActivityCompleted")
+        .unwrap();
+    let child = events
+        .iter()
+        .find(|event| event["type"] == "ChildRunCancelled")
+        .unwrap();
+    assert_eq!(child["payload"]["child_workflow_type"], "first-child");
+    assert_eq!(
+        completed["workflow_task_turn_inputs"],
+        json!([
+            {"history_sequence": activity["sequence"], "turn_sequence": 2},
+            {"history_sequence": child["sequence"], "turn_sequence": 2}
+        ])
+    );
+    let history = WorkflowHistory::from_tracked_export(completed, &["pricing"]).unwrap();
     assert!(
         WorkflowEnvironment::from_worker(worker)
             .replay(&history)

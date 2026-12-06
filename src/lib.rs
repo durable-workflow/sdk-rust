@@ -18198,10 +18198,14 @@ impl ParallelCall {
             }
         } else if !failures.is_empty() {
             let mut failures = failures.into_iter();
-            let failure = match state.turn_replay.as_ref().filter(|_| self.activity_only()) {
-                Some(turn) => failures
-                    .find(|(index, _)| turn.has_activity_application(self.leaves[*index].sequence)),
-                None => failures.next(),
+            let failure = match state.turn_replay.as_ref() {
+                Some(turn) if self.activity_only() => failures.find(|(index, _)| {
+                    turn.has_group_outcome_application(self.leaves[*index].sequence)
+                }),
+                Some(turn) if self.child_only() => failures.min_by_key(|(index, _)| {
+                    !turn.has_group_outcome_application(self.leaves[*index].sequence)
+                }),
+                _ => failures.next(),
             };
             return match failure {
                 Some((index, error)) => self.failed_group(&mut state, index, error, None),
@@ -18240,25 +18244,21 @@ impl ParallelCall {
         ordinal: Option<u64>,
     ) -> Poll<Result<()>> {
         let failed = &self.leaves[index];
-        let tracked_activity_group = self.activity_only();
-        if let Some(turn) = state
-            .turn_replay
-            .as_mut()
-            .filter(|_| tracked_activity_group)
-        {
+        let tracked_group = self.activity_only()
+            || (self.child_only()
+                && matches!(&cause, Error::ChildWorkflowFailed(failure)
+                    if failure.kind == ChildWorkflowFailureKind::Cancelled));
+        if let Some(turn) = state.turn_replay.as_mut().filter(|_| tracked_group) {
             if !turn.consume_group_applications(&[failed.sequence])? {
                 return Poll::Pending;
             }
         }
-        let tracked = state
-            .turn_replay
-            .as_ref()
-            .filter(|_| tracked_activity_group);
+        let tracked = state.turn_replay.as_ref().filter(|_| tracked_group);
         let completed = self
             .leaves
             .iter()
             .filter(|leaf| {
-                tracked.is_none_or(|turn| turn.activity_outcome_is_visible(leaf.sequence))
+                tracked.is_none_or(|turn| turn.group_outcome_is_visible(leaf.sequence))
                     && ordinal.is_none_or(|failure| {
                         state
                             .recorded_parallel_policies
@@ -18304,6 +18304,12 @@ impl ParallelCall {
         self.leaves
             .iter()
             .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)))
+    }
+
+    fn child_only(&self) -> bool {
+        self.leaves
+            .iter()
+            .all(|leaf| matches!(leaf.call, ParallelLeafCall::ChildWorkflow(_)))
     }
 
     fn poll_avro_value(
@@ -25455,6 +25461,104 @@ mod tests {
                 };
                 assert_eq!(failure.member_path, [1]);
                 assert!(matches!(*failure.cause, Error::ActivityFailed(_)));
+            } else {
+                assert!(matches!(outcome, Poll::Pending));
+            }
+            assert_eq!(ctx.patched("pricing").unwrap(), bound);
+        }
+    }
+
+    #[test]
+    fn tracked_child_group_uses_the_cancellation_bound_to_the_applying_turn() {
+        use crate::tracked_history::{
+            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
+            WorkflowTaskInput, WorkflowTaskTurn,
+        };
+
+        let member = |event, index, name| {
+            parallel_history_event(
+                event,
+                index as u64 + 1,
+                "child_workflow_type",
+                name,
+                vec![parallel_path_entry("child", 1, 2, index)],
+                None,
+            )
+        };
+        let mut events = vec![
+            history_event("WorkflowStarted", json!({})),
+            member("ChildWorkflowScheduled", 0, "late-child"),
+            member("ChildWorkflowScheduled", 1, "first-child"),
+            member("ChildRunCancelled", 1, "first-child"),
+            member("ChildRunCancelled", 0, "late-child"),
+        ];
+        for (index, event) in events.iter_mut().enumerate() {
+            event.raw.insert("sequence".into(), json!(index + 1));
+        }
+        let current_turn = WorkflowTaskTurn {
+            turn_sequence: 2,
+            history_start_sequence: 4,
+            history_end_sequence: None,
+        };
+        let cancellation = WorkflowTaskInput {
+            history_sequence: 4,
+            turn_sequence: 2,
+        };
+        for (pending, applied) in [
+            (vec![], vec![]),
+            (vec![cancellation], vec![]),
+            (vec![], vec![cancellation]),
+        ] {
+            let bound = !pending.is_empty() || !applied.is_empty();
+            let history = TrackedWorkflowTaskHistory {
+                task_id: "task".into(),
+                workflow_task_attempt: 1,
+                last_history_sequence: 5,
+                current_turn,
+                events: events.clone(),
+                turns: vec![
+                    WorkflowTaskTurn {
+                        turn_sequence: 1,
+                        history_start_sequence: 1,
+                        history_end_sequence: Some(3),
+                    },
+                    current_turn,
+                ],
+                applications: applied,
+                pending_input: None,
+                pending_group_inputs: pending,
+                staged_patch_state: Some(StagedWorkflowPatchState {
+                    turn_sequence: 2,
+                    states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
+                }),
+            };
+            let ctx = workflow_context(history.events.clone());
+            ctx.state.lock().unwrap().turn_replay = Some(
+                workflow_turn_replay::Replay::from_claim(
+                    &history,
+                    &BTreeSet::from(["pricing".into()]),
+                )
+                .unwrap(),
+            );
+            let child = |name| {
+                ParallelOperation::child_workflow(
+                    name,
+                    ChildWorkflowOptions::new("child-workers"),
+                    json!([]),
+                )
+            };
+            let mut call = Box::pin(ctx.parallel(vec![child("late-child"), child("first-child")]));
+            let mut task_context = TaskContext::from_waker(noop_waker_ref());
+            let outcome = call.as_mut().poll(&mut task_context);
+            if bound {
+                let Poll::Ready(Err(Error::ParallelFailed(failure))) = outcome else {
+                    panic!("the bound child cancellation should settle its group");
+                };
+                assert_eq!(failure.member_path, [1]);
+                let Error::ChildWorkflowFailed(child) = *failure.cause else {
+                    panic!("the group should retain the typed child cancellation");
+                };
+                assert_eq!(child.kind, ChildWorkflowFailureKind::Cancelled);
             } else {
                 assert!(matches!(outcome, Poll::Pending));
             }

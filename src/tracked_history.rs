@@ -392,10 +392,8 @@ impl TrackedWorkflowTaskHistory {
         let mut retained = Vec::new();
         for &pending in &self.pending_group_inputs {
             let event = &self.events[(pending.history_sequence - 1) as usize];
-            let group = activity_wake_group(event).ok_or_else(|| {
-                invalid(
-                    "pending group application must name a terminal activity outcome in the group",
-                )
+            let group = wake_group(event).ok_or_else(|| {
+                invalid("a pending group application must name a supported terminal outcome")
             })?;
             if !pending_groups.insert(group) {
                 return Err(invalid("a group has more than one pending application"));
@@ -419,16 +417,17 @@ impl TrackedWorkflowTaskHistory {
     }
 }
 
-fn activity_wake_group(event: &HistoryEvent) -> Option<&str> {
-    let failed = match event.event_type.as_str() {
-        "ActivityCompleted" => false,
-        "ActivityFailed" | "ActivityTimedOut" => true,
+fn wake_group(event: &HistoryEvent) -> Option<&str> {
+    let (kind, failed) = match event.event_type.as_str() {
+        "ActivityCompleted" => ("activity", false),
+        "ActivityFailed" | "ActivityTimedOut" => ("activity", true),
+        "ChildRunCancelled" => ("child", true),
         _ => return None,
     };
     let groups = event.payload["parallel_group_path"].as_array()?;
     let outer = groups.first()?;
     if !groups.iter().all(|group| {
-        group["parallel_group_kind"] == "activity"
+        group["parallel_group_kind"] == kind
             && group["parallel_group_mode"] != "select"
             && (!failed || group[crate::parallel_policy::FIELD] != "settle")
     }) {
@@ -486,7 +485,7 @@ fn validate_projection(
                 "an input is out of order or beyond its applying turn",
             ));
         }
-        if !is_application_event(&events[(input.history_sequence - 1) as usize].event_type) {
+        if !is_application_event(&events[(input.history_sequence - 1) as usize]) {
             return Err(invalid(
                 "an applied input references a non-application event",
             ));
@@ -496,9 +495,9 @@ fn validate_projection(
     Ok(())
 }
 
-pub(super) fn is_application_event(kind: &str) -> bool {
+pub(super) fn is_application_event(event: &HistoryEvent) -> bool {
     matches!(
-        kind,
+        event.event_type.as_str(),
         "TimerFired"
             | "ActivityCompleted"
             | "ActivityFailed"
@@ -508,7 +507,7 @@ pub(super) fn is_application_event(kind: &str) -> bool {
             | "ConditionWaitTimedOut"
             | "UpdateApplied"
             | "UpdateCompleted"
-    )
+    ) || (event.event_type == "ChildRunCancelled" && wake_group(event).is_some())
 }
 
 pub(super) fn signal_id(event: &HistoryEvent) -> Option<&str> {
