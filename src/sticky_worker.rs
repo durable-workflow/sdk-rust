@@ -1165,9 +1165,16 @@ mod tests {
         ));
         let requests = requests.await.unwrap();
         assert_eq!(requests[1].2["supported_patch_ids"], json!(["pricing"]));
+        assert_eq!(
+            requests[1].2["capability_manifest"]["grouped_workflow_turn_inputs"],
+            json!({"supported":true,"minimum_protocol_version":"1.24"})
+        );
         assert!(requests[2].2.get("supported_patch_ids").is_none());
         assert!(requests[2].2["capability_manifest"]
             .get("workflow_task_turns")
+            .is_none());
+        assert!(requests[2].2["capability_manifest"]
+            .get("grouped_workflow_turn_inputs")
             .is_none());
         assert_eq!(requests[3].1, "1.20");
         let commands = requests.last().unwrap().2["commands"].as_array().unwrap();
