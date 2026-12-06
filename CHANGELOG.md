@@ -1,5 +1,13 @@
 # Changelog
 
+## 5.9.0
+
+### Added
+
+- Rust workers that negotiate Native workflow turns now advertise support for
+  grouped workflow turn inputs. Native Server can use the registration to
+  route recorded grouped outcomes to a compatible worker. (#474)
+
 ## 5.8.0
 
 ### Added
