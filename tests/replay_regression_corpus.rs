@@ -12,6 +12,7 @@ use std::{
     time::{Duration, SystemTime},
 };
 
+use durable_workflow::testing::{TestingError, WorkflowHistory};
 use durable_workflow::{
     decode_payload, encode_payload, json, ActivityOptions, ActivityRetryPolicy, AvroValue,
     ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult, ContinueAsNewOptions,
@@ -555,6 +556,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == "corpus.history-limit-refusal" {
         return execute_history_limit_refusal_fixture(fixture).await;
+    }
+    if workflow_type == "corpus.history-export-revision" {
+        return execute_history_export_fixture(fixture, workflow_type);
     }
     if matches!(
         workflow_type,
@@ -2042,6 +2046,33 @@ async fn redrive_successor_cancellation_cleanup(
 
 async fn execute_fixture(fixture: &Value) -> Result<Value, String> {
     execute_fixture_delivery(fixture, "default").await
+}
+
+fn execute_history_export_fixture(fixture: &Value, workflow_type: &str) -> Result<Value, String> {
+    let input = &fixture["workflow"]["input"];
+    let arguments = encode_payload(input, DEFAULT_CODEC).map_err(|error| error.to_string())?;
+    let mut export = fixture["history_export"].clone();
+    export["workflow"] = json!({"workflow_type": workflow_type});
+    export["payloads"] = json!({"codec": DEFAULT_CODEC, "arguments": {"data": arguments.blob}});
+    export["history_events"] = fixture["history"].clone();
+
+    let mut legacy = export.clone();
+    legacy["schema_version"] = json!(2);
+    WorkflowHistory::from_export(legacy.clone()).map_err(|error| error.to_string())?;
+    WorkflowHistory::from_history(workflow_type, input, legacy)
+        .map_err(|error| error.to_string())?;
+
+    let refusal = |result| match result {
+        Err(Error::Testing(TestingError::InvalidHistory(reason))) => Ok(reason),
+        Err(error) => Err(error.to_string()),
+        Ok(_) => Err("offline replay accepted an unsupported history export revision".into()),
+    };
+    let actual = json!({
+        "export_error": refusal(WorkflowHistory::from_export(export.clone()))?,
+        "history_error": refusal(WorkflowHistory::from_history(workflow_type, input, export))?,
+    });
+    fixture_matches(&fixture["expected"], &actual, "offline replay admission")?;
+    Ok(actual)
 }
 
 async fn execute_tracked_history_fixture(fixture: &Value) -> Result<Value, String> {
