@@ -270,6 +270,10 @@ pub(super) struct SessionActivityTask {
     /// settlement retries when no maintained lease authority does.
     #[serde(skip)]
     pub(super) lease_deadline: Option<tokio::time::Instant>,
+    /// The Server has already started this reserved activity. It must drain
+    /// as admitted work if shutdown began while admission was in flight.
+    #[serde(skip)]
+    pub(super) admission_confirmed: bool,
 }
 
 pub(super) struct ActivityInvocation {

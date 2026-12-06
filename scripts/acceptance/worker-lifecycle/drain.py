@@ -10,21 +10,24 @@ import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import selectors
 import subprocess
 import tempfile
 import threading
 import time
 from urllib.parse import urlsplit
+from urllib.request import Request, urlopen
 from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
-CORPUS_COMMIT = "fe82fd46f1c8b10652d28a1e067d2f2a67995631"
+CORPUS_COMMIT = "89e5f56ab52eacb396cae6e29d3cd4a5acb321d6"
 NATIVE_VERSION = "3.35.0"
 NATIVE_IMAGE = "ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0"
 DRAIN_CASES = ("sigterm_drain", "terminal_report")
 LEASE_CASES = ("shutdown_expiry", "fenced_worker_release", "stale_report")
 CASES = (*DRAIN_CASES, "shutdown_deregistration", "cancellation_latency", *LEASE_CASES)
+PROVISIONAL_CASE = "shutdown_provisional_delivery"
 RECOVERY_LEASE_SECONDS = 8
 
 
@@ -156,12 +159,17 @@ def observed_runtime(origin, reports, *, hold_failure=False, hold_claim=False, l
                             activity_id=claim["activity_execution_id"],
                             owner=claim["lease_owner"],
                             number=claim["attempt_number"],
+                            provisional=claim.get("admission_required") is True,
                         )
                         if not reports.return_claim.wait(timeout=8):
                             self.send_error(503)
                             return
                 if self.command == "DELETE" and path.startswith("/api/worker/registrations/") and reply.status == 200:
                     reports.record(kind="deregistered")
+                if hold_claim and path.startswith("/api/worker/activity-tasks/") and path.endswith("/release"):
+                    release = json.loads(body)
+                    reports.record(kind="release", status=reply.status, outcome=release.get("outcome"),
+                                   attempt_id=release.get("activity_attempt_id"), owner=release.get("lease_owner"))
                 if path.endswith("/request-cancellation") and 200 <= reply.status < 300:
                     reports.record(kind="request_accepted")
                 if path.endswith("/deliver-cancellation") and 200 <= reply.status < 300:
@@ -299,7 +307,7 @@ def replacement_activity(binary, env, run, queue, control, deadline_ms):
         if replacement.wait(timeout=deadline_ms / 1000) != 0:
             raise RuntimeError("the replacement worker did not stop cleanly")
         callbacks = 1 + sum(json.loads(line)["stage"] == "callback_started" for line in replacement.stdout)
-    return attempt(claim, callbacks), outcomes(export)
+    return attempt(claim, callbacks), export
 
 
 def attempt(claim, callbacks):
@@ -353,14 +361,62 @@ def recover_shutdown_delivery(binary, env, deadline_ms, *, expire):
                     # The persisted retry receipt attests that expiry occurred.
                     timeline["lease_expired"] = timeline["retry"]
 
-                replacement, terminal = replacement_activity(binary, env, run, queue, control, deadline_ms)
+                replacement, export = replacement_activity(binary, env, run, queue, control, deadline_ms)
 
     return {
         "run_id": run["run_id"], "activity_id": claim["activity_id"],
         "original_attempt": attempt(claim, original_callbacks),
         "replacement_attempt": replacement,
         "retry": retry_record(retry),
-        "terminal_outcomes": terminal, "timeline_ms": timeline,
+        "terminal_outcomes": outcomes(export), "timeline_ms": timeline,
+    }
+
+
+def provisional_delivery(binary, env, deadline_ms):
+    reports = Reports()
+    queue = "fixture-provisional-" + uuid4().hex[:10]
+    with tempfile.TemporaryDirectory(prefix="sdk-rust-lifecycle-") as folder:
+        control = Path(folder) / "release"
+        with observed_runtime(env["DW_REPLAY_ENDPOINT"], reports, hold_claim=True) as observer:
+            original_env = {**env, "DW_REPLAY_ENDPOINT": observer}
+            with worker(binary, env, queue, "single-attempt-driver", control):
+                with worker(binary, original_env, queue, "hold", control) as original:
+                    run = runtime.invoke(binary, env, "start", queue, queue)
+                    claim = reports.wait("claim")
+                    if not claim["provisional"]:
+                        raise RuntimeError("the worker did not negotiate provisional delivery")
+                    timeline = {"claim": claim["elapsed_ms"], "sigterm": reports.now()}
+                    original.terminate()
+                    observe(original, "drain_started")
+                    timeline["drain_started"] = reports.now()
+                    timeline["reply_released"] = reports.now()
+                    reports.return_claim.set()
+                    release = reports.wait("release")
+                    if release["status"] != 200:
+                        raise RuntimeError(f"the runtime refused the provisional release with status {release['status']}")
+                    timeline["release_acknowledged"] = release["elapsed_ms"]
+                    exit_status = original.wait(timeout=deadline_ms / 1000)
+                    timeline["exit"] = reports.now()
+                    original_callbacks = sum(
+                        json.loads(line)["stage"] == "callback_started" for line in original.stdout
+                    )
+
+                timeline["replacement_started"] = reports.now()
+                replacement, export = replacement_activity(binary, env, run, queue, control, deadline_ms)
+                timeline["outcome_recorded"] = reports.now()
+
+    history = export["history_events"]
+    schedule, = (event["payload"] for event in history if runtime.event_kind(event) == "ActivityScheduled")
+    return {
+        "run_id": run["run_id"], "activity_id": claim["activity_id"],
+        "original_attempt": attempt(claim, original_callbacks),
+        "replacement_attempt": replacement,
+        "release": {key: release[key] for key in ("attempt_id", "owner", "outcome")},
+        "terminal_outcomes": outcomes(export),
+        "max_attempts": schedule["activity"]["retry_policy"]["max_attempts"],
+        "activity_starts": sum(runtime.event_kind(event) == "ActivityStarted" for event in history),
+        "scheduled_retries": sum(runtime.event_kind(event) == "ActivityRetryScheduled" for event in history),
+        "exit_status": exit_status, "timeline_ms": timeline,
     }
 
 
@@ -401,14 +457,14 @@ def lease_loss(binary, env, deadline_ms, case):
                         json.loads(line)["stage"] == "callback_started" for line in original.stdout
                     )
 
-                replacement, terminal = replacement_activity(binary, env, run, queue, control, deadline_ms)
+                replacement, export = replacement_activity(binary, env, run, queue, control, deadline_ms)
 
     receipt = {
         "run_id": run["run_id"], "activity_id": claim["activity_id"],
         "original_attempt": attempt(claim, original_callbacks),
         "replacement_attempt": replacement,
         "retry": retry_record(retry),
-        "terminal_outcomes": terminal,
+        "terminal_outcomes": outcomes(export),
     }
     if stale:
         receipt["stale_report"] = {key: report[key] for key in ("attempt_id", "recorded")}
@@ -552,8 +608,9 @@ def main():
     parser.add_argument("--sdk-artifact", type=Path, required=True)
     parser.add_argument("--sdk-version", required=True)
     parser.add_argument("--receipt", type=Path, required=True)
+    parser.add_argument("--native-image", help="immutable published Native image for provisional delivery")
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--case", choices=CASES, action="append")
+    selection.add_argument("--case", choices=(*CASES, PROVISIONAL_CASE), action="append")
     selection.add_argument("--full-matrix", action="store_true")
     args = parser.parse_args()
     pinned = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.corpus, text=True).strip()
@@ -564,18 +621,39 @@ def main():
     fixture = json.loads((lifecycle / "worker-lifecycle-v1.json").read_text())
     failures = json.loads((lifecycle.parent / "failures" / "failure-envelope-v1.json").read_text())
     selected = CASES if args.full_matrix else args.case or DRAIN_CASES
+    image = NATIVE_IMAGE
+    if PROVISIONAL_CASE in selected:
+        if selected != [PROVISIONAL_CASE] or not args.native_image:
+            parser.error("provisional delivery requires its own run with --native-image")
+        if not re.fullmatch(re.escape(runtime.NATIVE) + r"[a-f0-9]{64}", args.native_image):
+            parser.error("--native-image must be an immutable published Native image index")
+        image = args.native_image
+    elif args.native_image:
+        parser.error("--native-image selects the runtime for provisional delivery")
     receipt = {
         "schema": checker.SCHEMA,
         "sdk": {"name": "durable-workflow", "version": args.sdk_version, "sha256": sha256(args.sdk_artifact.read_bytes()).hexdigest()},
-        "runtime": {"name": "durable-workflow/server", "version": NATIVE_VERSION, "sha256": NATIVE_IMAGE.rsplit(":", 1)[1]},
+        "runtime": {"name": "durable-workflow/server", "version": NATIVE_VERSION, "sha256": image.rsplit(":", 1)[1]},
         "cases": {},
     }
     lease = RECOVERY_LEASE_SECONDS if set(LEASE_CASES).intersection(selected) else None
-    with runtime.native(NATIVE_IMAGE, "worker-lifecycle", activity_lease_seconds=lease) as endpoint:
+    with runtime.native(image, "worker-lifecycle", activity_lease_seconds=lease) as endpoint:
         env = {**os.environ, **endpoint}
+        if PROVISIONAL_CASE in selected:
+            token = Path(endpoint["DW_REPLAY_TOKEN_FILE"]).read_text().strip()
+            request = Request(endpoint["DW_REPLAY_ENDPOINT"] + "/api/cluster/info", headers={
+                "Authorization": "Bearer " + token,
+            })
+            with urlopen(request, timeout=5) as response:
+                identity = json.load(response)
+            if identity.get("implementation") != "rust" or identity.get("development") is not False:
+                raise RuntimeError("provisional delivery requires a published Native release")
+            receipt["runtime"]["version"] = identity["version"]
         for case in selected:
             deadline = fixture["sigterm_drain"]["exit_limit_ms"]
-            if case in ("shutdown_deregistration", "shutdown_expiry"):
+            if case == PROVISIONAL_CASE:
+                observed = provisional_delivery(args.binary.resolve(), env, fixture[case]["exit_limit_ms"])
+            elif case in ("shutdown_deregistration", "shutdown_expiry"):
                 observed = recover_shutdown_delivery(
                     args.binary.resolve(), env, deadline, expire=case == "shutdown_expiry",
                 )

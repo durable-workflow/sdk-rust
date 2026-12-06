@@ -46,6 +46,16 @@ uses a `0.1` requirement, update it to `=0.2.0` and keep the app's framework fea
 The integration needs the same Laravel for Rust version as the application so both
 can share provider and container types.
 
+If the older scaffold calls the migrations macro inside the builder, move the
+declaration to module scope in `src/app.rs`:
+
+```rust
+laravel::db::migrations!(fn migrations = "database/migrations");
+```
+
+Change the builder call to `.with_migrations(migrations())`. Keep the existing
+migration files.
+
 ### App dependencies
 
 In a manually created app, add these dependencies if needed.
@@ -152,6 +162,28 @@ settings are absent. The application logs that it selected the development
 credential without printing the value. Use the configuration below for remote
 runtimes or other application environments. If the runtime rejects authentication,
 the integration names the credential setting for the client or worker.
+
+### Run the workflow worker with Laravel dev
+
+Use Native Server 3.39.0 or later and resolve Durable Workflow Rust SDK 5.7.0
+or later before adding the worker to the source-edit loop. If your application
+already uses `durable-workflow-laravel` 0.5.0 and Cargo still resolves an older
+Rust SDK, update it to the minimum tested version:
+
+```sh
+cargo update -p durable-workflow --precise 5.7.0
+```
+
+In `package.json`, copy the scaffold's `dev:queue` script to a new
+`dev:durable-workflow` script. Keep its watch paths, delay and SIGTERM, and
+change its command from `queue:work` to `durable-workflow:work`. Add
+`"npm run dev:durable-workflow"` to the existing `concurrently` command in
+`dev` and include a matching `workflow` process name and color.
+
+Run the Laravel app migrations and start Native Server, then use
+`laravel dev`. Submit a request after the workflow worker reports its
+registrations. After editing Rust source, wait for the web app and replacement
+worker to start, then submit another request.
 
 ## Configure
 

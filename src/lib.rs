@@ -1,6 +1,7 @@
 #![doc = include_str!("../README.md")]
 
 mod activity_checkpoint;
+mod activity_delivery;
 mod activity_error;
 mod activity_hydration;
 mod activity_lease;
@@ -5270,10 +5271,7 @@ impl Client {
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
         group_policies: parallel_policy::Policies,
         staged_offer: Option<Arc<BTreeSet<String>>>,
-    ) -> Result<(
-        RegisterWorkerResponse,
-        Option<workflow_turn_replay::Registration>,
-    )> {
+    ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
         let target_support = Arc::new(AtomicBool::new(false));
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.insert(worker_id.to_owned(), Arc::clone(&target_support));
@@ -5541,9 +5539,28 @@ impl Client {
                 })
                 .and_then(|minor| minor.parse::<u64>().ok())
                 .is_some_and(|minor| minor >= 21);
+        let delivery = if capabilities
+            .iter()
+            .any(|flag| flag == activity_delivery::CAPABILITY)
+        {
+            activity_delivery::Registration::confirmed(
+                &response,
+                worker_id,
+                &self.namespace,
+                task_queue,
+            )?
+        } else {
+            None
+        };
         let response = serde_json::from_value(response)?;
         target_support.store(target_confirmed, Ordering::SeqCst);
-        Ok((response, staged_registration))
+        Ok((
+            response,
+            WorkerRegistrationCapabilities {
+                staged_workflow: staged_registration,
+                activity_delivery: delivery,
+            },
+        ))
     }
 
     fn worker_supports_continue_as_new_target(&self, worker_id: &str) -> bool {
@@ -6151,6 +6168,32 @@ impl Client {
         poll_request_id: &str,
         transport_retries: usize,
     ) -> Result<worker_session::SessionPollResponse> {
+        let (wire, requested) = self
+            .poll_activity_task_wire(
+                worker_id,
+                task_queue,
+                timeout,
+                poll_request_id,
+                transport_retries,
+            )
+            .await?;
+        if activity_delivery::required(&wire) {
+            return Err(Error::WorkerLoop(
+                "a provisional activity needs managed worker admission".into(),
+            ));
+        }
+        self.resolve_activity_task_poll(wire, worker_id, task_queue, requested, false)
+            .await
+    }
+
+    async fn poll_activity_task_wire(
+        &self,
+        worker_id: &str,
+        task_queue: &str,
+        timeout: Duration,
+        poll_request_id: &str,
+        transport_retries: usize,
+    ) -> Result<(Value, tokio::time::Instant)> {
         let body = json!({
             "worker_id": worker_id,
             "task_queue": task_queue,
@@ -6159,7 +6202,7 @@ impl Client {
         });
         // A delivered lease is measured from the poll's start, not its reply.
         let requested = tokio::time::Instant::now();
-        let mut wire: Value = self
+        let wire = self
             .poll_request_json_unresolved(
                 "/worker/activity-tasks/poll",
                 RequestProtocol::DefaultWorker,
@@ -6168,6 +6211,17 @@ impl Client {
                 transport_retries,
             )
             .await?;
+        Ok((wire, requested))
+    }
+
+    async fn resolve_activity_task_poll(
+        &self,
+        mut wire: Value,
+        worker_id: &str,
+        task_queue: &str,
+        requested: tokio::time::Instant,
+        admission_confirmed: bool,
+    ) -> Result<worker_session::SessionPollResponse> {
         let ready_age = metrics::ready_age_from_poll(&wire);
         let lease_deadline = poll_lease_deadline(&wire, requested);
         let lease = activity_lease::authority::Lease::confirm(
@@ -6179,6 +6233,7 @@ impl Client {
         );
         let claim = if lease.is_none() {
             activity_hydration::HydrationClaim::from_poll(&wire, worker_id, self)?
+                .map(|claim| claim.with_admission(admission_confirmed))
         } else {
             None
         };
@@ -6222,6 +6277,7 @@ impl Client {
             task.hydration_claim = claim;
             task.activity_lease = lease;
             task.lease_deadline = lease_deadline;
+            task.admission_confirmed = admission_confirmed;
             self.worker_dispatch_metrics
                 .ready_age("activity", task_queue, ready_age);
         }
@@ -9019,6 +9075,11 @@ pub struct RegisterWorkerResponse {
     pub server_capabilities: Option<Value>,
 }
 
+struct WorkerRegistrationCapabilities {
+    staged_workflow: Option<workflow_turn_replay::Registration>,
+    activity_delivery: Option<activity_delivery::Registration>,
+}
+
 /// Result of gracefully removing a worker-plane registration.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
 pub struct WorkerDeregistrationEnvelope {
@@ -9676,6 +9737,7 @@ pub struct Worker {
     nexus_registration_confirmed: Arc<AtomicBool>,
     local_registration_confirmed: Arc<AtomicBool>,
     session_registration_confirmed: Arc<AtomicBool>,
+    activity_delivery_registration: Arc<Mutex<Option<activity_delivery::Registration>>>,
     sticky_registration_confirmed: Arc<AtomicBool>,
     require_query_task_authority: bool,
     query_authority_confirmed: Arc<AtomicBool>,
@@ -9738,6 +9800,7 @@ impl Worker {
             nexus_registration_confirmed: Arc::new(AtomicBool::new(false)),
             local_registration_confirmed: Arc::new(AtomicBool::new(false)),
             session_registration_confirmed: Arc::new(AtomicBool::new(false)),
+            activity_delivery_registration: Arc::new(Mutex::new(None)),
             sticky_registration_confirmed: Arc::new(AtomicBool::new(false)),
             require_query_task_authority: false,
             query_authority_confirmed: Arc::new(AtomicBool::new(false)),
@@ -9772,6 +9835,7 @@ impl Worker {
         self.nexus_registration_confirmed = Arc::new(AtomicBool::new(false));
         self.local_registration_confirmed = Arc::new(AtomicBool::new(false));
         self.session_registration_confirmed = Arc::new(AtomicBool::new(false));
+        self.activity_delivery_registration = Arc::new(Mutex::new(None));
         self.sticky_registration_confirmed = Arc::new(AtomicBool::new(false));
         self.query_authority_confirmed = Arc::new(AtomicBool::new(false));
         self.update_validation_confirmed = Arc::new(AtomicBool::new(false));
@@ -10964,7 +11028,7 @@ impl Worker {
                 )
                 .await;
         }
-        let (response, staged_registration) = self
+        let (response, negotiated) = self
             .client
             .register_worker_with_definition_fingerprints(
                 &self.worker_id,
@@ -10981,6 +11045,8 @@ impl Worker {
                     Some(TYPED_SEARCH_ATTRIBUTES_CAPABILITY.to_string()),
                     (!self.client.protection_enabled())
                         .then(|| activity_checkpoint::CAPABILITY.to_string()),
+                    (!self.activities.is_empty())
+                        .then(|| activity_delivery::CAPABILITY.to_string()),
                     self.client
                         .local_activities_enabled
                         .then(|| "local_activities".to_string()),
@@ -11041,7 +11107,11 @@ impl Worker {
         *self
             .staged_registration
             .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = staged_registration;
+            .map_err(|_| Error::WorkflowStatePoisoned)? = negotiated.staged_workflow;
+        *self
+            .activity_delivery_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = negotiated.activity_delivery;
         if response.registered {
             self.confirmed_parallel_policies
                 .store(group_policies.0, Ordering::SeqCst);
@@ -11250,6 +11320,9 @@ impl Worker {
             .store(false, Ordering::SeqCst);
         self.local_registration_confirmed
             .store(false, Ordering::SeqCst);
+        if let Ok(mut registration) = self.activity_delivery_registration.lock() {
+            *registration = None;
+        }
         let deregistration = self
             .client
             .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref())
@@ -11939,15 +12012,7 @@ impl Worker {
         let mut poll_metrics = self.metrics.worker(false, "activity", &self.task_queue);
         let poll_request_id = unique_request_id("rust-activity-poll");
         let response = self
-            .retry_worker_operation(|| {
-                self.client.poll_activity_task_response_with_request_id(
-                    &self.worker_id,
-                    &self.task_queue,
-                    self.poll_timeout,
-                    &poll_request_id,
-                    0,
-                )
-            })
+            .retry_worker_operation(|| self.poll_activity_for_worker(&poll_request_id))
             .await;
         poll_metrics.poll(&response, |value| value.outcome());
         drop(poll_metrics);
@@ -11969,6 +12034,43 @@ impl Worker {
         self.settle_polled_activity(task).await
     }
 
+    async fn poll_activity_for_worker(
+        &self,
+        request_id: &str,
+    ) -> Result<worker_session::SessionPollResponse> {
+        let (mut wire, requested) = self
+            .client
+            .poll_activity_task_wire(
+                &self.worker_id,
+                &self.task_queue,
+                self.poll_timeout,
+                request_id,
+                0,
+            )
+            .await?;
+        let admission_confirmed = activity_delivery::required(&wire);
+        if admission_confirmed {
+            self.client.release_worker_poll();
+            self.settle_activity_delivery(&mut wire, requested).await?;
+            // This is now admitted work. The activity poller owns the drain
+            // deadline, so finish hydration even if shutdown began in flight.
+            let mut client = self.client.clone();
+            client.worker_storage_admission = None;
+            return client
+                .resolve_activity_task_poll(
+                    wire,
+                    &self.worker_id,
+                    &self.task_queue,
+                    requested,
+                    true,
+                )
+                .await;
+        }
+        self.client
+            .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, requested, false)
+            .await
+    }
+
     async fn settle_polled_activity(
         &self,
         task: worker_session::SessionActivityTask,
@@ -11976,10 +12078,11 @@ impl Worker {
         let mut task_metrics = self.metrics.worker(true, "activity", &self.task_queue);
         task_metrics.outcome("failed");
         let lease = task.activity_lease.clone();
-        if self
-            .run_stop
-            .as_ref()
-            .is_some_and(|stop| stop.load(Ordering::SeqCst))
+        if (!task.admission_confirmed
+            && self
+                .run_stop
+                .as_ref()
+                .is_some_and(|stop| stop.load(Ordering::SeqCst)))
             || lease
                 .as_ref()
                 .is_some_and(|lease| lease.authority.admit(self.drain_deadline.as_ref()).is_err())
