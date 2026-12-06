@@ -64,6 +64,7 @@ pub use pagination::{
 mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
+pub mod tracked_history;
 mod update_outcome;
 mod update_replay;
 mod update_validation;
@@ -6419,12 +6420,12 @@ impl Client {
     }
 
     fn worker_request_protocol(&self, protocol: RequestProtocol) -> Result<RequestProtocol> {
-        // Only the negotiated task report uses 1.21. Keep auxiliary discovery
-        // and payload uploads/downloads on the configured worker protocol.
+        // Negotiated endpoint overrides are sent only by the primary request.
+        // Discovery and payload uploads/downloads keep the configured protocol.
         let protocol = match protocol {
-            RequestProtocol::Worker(CONTINUE_AS_NEW_TARGET_PROTOCOL) => {
-                RequestProtocol::DefaultWorker
-            }
+            RequestProtocol::Worker(
+                CONTINUE_AS_NEW_TARGET_PROTOCOL | tracked_history::WORKER_PROTOCOL,
+            ) => RequestProtocol::DefaultWorker,
             other => other,
         };
         Ok(match protocol {
@@ -6501,6 +6502,23 @@ impl Client {
             protocol,
             RequestProtocol::Worker(CONTINUE_AS_NEW_TARGET_PROTOCOL)
         );
+        let tracked_history = matches!(
+            protocol,
+            RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
+        );
+        if tracked_history
+            && (self.worker_protocol_version != WorkerProtocolVersion::V120
+                || method != reqwest::Method::POST
+                || !path
+                    .strip_prefix("/worker/workflow-tasks/")
+                    .and_then(|path| path.split_once('/'))
+                    .is_some_and(|(task, operation)| !task.is_empty() && operation == "history"))
+        {
+            return Err(Error::WorkerLoop(
+                "tracked history requires a compatible 1.20 worker and the claim history endpoint"
+                    .into(),
+            ));
+        }
         let protocol = self.worker_request_protocol(protocol)?;
         let auth_token = self.auth_token(protocol)?;
         let mut request = self
@@ -6521,6 +6539,8 @@ impl Client {
             RequestProtocol::Worker(version) => {
                 let version = if continuation_report {
                     CONTINUE_AS_NEW_TARGET_PROTOCOL
+                } else if tracked_history {
+                    tracked_history::WORKER_PROTOCOL
                 } else {
                     version
                 };

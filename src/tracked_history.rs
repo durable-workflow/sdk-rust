@@ -1,0 +1,360 @@
+//! A protocol 1.24 claim's pinned events, logical turns, and input applications.
+
+use crate::{path_segment, Client, Error, HistoryEvent, RequestProtocol, Result};
+use serde::Deserialize;
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub(super) const WORKER_PROTOCOL: &str = "1.24";
+const MAX_HISTORY_PAGES: usize = 128;
+
+/// A logical turn, bounded by run history sequences.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(from = "WireTurn")]
+pub struct WorkflowTaskTurn {
+    pub turn_sequence: u64,
+    pub history_start_sequence: u64,
+    pub history_end_sequence: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct WireTurn {
+    turn_sequence: u64,
+    history_start_sequence: u64,
+    history_end_sequence: TurnEnd,
+}
+
+// The wire contract distinguishes a present null from a missing boundary.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum TurnEnd {
+    Closed(u64),
+    Open(()),
+}
+
+impl From<WireTurn> for WorkflowTaskTurn {
+    fn from(turn: WireTurn) -> Self {
+        Self {
+            turn_sequence: turn.turn_sequence,
+            history_start_sequence: turn.history_start_sequence,
+            history_end_sequence: match turn.history_end_sequence {
+                TurnEnd::Closed(sequence) => Some(sequence),
+                TurnEnd::Open(()) => None,
+            },
+        }
+    }
+}
+
+/// A durable or pending input's association with a logical turn.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+pub struct WorkflowTaskInput {
+    pub history_sequence: u64,
+    pub turn_sequence: u64,
+}
+
+/// The producer's frozen readiness for a patch in this claim.
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StagedPatchReadiness {
+    Unready,
+    Inactive,
+    Active,
+}
+
+/// The staged decisions offered to this open turn, retained across refreshes.
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+pub struct StagedWorkflowPatchState {
+    pub turn_sequence: u64,
+    pub states: BTreeMap<String, StagedPatchReadiness>,
+}
+
+/// The complete history streams for one leased workflow task snapshot.
+#[non_exhaustive]
+#[derive(Clone, Debug)]
+pub struct TrackedWorkflowTaskHistory {
+    pub task_id: String,
+    pub workflow_task_attempt: u64,
+    pub last_history_sequence: u64,
+    pub current_turn: WorkflowTaskTurn,
+    pub events: Vec<HistoryEvent>,
+    pub turns: Vec<WorkflowTaskTurn>,
+    pub applications: Vec<WorkflowTaskInput>,
+    pub pending_input: Option<WorkflowTaskInput>,
+    pub staged_patch_state: Option<StagedWorkflowPatchState>,
+}
+
+#[derive(Deserialize)]
+struct Claim {
+    #[serde(flatten)]
+    page: Page,
+    lease_owner: String,
+    workflow_task_turn: WorkflowTaskTurn,
+    #[serde(default)]
+    workflow_task_pending_input: Option<WorkflowTaskInput>,
+    #[serde(default)]
+    staged_workflow_patch_state: Option<StagedWorkflowPatchState>,
+    #[serde(default)]
+    history_after_sequence: u64,
+}
+
+#[derive(Deserialize)]
+struct Page {
+    task_id: String,
+    workflow_task_attempt: u64,
+    last_history_sequence: u64,
+    history_events: Vec<HistoryEvent>,
+    workflow_task_turns: Vec<WorkflowTaskTurn>,
+    workflow_task_turn_inputs: Vec<WorkflowTaskInput>,
+    next_history_page_token: Option<String>,
+}
+
+impl Client {
+    /// Read all streams for a claim obtained by an already negotiated 1.24 worker.
+    ///
+    /// For a sticky suffix, provide this run's cached prefix through the claim's
+    /// `history_after_sequence`. For a retained checkpoint, provide its refresh
+    /// token and an empty prefix. A refresh pins a new cut of the same open turn.
+    pub async fn tracked_workflow_task_history(
+        &self,
+        claim: &Value,
+        cached_prefix: &[HistoryEvent],
+        refresh_page_token: Option<&str>,
+    ) -> Result<TrackedWorkflowTaskHistory> {
+        let claim = Claim::deserialize(claim)
+            .map_err(|_| invalid("invalid initial workflow turn projection"))?;
+        let attempt = claim.page.workflow_task_attempt;
+        let head = claim.page.last_history_sequence;
+        let current_turn = claim.workflow_task_turn;
+        let pending_input = claim.workflow_task_pending_input;
+        if claim.page.task_id.is_empty()
+            || claim.lease_owner.is_empty()
+            || attempt == 0
+            || current_turn.turn_sequence == 0
+            || current_turn.history_end_sequence.is_some()
+            || current_turn.history_start_sequence > head
+            || pending_input.is_some_and(|input| {
+                input.history_sequence == 0
+                    || input.history_sequence > head
+                    || input.turn_sequence != current_turn.turn_sequence
+            })
+        {
+            return Err(invalid("invalid claim identity or open turn"));
+        }
+        if claim
+            .staged_workflow_patch_state
+            .as_ref()
+            .is_some_and(|patches| {
+                patches.turn_sequence != current_turn.turn_sequence
+                    || patches.states.keys().any(|id| !valid_change_id(id))
+            })
+        {
+            return Err(invalid(
+                "staged patch state does not belong to the open turn",
+            ));
+        }
+
+        let path = format!(
+            "/worker/workflow-tasks/{}/history",
+            path_segment("task_id", &claim.page.task_id)?
+        );
+        let refreshed = refresh_page_token.is_some();
+        let mut history = TrackedWorkflowTaskHistory {
+            task_id: claim.page.task_id.clone(),
+            workflow_task_attempt: attempt,
+            last_history_sequence: head,
+            current_turn,
+            events: Vec::new(),
+            turns: Vec::new(),
+            applications: Vec::new(),
+            pending_input,
+            staged_patch_state: claim.staged_workflow_patch_state,
+        };
+        let mut token = if let Some(token) = refresh_page_token {
+            if token.is_empty() || !cached_prefix.is_empty() {
+                return Err(invalid(
+                    "refresh expects an opaque token and no cached prefix",
+                ));
+            }
+            Some(token.to_owned())
+        } else {
+            if cached_prefix.len() as u64 != claim.history_after_sequence
+                || claim.history_after_sequence > head
+            {
+                return Err(invalid("the claim requires its full sticky event prefix"));
+            }
+            history.events.extend_from_slice(cached_prefix);
+            history.append(claim.page)?
+        };
+
+        let mut requested = BTreeSet::new();
+        while let Some(cursor) = token {
+            let first_refresh = refreshed && requested.is_empty();
+            if cursor.is_empty()
+                || requested.len() == MAX_HISTORY_PAGES
+                || !requested.insert(cursor.clone())
+            {
+                return Err(invalid("pagination exceeded its bound or repeated a token"));
+            }
+            let body = json!({
+                "lease_owner": claim.lease_owner,
+                "workflow_task_attempt": attempt,
+                "next_history_page_token": cursor,
+            });
+            let response: Value = self
+                .request_json(
+                    reqwest::Method::POST,
+                    &path,
+                    RequestProtocol::Worker(WORKER_PROTOCOL),
+                    Some(&body),
+                )
+                .await?;
+            let page = Page::deserialize(&response)
+                .map_err(|_| invalid("invalid workflow turn continuation projection"))?;
+            if first_refresh {
+                if page.last_history_sequence < head {
+                    return Err(invalid("refresh moved the history cut backwards"));
+                }
+                history.last_history_sequence = page.last_history_sequence;
+            }
+            token = history.append(page)?;
+        }
+        history.validate(refreshed)?;
+        Ok(history)
+    }
+}
+
+impl TrackedWorkflowTaskHistory {
+    fn append(&mut self, page: Page) -> Result<Option<String>> {
+        if page.task_id != self.task_id
+            || page.workflow_task_attempt != self.workflow_task_attempt
+            || page.last_history_sequence != self.last_history_sequence
+        {
+            return Err(invalid("a page changed the claim snapshot"));
+        }
+        if page.next_history_page_token.is_some()
+            && page.history_events.is_empty()
+            && page.workflow_task_turns.is_empty()
+            && page.workflow_task_turn_inputs.is_empty()
+        {
+            return Err(invalid("a continuation page did not advance any stream"));
+        }
+        self.events.extend(page.history_events);
+        self.turns.extend(page.workflow_task_turns);
+        self.applications.extend(page.workflow_task_turn_inputs);
+        if self.events.len() as u64 > self.last_history_sequence
+            || self.turns.len() as u64 > self.current_turn.turn_sequence
+            || self.applications.len() as u64 > self.last_history_sequence
+        {
+            return Err(invalid("a page exceeded the claim snapshot bounds"));
+        }
+        Ok(page.next_history_page_token)
+    }
+
+    fn validate(&mut self, refreshed: bool) -> Result<()> {
+        if self.events.len() as u64 != self.last_history_sequence
+            || self.events.iter().enumerate().any(|(index, event)| {
+                event.event_type.is_empty()
+                    || event.raw.get("sequence").and_then(Value::as_u64) != Some(index as u64 + 1)
+            })
+        {
+            return Err(invalid("history is not complete through the pinned cut"));
+        }
+        if self.turns.last() != Some(&self.current_turn) {
+            return Err(invalid("history does not end at the original open turn"));
+        }
+        let mut previous_end = 0;
+        for (index, turn) in self.turns.iter().enumerate() {
+            let end = turn
+                .history_end_sequence
+                .unwrap_or(self.last_history_sequence);
+            if turn.turn_sequence != index as u64 + 1
+                || turn.history_start_sequence < previous_end
+                || turn.history_start_sequence > end
+                || end > self.last_history_sequence
+                || (turn.history_end_sequence.is_none() && index + 1 != self.turns.len())
+            {
+                return Err(invalid(
+                    "history contains inconsistent logical turn boundaries",
+                ));
+            }
+            previous_end = end;
+        }
+
+        let mut previous_application = 0;
+        for input in &self.applications {
+            let turn = input
+                .turn_sequence
+                .checked_sub(1)
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| self.turns.get(index))
+                .ok_or_else(|| invalid("an input names an absent turn"))?;
+            if input.history_sequence <= previous_application
+                || input.history_sequence
+                    > turn
+                        .history_end_sequence
+                        .unwrap_or(self.last_history_sequence)
+            {
+                return Err(invalid(
+                    "an input is out of order or beyond its applying turn",
+                ));
+            }
+            previous_application = input.history_sequence;
+        }
+        if let Some(pending) = self.pending_input {
+            let event = &self.events[(pending.history_sequence - 1) as usize];
+            let signal = match event.event_type.as_str() {
+                "SignalReceived" => {
+                    Some(signal_id(event).ok_or_else(|| {
+                        invalid("a pending signal must name its original receipt")
+                    })?)
+                }
+                "TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" => None,
+                _ => {
+                    return Err(invalid(
+                        "a pending input must name a resume outcome or receipt",
+                    ))
+                }
+            };
+            let mut matches = self.applications.iter().filter(|input| {
+                input.history_sequence == pending.history_sequence
+                    || signal.is_some_and(|id| {
+                        signal_id(&self.events[(input.history_sequence - 1) as usize]) == Some(id)
+                    })
+            });
+            if let Some(input) = matches.next() {
+                if refreshed
+                    && input.turn_sequence == self.current_turn.turn_sequence
+                    && matches.next().is_none()
+                {
+                    self.pending_input = None;
+                } else {
+                    return Err(invalid(
+                        "pending input conflicts with a recorded application",
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+fn signal_id(event: &HistoryEvent) -> Option<&str> {
+    let field = match event.event_type.as_str() {
+        "SignalReceived" | "SignalApplied" => "signal_id",
+        "ConditionWaitSatisfied" => "workflow_signal_id",
+        _ => return None,
+    };
+    event
+        .payload
+        .get(field)?
+        .as_str()
+        .filter(|id| !id.is_empty())
+}
+
+fn valid_change_id(id: &str) -> bool {
+    !id.is_empty() && id.trim_matches([' ', '\t', '\n', '\r', '\u{b}', '\0']) == id
+}
+
+fn invalid(reason: &str) -> Error {
+    Error::Codec(format!("tracked workflow history: {reason}"))
+}

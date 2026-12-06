@@ -164,6 +164,7 @@ const AUTHORITATIVE_HISTORY: &str = "_corpus_authoritative_history";
 /// Server-side only: the 409 a history-limit fixture answers its first
 /// workflow-task completion with (.github#228).
 const HISTORY_LIMIT_REFUSAL: &str = "_corpus_history_limit_refusal";
+const TRACKED_HISTORY_PAGE: &str = "_corpus_tracked_history_page";
 
 fn handle_request(
     stream: &mut TcpStream,
@@ -308,6 +309,12 @@ fn handle_request(
                 fields.remove(HISTORY_LIMIT_REFUSAL);
             }
             json!({"task": delivered}).to_string()
+        }
+        path if path.starts_with("/api/worker/workflow-tasks/")
+            && path.ends_with("/history")
+            && task.get(TRACKED_HISTORY_PAGE).is_some() =>
+        {
+            task[TRACKED_HISTORY_PAGE].to_string()
         }
         // A sticky_history_suffix fixture's authoritative pages (server#1017).
         path if path.starts_with("/api/worker/workflow-tasks/")
@@ -548,6 +555,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == "corpus.history-limit-refusal" {
         return execute_history_limit_refusal_fixture(fixture).await;
+    }
+    if workflow_type == "corpus.tracked-history-attempt-fence" {
+        return execute_tracked_history_fixture(fixture).await;
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
         || workflow_type == update_validation::ENTRY_CLOCK_WORKFLOW_TYPE
@@ -2029,6 +2039,29 @@ async fn redrive_successor_cancellation_cleanup(
 
 async fn execute_fixture(fixture: &Value) -> Result<Value, String> {
     execute_fixture_delivery(fixture, "default").await
+}
+
+async fn execute_tracked_history_fixture(fixture: &Value) -> Result<Value, String> {
+    let mut claim = fixture["workflow"]["claim"].clone();
+    claim["history_events"] = fixture["history"].clone();
+    let task_id = claim["task_id"]
+        .as_str()
+        .ok_or_else(|| "tracked history fixture has no task ID".to_string())?;
+    let path = format!("/api/worker/workflow-tasks/{task_id}/history");
+    let mut server_task = claim.clone();
+    server_task[TRACKED_HISTORY_PAGE] = fixture["workflow"]["continuation"].clone();
+    let server = FixtureServer::start(server_task, 0, None);
+    let error = Client::new(server.base_url())
+        .map_err(|error| error.to_string())?
+        .tracked_workflow_task_history(&claim, &[], None)
+        .await
+        .expect_err("a page from a different attempt must fail closed");
+    let request = server
+        .request_body(&path)
+        .ok_or_else(|| "tracked history reader did not request the continuation".to_string())?;
+    let actual = json!({"error":error.to_string(),"history_request":request});
+    fixture_matches(&fixture["expected"], &actual, "tracked history snapshot")?;
+    Ok(actual)
 }
 
 #[tokio::test]

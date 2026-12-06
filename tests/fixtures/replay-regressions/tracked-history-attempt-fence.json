@@ -1,0 +1,44 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-tracked-history-attempt-fence",
+  "protocol_version": "1.24",
+  "bindings": ["rust"],
+  "workflow": {
+    "type": "corpus.tracked-history-attempt-fence",
+    "payload_codec": "avro",
+    "input": [],
+    "claim": {
+      "task_id": "tracked-timer-task",
+      "lease_owner": "tracked-worker",
+      "workflow_task_attempt": 2,
+      "last_history_sequence": 3,
+      "workflow_task_turn": {"turn_sequence": 2, "history_start_sequence": 3, "history_end_sequence": null},
+      "workflow_task_turns": [{"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2}],
+      "workflow_task_turn_inputs": [],
+      "workflow_task_pending_input": {"history_sequence": 3, "turn_sequence": 2},
+      "next_history_page_token": "attempt-two-continuation"
+    },
+    "continuation": {
+      "task_id": "tracked-timer-task",
+      "workflow_task_attempt": 3,
+      "last_history_sequence": 3,
+      "history_events": [{"event_type": "TimerFired", "sequence": 3, "payload": {"sequence": 1, "delay_seconds": 1}}],
+      "workflow_task_turns": [{"turn_sequence": 2, "history_start_sequence": 3, "history_end_sequence": null}],
+      "workflow_task_turn_inputs": [],
+      "next_history_page_token": null
+    }
+  },
+  "history": [
+    {"event_type": "WorkflowStarted", "sequence": 1, "payload": {}},
+    {"event_type": "TimerScheduled", "sequence": 2, "payload": {"sequence": 1, "delay_seconds": 1}}
+  ],
+  "expected": {
+    "error": "codec error: tracked workflow history: a page changed the claim snapshot",
+    "history_request": {
+      "lease_owner": "tracked-worker",
+      "workflow_task_attempt": 2,
+      "next_history_page_token": "attempt-two-continuation"
+    }
+  }
+}

@@ -28,7 +28,7 @@ on:
         type: boolean
         default: false
       server_commit:
-        description: Exact 40-character public Server candidate SHA
+        description: Exact historical Laravel Server SHA for source qualification
         type: string
         default: ""
       native_commit:
@@ -451,8 +451,15 @@ jobs:
           ref: ${{ inputs.server_commit }}
           path: .cooperative-server-source
           persist-credentials: false
-      - name: Verify checked-out candidate identity
-        run: test "$(git -C .cooperative-server-source rev-parse HEAD)" = "$SERVER_CANDIDATE_SHA"
+      - name: Verify the historical Laravel Server source
+        run: |
+          test "$(git -C "$DURABLE_WORKFLOW_SERVER_SOURCE" rev-parse HEAD)" = "$SERVER_CANDIDATE_SHA"
+          for source_file in Dockerfile composer.json composer.lock artisan; do
+            if ! git -C "$DURABLE_WORKFLOW_SERVER_SOURCE" cat-file -e "$SERVER_CANDIDATE_SHA:$source_file"; then
+              echo '::error::This lane builds historical Laravel Server source. Select an exact Laravel revision, such as e52fea43a70b490598732e27fabaf275bc823e24.'
+              exit 1
+            fi
+          done
       - name: Require an exact optional Native candidate
         if: ${{ inputs.native_commit != '' }}
         run: '[[ "$NATIVE_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]'
