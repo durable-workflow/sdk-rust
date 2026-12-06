@@ -19,7 +19,6 @@ Run the focused controls from the repository root:
 ```sh
 python3 scripts/ci/test-docs-identity.py
 node scripts/ci/test-docs-navigation.mjs
-node --test scripts/ci/test-docs-status.mjs
 ```
 
 The published documentation check retains `rust-docs-preview` for one day so a

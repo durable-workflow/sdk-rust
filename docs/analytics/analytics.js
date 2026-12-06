@@ -15,8 +15,6 @@
   ]);
   if (navigator.webdriver === true) return;
 
-  initializePromotion();
-
   if (
     !/^[a-f0-9]{32}$/.test(TOKEN)
     || !PUBLIC_STATIC_HOSTS.has(window.location.hostname)

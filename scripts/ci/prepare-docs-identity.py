@@ -43,15 +43,6 @@ def published_landing(html: str, identity: dict) -> str:
                   lambda match: match[1] + revision + match[2], html)
 
 
-def status_runtime(html: str) -> str:
-    count = html.count('src="/status.js"')
-    if count == 1:
-        return html
-    if count or html.count('</head>') != 1:
-        raise ValueError('ambiguous shared status runtime')
-    return html.replace('</head>', '<script type="module" src="/status.js"></script></head>')
-
-
 def page_content(path: Path, root: Path, header: str, footer: str, identity: dict | None) -> str | None:
     html = path.read_text(encoding='utf-8')
     landing = path == root / 'index.html'
@@ -61,7 +52,6 @@ def page_content(path: Path, root: Path, header: str, footer: str, identity: dic
         return None
     html = replace_region(html, 'header', header, landing)
     html = replace_region(html, 'footer', footer, landing)
-    html = status_runtime(html)
     if not landing:
         return re.sub(r'(<body\b[^>]*\bclass=")([^"]*)(")',
                       lambda match: match[1] + ' '.join(dict.fromkeys([*match[2].split(), 'dw-reference'])) + match[3], html, count=1)

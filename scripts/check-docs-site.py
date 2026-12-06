@@ -58,8 +58,6 @@ def main() -> None:
         crate_home,
         build / "layout.css",
         build / "navigation.js",
-        build / "status.js",
-        build / "assets/status.mjs",
         build / "assets/identity-tokens.css",
         build / "assets/logo.svg",
         build / "analytics/analytics.js",
