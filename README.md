@@ -50,19 +50,6 @@ cargo run --example hello_world
 Pass the Server origin without a trailing `/api`. `TASK_QUEUE` changes the
 default `rust-workers` queue, and `GREETING_NAME` changes the example input.
 
-For a provisioned Cloud namespace, use the exact runtime URL and the separate
-client and worker credentials shown in Cloud:
-
-```sh
-DURABLE_WORKFLOW_RUNTIME_URL=https://cloud.durable-workflow.com/api/runtime/v1/namespaces/your-namespace-id \
-DURABLE_WORKFLOW_RUNTIME_NAMESPACE=your.namespace \
-DURABLE_WORKFLOW_CLIENT_TOKEN=your-client-token \
-DURABLE_WORKFLOW_WORKER_TOKEN=your-worker-token \
-cargo run --example hello_world
-```
-
-The namespace runtime URL is already complete. Do not append another `/api`.
-
 ## Upgrade the Rust SDK
 
 See [Migrate from Rust SDK 4 to 5](docs/migrate-4-to-5.md) for the changes
@@ -1982,7 +1969,6 @@ Abrupt process death may lose spans; telemetry is not exactly-once delivery.
 - [Generated API reference](https://rust.durable-workflow.com/durable_workflow/)
 - [Rust SDK guide](https://durable-workflow.com/docs/2.0/polyglot/rust/)
 - [Self-hosted Server guide](https://durable-workflow.com/docs/2.0/polyglot/server/)
-- [Cloud early access](https://cloud.durable-workflow.com/early-access)
 - [Laravel for Rust integration](https://github.com/durable-workflow/sdk-rust/tree/main/integrations/laravel)
   and [Coming from Laravel workflows](https://github.com/durable-workflow/sdk-rust/blob/main/docs/coming-from-laravel-workflows.md)
 

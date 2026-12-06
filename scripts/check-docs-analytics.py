@@ -13,8 +13,6 @@ if (build_directory / "analytics/analytics.js").read_text(encoding="utf-8") != r
     raise SystemExit("Rendered rustdoc analytics runtime is stale")
 if (build_directory / "navigation.js").read_text(encoding="utf-8") != navigation:
     raise SystemExit("Rendered rustdoc navigation runtime is stale")
-if not re.search(r"\.dw-cloud-promotion__eyebrow\s*\{[^}]*letter-spacing:\s*0\.08em;", styles, re.DOTALL):
-    raise SystemExit("Promotion eyebrow must use shared identity label spacing")
 if re.search(r"gradient|clamp\(|\b\d+(?:\.\d+)?vw\b", landing_styles):
     raise SystemExit("Rust documentation landing must use fixed type and flat surfaces")
 
@@ -25,13 +23,14 @@ for required in (
     "loader.type = 'module'",
     "loader.dataset.cfBeacon = JSON.stringify({token: TOKEN})",
     "'rust.durable-workflow.com'",
-    "'cloud.durable-workflow.com': new Set(['/', '/early-access', '/early-access/'])",
-    "'status.durable-workflow.com': new Set(['/'])",
 ):
     if required not in runtime:
         raise SystemExit(
             f"Analytics runtime is missing required configuration: {required}"
         )
+
+if "promotion-events" in runtime or re.search(r"https://(?:cloud|status)[.]durable-workflow[.]com", runtime):
+    raise SystemExit("Analytics must omit retired service endpoints")
 
 if re.search(r"\bspa\s*:", runtime):
     raise SystemExit("Analytics runtime overrides Cloudflare's supported navigation semantics")

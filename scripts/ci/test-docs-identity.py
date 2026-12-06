@@ -27,7 +27,7 @@ class DocumentationIdentity(unittest.TestCase):
         self.assertEqual(rendered.count('class="dw-site-header"'), 1)
         self.assertEqual(rendered.count('class="dw-site-footer"'), 1)
         self.assertEqual(rendered.count('<h1'), 1)
-        self.assertEqual(rendered.count('src="/status.js"'), 1)
+        self.assertNotIn('src="/status.js"', rendered)
         before = {p.name:p.read_bytes() for p in self.root.iterdir()}
         identity.prepare(self.root)
         self.assertEqual(before, {p.name:p.read_bytes() for p in self.root.iterdir()})

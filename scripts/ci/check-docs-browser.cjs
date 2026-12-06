@@ -15,33 +15,12 @@ assert.ok(!base.username && !base.password, 'anonymous preview required');
 const output = path.join(process.cwd(), 'target', 'docs-browser');
 fs.mkdirSync(output, {recursive: true});
 const profile = fs.mkdtempSync(path.join(os.tmpdir(), 'sdk-rust-docs-browser-'));
-const api = 'https://status.durable-workflow.com/api/current.json';
 const checks = [];
 const screenshots = [];
 const errors = [];
 let context;
 let page;
-let fixture = 'operational';
 function check(value, message) { assert.ok(value, message); checks.push(message); }
-function snapshot(kind) {
-  const now = Date.now();
-  const value = {
-    schema: 'durable_workflow.status_page_snapshot.v1', product: 'cloud', environment: 'prod',
-    checked_at: new Date(now - 1000).toISOString(), generated_at: new Date(now - 500).toISOString(),
-    status: 'ok', alert_level: 'ok', customer_visible: false,
-    freshness: {status: 'fresh', age_seconds: 1, stale_after_seconds: 900},
-    components: [{name: 'SYNTHETIC_PRIVATE_COMPONENT', status: 'failed'}],
-    customer_impact: {status: 'ok', alert_level: 'ok', affected_families: []},
-  };
-  if (kind === 'degraded') { value.customer_impact.status = 'warning'; value.customer_impact.alert_level = 'warning'; }
-  if (kind === 'incident') { value.status = 'failed'; value.alert_level = 'critical'; }
-  if (kind === 'maintenance') { value.customer_impact.status = 'warning'; value.customer_impact.alert_level = 'warning'; value.customer_impact.affected_families = ['maintenance']; }
-  if (kind === 'stale') value.checked_at = new Date(now - 901000).toISOString();
-  if (kind === 'unknown') value.environment = 'synthetic-unsupported';
-  if (kind === 'unavailable') value.meta = {public_status_reason: 'cloud_unreachable'};
-  if (kind === 'expires') value.freshness.stale_after_seconds = 3;
-  return value;
-}
 async function visit(relative = '') {
   await page.goto(new URL(relative, base).href, {waitUntil: 'networkidle'});
   await page.evaluate(() => document.fonts.ready);
@@ -98,13 +77,6 @@ async function renderCase({width, theme}) {
   const footerSize = await page.locator('.dw-footer-columns h2').first().evaluate(element => getComputedStyle(element).fontSize);
   check(footerSize === '12px', 'footer labels keep shared label size');
 }
-async function statusCase(state) {
-  fixture = state;
-  await visit();
-  await page.waitForFunction(expected => document.querySelector('.dw-status-pill').dataset.status === expected, state === 'http-error' ? 'unknown' : state);
-  check(true, `synthetic status ${state} presentation`);
-  check(!(await page.locator('body').innerText()).includes('SYNTHETIC_PRIVATE_COMPONENT'), 'private component is not rendered');
-}
 async function run() {
   context = await chromium.launchPersistentContext(profile, {
     executablePath: process.env.CHROMIUM_PATH,
@@ -115,10 +87,6 @@ async function run() {
   context.setDefaultTimeout(10000);
   await context.route('**/*', route => {
     const url = route.request().url();
-    if (url === api) {
-      if (fixture === 'http-error') return route.fulfill({status:503, headers:{'access-control-allow-origin':'*'}, body:'unavailable'});
-      return route.fulfill({status:200, contentType:'application/json', headers:{'access-control-allow-origin':'*'}, body:JSON.stringify(snapshot(fixture))});
-    }
     if (url.startsWith(base.origin + '/')) return route.continue();
     if (route.request().resourceType() === 'image' && ['https://sonarcloud.io','https://github.com','https://img.shields.io'].includes(new URL(url).origin)) return route.continue();
     return route.abort();
@@ -130,10 +98,9 @@ async function run() {
   });
   await visit();
   check(await page.locator('html').getAttribute('data-theme') === 'light', 'light is default even with dark OS');
-  check(await page.locator('.dw-status-pill').getAttribute('data-status') === 'operational', 'fresh synthetic public aggregate hydrates status');
+  check(await page.locator('.dw-status-pill').count() === 0, 'footer omits the retired status widget');
   const fonts = await page.evaluate(() => [document.fonts.check('400 16px Inter'), document.fonts.check('600 64px "Space Grotesk"'), document.fonts.check('500 12px "JetBrains Mono"')]);
   check(fonts.every(Boolean), 'all three self-hosted fonts loaded');
-  fixture = 'unknown';
   const cases = [1440,1024,390,320].flatMap(width => ['light','dark'].map(theme => ({width, theme})));
   await sequential(cases, renderCase);
   await visit();
@@ -159,15 +126,11 @@ async function run() {
   await search.fill('WorkflowContext');
   await page.waitForFunction(() => document.querySelector('#search')?.textContent.includes('WorkflowContext'));
   check(true, 'generated API search returns WorkflowContext');
-  await sequential(['operational','degraded','incident','maintenance','stale','unknown','unavailable','http-error'], statusCase);
-  fixture = 'expires'; await visit();
-  await page.waitForFunction(() => document.querySelector('.dw-status-pill').dataset.status === 'stale', null, {timeout:5000});
-  check(true, 'status invalidates at evidence cutoff');
   await page.setViewportSize({width:1200,height:630});
   await visit('assets/social-card.svg');
   await capture('social-card.png', false);
   check(errors.length === 0, `no page/local resource errors: ${errors.join('; ')}`);
-  return {outcome:'pass', checks:checks.length, screenshots, browser:context.browser().version(), statusEvidence:'screenshots use synthetic unknown; functional states use synthetic fixtures, no live-health claim'};
+  return {outcome:'pass', checks:checks.length, screenshots, browser:context.browser().version()};
 }
 let timer;
 async function main() {

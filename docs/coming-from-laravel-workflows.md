@@ -110,7 +110,7 @@ deduplicates request IDs (native Server 3.9.0 and later), and refuse to send oth
   recorded once.
 - **Polyglot workers**: the same workflow can call activities written in PHP, Python or Rust,
   because payloads use one Avro value schema.
-- **A runtime of its own**: the self-hosted Server or Durable Workflow Cloud keeps history,
+- **A runtime of its own**: the self-hosted Server keeps history,
   timers and task queues, and **Waterline** shows every run, its history and its failures.
 
 ## Set up the integration
