@@ -8,6 +8,8 @@ use crate::{
 use serde::Serialize;
 use std::sync::Arc;
 
+const HISTORY_EXPORT_SCHEMA: &str = "durable-workflow.v2.history-export";
+
 /// Recorded workflow input and history, independent of a live Server.
 #[derive(Clone, Debug)]
 pub struct WorkflowHistory {
@@ -47,6 +49,13 @@ fn invalid(message: &str) -> crate::Error {
 }
 
 fn require_untracked_history(history: &Value) -> Result<()> {
+    if history["schema"] == HISTORY_EXPORT_SCHEMA
+        && history
+            .get("schema_version")
+            .is_some_and(|revision| !matches!(revision.as_u64(), Some(1..=3)))
+    {
+        return Err(invalid("unsupported history export revision"));
+    }
     if ["workflow_task_turns", "workflow_task_turn_inputs"]
         .iter()
         .any(|&field| {
@@ -112,7 +121,7 @@ impl WorkflowHistory {
     }
 
     fn decode_export(export: &Value) -> Result<Self> {
-        if export["schema"] != "durable-workflow.v2.history-export" {
+        if export["schema"] != HISTORY_EXPORT_SCHEMA {
             return Err(invalid("expected durable-workflow.v2.history-export"));
         }
         if export
@@ -301,7 +310,7 @@ impl WorkflowHistory {
         if let Some(tracked) = &self.tracked {
             return tracked.bundle.clone();
         }
-        json!({"schema":"durable-workflow.v2.history-export",
+        json!({"schema":HISTORY_EXPORT_SCHEMA,
             "history_complete":self.events().iter().any(|event|matches!(event.event_type.as_str(),"WorkflowCompleted"|"WorkflowFailed"|"WorkflowContinuedAsNew")),
             "workflow":{"instance_id":self.task.workflow_id,"run_id":self.task.run_id,
                 "workflow_type":self.task.workflow_type,"queue":self.task_queue},

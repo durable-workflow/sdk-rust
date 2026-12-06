@@ -1,0 +1,20 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-unsupported-history-export-revision",
+  "protocol_version": "1.24",
+  "bindings": ["rust"],
+  "workflow": {
+    "type": "corpus.history-export-revision",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {"event_type": "WorkflowStarted", "sequence": 1, "payload": {"workflow_type": "corpus.history-export-revision"}}
+  ],
+  "history_export": {"schema": "durable-workflow.v2.history-export", "schema_version": 4},
+  "expected": {
+    "export_error": "unsupported history export revision",
+    "history_error": "unsupported history export revision"
+  }
+}
