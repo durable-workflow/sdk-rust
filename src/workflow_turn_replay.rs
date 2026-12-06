@@ -550,6 +550,18 @@ impl Replay {
         Ok(!applications.is_empty())
     }
 
+    pub(super) fn has_activity_application(&self, command_sequence: u64) -> bool {
+        self.activities
+            .get(&command_sequence)
+            .is_some_and(|event| self.inputs.contains_key(event))
+    }
+
+    pub(super) fn activity_outcome_is_visible(&self, command_sequence: u64) -> bool {
+        self.activities
+            .get(&command_sequence)
+            .is_some_and(|event| *event <= self.turns[self.current].history_start_sequence)
+    }
+
     pub(super) fn consume_activity(&mut self, sequence: u64) -> Result<()> {
         let Some(history_sequence) = self.activities.get(&sequence).copied() else {
             return Err(self

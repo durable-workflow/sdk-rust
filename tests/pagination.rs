@@ -281,16 +281,20 @@ async fn tracked_history_refresh_replaces_a_pending_signal_with_its_committed_ap
 
 #[tokio::test]
 async fn tracked_history_refresh_retains_unapplied_group_wakes() {
-    let completed = |sequence, group| {
+    let wake = |sequence, group, kind| {
         tracked_event(
             sequence,
-            "ActivityCompleted",
+            kind,
             json!({
                 "parallel_group_path":[{"parallel_group_id":group,"parallel_group_kind":"activity"}],
             }),
         )
     };
-    let events = vec![event(1), completed(2, "first"), completed(3, "second")];
+    let events = vec![
+        event(1),
+        wake(2, "first", "ActivityCompleted"),
+        wake(3, "second", "ActivityFailed"),
+    ];
     let open = tracked_turn(2, 3, None);
     let turns = vec![tracked_turn(1, 1, Some(1)), open.clone()];
     let first = json!({"history_sequence":2, "turn_sequence":2});
@@ -321,6 +325,16 @@ async fn tracked_history_refresh_retains_unapplied_group_wakes() {
     assert_eq!(recovered.applications[0].history_sequence, 2);
     assert_eq!(recovered.pending_group_inputs[0].history_sequence, 3);
     assert_eq!(recovered.pending_group_inputs.len(), 1);
+
+    for kind in ["ActivityRetryScheduled", "ActivityCancelled"] {
+        let mut invalid = claim.clone();
+        invalid["history_events"][2]["event_type"] = json!(kind);
+        assert!(server
+            .client()
+            .tracked_workflow_task_history(&invalid, &[], None)
+            .await
+            .is_err());
+    }
 
     claim["workflow_task_pending_group_inputs"][1]["history_sequence"] = json!(2);
     assert!(server

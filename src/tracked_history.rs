@@ -392,8 +392,8 @@ impl TrackedWorkflowTaskHistory {
         let mut retained = Vec::new();
         for &pending in &self.pending_group_inputs {
             let event = &self.events[(pending.history_sequence - 1) as usize];
-            let group = successful_activity_group(event).ok_or_else(|| {
-                invalid("pending group application must name a completed activity in the group")
+            let group = activity_wake_group(event).ok_or_else(|| {
+                invalid("pending group application must name a terminal activity outcome in the group")
             })?;
             if !pending_groups.insert(group) {
                 return Err(invalid("a group has more than one pending application"));
@@ -417,14 +417,18 @@ impl TrackedWorkflowTaskHistory {
     }
 }
 
-fn successful_activity_group(event: &HistoryEvent) -> Option<&str> {
-    if event.event_type != "ActivityCompleted" {
-        return None;
-    }
+fn activity_wake_group(event: &HistoryEvent) -> Option<&str> {
+    let failed = match event.event_type.as_str() {
+        "ActivityCompleted" => false,
+        "ActivityFailed" | "ActivityTimedOut" => true,
+        _ => return None,
+    };
     let groups = event.payload["parallel_group_path"].as_array()?;
     let outer = groups.first()?;
     if !groups.iter().all(|group| {
-        group["parallel_group_kind"] == "activity" && group["parallel_group_mode"] != "select"
+        group["parallel_group_kind"] == "activity"
+            && group["parallel_group_mode"] != "select"
+            && (!failed || group[crate::parallel_policy::FIELD] != "settle")
     }) {
         return None;
     }

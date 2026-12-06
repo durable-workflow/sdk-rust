@@ -18091,15 +18091,20 @@ impl ParallelCall {
                 }
             }
             if let Some((ordinal, index, error)) = ordered.into_iter().min_by_key(|entry| entry.0) {
-                return Poll::Ready(Err(self.failed_group(
-                    &mut state,
-                    index,
-                    error,
-                    Some(ordinal),
-                )));
+                return self.failed_group(&mut state, index, error, Some(ordinal));
             }
-        } else if let Some((index, error)) = failures.into_iter().next() {
-            return Poll::Ready(Err(self.failed_group(&mut state, index, error, None)));
+        } else if !failures.is_empty() {
+            let mut failures = failures.into_iter();
+            let failure = match state.turn_replay.as_ref().filter(|_| self.activity_only()) {
+                Some(turn) => failures.find(|(index, _)| {
+                    turn.has_activity_application(self.leaves[*index].sequence)
+                }),
+                None => failures.next(),
+            };
+            return match failure {
+                Some((index, error)) => self.failed_group(&mut state, index, error, None),
+                None => Poll::Pending,
+            };
         }
 
         if pending {
@@ -18115,11 +18120,7 @@ impl ParallelCall {
                 .leaves
                 .iter()
                 .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)));
-            let activity_group = self
-                .leaves
-                .iter()
-                .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)));
-            if (timer_group || activity_group) && !turn.consume_group_applications(&sequences)? {
+            if (timer_group || self.activity_only()) && !turn.consume_group_applications(&sequences)? {
                 return Poll::Pending;
             }
         }
@@ -18133,17 +18134,25 @@ impl ParallelCall {
         index: usize,
         cause: Error,
         ordinal: Option<u64>,
-    ) -> Error {
+    ) -> Poll<Result<()>> {
         let failed = &self.leaves[index];
+        let tracked_activity_group = self.activity_only();
+        if let Some(turn) = state.turn_replay.as_mut().filter(|_| tracked_activity_group) {
+            if !turn.consume_group_applications(&[failed.sequence])? {
+                return Poll::Pending;
+            }
+        }
+        let tracked = state.turn_replay.as_ref().filter(|_| tracked_activity_group);
         let completed = self
             .leaves
             .iter()
             .filter(|leaf| {
-                ordinal.is_none_or(|failure| {
-                    state
-                        .recorded_parallel_policies
-                        .completed_before(leaf.sequence, failure)
-                })
+                tracked.is_none_or(|turn| turn.activity_outcome_is_visible(leaf.sequence))
+                    && ordinal.is_none_or(|failure| {
+                        state
+                            .recorded_parallel_policies
+                            .completed_before(leaf.sequence, failure)
+                    })
             })
             .filter_map(|leaf| {
                 leaf.result
@@ -18171,13 +18180,19 @@ impl ParallelCall {
             replay_clock::GroupFailure::Legacy(failed.sequence)
         };
         state.consume_replay_group(&sequences, Some(clock_failure));
-        Error::ParallelFailed(ParallelFailure {
+        Poll::Ready(Err(Error::ParallelFailed(ParallelFailure {
             group_id,
             member_path: failed.member_path.clone(),
             group_path: failed.group_path.clone(),
             completed,
             cause: Box::new(cause),
-        })
+        })))
+    }
+
+    fn activity_only(&self) -> bool {
+        self.leaves
+            .iter()
+            .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)))
     }
 
     fn poll_avro_value(
@@ -25241,6 +25256,99 @@ mod tests {
         assert_eq!(commands[0]["version"], 1);
         assert_eq!(commands[1]["change_id"], "inactive");
         assert_eq!(commands[1]["version"], -1);
+    }
+
+    #[test]
+    fn tracked_fail_fast_group_uses_its_recorded_failure_and_advances_the_patch_turn() {
+        use crate::tracked_history::{
+            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
+            WorkflowTaskInput, WorkflowTaskTurn,
+        };
+
+        let member = |event, index, name| {
+            parallel_history_event(
+                event,
+                index as u64 + 1,
+                "activity_type",
+                name,
+                vec![parallel_path_entry("activity", 1, 2, index)],
+                None,
+            )
+        };
+        let mut events = vec![
+            history_event("WorkflowStarted", json!({})),
+            member("ActivityScheduled", 0, "late"),
+            member("ActivityScheduled", 1, "first-failure"),
+            member("ActivityFailed", 1, "first-failure"),
+            member("ActivityFailed", 0, "late"),
+        ];
+        for (index, event) in events.iter_mut().enumerate() {
+            event.raw.insert("sequence".into(), json!(index + 1));
+        }
+        let current_turn = WorkflowTaskTurn {
+            turn_sequence: 2,
+            history_start_sequence: 5,
+            history_end_sequence: None,
+        };
+        let application = WorkflowTaskInput {
+            history_sequence: 4,
+            turn_sequence: 2,
+        };
+        // An unbound outcome stays pending. A pending or checkpointed
+        // application selects the same failure before the patch is evaluated.
+        for (pending, applied) in [
+            (vec![], vec![]),
+            (vec![application], vec![]),
+            (vec![], vec![application]),
+        ] {
+            let bound = !pending.is_empty() || !applied.is_empty();
+            let history = TrackedWorkflowTaskHistory {
+                task_id: "task".into(),
+                workflow_task_attempt: 1,
+                last_history_sequence: 5,
+                current_turn,
+                events: events.clone(),
+                turns: vec![
+                    WorkflowTaskTurn {
+                        turn_sequence: 1,
+                        history_start_sequence: 1,
+                        history_end_sequence: Some(3),
+                    },
+                    current_turn,
+                ],
+                applications: applied,
+                pending_input: None,
+                pending_group_inputs: pending,
+                staged_patch_state: Some(StagedWorkflowPatchState {
+                    turn_sequence: 2,
+                    states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
+                }),
+            };
+            let ctx = workflow_context(history.events.clone());
+            let replay = workflow_turn_replay::Replay::from_claim(
+                &history,
+                &BTreeSet::from(["pricing".into()]),
+            )
+            .unwrap();
+            ctx.state.lock().unwrap().turn_replay = Some(replay);
+            let mut call = Box::pin(ctx.parallel(vec![
+                ParallelOperation::activity("late", json!([])),
+                ParallelOperation::activity("first-failure", json!([])),
+            ]));
+            let mut task_context = TaskContext::from_waker(noop_waker_ref());
+
+            let outcome = call.as_mut().poll(&mut task_context);
+            if bound {
+                let Poll::Ready(Err(Error::ParallelFailed(failure))) = outcome else {
+                    panic!("the recorded terminal member should fail its group");
+                };
+                assert_eq!(failure.member_path, [1]);
+                assert!(matches!(*failure.cause, Error::ActivityFailed(_)));
+            } else {
+                assert!(matches!(outcome, Poll::Pending));
+            }
+            assert_eq!(ctx.patched("pricing").unwrap(), bound);
+        }
     }
 
     fn parallel_path_entry(
