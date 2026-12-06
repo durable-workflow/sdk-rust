@@ -119,11 +119,14 @@ def main() -> None:
     rendered = list(build.rglob("*.html"))
     require(rendered, "rustdoc did not render HTML")
     prerelease = re.compile(r"\b2\.0\.0-(?:alpha|beta|rc)\.\d+\b")
-    retired_endpoints = re.compile(r"(?:cloud|status)\.durable-workflow\.com", re.IGNORECASE)
+    retired_service = re.compile(
+        r"(?:cloud|status)\.durable-workflow\.com|(?:durable\s+workflow|managed)\s+cloud",
+        re.IGNORECASE,
+    )
     for path in rendered:
         document = path.read_text(encoding="utf-8")
         require(not prerelease.search(document), f"stale prerelease version in {path}")
-        require(not retired_endpoints.search(document), f"retired service link in {path}")
+        require(not retired_service.search(document), f"retired service link in {path}")
 
     require((build / "CNAME").read_text(encoding="utf-8").strip() == "rust.durable-workflow.com", "CNAME is incorrect")
     print(f"Checked Rust documentation landing and {len(rendered)} rendered HTML pages.")

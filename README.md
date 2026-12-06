@@ -12,9 +12,8 @@
 and inspect workflows, run workflow and activity handlers, and exchange typed
 Avro values with PHP, Python, and Rust workers through one durable runtime.
 
-Use the SDK with a self-hosted Durable Workflow Server or a managed Durable
-Workflow Cloud namespace. Your workers remain ordinary Rust processes and
-scale independently from the runtime.
+Use the SDK with a self-hosted Durable Workflow Server. Rust workers scale
+independently from Server.
 
 ## Install
 
