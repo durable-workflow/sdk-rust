@@ -501,6 +501,141 @@ async fn native_worker_replays_both_coalesced_activity_group_inputs() {
 }
 
 #[tokio::test]
+#[ignore = "requires isolated Native Server with fail-fast grouped workflow turn inputs enabled"]
+async fn native_worker_replays_the_recorded_activity_group_failure() {
+    assert_eq!(
+        std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
+        Ok("1")
+    );
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!(
+        "rust-staged-group-failure-{}",
+        durable_workflow::Uuid::new_v4()
+    );
+    let mut worker = Worker::new(client.clone(), &queue)
+        .worker_id(&queue)
+        .poll_timeout(Duration::from_millis(10))
+        .supported_patch_ids(&["pricing"])
+        .unwrap();
+    worker.register_workflow("staged-group-failure", |ctx, _| async move {
+        let result = ctx
+            .parallel(vec![
+                ParallelOperation::activity("succeed", json!([])),
+                ParallelOperation::activity("fail", json!([])),
+            ])
+            .await;
+        let Err(Error::ParallelFailed(failure)) = result else {
+            panic!("the terminal activity should fail the group");
+        };
+        let Error::ActivityFailed(cause) = *failure.cause else {
+            panic!("the parallel failure should keep the typed activity cause");
+        };
+        let completed: Vec<_> = failure
+            .completed
+            .into_iter()
+            .map(|entry| entry.member_path)
+            .collect();
+        Ok(json!({
+            "member": failure.member_path,
+            "completed": completed,
+            "message": cause.message,
+            "active": ctx.patched("pricing")?,
+        }))
+    });
+    assert_eq!(
+        worker.register().await.unwrap().protocol_version.as_deref(),
+        Some("1.24")
+    );
+    activate_pricing_patch(&endpoint, &token, &queue).await;
+    let activity_worker = format!("{queue}-activity");
+    client
+        .register_worker(
+            &activity_worker,
+            &queue,
+            vec![],
+            vec!["succeed".into(), "fail".into()],
+            1,
+            2,
+        )
+        .await
+        .unwrap();
+    let run = client
+        .start_workflow("staged-group-failure", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+
+    let mut tasks = std::collections::BTreeMap::new();
+    for _ in 0..2 {
+        let task = client
+            .poll_activity_task(&activity_worker, &queue, Duration::from_secs(2))
+            .await
+            .unwrap()
+            .expect("both activities were scheduled");
+        tasks.insert(task.activity_type.clone(), task);
+    }
+    let sibling = &tasks["succeed"];
+    client
+        .complete_activity_task(
+            &sibling.task_id,
+            sibling.activity_attempt_id.as_deref().unwrap(),
+            sibling.lease_owner.as_deref().unwrap(),
+            1,
+            &sibling.payload_codec,
+        )
+        .await
+        .unwrap();
+    let failed = &tasks["fail"];
+    client
+        .fail_activity_task(
+            &failed.task_id,
+            failed.activity_attempt_id.as_deref().unwrap(),
+            failed.lease_owner.as_deref().unwrap(),
+            "terminal group member",
+            true,
+        )
+        .await
+        .unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(run.describe().await.unwrap().is_terminal());
+    assert_eq!(
+        run.result(WorkflowResultOptions::default()).await.unwrap(),
+        json!({"member":[1],"completed":[[0]],"message":"terminal group member","active":true})
+    );
+
+    let export = client
+        .export_workflow_history_with_revision(
+            &run.workflow_id,
+            run.run_id.as_deref().unwrap(),
+            HistoryExportRevision::WorkflowTurns,
+        )
+        .await
+        .unwrap();
+    let failures: Vec<_> = export["history_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|event| event["type"] == "ActivityFailed")
+        .collect();
+    assert_eq!(failures.len(), 1);
+    assert_eq!(export["workflow_task_turns"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        export["workflow_task_turn_inputs"],
+        json!([{"history_sequence": failures[0]["sequence"], "turn_sequence": 2}])
+    );
+    let history = WorkflowHistory::from_tracked_export(export, &["pricing"]).unwrap();
+    let replay = WorkflowEnvironment::from_worker(worker)
+        .replay(&history)
+        .unwrap();
+    assert!(replay.completed);
+}
+
+#[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn published_server_history_export_replays_offline_and_detects_changed_activity() {
     assert_eq!(
