@@ -1,7 +1,33 @@
-use crate::{AvroValue, Error, Result, Value, DEFAULT_CODEC};
+use crate::{ActivityFailureCause, AvroValue, Error, Result, Value, DEFAULT_CODEC};
 use std::error::Error as StdError;
 
 type ActivityErrorSource = Box<dyn StdError + Send + Sync>;
+
+pub(crate) fn recorded_causes(exception: &Value) -> Option<Vec<ActivityFailureCause<'_>>> {
+    let Some(raw) = exception.get("causes") else {
+        return Some(Vec::new());
+    };
+    let records = raw
+        .as_array()
+        .filter(|records| (1..=8).contains(&records.len()))?;
+    let mut causes = Vec::with_capacity(records.len());
+    for record in records {
+        let fields = record.as_object().filter(|fields| fields.len() == 2)?;
+        let failure_type = fields
+            .get("type")?
+            .as_str()
+            .filter(|text| (1..=128).contains(&text.len()))?;
+        let message = fields
+            .get("message")?
+            .as_str()
+            .filter(|text| (1..=2048).contains(&text.len()))?;
+        causes.push(ActivityFailureCause {
+            failure_type,
+            message,
+        });
+    }
+    (serde_json::to_vec(raw).ok()?.len() <= 16_384).then_some(causes)
+}
 
 /// An application failure returned by an activity handler.
 ///

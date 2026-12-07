@@ -1787,6 +1787,13 @@ pub struct ActivityFailure {
     pub exception: Option<Value>,
 }
 
+/// An application-authored cause recorded with a remote activity failure.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ActivityFailureCause<'a> {
+    pub failure_type: &'a str,
+    pub message: &'a str,
+}
+
 /// Why an activity attempt lost its worker. See [`ActivityFailure::lease_loss_reason`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[non_exhaustive]
@@ -1822,6 +1829,17 @@ const ACTIVITY_LEASE_EXPIRED_CLASS: &str =
     "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
 
 impl ActivityFailure {
+    /// Return the recorded causes in their original order, nearest first.
+    pub fn causes(&self) -> Vec<ActivityFailureCause<'_>> {
+        if self.kind != ActivityFailureKind::Failed {
+            return Vec::new();
+        }
+        self.exception
+            .as_ref()
+            .and_then(activity_error::recorded_causes)
+            .unwrap_or_default()
+    }
+
     /// Why the attempt lost its worker, or `None` when it failed for another
     /// reason.
     ///

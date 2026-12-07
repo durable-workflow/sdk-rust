@@ -2,6 +2,7 @@
 
 mod environment;
 mod history;
+mod portable_history;
 mod runner;
 
 pub use environment::{ReplayReport, WorkflowEnvironment};
