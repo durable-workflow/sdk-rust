@@ -910,6 +910,7 @@ dependencies = [
  "opentelemetry_sdk",
  "prometheus",
  "reqwest 0.12.28",
+ "ring",
  "rustls-webpki",
  "serde",
  "serde-value",
