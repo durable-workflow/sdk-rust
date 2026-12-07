@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.10.0
+
+### Added
+
+- `WorkflowHistory` reads revision 1 portable history envelopes for tracked and
+  untracked offline replay. It verifies the checksum and any required HMAC
+  before reconstructing the workflow. Use `from_portable_export_json` to
+  reject duplicate object keys and invalid Unicode in the original JSON. (#483)
+- `ActivityFailure::causes` exposes the ordered application causes recorded with
+  a remote activity failure. The existing top-level fields still describe the
+  terminal failure and its retryability. (#483)
+
 ## 5.9.1
 
 ### Fixed
