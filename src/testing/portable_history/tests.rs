@@ -11,11 +11,19 @@ fn avro(value: Value) -> Value {
 }
 
 fn envelope(tracked: bool) -> Value {
-    // Match the projected values of the shared activity-failure-causes-v1 fixture.
-    let causes = json!([
-        {"type":"ledger.storage_busy","message":"Storage busy at \"café/账本\"."},
-        {"type":"ledger.connection_reset","message":"Connection reset at worker\\pool.\nRetry later."},
-    ]);
+    // Shared fixture from durable-workflow/.github#595 at 3da54cf6.
+    let fixture: Value = serde_json::from_str(include_str!(
+        "../../../tests/fixtures/activity-failure-causes-v1.json"
+    ))
+    .unwrap();
+    let causes = fixture["causes"].clone();
+    assert_eq!(
+        serde_json::to_vec(&causes).unwrap().len() as u64,
+        fixture["encoded_causes_bytes"].as_u64().unwrap()
+    );
+    let [retry, terminal] = fixture["attempts"].as_array().unwrap().as_slice() else {
+        panic!("expected one retry and one terminal failure in the shared fixture");
+    };
     let exception = json!({
         "type":"ledger.limit_exceeded",
         "message":"The ledger limit was exceeded",
@@ -30,10 +38,10 @@ fn envelope(tracked: bool) -> Value {
         "history_events":[
             {"sequence":1,"type":"WorkflowStarted","payload":{"workflow_type":WORKFLOW_TYPE}},
             {"sequence":2,"type":"ActivityScheduled","payload":{"sequence":1,"activity_type":"settle"}},
-            {"sequence":3,"type":"ActivityRetryScheduled","payload":{"sequence":1,
-                "activity_type":"settle","non_retryable":false,"exception":exception}},
-            {"sequence":4,"type":"ActivityFailed","payload":{"sequence":1,
-                "activity_type":"settle","non_retryable":true,"exception":exception}},
+            {"sequence":3,"type":retry["expected_event"],"payload":{"sequence":1,
+                "activity_type":"settle","non_retryable":retry["report_non_retryable"],"exception":exception}},
+            {"sequence":4,"type":terminal["expected_event"],"payload":{"sequence":1,
+                "activity_type":"settle","non_retryable":terminal["report_non_retryable"],"exception":exception}},
             {"sequence":5,"type":"WorkflowCompleted","payload":{"output":avro(causes)}},
         ],
     });

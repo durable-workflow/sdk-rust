@@ -20,6 +20,7 @@ include = [
     "/CHANGELOG.md",
     "/LICENSE",
     "/docs/migrate-4-to-5.md",
+    "/tests/fixtures/activity-failure-causes-v1.json",
     "/tests/fixtures/replay-regressions/published-php-complete-explicit-backoff.json",
     "/tests/fixtures/sdk-metrics-contract.json",
     "/tests/fixtures/workflow-task-completion-limits-v1-vectors.json",
