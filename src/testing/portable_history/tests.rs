@@ -143,6 +143,37 @@ fn signed_envelope_checks_schema_body_and_key_before_replay() {
 }
 
 #[test]
+fn byte_reader_rejects_duplicate_keys_and_invalid_unicode() {
+    let signed = seal(envelope(false), Some(SIGNING_KEY));
+    let source = serde_json::to_string(&signed).unwrap();
+    let admitted =
+        WorkflowHistory::from_portable_export_json(source.as_bytes(), Some(SIGNING_KEY), None)
+            .unwrap();
+    assert_eq!(admitted.export(), signed);
+
+    for (original, duplicate) in [
+        (
+            r#""schema_version":1"#,
+            r#""schema\u005fversion":1,"schema_version":1"#,
+        ),
+        (
+            r#""type":"ledger.storage_busy""#,
+            r#""\u0074ype":"ledger.storage_busy","type":"ledger.storage_busy""#,
+        ),
+        (r#""type":"ledger.storage_busy""#, r#""type":"\ud800""#),
+    ] {
+        let changed = source.replacen(original, duplicate, 1);
+        assert_ne!(changed, source);
+        assert!(WorkflowHistory::from_portable_export_json(
+            changed.as_bytes(),
+            Some(SIGNING_KEY),
+            None
+        )
+        .is_err());
+    }
+}
+
+#[test]
 fn malformed_causes_and_open_turns_are_refused_with_valid_checksums() {
     for causes in [
         json!([]),

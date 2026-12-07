@@ -170,7 +170,7 @@ webpki-roots = { version = "1.0.10", default-features = false }
 serde = { version = "1", features = ["derive"] }
 # Correctly rounded float parsing, so doubles in Server JSON keep their exact
 # digits (#181). Cargo unifies features across a worker binary.
-serde_json = { version = "1", features = ["float_roundtrip"] }
+serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde-value = "0.7"
 sha2 = "0.10"
 thiserror = "1"

@@ -122,8 +122,8 @@ impl WorkflowHistory {
     /// Supply the signing key for a signed envelope. Supplying a key requires
     /// a valid signature. Use `None` for `supported_patch_ids` with an
     /// untracked history or `Some(&[])` for a tracked history with no patches.
-    /// The caller parses JSON before passing the value, so it must reject
-    /// duplicate object keys while it still has the original bytes.
+    /// Use [`Self::from_portable_export_json`] when reading original JSON bytes
+    /// so that duplicate object keys can be refused before parsing.
     pub fn from_portable_export(
         export: Value,
         signing_key: Option<&str>,
@@ -141,6 +141,18 @@ impl WorkflowHistory {
         }
         history.original_export = Some(export);
         Ok(history)
+    }
+
+    /// Import JSON bytes using the same integrity and turn checks as
+    /// [`Self::from_portable_export`]. Duplicate keys anywhere in the
+    /// envelope are rejected before the document is converted to a value.
+    pub fn from_portable_export_json(
+        export: &[u8],
+        signing_key: Option<&str>,
+        supported_patch_ids: Option<&[&str]>,
+    ) -> Result<Self> {
+        let export = portable_history::parse_json(export)?;
+        Self::from_portable_export(export, signing_key, supported_patch_ids)
     }
 
     fn apply_committed_turns(&mut self, body: &Value, supported_patch_ids: &[&str]) -> Result<()> {

@@ -3,11 +3,60 @@
 use super::history::invalid;
 use crate::{Result, Value, DEFAULT_CODEC};
 use ring::hmac;
-use serde_json::{Map, Number};
+use serde::de::{self, Deserializer, MapAccess, Visitor};
+use serde_json::{value::RawValue, Map, Number};
 use sha2::{Digest, Sha256};
-use std::fmt::Write;
+use std::fmt::{self, Write};
 
 const SCHEMA: &str = "durable-workflow.portable.history-export";
+
+pub(super) fn parse_json(bytes: &[u8]) -> Result<Value> {
+    serde_json::from_slice::<&RawValue>(bytes)
+        .and_then(|raw| parse_value(raw, 0))
+        .map_err(|_| invalid("portable history contains invalid JSON or duplicate object keys"))
+}
+
+fn parse_value(raw: &RawValue, depth: usize) -> serde_json::Result<Value> {
+    if depth >= 128 {
+        return Err(de::Error::custom(
+            "portable history JSON is nested too deeply",
+        ));
+    }
+    let text = raw.get();
+    match text.as_bytes().first() {
+        Some(b'{') => serde_json::Deserializer::from_str(text).deserialize_map(UniqueObject(depth)),
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text)?
+            .into_iter()
+            .map(|item| parse_value(item, depth + 1))
+            .collect::<serde_json::Result<Vec<_>>>()
+            .map(Value::Array),
+        _ => serde_json::from_str(text),
+    }
+}
+
+struct UniqueObject(usize);
+
+impl<'de> Visitor<'de> for UniqueObject {
+    type Value = Value;
+
+    fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("a JSON object with unique keys")
+    }
+
+    fn visit_map<A: MapAccess<'de>>(self, mut members: A) -> std::result::Result<Value, A::Error> {
+        let mut fields = Map::new();
+        // Decode keys before comparing them, while borrowing each original
+        // value until its object members can be checked in the same way.
+        while let Some((key, raw)) = members.next_entry::<String, &'de RawValue>()? {
+            if fields.contains_key(&key) {
+                return Err(de::Error::custom("duplicate JSON object key"));
+            }
+            let value = parse_value(raw, self.0 + 1).map_err(de::Error::custom)?;
+            fields.insert(key, value);
+        }
+        Ok(Value::Object(fields))
+    }
+}
 
 pub(super) fn is_candidate(value: &Value) -> bool {
     value["schema"] == SCHEMA || value.get("replay_body").is_some()
