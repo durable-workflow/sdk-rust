@@ -100,12 +100,20 @@ impl Client {
         }
     }
 
-    /// Removes and returns `worker_id`'s registration token.
-    pub(crate) fn forget_lease_registration_token(&self, worker_id: &str) -> Option<String> {
+    /// `worker_id`'s current registration token, if its registration
+    /// acknowledged Server support.
+    pub(crate) fn lease_registration_token(&self, worker_id: &str) -> Option<String> {
         self.lease_registration_tokens
             .lock()
             .ok()
-            .and_then(|mut tokens| tokens.remove(worker_id))
+            .and_then(|tokens| tokens.get(worker_id).cloned())
+    }
+
+    /// Forgets `worker_id`'s registration token after it deregistered.
+    pub(crate) fn forget_lease_registration_token(&self, worker_id: &str) {
+        if let Ok(mut tokens) = self.lease_registration_tokens.lock() {
+            tokens.remove(worker_id);
+        }
     }
 
     /// Adds the owning worker's registration token to a lease or worker

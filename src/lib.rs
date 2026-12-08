@@ -5626,33 +5626,43 @@ impl Client {
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.remove(worker_id);
         }
-        let lease_token = self.forget_lease_registration_token(worker_id);
-        if let Some(staged) = staged {
-            return staged.deregister(self, worker_id).await;
+        // Keep the token until the Server confirms: a failed attempt must be
+        // retried through the same fenced route.
+        let lease_token = self.lease_registration_token(worker_id);
+        let result = if let Some(staged) = staged {
+            staged.deregister(self, worker_id).await
+        } else {
+            let path = format!(
+                "/worker/registrations/{}",
+                percent_encode_path_segment(worker_id)
+            );
+            // A worker that proves its leases with its registration token is
+            // released only through the fenced route, which checks that token.
+            match lease_token {
+                Some(token) => {
+                    self.request_json(
+                        reqwest::Method::POST,
+                        &format!("{path}/deregister"),
+                        RequestProtocol::DefaultWorker,
+                        Some(&json!({"registration_token": token})),
+                    )
+                    .await
+                }
+                None => {
+                    self.request_json(
+                        reqwest::Method::DELETE,
+                        &path,
+                        RequestProtocol::DefaultWorker,
+                        Option::<&Value>::None,
+                    )
+                    .await
+                }
+            }
+        };
+        if result.is_ok() {
+            self.forget_lease_registration_token(worker_id);
         }
-        let path = format!(
-            "/worker/registrations/{}",
-            percent_encode_path_segment(worker_id)
-        );
-        // A worker that proves its leases with its registration token is
-        // released only through the fenced route, which checks that token.
-        if let Some(token) = lease_token {
-            return self
-                .request_json(
-                    reqwest::Method::POST,
-                    &format!("{path}/deregister"),
-                    RequestProtocol::DefaultWorker,
-                    Some(&json!({"registration_token": token})),
-                )
-                .await;
-        }
-        self.request_json(
-            reqwest::Method::DELETE,
-            &path,
-            RequestProtocol::DefaultWorker,
-            Option::<&Value>::None,
-        )
-        .await
+        result
     }
 
     /// Long-poll for an ephemeral, read-only workflow query task.
