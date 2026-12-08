@@ -18,6 +18,7 @@ mod cooperative_cancellation;
 mod external_signal;
 mod failure_reporting;
 pub mod interceptors;
+mod lease_credential;
 mod local_activity;
 pub mod metrics;
 mod nexus;
@@ -3958,6 +3959,9 @@ pub struct Client {
     max_concurrent_worker_sessions: usize,
     worker_build_id: Option<String>,
     continue_as_new_registrations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
+    /// Registration tokens by worker ID, sent on that worker's lease requests
+    /// once its registration acknowledged `lease_registration_token`.
+    lease_registration_tokens: Arc<Mutex<HashMap<String, String>>>,
     sticky_cache: Option<Arc<Mutex<sticky_workflow_cache::StickyWorkflowCache>>>,
     runtime_upload_policy: Arc<Mutex<runtime_uploads::PolicyCache>>,
     failure_request_limit: Arc<AtomicUsize>,
@@ -5284,12 +5288,20 @@ impl Client {
         supported_activity_types: Vec<String>,
         max_concurrent_workflow_tasks: usize,
         max_concurrent_activity_tasks: usize,
-        capabilities: Vec<String>,
+        mut capabilities: Vec<String>,
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
         group_policies: parallel_policy::Policies,
         staged_offer: Option<Arc<BTreeSet<String>>>,
     ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
+        // This worker proves its lease requests with its registration token
+        // once the Server advertises support.
+        if !capabilities
+            .iter()
+            .any(|capability| capability == lease_credential::CAPABILITY)
+        {
+            capabilities.push(lease_credential::CAPABILITY.to_owned());
+        }
         let target_support = Arc::new(AtomicBool::new(false));
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.insert(worker_id.to_owned(), Arc::clone(&target_support));
@@ -5415,6 +5427,7 @@ impl Client {
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
         }
+        self.remember_lease_registration_token(worker_id, &response);
         if self.sticky_cache.is_some() {
             self.confirm_sticky_registration(
                 &response,
@@ -5613,6 +5626,7 @@ impl Client {
         if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
             registrations.remove(worker_id);
         }
+        let lease_token = self.forget_lease_registration_token(worker_id);
         if let Some(staged) = staged {
             return staged.deregister(self, worker_id).await;
         }
@@ -5620,6 +5634,18 @@ impl Client {
             "/worker/registrations/{}",
             percent_encode_path_segment(worker_id)
         );
+        // A worker that proves its leases with its registration token is
+        // released only through the fenced route, which checks that token.
+        if let Some(token) = lease_token {
+            return self
+                .request_json(
+                    reqwest::Method::POST,
+                    &format!("{path}/deregister"),
+                    RequestProtocol::DefaultWorker,
+                    Some(&json!({"registration_token": token})),
+                )
+                .await;
+        }
         self.request_json(
             reqwest::Method::DELETE,
             &path,
@@ -6654,6 +6680,9 @@ impl Client {
         let mut unexternalized: Option<Value> = None;
         if let Some(body) = body {
             let mut body = serde_json::to_value(body)?;
+            if !matches!(protocol, RequestProtocol::ControlPlane) {
+                self.attach_lease_credential(&method, path, &mut body);
+            }
             self.check_activity_lease_request(path, Some(&body))?;
             let mut report = failure_reporting::Prepared::new(
                 &mut body,
@@ -8297,6 +8326,7 @@ impl ClientBuilder {
             max_concurrent_worker_sessions: 10,
             worker_build_id: None,
             continue_as_new_registrations: Arc::default(),
+            lease_registration_tokens: Arc::default(),
             sticky_cache: None,
             runtime_upload_policy: Arc::new(Mutex::new([None, None])),
             failure_request_limit: Arc::new(AtomicUsize::new(failure_reporting::REQUEST_BYTES)),
@@ -40945,7 +40975,8 @@ mod tests {
                 WORKFLOW_UPDATES_CAPABILITY,
                 condition_input_order::CAPABILITY,
                 replay_clock::resolution::CAPABILITY,
-                MESSAGE_STREAMS_CAPABILITY
+                MESSAGE_STREAMS_CAPABILITY,
+                lease_credential::CAPABILITY
             ])
         );
         assert_eq!(
