@@ -1,5 +1,17 @@
 # Changelog
 
+## 5.11.0
+
+### Security
+
+- Workers send their registration token with lease requests, continuation
+  history, the fleet heartbeat and worker-session requests when the Server
+  advertises `lease_registration_token`. Native Server 3.50.0 requires the
+  token from every worker by default, so upgrade workers before the Server.
+  Against an older Server the worker sends no token and behaves as before.
+- A worker that holds a registration token deregisters through the fenced
+  route and keeps the token until the Server confirms.
+
 ## 5.10.0
 
 ### Added
