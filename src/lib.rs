@@ -40191,12 +40191,10 @@ mod tests {
             };
             // The worker future is large in debug builds; keep it off the
             // 2 MiB test-thread stack.
-            let result = tokio::time::timeout(
-                Duration::from_secs(2),
-                Box::pin(worker.run_until(shutdown)),
-            )
-            .await
-            .expect("shutdown interrupts admission");
+            let result =
+                tokio::time::timeout(Duration::from_secs(2), Box::pin(worker.run_until(shutdown)))
+                    .await
+                    .expect("shutdown interrupts admission");
             assert!(
                 result.is_err(),
                 "a refused operation must not appear acknowledged: {path}, {result:?}"
