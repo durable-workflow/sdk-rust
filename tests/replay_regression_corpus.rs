@@ -18,8 +18,8 @@ use durable_workflow::{
     ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult, ContinueAsNewOptions,
     ContinueAsNewTarget, Error, ParallelFailurePolicy, ParallelOperation, ParallelResult,
     ParallelSettledResult, PayloadEnvelope, SearchAttributeUpdate, SelectionKey,
-    StickyCacheOptions, Value, Worker, WorkerRetryPolicy, WorkflowContext, WorkflowInstance,
-    DEFAULT_CODEC,
+    StickyCacheOptions, Value, Worker, WorkerRetryPolicy, WorkerSessionOptions, WorkflowContext,
+    WorkflowInstance, DEFAULT_CODEC,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -614,6 +614,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.child-policy-author"
             | "corpus.activity-policy-author"
             | "corpus.local-activity-untimed"
+            | "corpus.session-activity-unrecorded-routing"
             | "corpus.business-replay-clock"
             | "corpus.replay-aware-logging"
             | "corpus.continue-as-new-promoted"
@@ -1234,6 +1235,15 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 ctx.activity("work", json!([])).await?;
                 Ok(json!("unreachable"))
+            });
+        }
+        "corpus.session-activity-unrecorded-routing" => {
+            // sdk-rust#496: Native before server#1655 recorded no worker-session
+            // routing for a session activity; that history must still replay.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.activity("work", json!([]))
+                    .in_worker_session(WorkerSessionOptions::new("session-1").queue("gpu-workers"))
+                    .await
             });
         }
         "corpus.local-activity-untimed" => {
