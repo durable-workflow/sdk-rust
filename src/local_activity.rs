@@ -22,10 +22,19 @@ pub(super) fn failure_details_envelope(value: &AvroValue, limit: usize) -> Optio
     failure_details::encode(value, limit)
 }
 
+/// The start-to-close timeout of a local activity that sets no start-to-close,
+/// schedule-to-close or heartbeat timeout. It matches Native's default for a
+/// remote activity, so every new activity has a finite deadline
+/// (durable-workflow/.github#528).
+pub const DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT: Duration = Duration::from_secs(3600);
+
 /// Retry and timeout settings for an activity executed by the workflow worker.
 ///
 /// Local activities bypass the activity queue. They do not accept routing,
 /// schedule-to-start timeouts, or remote activity cancellation policies.
+/// Without any timeout, an attempt gets
+/// [`DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT`]; an explicit timeout of
+/// any kind replaces that default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct LocalActivityOptions {
     pub retry_policy: Option<ActivityRetryPolicy>,
@@ -55,9 +64,16 @@ impl LocalActivityOptions {
         self
     }
     fn into_activity_options(self) -> ActivityOptions {
+        let unbounded = self.start_to_close_timeout.is_none()
+            && self.schedule_to_close_timeout.is_none()
+            && self.heartbeat_timeout.is_none();
         ActivityOptions {
             retry_policy: self.retry_policy,
-            start_to_close_timeout: self.start_to_close_timeout,
+            start_to_close_timeout: if unbounded {
+                Some(DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT)
+            } else {
+                self.start_to_close_timeout
+            },
             schedule_to_close_timeout: self.schedule_to_close_timeout,
             heartbeat_timeout: self.heartbeat_timeout,
             ..ActivityOptions::default()
@@ -831,6 +847,48 @@ mod local_retry_backoff_tests {
     use crate::ActivityRetryPolicy;
     use serde_json::json;
     use std::time::Duration;
+
+    #[test]
+    fn a_local_activity_without_timeouts_gets_the_default_start_to_close() {
+        let validated = LocalActivityOptions::new()
+            .into_activity_options()
+            .validate()
+            .expect("valid default local options");
+        assert_eq!(validated.start_to_close_timeout, Some(3600));
+        assert_eq!(validated.schedule_to_close_timeout, None);
+        assert_eq!(validated.heartbeat_timeout, None);
+    }
+
+    #[test]
+    fn any_explicit_local_timeout_replaces_the_default() {
+        for options in [
+            LocalActivityOptions::new().start_to_close_timeout(Duration::from_secs(5)),
+            LocalActivityOptions::new().schedule_to_close_timeout(Duration::from_secs(7)),
+            LocalActivityOptions::new().heartbeat_timeout(Duration::from_secs(2)),
+        ] {
+            let explicit = options.clone();
+            let validated = options
+                .into_activity_options()
+                .validate()
+                .expect("valid local options");
+            assert_eq!(
+                validated.start_to_close_timeout,
+                explicit
+                    .start_to_close_timeout
+                    .map(|timeout| timeout.as_secs())
+            );
+            assert_eq!(
+                validated.schedule_to_close_timeout,
+                explicit
+                    .schedule_to_close_timeout
+                    .map(|timeout| timeout.as_secs())
+            );
+            assert_eq!(
+                validated.heartbeat_timeout,
+                explicit.heartbeat_timeout.map(|timeout| timeout.as_secs())
+            );
+        }
+    }
 
     fn local_delays(policy: ActivityRetryPolicy) -> (serde_json::Value, Vec<u64>) {
         let validated = LocalActivityOptions::new()

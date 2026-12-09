@@ -613,6 +613,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.redrive-successor-timer-cancellation"
             | "corpus.child-policy-author"
             | "corpus.activity-policy-author"
+            | "corpus.local-activity-untimed"
             | "corpus.business-replay-clock"
             | "corpus.replay-aware-logging"
             | "corpus.continue-as-new-promoted"
@@ -1233,6 +1234,13 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 ctx.activity("work", json!([])).await?;
                 Ok(json!("unreachable"))
+            });
+        }
+        "corpus.local-activity-untimed" => {
+            // durable-workflow/sdk-rust#495: an untimed local activity records
+            // the default 3,600-second start-to-close bound and replays it.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.local_activity("work", json!([])).await
             });
         }
         "corpus.child-policy-author" => {

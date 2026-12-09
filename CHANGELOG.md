@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A local activity that sets no start-to-close, schedule-to-close or heartbeat
+  timeout now gets a start-to-close timeout of
+  `DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT` (3,600 seconds), matching
+  Native's default for a remote activity, so every new activity has a finite
+  deadline (durable-workflow/.github#528). Any explicit timeout replaces the
+  default. Histories recorded before this change, whose local activities have
+  no timeouts, replay unchanged. `WorkflowEnvironment` accepts the default
+  bound offline because it is never reached there. (#495)
+
 ## 5.11.1
 
 ### Fixed

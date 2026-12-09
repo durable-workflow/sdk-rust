@@ -135,7 +135,7 @@ use futures_util::{future::OptionFuture, task::noop_waker_ref, FutureExt as _};
 /// [`WorkflowContext::replay_now`] and cancellation deadlines. Use this
 /// re-export so your `jiff` version always matches the SDK's.
 pub use jiff;
-pub use local_activity::LocalActivityOptions;
+pub use local_activity::{LocalActivityOptions, DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT};
 pub use raw_request::{
     worker_protocol_compatible, HttpRefusal, RawMethod, RawRequest, RawResponse,
 };
@@ -17308,6 +17308,36 @@ struct ActivityRetrySnapshot {
 }
 
 impl ActivityRetrySnapshot {
+    /// A local activity recorded before the SDK applied
+    /// [`DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT`] has no timeouts. When
+    /// the current command differs from it only by that default, replay
+    /// compares as if the default were absent, so older histories replay.
+    fn without_default_local_bound(&self, recorded: &Self) -> Self {
+        let unset = |value: &RecordedSnapshotValue<Option<u64>>| {
+            matches!(
+                value,
+                RecordedSnapshotValue::Known(None) | RecordedSnapshotValue::Unknown
+            )
+        };
+        let default = DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT.as_secs();
+        let legacy = matches!(
+            recorded.start_to_close_timeout,
+            RecordedSnapshotValue::Known(None)
+        ) && unset(&recorded.schedule_to_close_timeout)
+            && unset(&recorded.heartbeat_timeout);
+        let defaulted = matches!(self.start_to_close_timeout, RecordedSnapshotValue::Known(Some(seconds)) if seconds == default)
+            && matches!(
+                self.schedule_to_close_timeout,
+                RecordedSnapshotValue::Known(None)
+            )
+            && matches!(self.heartbeat_timeout, RecordedSnapshotValue::Known(None));
+        let mut current = self.clone();
+        if legacy && defaulted {
+            current.start_to_close_timeout = RecordedSnapshotValue::Known(None);
+        }
+        current
+    }
+
     fn matches_current(&self, current: &Self) -> bool {
         self.snapshot_version
             .matches_current(&current.snapshot_version)
@@ -17330,6 +17360,54 @@ impl ActivityRetrySnapshot {
             && self
                 .non_retryable_error_types
                 .matches_current(&current.non_retryable_error_types)
+    }
+}
+
+#[cfg(test)]
+mod default_local_bound_replay_tests {
+    use super::*;
+
+    fn snapshot(
+        start: Option<u64>,
+        close: Option<u64>,
+        heartbeat: Option<u64>,
+    ) -> ActivityRetrySnapshot {
+        ActivityRetrySnapshot {
+            snapshot_version: RecordedSnapshotValue::Known(Some(1)),
+            max_attempts: RecordedSnapshotValue::Known(Some(1)),
+            backoff_seconds: RecordedSnapshotValue::Known(vec![]),
+            start_to_close_timeout: RecordedSnapshotValue::Known(start),
+            schedule_to_start_timeout: RecordedSnapshotValue::Known(None),
+            schedule_to_close_timeout: RecordedSnapshotValue::Known(close),
+            heartbeat_timeout: RecordedSnapshotValue::Known(heartbeat),
+            non_retryable_error_types: RecordedSnapshotValue::Known(vec![]),
+        }
+    }
+
+    #[test]
+    fn a_legacy_untimed_local_record_replays_with_the_default_bound() {
+        let recorded = snapshot(None, None, None);
+        let current = snapshot(Some(3600), None, None);
+        assert!(!recorded.matches_current(&current));
+        assert!(recorded.matches_current(&current.without_default_local_bound(&recorded)));
+    }
+
+    #[test]
+    fn real_timeout_changes_still_fail_replay() {
+        let current_default = snapshot(Some(3600), None, None);
+        // A recorded explicit bound other than the default is not legacy.
+        let recorded = snapshot(Some(5), None, None);
+        assert!(!recorded.matches_current(&current_default.without_default_local_bound(&recorded)));
+        // A recorded untimed call now given an explicit non-default bound.
+        let untimed = snapshot(None, None, None);
+        let explicit = snapshot(Some(5), None, None);
+        assert!(!untimed.matches_current(&explicit.without_default_local_bound(&untimed)));
+        // The default plus another timeout is not the bare default.
+        let with_heartbeat = snapshot(Some(3600), None, Some(2));
+        assert!(!untimed.matches_current(&with_heartbeat.without_default_local_bound(&untimed)));
+        // New histories record the default and match it directly.
+        assert!(current_default
+            .matches_current(&current_default.without_default_local_bound(&current_default)));
     }
 }
 
@@ -20119,9 +20197,16 @@ impl ActivityCall {
                                 ),
                             )));
                         }
+                        let current_retry_policy = if self.local {
+                            current_recorded_options
+                                .retry_policy
+                                .without_default_local_bound(&recorded_options.retry_policy)
+                        } else {
+                            current_recorded_options.retry_policy.clone()
+                        };
                         if !recorded_options
                             .retry_policy
-                            .matches_current(&current_recorded_options.retry_policy)
+                            .matches_current(&current_retry_policy)
                         {
                             return Poll::Ready(Err(Error::NonDeterministicReplay(
                                 ReplayFailure::new(

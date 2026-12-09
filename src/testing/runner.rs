@@ -391,14 +391,30 @@ fn validate_activity_command(command: &Value) -> Result<()> {
             TestingError::UnsupportedCommand("activity session/cancellation".into()).into(),
         );
     }
-    if [
-        "start_to_close_timeout",
-        "schedule_to_start_timeout",
-        "schedule_to_close_timeout",
-        "heartbeat_timeout",
-    ]
-    .iter()
-    .any(|field| command.get(*field).is_some())
+    // A local activity without timeouts carries only the SDK's default
+    // start-to-close bound. It is never reached offline, so it needs no
+    // simulation; any timeout the author set still does.
+    let default_local_bound = command["type"] == "record_local_activity"
+        && command
+            .get("start_to_close_timeout")
+            .and_then(Value::as_u64)
+            == Some(crate::DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT.as_secs())
+        && [
+            "schedule_to_start_timeout",
+            "schedule_to_close_timeout",
+            "heartbeat_timeout",
+        ]
+        .iter()
+        .all(|field| command.get(*field).is_none());
+    if !default_local_bound
+        && [
+            "start_to_close_timeout",
+            "schedule_to_start_timeout",
+            "schedule_to_close_timeout",
+            "heartbeat_timeout",
+        ]
+        .iter()
+        .any(|field| command.get(*field).is_some())
     {
         return Err(TestingError::UnsupportedCommand("activity timeout simulation".into()).into());
     }
