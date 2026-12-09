@@ -1,5 +1,18 @@
 # Changelog
 
+## 5.11.1
+
+### Fixed
+
+- An admitted provisional activity delivery with a heartbeat timeout no longer
+  drops its claim before the callback starts. Admission starts a fresh
+  heartbeat interval, and the worker had measured it from the earlier poll's
+  `server_time`, so any admission latency made the interval look longer than
+  the recorded `heartbeat_timeout`. The worker now measures it from a Server
+  time no earlier than admission. Rust 5.11.0 workers are the first to receive
+  provisional deliveries from Native Server 3.50.0, because they send their
+  registration token; activities with a heartbeat timeout never ran there.
+
 ## 5.11.0
 
 ### Security
