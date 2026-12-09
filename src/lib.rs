@@ -17121,7 +17121,10 @@ struct RecordedActivityOptions {
     task_queue: RecordedSnapshotValue<Option<String>>,
     execution_mode: RecordedSnapshotValue<Option<String>>,
     retry_policy: ActivityRetrySnapshot,
-    worker_session: Option<Value>,
+    /// Native before durable-workflow/server#1655 recorded no worker-session
+    /// routing, so a history without the field cannot constrain replay
+    /// (sdk-rust#496). A recorded session, or an explicit null, still must match.
+    worker_session: RecordedSnapshotValue<Option<Value>>,
 }
 
 #[derive(Clone, Debug)]
@@ -20090,7 +20093,7 @@ impl ActivityCall {
             task_queue: RecordedSnapshotValue::Known(Some(task_queue.clone())),
             execution_mode: RecordedSnapshotValue::Known(self.local.then(|| "local".to_string())),
             retry_policy: current_activity_retry_snapshot(&options),
-            worker_session: session,
+            worker_session: RecordedSnapshotValue::Known(session),
         };
 
         let cursor = state.command_cursor;
@@ -20154,8 +20157,9 @@ impl ActivityCall {
                         }
                     }
                     if let Some(recorded_options) = recorded_options {
-                        if recorded_options.worker_session
-                            != current_recorded_options.worker_session
+                        if !recorded_options
+                            .worker_session
+                            .matches_current(&current_recorded_options.worker_session)
                         {
                             return Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
                                 "activity_worker_session_mismatch", Some(sequence),
@@ -20320,7 +20324,9 @@ impl ActivityCall {
             if let Some(policy) = options.cancellation_policy {
                 command.insert("cancellation_policy".to_string(), json!(policy.as_str()));
             }
-            if let Some(session) = current_recorded_options.worker_session {
+            if let RecordedSnapshotValue::Known(Some(session)) =
+                current_recorded_options.worker_session
+            {
                 command.insert("worker_session".into(), session);
             }
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
@@ -29819,6 +29825,45 @@ mod tests {
             assert_eq!(result, 42);
             assert!(ctx.take_commands().unwrap().is_empty());
         }
+    }
+
+    /// Native before durable-workflow/server#1655 left `worker_session` out of
+    /// the activity snapshot. A run it recorded still replays (sdk-rust#496).
+    #[tokio::test]
+    async fn worker_session_cold_replay_accepts_history_without_recorded_routing() {
+        let session = WorkerSessionOptions::new("render-1").queue("gpu-workers");
+        let mut history = completed_worker_session_history(&session);
+        history[0]
+            .payload
+            .get_mut("activity")
+            .and_then(Value::as_object_mut)
+            .unwrap()
+            .remove("worker_session");
+        let ctx = workflow_context(history);
+        let result: i64 = ctx
+            .activity("render", json!([]))
+            .in_worker_session(session)
+            .typed()
+            .await
+            .unwrap();
+        assert_eq!(result, 42);
+        assert!(ctx.take_commands().unwrap().is_empty());
+    }
+
+    /// An explicitly recorded null still refuses a call that now has a session.
+    #[test]
+    fn worker_session_cold_replay_rejects_a_session_added_to_a_recorded_plain_call() {
+        let session = WorkerSessionOptions::new("render-1").queue("gpu-workers");
+        let mut history = completed_worker_session_history(&session);
+        history[0].payload["activity"]["worker_session"] = Value::Null;
+        let ctx = workflow_context(history);
+        let mut call = Box::pin(ctx.activity("render", json!([])).in_worker_session(session));
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) = call.as_mut().poll(&mut cx)
+        else {
+            panic!("a session added to a recorded plain call must fail replay");
+        };
+        assert_eq!(failure.reason, "activity_worker_session_mismatch");
     }
 
     #[test]

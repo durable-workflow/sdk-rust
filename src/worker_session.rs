@@ -780,7 +780,10 @@ impl crate::ParallelCall {
     }
 }
 
-pub(super) fn recorded_session(events: &[&HistoryEvent], sequence: u64) -> Result<Option<Value>> {
+pub(super) fn recorded_session(
+    events: &[&HistoryEvent],
+    sequence: u64,
+) -> Result<crate::RecordedSnapshotValue<Option<Value>>> {
     let mut original = None;
     for event in events {
         for source in [Some(&event.payload), event.payload.get("activity")]
@@ -826,7 +829,11 @@ pub(super) fn recorded_session(events: &[&HistoryEvent], sequence: u64) -> Resul
             original = Some(session);
         }
     }
-    Ok(original.flatten())
+    // `original` is None only when no event recorded the field at all.
+    Ok(original.map_or(
+        crate::RecordedSnapshotValue::Unknown,
+        crate::RecordedSnapshotValue::Known,
+    ))
 }
 
 #[cfg(test)]
