@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 5.12.0
+
 ### Changed
 
 - A local activity that sets no start-to-close, schedule-to-close or heartbeat
@@ -12,6 +14,15 @@
   default. Histories recorded before this change, whose local activities have
   no timeouts, replay unchanged. `WorkflowEnvironment` accepts the default
   bound offline because it is never reached there. (#495)
+
+### Fixed
+
+- A workflow with a worker-session activity replays from a history that
+  records no worker-session routing. Native Server 3.50.1 and earlier left the
+  routing out of the activity snapshot, so cold replay refused every such run
+  at its next workflow task with `activity_worker_session_mismatch`, and the
+  run stopped. A recorded session, or an explicit null, must still match the
+  authored call. Native records the routing again from durable-workflow/server#1655. (#496)
 
 ## 5.11.1
 
