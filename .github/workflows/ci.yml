@@ -816,7 +816,7 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --test activity_identity_server -- --ignored --nocapture --test-threads=1 2>&1 | tee activity-identity-results.log
-          test "$(grep -c '^\.\?published activity identity passed' activity-identity-results.log)" = 4
+          test "$(grep -c 'published activity identity passed: mode=' activity-identity-results.log)" = 4
           grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
       - name: Show the runtime log on failure
         if: ${{ failure() }}
