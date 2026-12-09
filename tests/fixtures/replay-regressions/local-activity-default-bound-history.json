@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "rust-local-activity-untimed-legacy-history",
+  "id": "rust-local-activity-default-bound-history",
   "protocol_version": "1.20",
   "bindings": [
     "rust"
@@ -35,7 +35,7 @@
             "snapshot_version": 1,
             "max_attempts": 1,
             "backoff_seconds": [],
-            "start_to_close_timeout": null,
+            "start_to_close_timeout": 3600,
             "schedule_to_start_timeout": null,
             "schedule_to_close_timeout": null,
             "heartbeat_timeout": null,
