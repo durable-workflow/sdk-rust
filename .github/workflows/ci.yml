@@ -767,6 +767,69 @@ jobs:
         if: ${{ always() }}
         run: docker rm --force --volumes sdk-rust-history-limit-runtime || true
 
+  activity-identity-server:
+    name: Published native Server activity identity
+    needs: [action-policy]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-activity-identity-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 20
+    env:
+      # #496: published native Server 3.50.3, the first to record worker-session
+      # routing in activity history. Retried remote, cooperative, local and
+      # session activities keep their logical identity and cold-replay.
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:7762df74b024c7192c2ec5d475802898c4c482aa3e82fcb3adaf8d377e9d4000
+      DURABLE_WORKFLOW_AUTH_TOKEN: identity-test-token
+      DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
+      DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8080
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
+        with:
+          python-version: "3.12"
+      - name: Bootstrap verified dependency trust
+        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
+        with:
+          clients: pip,python,cargo,curl,git
+      - name: Install Rust 1.86
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: 1.86.0
+      - name: Start the published native Server
+        run: |
+          docker pull "$SERVER_IMAGE"
+          docker run --detach --init --name sdk-rust-identity-runtime \
+            --cpus 1 --memory 512m --pids-limit 256 \
+            --publish 127.0.0.1:8080:8080 \
+            --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
+            --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
+            "$SERVER_IMAGE"
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null; then break; fi
+            sleep 1
+          done
+          curl --fail --silent "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
+      - name: Retry each activity mode once and cold-replay the run
+        run: |
+          set -euo pipefail
+          cargo test --locked --test activity_identity_server -- --ignored --nocapture --test-threads=1 2>&1 | tee activity-identity-results.log
+          test "$(grep -c 'published activity identity passed: mode=' activity-identity-results.log)" = 4
+          grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Show the runtime log on failure
+        if: ${{ failure() }}
+        run: docker logs --tail 100 sdk-rust-identity-runtime
+      - name: Retain bounded scenario evidence
+        if: ${{ always() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: activity-identity-server-${{ github.sha }}
+          path: activity-identity-results.log
+          if-no-files-found: ignore
+          retention-days: 14
+
   laravel:
     name: Laravel for Rust integration
     needs: [action-policy]
@@ -862,7 +925,7 @@ jobs:
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, cooperative-server, local-server, history-limit-server, laravel]
+    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, cooperative-server, local-server, history-limit-server, activity-identity-server, laravel]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -880,6 +943,7 @@ jobs:
           PROTOCOL_RESULT: ${{ needs.protocol.result }}
           TEST_RESULT: ${{ needs.test.result }}
           HISTORY_LIMIT_RESULT: ${{ needs.history-limit-server.result }}
+          ACTIVITY_IDENTITY_RESULT: ${{ needs.activity-identity-server.result }}
           LARAVEL_RESULT: ${{ needs.laravel.result }}
           COOPERATIVE_REQUESTED: ${{ inputs.cooperative_qualification }}
           COOPERATIVE_RESULT: ${{ needs.cooperative-server.result }}
@@ -896,6 +960,7 @@ jobs:
           test "$PROTOCOL_RESULT" = success
           test "$TEST_RESULT" = success
           test "$HISTORY_LIMIT_RESULT" = success
+          test "$ACTIVITY_IDENTITY_RESULT" = success
           test "$LARAVEL_RESULT" = success
           if [ "$COOPERATIVE_REQUESTED" = true ]; then
             test "$COOPERATIVE_RESULT" = success
