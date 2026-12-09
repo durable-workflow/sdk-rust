@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.6.0
+
+### Changed
+
+- Requires Laravel for Rust 0.3.0. Update the application's `laravel-rust`
+  requirement to `=0.3.0`, keep its framework features, and apply the changes
+  in Laravel for Rust's bundled `docs/upgrade.md`. 0.3.0 replaces `sqlx` with
+  direct database drivers. (#493)
+
 ## 0.5.0
 
 ### Changed

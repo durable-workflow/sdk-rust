@@ -32,7 +32,7 @@ cd orders
 cargo add durable-workflow-laravel
 ```
 
-Laravel integration 0.5.0 re-exports Durable Workflow Rust SDK 5.6.0 or later in the 5.x
+Laravel integration 0.6.0 re-exports Durable Workflow Rust SDK 5.6.0 or later in the 5.x
 series as `durable_workflow_laravel::durable_workflow`. A new major release of the core SDK
 would be a breaking change for the integration. Import `durable_workflow_laravel::prelude::*`
 for the common workflow, activity and handler types.
@@ -41,8 +41,10 @@ The optional `payload-protection`, `telemetry` and `metrics-prometheus` features
 corresponding core SDK features. For example, run
 `cargo add durable-workflow-laravel --features payload-protection`.
 
-Integration 0.5.0 requires Laravel for Rust 0.2.0. If your scaffold or existing app
-uses a `0.1` requirement, update it to `=0.2.0` and keep the app's framework features.
+Integration 0.6.0 requires Laravel for Rust 0.3.0. Update the application's
+`laravel-rust` requirement to `=0.3.0` and keep its framework features, then apply
+the application changes in the `docs/upgrade.md` guide bundled with Laravel for
+Rust. 0.3.0 replaces `sqlx` with direct database drivers, for example.
 The integration needs the same Laravel for Rust version as the application so both
 can share provider and container types.
 
@@ -167,7 +169,7 @@ the integration names the credential setting for the client or worker.
 
 Use Native Server 3.39.0 or later and resolve Durable Workflow Rust SDK 5.7.0
 or later before adding the worker to the source-edit loop. If your application
-already uses `durable-workflow-laravel` 0.5.0 and Cargo still resolves an older
+already uses `durable-workflow-laravel` 0.6.0 and Cargo still resolves an older
 Rust SDK, update it to the minimum tested version:
 
 ```sh
