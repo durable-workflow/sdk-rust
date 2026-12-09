@@ -1,0 +1,72 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-local-activity-untimed-legacy-history",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.local-activity-untimed",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "work",
+        "local_activity": true,
+        "activity": {
+          "execution_mode": "local",
+          "retry_policy": {
+            "snapshot_version": 1,
+            "max_attempts": 1,
+            "backoff_seconds": [],
+            "start_to_close_timeout": null,
+            "schedule_to_start_timeout": null,
+            "schedule_to_close_timeout": null,
+            "heartbeat_timeout": null,
+            "non_retryable_error_types": []
+          }
+        }
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "work",
+        "local_activity": true,
+        "payload_codec": "avro",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoEb2s="
+        }
+      }
+    }
+  ],
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": "ok"
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": "ok"
+  }
+}
