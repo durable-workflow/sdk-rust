@@ -184,6 +184,48 @@ async fn provisional_activity_retries_the_same_admission_before_running_once() {
     assert_eq!(server.request_count(RELEASE), 0);
 }
 
+fn slow_admission(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    match path {
+        POLL => {
+            let mut wire = delivery();
+            wire["task"]["admission_required"] = json!(true);
+            wire["task"]["lease_expires_at"] = json!(timestamp(Duration::from_secs(10)));
+            wire["task"]["retry_policy"] = json!({"heartbeat_timeout": 2});
+            Some(("200 OK", wire.to_string()))
+        }
+        ADMIT => {
+            // Admission takes real time, then starts a full heartbeat interval.
+            std::thread::sleep(Duration::from_millis(400));
+            let receipt = json!({"task_id":"lease-task","activity_attempt_id":"lease-attempt",
+                "lease_owner":"lease-worker","outcome":"admitted","attempt_number":1,
+                "lease_expires_at":timestamp(Duration::from_secs(10)),
+                "deadlines":{"heartbeat":timestamp(Duration::from_secs(2))}});
+            Some(("200 OK", receipt.to_string()))
+        }
+        _ => provisional_replies(path, body, number),
+    }
+}
+
+#[tokio::test]
+async fn admission_latency_does_not_overstate_the_admitted_heartbeat_interval() {
+    let server = server(slow_admission);
+    let mut worker = worker(&server);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&ran);
+    worker.register_activity("LeaseActivity", move |_ctx, _args| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(true)) }
+    });
+
+    worker.register().await.unwrap();
+    worker.poll_activity_once().await.unwrap();
+
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_eq!(server.request_count(ADMIT), 1);
+    assert_eq!(server.request_count(COMPLETE), 1);
+    assert_eq!(server.request_count(RELEASE), 0);
+}
+
 #[tokio::test]
 async fn draining_worker_releases_a_provisional_delivery_without_starting_it() {
     static HOLD: std::sync::LazyLock<(Mutex<bool>, std::sync::Condvar)> =

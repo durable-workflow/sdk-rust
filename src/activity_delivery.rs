@@ -171,6 +171,7 @@ impl Worker {
         let receipt = delivery
             .settle(&self.client, &registration, release, deadline)
             .await?;
+        let arrived = tokio::time::Instant::now();
         if release {
             return Err(abandoned());
         }
@@ -183,8 +184,81 @@ impl Worker {
         {
             return Err(Error::WorkerLoop("invalid activity admission grant".into()));
         }
+        let admitted_by = admitted_by(wire, &receipt, requested, arrived)?;
+        wire[ADMITTED_BY] = json!(crate::wire_time::format_micros(admitted_by));
         wire["task"]["lease_expires_at"] = receipt["lease_expires_at"].clone();
         wire["task"]["deadlines"] = receipt["deadlines"].clone();
         Ok(())
+    }
+}
+
+/// The SDK-local claim field holding a Server time no earlier than admission.
+/// Admission starts a fresh heartbeat interval, so that interval is measured
+/// from this bound rather than from the earlier poll's `server_time`.
+pub(crate) const ADMITTED_BY: &str = "sdk_activity_admitted_by";
+
+/// A receipt's own `server_time` was stamped at or after admission. Otherwise
+/// the poll's `server_time`, which was stamped after the poll request was
+/// sent, advanced by the local time until the receipt arrived, is no earlier
+/// than the Server's clock on arrival. Rounded up to the claim's six digits.
+fn admitted_by(
+    wire: &Value,
+    receipt: &Value,
+    requested: tokio::time::Instant,
+    arrived: tokio::time::Instant,
+) -> Result<crate::wire_time::Timestamp> {
+    let parse = |value: &Value| value.as_str().and_then(crate::wire_time::parse_instant);
+    let invalid = || Error::WorkerLoop("invalid provisional activity server time".into());
+    let bound = match parse(&receipt["server_time"]) {
+        Some(server_time) => server_time,
+        None => {
+            let polled = parse(&wire["server_time"]).ok_or_else(invalid)?;
+            let elapsed =
+                jiff::SignedDuration::try_from(arrived.saturating_duration_since(requested))
+                    .map_err(|_| invalid())?;
+            polled.checked_add(elapsed).map_err(|_| invalid())?
+        }
+    };
+    bound
+        .checked_add(jiff::SignedDuration::from_nanos(999))
+        .map_err(|_| invalid())
+}
+
+#[cfg(test)]
+mod admitted_by_tests {
+    use super::*;
+    use std::time::Duration;
+
+    fn at(text: &str) -> crate::wire_time::Timestamp {
+        crate::wire_time::parse_instant(text).unwrap()
+    }
+
+    fn micros(value: crate::wire_time::Timestamp) -> String {
+        crate::wire_time::format_micros(value)
+    }
+
+    #[test]
+    fn advances_the_poll_time_to_receipt_arrival_without_a_receipt_time() {
+        let requested = tokio::time::Instant::now();
+        let arrived = requested + Duration::from_millis(250);
+        let wire = json!({"server_time":"2026-12-09T02:15:42.000000Z"});
+        let bound = admitted_by(&wire, &json!({}), requested, arrived).unwrap();
+        assert_eq!(micros(bound), micros(at("2026-12-09T02:15:42.250000Z")));
+    }
+
+    #[test]
+    fn a_receipt_time_bounds_admission_directly() {
+        let requested = tokio::time::Instant::now();
+        let arrived = requested + Duration::from_millis(250);
+        let wire = json!({"server_time":"2026-12-09T02:15:42.000000Z"});
+        let receipt = json!({"server_time":"2026-12-09T02:15:42.100000Z"});
+        let bound = admitted_by(&wire, &receipt, requested, arrived).unwrap();
+        assert_eq!(micros(bound), micros(at("2026-12-09T02:15:42.100000Z")));
+    }
+
+    #[test]
+    fn a_claim_without_a_server_time_is_refused() {
+        let now = tokio::time::Instant::now();
+        assert!(admitted_by(&json!({}), &json!({}), now, now).is_err());
     }
 }

@@ -102,6 +102,9 @@ impl State {
             .saturating_sub(self.reserve())
     }
 
+    /// `server` is when the heartbeat interval may have started: the claim's
+    /// `server_time`, or for an admitted provisional delivery a Server time no
+    /// earlier than admission.
     fn heartbeat_terms(
         task: &Value,
         deadlines: &Value,
@@ -130,6 +133,7 @@ impl State {
     fn delivery(
         task: &Value,
         server_time: &Value,
+        admitted_by: &Value,
         worker: &str,
         namespace: &str,
         requested: Clock,
@@ -155,8 +159,12 @@ impl State {
                 );
             }
         }
+        let interval_start = match admitted_by {
+            Value::Null => server_time,
+            value => timestamp(value)?.max(server_time),
+        };
         let (heartbeat_deadline, heartbeat_interval) =
-            Self::heartbeat_terms(task, deadlines, server_time)?;
+            Self::heartbeat_terms(task, deadlines, interval_start)?;
         let state = Self {
             captured,
             lease_until: until(captured, lease_expiry, server_time)?,
@@ -387,6 +395,7 @@ impl Authority {
             state: Mutex::new(State::delivery(
                 task,
                 &wire["server_time"],
+                &wire[crate::activity_delivery::ADMITTED_BY],
                 worker,
                 &client.namespace,
                 requested,
