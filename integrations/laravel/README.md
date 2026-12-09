@@ -61,7 +61,7 @@ migration files.
 In a manually created app, add these dependencies if needed.
 
 ```sh
-cargo add laravel-rust@=0.2.0 --rename laravel
+cargo add laravel-rust@=0.3.0 --rename laravel
 cargo add serde --features derive
 ```
 
