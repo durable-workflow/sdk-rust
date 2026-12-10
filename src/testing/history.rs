@@ -24,7 +24,7 @@ pub struct WorkflowHistory {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[non_exhaustive]
 pub enum HistoryExportRevision {
-    /// Legacy replay bundle used by Python, Rust, PHP and Go clients.
+    /// Legacy replay bundle used by Go, PHP, Python and Rust clients.
     Legacy,
     /// Native bundle that preserves logical turns and applied inputs.
     WorkflowTurns,
