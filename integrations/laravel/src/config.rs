@@ -20,6 +20,28 @@ pub const DEFAULT_POLL_TIMEOUT_SECONDS: u64 = 5;
 pub const MAX_POLL_TIMEOUT_SECONDS: u64 = 60;
 pub(crate) const DEVELOPMENT_TOKEN: &str = "dev-token";
 
+// The environment variables of each setting: the canonical name first, then its aliases in the
+// order they're read. Every first-party Durable Workflow SDK and integration resolves these the
+// same way (durable-workflow/.github#621).
+const SERVER_URL_VARIABLES: &[&str] = &[
+    "DURABLE_WORKFLOW_SERVER_URL",
+    "DURABLE_WORKFLOW_RUNTIME_URL",
+];
+const NAMESPACE_VARIABLES: &[&str] = &[
+    "DURABLE_WORKFLOW_NAMESPACE",
+    "DURABLE_WORKFLOW_RUNTIME_NAMESPACE",
+];
+const TASK_QUEUE_VARIABLES: &[&str] = &["DURABLE_WORKFLOW_TASK_QUEUE"];
+const SHARED_TOKEN_VARIABLES: &[&str] = &["DURABLE_WORKFLOW_AUTH_TOKEN", "DURABLE_WORKFLOW_TOKEN"];
+const CLIENT_TOKEN_VARIABLES: &[&str] = &["DURABLE_WORKFLOW_CLIENT_TOKEN"];
+const WORKER_TOKEN_VARIABLES: &[&str] = &["DURABLE_WORKFLOW_WORKER_TOKEN"];
+
+/// The value of the first variable in `names` that is set. `Env::get` treats an empty value as
+/// unset, so an empty canonical variable falls through to its aliases.
+fn resolve(env: &Env, names: &[&str]) -> Option<String> {
+    names.iter().find_map(|name| env.get(name))
+}
+
 /// The `durable_workflow` config section.
 ///
 /// [`DurableWorkflowServiceProvider`](crate::DurableWorkflowServiceProvider) sets it from the
@@ -33,17 +55,24 @@ pub(crate) const DEVELOPMENT_TOKEN: &str = "dev-token";
 /// });
 /// ```
 ///
-/// | Field | Variable | Default |
+/// | Field | Variable, then accepted aliases in order | Default |
 /// | --- | --- | --- |
-/// | `runtime_url` | `DURABLE_WORKFLOW_RUNTIME_URL`, then `DURABLE_WORKFLOW_SERVER_URL` | `http://localhost:8080` |
+/// | `runtime_url` | `DURABLE_WORKFLOW_SERVER_URL`, then `DURABLE_WORKFLOW_RUNTIME_URL` | `http://localhost:8080` |
 /// | `namespace` | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
 /// | `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `default` |
-/// | `token` | `DURABLE_WORKFLOW_TOKEN` | none |
+/// | `token` | `DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN` | none |
 /// | `control_token` | `DURABLE_WORKFLOW_CLIENT_TOKEN` | none |
 /// | `worker_token` | `DURABLE_WORKFLOW_WORKER_TOKEN` | none |
 /// | `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5` (at most 60) |
 /// | `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
 /// | `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | an SDK-generated ID |
+///
+/// The first name in each row is canonical and is the name every Durable Workflow SDK and
+/// integration reads. A canonical name wins over its aliases, and a variable that is empty (or
+/// `null`, as Laravel reads it) counts as unset, so the next name is read. The worker's
+/// credential resolves as `DURABLE_WORKFLOW_WORKER_TOKEN`, then `DURABLE_WORKFLOW_AUTH_TOKEN`,
+/// then `DURABLE_WORKFLOW_TOKEN`; the client's as `DURABLE_WORKFLOW_CLIENT_TOKEN`, then the same
+/// shared names. A config callback overrides every variable.
 ///
 /// `runtime_url` is the Server origin or the complete Cloud namespace runtime URL, without
 /// `/api`. `token` is a credential shared by both roles. Only `durable-workflow:work` receives
@@ -114,20 +143,12 @@ impl DurableWorkflowConfig {
     pub fn from_env(env: &Env) -> Self {
         let defaults = Self::default();
         Self {
-            runtime_url: env
-                .get("DURABLE_WORKFLOW_RUNTIME_URL")
-                .or_else(|| env.get("DURABLE_WORKFLOW_SERVER_URL"))
-                .unwrap_or(defaults.runtime_url),
-            namespace: env
-                .get("DURABLE_WORKFLOW_NAMESPACE")
-                .or_else(|| env.get("DURABLE_WORKFLOW_RUNTIME_NAMESPACE"))
-                .unwrap_or(defaults.namespace),
-            task_queue: env
-                .get("DURABLE_WORKFLOW_TASK_QUEUE")
-                .unwrap_or(defaults.task_queue),
-            token: env.get("DURABLE_WORKFLOW_TOKEN"),
-            control_token: env.get("DURABLE_WORKFLOW_CLIENT_TOKEN"),
-            worker_token: env.get("DURABLE_WORKFLOW_WORKER_TOKEN"),
+            runtime_url: resolve(env, SERVER_URL_VARIABLES).unwrap_or(defaults.runtime_url),
+            namespace: resolve(env, NAMESPACE_VARIABLES).unwrap_or(defaults.namespace),
+            task_queue: resolve(env, TASK_QUEUE_VARIABLES).unwrap_or(defaults.task_queue),
+            token: resolve(env, SHARED_TOKEN_VARIABLES),
+            control_token: resolve(env, CLIENT_TOKEN_VARIABLES),
+            worker_token: resolve(env, WORKER_TOKEN_VARIABLES),
             poll_timeout_seconds: env
                 .get("DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS")
                 .unwrap_or(defaults.poll_timeout_seconds),
@@ -147,7 +168,7 @@ impl DurableWorkflowConfig {
         let runtime_url = self.runtime_url.trim();
         if !(runtime_url.starts_with("http://") || runtime_url.starts_with("https://")) {
             return Err(Error::Config(
-                "runtime_url must be an http or https URL; set DURABLE_WORKFLOW_RUNTIME_URL to the Server origin or complete Cloud namespace runtime URL".to_owned(),
+                "runtime_url must be an http or https URL; set DURABLE_WORKFLOW_SERVER_URL to the Server origin or complete Cloud namespace runtime URL".to_owned(),
             ));
         }
         for (name, value) in [
@@ -244,6 +265,18 @@ impl fmt::Debug for DurableWorkflowConfig {
 mod tests {
     use super::*;
 
+    impl DurableWorkflowConfig {
+        /// The credential the application client sends, as `ClientBuilder` chooses it.
+        fn client_credential(&self) -> Option<&str> {
+            self.control_token.as_deref().or(self.token.as_deref())
+        }
+
+        /// The credential the worker polls with, as `ClientBuilder` chooses it.
+        fn worker_credential(&self) -> Option<&str> {
+            self.worker_token.as_deref().or(self.token.as_deref())
+        }
+    }
+
     #[test]
     fn development_default_requires_a_loopback_runtime_and_no_explicit_credential() {
         for runtime_url in [
@@ -274,30 +307,148 @@ mod tests {
         }
     }
 
+    fn from_env(vars: &[(&str, &str)]) -> DurableWorkflowConfig {
+        DurableWorkflowConfig::from_env(&Env::from_iter(vars.iter().copied()))
+    }
+
     #[test]
     fn reads_the_environment_with_fallbacks_and_defaults() {
-        let config = DurableWorkflowConfig::from_env(&Env::from_iter([
+        let config = from_env(&[
             ("DURABLE_WORKFLOW_SERVER_URL", "https://runtime.example"),
             ("DURABLE_WORKFLOW_RUNTIME_NAMESPACE", "orders"),
             ("DURABLE_WORKFLOW_CLIENT_TOKEN", "control-secret"),
             ("DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS", "2"),
-        ]));
+        ]);
         assert_eq!(config.runtime_url, "https://runtime.example");
         assert_eq!(config.namespace, "orders");
         assert_eq!(config.task_queue, DEFAULT_TASK_QUEUE);
         assert_eq!(config.control_token.as_deref(), Some("control-secret"));
         assert_eq!(config.token, None);
         assert_eq!(config.poll_timeout_seconds, 2);
+        assert_eq!(from_env(&[]), DurableWorkflowConfig::default());
+    }
 
-        let preferred = DurableWorkflowConfig::from_env(&Env::from_iter([
-            ("DURABLE_WORKFLOW_RUNTIME_URL", "http://127.0.0.1:9000"),
-            ("DURABLE_WORKFLOW_SERVER_URL", "https://ignored.example"),
-        ]));
-        assert_eq!(preferred.runtime_url, "http://127.0.0.1:9000");
-        assert_eq!(
-            DurableWorkflowConfig::from_env(&Env::default()),
-            DurableWorkflowConfig::default()
-        );
+    /// Each setting reads its canonical name, then each alias in order, then the default.
+    #[test]
+    fn canonical_names_win_over_aliases_in_order() {
+        type Read = fn(&DurableWorkflowConfig) -> Option<&str>;
+        let cases: [(&[&str], Read); 6] = [
+            (
+                &[
+                    "DURABLE_WORKFLOW_SERVER_URL",
+                    "DURABLE_WORKFLOW_RUNTIME_URL",
+                ],
+                |config| Some(&config.runtime_url),
+            ),
+            (
+                &[
+                    "DURABLE_WORKFLOW_NAMESPACE",
+                    "DURABLE_WORKFLOW_RUNTIME_NAMESPACE",
+                ],
+                |config| Some(&config.namespace),
+            ),
+            (&["DURABLE_WORKFLOW_TASK_QUEUE"], |config| {
+                Some(&config.task_queue)
+            }),
+            (
+                &["DURABLE_WORKFLOW_AUTH_TOKEN", "DURABLE_WORKFLOW_TOKEN"],
+                |config| config.token.as_deref(),
+            ),
+            (&["DURABLE_WORKFLOW_CLIENT_TOKEN"], |config| {
+                config.control_token.as_deref()
+            }),
+            (&["DURABLE_WORKFLOW_WORKER_TOKEN"], |config| {
+                config.worker_token.as_deref()
+            }),
+        ];
+        for (names, read) in cases {
+            for (position, name) in names.iter().enumerate() {
+                // This name and every later alias are set; only earlier names are unset or empty.
+                let values: Vec<String> = names
+                    .iter()
+                    .map(|other| format!("http://{}.example", other.to_lowercase()))
+                    .collect();
+                let set: Vec<(&str, &str)> = names
+                    .iter()
+                    .zip(&values)
+                    .skip(position)
+                    .map(|(other, value)| (*other, value.as_str()))
+                    .collect();
+                assert_eq!(
+                    read(&from_env(&set)),
+                    Some(values[position].as_str()),
+                    "{name}"
+                );
+
+                let mut with_empty = set.clone();
+                with_empty.extend(names[..position].iter().map(|earlier| (*earlier, "")));
+                assert_eq!(
+                    read(&from_env(&with_empty)),
+                    Some(values[position].as_str()),
+                    "{name} after empty earlier names"
+                );
+            }
+            let empty: Vec<(&str, &str)> = names.iter().map(|name| (*name, "")).collect();
+            assert_eq!(
+                read(&from_env(&empty)),
+                read(&DurableWorkflowConfig::default()),
+                "every name of {names:?} empty"
+            );
+        }
+    }
+
+    #[test]
+    fn the_canonical_server_url_wins_over_the_runtime_url_alias() {
+        let config = from_env(&[
+            ("DURABLE_WORKFLOW_SERVER_URL", "http://127.0.0.1:9000"),
+            ("DURABLE_WORKFLOW_RUNTIME_URL", "https://alias.example"),
+        ]);
+        assert_eq!(config.runtime_url, "http://127.0.0.1:9000");
+        let config = from_env(&[
+            ("DURABLE_WORKFLOW_SERVER_URL", ""),
+            ("DURABLE_WORKFLOW_RUNTIME_URL", "https://alias.example"),
+        ]);
+        assert_eq!(config.runtime_url, "https://alias.example");
+    }
+
+    /// The role-specific tokens override the shared token, which comes from
+    /// `DURABLE_WORKFLOW_AUTH_TOKEN` and then `DURABLE_WORKFLOW_TOKEN`.
+    #[test]
+    fn role_specific_tokens_win_over_the_shared_token() {
+        let shared = [
+            ("DURABLE_WORKFLOW_AUTH_TOKEN", "auth-secret"),
+            ("DURABLE_WORKFLOW_TOKEN", "legacy-secret"),
+        ];
+        let config = from_env(&shared);
+        assert_eq!(config.token.as_deref(), Some("auth-secret"));
+        assert_eq!(config.client_credential(), Some("auth-secret"));
+        assert_eq!(config.worker_credential(), Some("auth-secret"));
+
+        let legacy = from_env(&[
+            ("DURABLE_WORKFLOW_AUTH_TOKEN", ""),
+            ("DURABLE_WORKFLOW_TOKEN", "legacy-secret"),
+        ]);
+        assert_eq!(legacy.client_credential(), Some("legacy-secret"));
+        assert_eq!(legacy.worker_credential(), Some("legacy-secret"));
+
+        let mut roles = shared.to_vec();
+        roles.extend([
+            ("DURABLE_WORKFLOW_CLIENT_TOKEN", "client-secret"),
+            ("DURABLE_WORKFLOW_WORKER_TOKEN", "worker-secret"),
+        ]);
+        let config = from_env(&roles);
+        assert_eq!(config.client_credential(), Some("client-secret"));
+        assert_eq!(config.worker_credential(), Some("worker-secret"));
+
+        let empty_roles = from_env(&[
+            ("DURABLE_WORKFLOW_CLIENT_TOKEN", ""),
+            ("DURABLE_WORKFLOW_WORKER_TOKEN", ""),
+            ("DURABLE_WORKFLOW_TOKEN", "legacy-secret"),
+        ]);
+        assert_eq!(empty_roles.control_token, None);
+        assert_eq!(empty_roles.worker_token, None);
+        assert_eq!(empty_roles.client_credential(), Some("legacy-secret"));
+        assert_eq!(empty_roles.worker_credential(), Some("legacy-secret"));
     }
 
     #[test]

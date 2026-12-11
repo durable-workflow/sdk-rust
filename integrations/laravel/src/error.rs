@@ -185,15 +185,15 @@ impl RuntimeContext {
                     ""
                 };
                 format!(
-                    "Durable Workflow runtime {} rejected authentication for namespace {:?} (HTTP {status}). Check {} or the shared DURABLE_WORKFLOW_TOKEN.{hint}",
+                    "Durable Workflow runtime {} rejected authentication for namespace {:?} (HTTP {status}). Check {} or the shared DURABLE_WORKFLOW_AUTH_TOKEN.{hint}",
                     self.endpoint, self.namespace, self.credential_variable,
                 )
             }
             _ if matches!(&source, SdkError::Transport(error) if error.is_connect()) => {
                 let hint = if self.loopback {
-                    "Run dw server:start-dev or check DURABLE_WORKFLOW_RUNTIME_URL."
+                    "Run dw server:start-dev or check DURABLE_WORKFLOW_SERVER_URL."
                 } else {
-                    "Check DURABLE_WORKFLOW_RUNTIME_URL and the runtime's network availability."
+                    "Check DURABLE_WORKFLOW_SERVER_URL and the runtime's network availability."
                 };
                 format!(
                     "Cannot connect to Durable Workflow runtime {}. {hint}",
@@ -239,6 +239,7 @@ mod tests {
         let message = error.to_string();
         assert!(message.contains("https://runtime.example/namespace"));
         assert!(message.contains("DURABLE_WORKFLOW_WORKER_TOKEN"));
+        assert!(message.contains("DURABLE_WORKFLOW_AUTH_TOKEN"));
         assert!(message.contains("orders"));
         for sensitive in [
             "example-user",

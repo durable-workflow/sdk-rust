@@ -74,6 +74,27 @@ async fn config_callbacks_override_the_environment() {
         app.config().section::<DurableWorkflowConfig>().runtime_url,
         durable_workflow_laravel::DEFAULT_RUNTIME_URL
     );
+
+    let app = support::app::configure()
+        .replace_env(Env::from_iter([
+            ("DURABLE_WORKFLOW_SERVER_URL", "https://env.example"),
+            ("DURABLE_WORKFLOW_NAMESPACE", "env-namespace"),
+            ("DURABLE_WORKFLOW_TASK_QUEUE", "env-queue"),
+            ("DURABLE_WORKFLOW_AUTH_TOKEN", "env-secret"),
+        ]))
+        .with_config(|config, _| {
+            let section = config.section_mut::<DurableWorkflowConfig>();
+            section.runtime_url = "https://code.example".to_owned();
+            section.namespace = "code-namespace".to_owned();
+            section.task_queue = "code-queue".to_owned();
+            section.token = Some("code-secret".to_owned());
+        })
+        .create();
+    let config = app.config().section::<DurableWorkflowConfig>();
+    assert_eq!(config.runtime_url, "https://code.example");
+    assert_eq!(config.namespace, "code-namespace");
+    assert_eq!(config.task_queue, "code-queue");
+    assert_eq!(config.token.as_deref(), Some("code-secret"));
 }
 
 #[laravel::test]
@@ -463,6 +484,44 @@ async fn local_app_and_worker_share_the_development_credential() {
     }
 }
 
+/// The canonical variables win over their aliases, and the role-specific worker token wins over the
+/// shared `DURABLE_WORKFLOW_AUTH_TOKEN`, which wins over `DURABLE_WORKFLOW_TOKEN`.
+#[laravel::test]
+async fn canonical_variables_reach_the_server_over_their_aliases() {
+    let (url, requests) = stub_server().await;
+    let app = app(&[
+        ("DURABLE_WORKFLOW_SERVER_URL", url.as_str()),
+        ("DURABLE_WORKFLOW_RUNTIME_URL", "http://127.0.0.1:9"),
+        ("DURABLE_WORKFLOW_NAMESPACE", "orders"),
+        ("DURABLE_WORKFLOW_RUNTIME_NAMESPACE", "ignored"),
+        ("DURABLE_WORKFLOW_CLIENT_TOKEN", ""),
+        ("DURABLE_WORKFLOW_AUTH_TOKEN", "shared-secret"),
+        ("DURABLE_WORKFLOW_TOKEN", "legacy-secret"),
+        ("DURABLE_WORKFLOW_WORKER_TOKEN", "worker-secret"),
+    ]);
+    app.resolve::<DurableWorkflow>()
+        .await
+        .start(ORDER_WORKFLOW, ())
+        .await
+        .unwrap();
+    let workers = app.resolve::<DurableWorkflowWorkers>().await;
+    let worker = workers.make(&app, &WorkerOptions::default()).unwrap();
+    assert!(worker.register().await.unwrap().registered);
+
+    let requests = requests.lock().unwrap();
+    for (path, credential) in [
+        ("POST /api/workflows ", "Bearer shared-secret"),
+        ("POST /api/worker/register ", "Bearer worker-secret"),
+    ] {
+        let request = requests
+            .iter()
+            .find(|request| request.line.starts_with(path))
+            .unwrap();
+        assert_eq!(request.header("authorization"), Some(credential), "{path}");
+        assert_eq!(request.header("x-namespace"), Some("orders"), "{path}");
+    }
+}
+
 #[laravel::test]
 async fn production_and_explicit_role_credentials_disable_the_development_default() {
     let (url, requests) = stub_server().await;
@@ -605,7 +664,7 @@ async fn connection_diagnostic_suggests_the_development_server_and_runtime_setti
     assert!(request_path.starts_with("/api/"));
     let message = error.to_string();
     assert!(!message.contains(request_path));
-    for expected in [url, "dw server:start-dev", "DURABLE_WORKFLOW_RUNTIME_URL"] {
+    for expected in [url, "dw server:start-dev", "DURABLE_WORKFLOW_SERVER_URL"] {
         assert!(message.contains(expected), "{message}");
     }
     let report: laravel::Error = error.into();
@@ -736,7 +795,7 @@ async fn an_interrupt_stops_a_worker_that_cannot_reach_the_server() {
         result
             .assert_exit_code(1)
             .assert_error_output_contains("Cannot connect to Durable Workflow runtime")
-            .assert_error_output_contains("DURABLE_WORKFLOW_RUNTIME_URL");
+            .assert_error_output_contains("DURABLE_WORKFLOW_SERVER_URL");
         assert!(!result.error_output().contains("/api/worker/register"));
     }
 }

@@ -1,5 +1,21 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Configuration follows the environment variable names that every Durable
+  Workflow SDK reads (durable-workflow/.github#621). `DURABLE_WORKFLOW_SERVER_URL`
+  is the canonical runtime URL and now wins over its alias
+  `DURABLE_WORKFLOW_RUNTIME_URL`; the previous order preferred
+  `DURABLE_WORKFLOW_RUNTIME_URL`, which matters only when both are set to
+  different values. The shared `token` reads `DURABLE_WORKFLOW_AUTH_TOKEN`, then
+  its alias `DURABLE_WORKFLOW_TOKEN`; `DURABLE_WORKFLOW_CLIENT_TOKEN` and
+  `DURABLE_WORKFLOW_WORKER_TOKEN` still override it for their roles. Every
+  existing name still works, an empty variable still counts as unset, and a
+  config callback still overrides the environment. Runtime diagnostics now name
+  `DURABLE_WORKFLOW_SERVER_URL` and `DURABLE_WORKFLOW_AUTH_TOKEN`.
+
 ## 0.6.0
 
 ### Changed

@@ -189,17 +189,25 @@ worker to start, then submit another request.
 
 ## Configure
 
-| Setting | Variable | Default |
+| Setting | Variable, then accepted aliases in order | Default |
 | --- | --- | --- |
-| `runtime_url` | `DURABLE_WORKFLOW_RUNTIME_URL`, then `DURABLE_WORKFLOW_SERVER_URL` | `http://localhost:8080` |
+| `runtime_url` | `DURABLE_WORKFLOW_SERVER_URL`, then `DURABLE_WORKFLOW_RUNTIME_URL` | `http://localhost:8080` |
 | `namespace` | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
 | `task_queue` | `DURABLE_WORKFLOW_TASK_QUEUE` | `default` |
-| `token` | `DURABLE_WORKFLOW_TOKEN` | none |
+| `token` | `DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN` | none |
 | `control_token` | `DURABLE_WORKFLOW_CLIENT_TOKEN` | none |
 | `worker_token` | `DURABLE_WORKFLOW_WORKER_TOKEN` | none |
 | `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5`, at most `60` |
 | `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
 | `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | generated |
+
+The first name in each row is canonical, and every Durable Workflow SDK and
+integration reads it. The other names are accepted aliases. A canonical name
+wins over its aliases, and an empty variable counts as unset. The worker's
+credential resolves as `DURABLE_WORKFLOW_WORKER_TOKEN`, then
+`DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN`. The client's
+credential resolves as `DURABLE_WORKFLOW_CLIENT_TOKEN`, then the same shared
+names. A config callback overrides every variable.
 
 The PHP and Rust integrations share the `default` task queue. If your existing
 workers and runs use the previous Rust default, set

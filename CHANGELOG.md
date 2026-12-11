@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- The `hello_world` example and the README read the environment variable names
+  that every Durable Workflow SDK uses (durable-workflow/.github#621):
+  `DURABLE_WORKFLOW_SERVER_URL`, `DURABLE_WORKFLOW_NAMESPACE`,
+  `DURABLE_WORKFLOW_TASK_QUEUE`, `DURABLE_WORKFLOW_AUTH_TOKEN`,
+  `DURABLE_WORKFLOW_CLIENT_TOKEN` and `DURABLE_WORKFLOW_WORKER_TOKEN`. The
+  previous names remain accepted aliases. In the example,
+  `DURABLE_WORKFLOW_SERVER_URL` now wins over `DURABLE_WORKFLOW_RUNTIME_URL`
+  when both are set. The SDK library itself reads no environment variables, so
+  its behavior is unchanged.
+
 ## 5.12.0
 
 ### Changed
