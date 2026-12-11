@@ -390,7 +390,7 @@ type WorkflowCoreResult = Result<Option<WorkflowTaskDecision>>;
 
 enum CoreRecord {
     Completed {
-        decision: WorkflowTaskDecision,
+        decision: Box<WorkflowTaskDecision>,
         commands: Arc<Vec<Value>>,
     },
     LeaseLost,
@@ -457,6 +457,7 @@ impl<'a> WorkflowTaskNext<'a> {
                     let outcome = WorkflowTaskOutcome {
                         commands: Some(commands.clone()),
                     };
+                    let decision = Box::new(decision);
                     (CoreRecord::Completed { decision, commands }, Ok(outcome))
                 }
                 Ok(None) => (
@@ -592,7 +593,7 @@ impl Worker {
                 Ok(()) => {
                     decision.commands =
                         Arc::try_unwrap(commands).unwrap_or_else(|retained| (*retained).clone());
-                    Ok(Some(decision))
+                    Ok(Some(*decision))
                 }
                 Err(error) => Err(Error::WorkflowTaskInterceptor(format!(
                     "workflow task interceptor failed: {error}"
