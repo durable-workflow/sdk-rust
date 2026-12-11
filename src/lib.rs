@@ -8646,14 +8646,7 @@ impl WorkflowHandle {
                     .await;
                 let outcome =
                     workflow_terminal_outcome(&description, &self.workflow_id, selected_run_id);
-                return Err(match outcome.kind {
-                    WorkflowTerminalKind::Failed => Error::WorkflowFailed(Box::new(outcome)),
-                    WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(Box::new(outcome)),
-                    WorkflowTerminalKind::Terminated => {
-                        Error::WorkflowTerminated(Box::new(outcome))
-                    }
-                    WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(Box::new(outcome)),
-                });
+                return Err(workflow_terminal_error(outcome));
             }
             if started.elapsed() >= options.timeout {
                 return Err(Error::Timeout);
@@ -8689,14 +8682,7 @@ impl WorkflowHandle {
                     .await;
                 let outcome =
                     workflow_terminal_outcome(&description, &self.workflow_id, selected_run_id);
-                return Err(match outcome.kind {
-                    WorkflowTerminalKind::Failed => Error::WorkflowFailed(Box::new(outcome)),
-                    WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(Box::new(outcome)),
-                    WorkflowTerminalKind::Terminated => {
-                        Error::WorkflowTerminated(Box::new(outcome))
-                    }
-                    WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(Box::new(outcome)),
-                });
+                return Err(workflow_terminal_error(outcome));
             }
 
             if started.elapsed() >= options.timeout {
@@ -9008,6 +8994,17 @@ impl WorkflowDescription {
             data.insert("exception".to_string(), exception.clone());
         }
         Value::Object(data.into_iter().collect())
+    }
+}
+
+/// The error a workflow result wait returns for a terminal outcome.
+fn workflow_terminal_error(outcome: WorkflowTerminalOutcome) -> Error {
+    let outcome = Box::new(outcome);
+    match outcome.kind {
+        WorkflowTerminalKind::Failed => Error::WorkflowFailed(outcome),
+        WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(outcome),
+        WorkflowTerminalKind::Terminated => Error::WorkflowTerminated(outcome),
+        WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(outcome),
     }
 }
 
