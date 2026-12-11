@@ -429,19 +429,19 @@ pub enum Error {
     #[error(transparent)]
     PayloadProtection(#[from] payload_protection::ProtectionError),
     #[error(transparent)]
-    QueryFailed(QueryFailure),
+    QueryFailed(Box<QueryFailure>),
     #[error(transparent)]
-    Protocol(ProtocolFailure),
+    Protocol(Box<ProtocolFailure>),
     /// The Server refused a workflow-task completion as larger than its
     /// aggregate completion limit. Never retried; see
     /// [`WorkflowTaskCompletionTooLarge`].
     #[error(transparent)]
-    WorkflowTaskCompletionTooLarge(WorkflowTaskCompletionTooLarge),
+    WorkflowTaskCompletionTooLarge(Box<WorkflowTaskCompletionTooLarge>),
     /// The Server refused a workflow-task completion because recording it
     /// would exceed its history-transaction budget. Never retried; see
     /// [`WorkflowTaskHistoryLimitExceeded`].
     #[error(transparent)]
-    WorkflowTaskHistoryLimitExceeded(WorkflowTaskHistoryLimitExceeded),
+    WorkflowTaskHistoryLimitExceeded(Box<WorkflowTaskHistoryLimitExceeded>),
     #[error(transparent)]
     NonDeterministicReplay(ReplayFailure),
     /// A claimed update's arguments cannot be decoded by its handler.
@@ -485,11 +485,11 @@ pub enum Error {
     /// Rust type, so the worker failed the workflow task. See
     /// [`PayloadTypeMismatch`].
     #[error(transparent)]
-    PayloadTypeMismatch(PayloadTypeMismatch),
+    PayloadTypeMismatch(Box<PayloadTypeMismatch>),
     #[error(transparent)]
-    ChildWorkflowFailed(ChildWorkflowFailure),
+    ChildWorkflowFailed(Box<ChildWorkflowFailure>),
     #[error(transparent)]
-    ActivityFailed(ActivityFailure),
+    ActivityFailed(Box<ActivityFailure>),
     #[error(transparent)]
     ActivityError(#[from] ActivityError),
     #[error(transparent)]
@@ -512,21 +512,21 @@ pub enum Error {
     #[error(transparent)]
     WorkflowCancellationRequested(WorkflowCancellationRequested),
     #[error(transparent)]
-    CooperativeCancellationRequested(CooperativeCancellationRequested),
+    CooperativeCancellationRequested(Box<CooperativeCancellationRequested>),
     #[error(transparent)]
-    CancellationScopeRequested(CancellationScopeRequested),
+    CancellationScopeRequested(Box<CancellationScopeRequested>),
     #[error(transparent)]
-    WorkflowCommandRejected(WorkflowCommandRejection),
+    WorkflowCommandRejected(Box<WorkflowCommandRejection>),
     #[error(transparent)]
-    WorkflowFailed(WorkflowTerminalOutcome),
+    WorkflowFailed(Box<WorkflowTerminalOutcome>),
     #[error(transparent)]
-    WorkflowCancelled(WorkflowTerminalOutcome),
+    WorkflowCancelled(Box<WorkflowTerminalOutcome>),
     #[error(transparent)]
-    WorkflowTerminated(WorkflowTerminalOutcome),
+    WorkflowTerminated(Box<WorkflowTerminalOutcome>),
     #[error(transparent)]
-    WorkflowTimedOut(WorkflowTerminalOutcome),
+    WorkflowTimedOut(Box<WorkflowTerminalOutcome>),
     #[error(transparent)]
-    ActivityTaskRejected(ActivityTaskRejection),
+    ActivityTaskRejected(Box<ActivityTaskRejection>),
     #[error("activity lease renewal unavailable: {0}")]
     ActivityLeaseRenewalUnavailable(String),
     #[error("workflow handler {0:?} is not registered")]
@@ -633,7 +633,7 @@ pub enum Error {
     /// An accepted update had not completed when the wait ended; it has no
     /// result yet. See [`UpdatePending`].
     #[error(transparent)]
-    UpdateStillPending(UpdatePending),
+    UpdateStillPending(Box<UpdatePending>),
     /// The connected Server does not advertise `update_outcome_reads`, so an
     /// update outcome cannot be read by update id. Nothing was read or sent.
     #[error(
@@ -656,7 +656,7 @@ pub enum Error {
     UnrecognizedUpdateOutcome {
         workflow_id: String,
         update_id: String,
-        receipt: Value,
+        receipt: Box<Value>,
     },
     #[error("cooperative cancellation is unavailable: {0}")]
     CooperativeCancellationUnavailable(String),
@@ -4652,12 +4652,8 @@ impl Client {
         {
             Ok(data) => data,
             Err(Error::Http { status, body }) => {
-                return Err(Error::WorkflowCommandRejected(workflow_command_rejection(
-                    command,
-                    status,
-                    body,
-                    workflow_id,
-                    run_id,
+                return Err(Error::WorkflowCommandRejected(Box::new(
+                    workflow_command_rejection(command, status, body, workflow_id, run_id),
                 )));
             }
             Err(error) => return Err(error),
@@ -4794,7 +4790,7 @@ impl Client {
         {
             Ok(response) => response,
             Err(Error::Http { status, body }) => {
-                return Err(Error::QueryFailed(query_failure(status, body)));
+                return Err(Error::QueryFailed(Box::new(query_failure(status, body))));
             }
             Err(error) => return Err(error),
         };
@@ -6903,17 +6899,17 @@ impl Client {
             if !status.is_success() {
                 let body = String::from_utf8_lossy(&bytes).to_string();
                 if let Some(protocol) = protocol_failure(status, &body) {
-                    return Err(Error::Protocol(protocol));
+                    return Err(Error::Protocol(Box::new(protocol)));
                 }
                 // A typed oversized completion is deterministic: never resend it.
                 if let Some(refusal) =
                     workflow_task_completion_too_large(status, &body, request_bytes)
                 {
-                    return Err(Error::WorkflowTaskCompletionTooLarge(refusal));
+                    return Err(Error::WorkflowTaskCompletionTooLarge(Box::new(refusal)));
                 }
                 // So is a completion over the history-transaction budget.
                 if let Some(refusal) = workflow_task_history_limit_exceeded(status, &body, path) {
-                    return Err(Error::WorkflowTaskHistoryLimitExceeded(refusal));
+                    return Err(Error::WorkflowTaskHistoryLimitExceeded(Box::new(refusal)));
                 }
                 // A report sent inline under a cached payload policy the
                 // Server has since lowered is refused as too large, and nothing
@@ -7298,7 +7294,9 @@ fn workflow_command_rejection(
 
 fn query_task_response(response: Result<Value>) -> Result<Value> {
     match response {
-        Err(Error::Http { status, body }) => Err(Error::QueryFailed(query_failure(status, body))),
+        Err(Error::Http { status, body }) => {
+            Err(Error::QueryFailed(Box::new(query_failure(status, body))))
+        }
         response => response,
     }
 }
@@ -7347,35 +7345,37 @@ fn activity_task_response<T>(
     match response {
         Err(Error::Http { status, body }) => {
             let body = serde_json::from_str(&body).unwrap_or_else(|_| json!({"message": body}));
-            Err(Error::ActivityTaskRejected(ActivityTaskRejection {
-                operation: operation.to_string(),
-                status: status.as_u16(),
-                reason: body
-                    .get("reason")
-                    .and_then(Value::as_str)
-                    .unwrap_or("activity_task_rejected")
-                    .to_string(),
-                task_id: body
-                    .get("task_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(task_id)
-                    .to_string(),
-                activity_attempt_id: body
-                    .get("activity_attempt_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or(activity_attempt_id)
-                    .to_string(),
-                cancel_requested: body
-                    .get("cancel_requested")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false),
-                can_continue: body.get("can_continue").and_then(Value::as_bool),
-                run_closed_reason: body
-                    .get("run_closed_reason")
-                    .and_then(Value::as_str)
-                    .map(str::to_string),
-                body,
-            }))
+            Err(Error::ActivityTaskRejected(Box::new(
+                ActivityTaskRejection {
+                    operation: operation.to_string(),
+                    status: status.as_u16(),
+                    reason: body
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .unwrap_or("activity_task_rejected")
+                        .to_string(),
+                    task_id: body
+                        .get("task_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(task_id)
+                        .to_string(),
+                    activity_attempt_id: body
+                        .get("activity_attempt_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or(activity_attempt_id)
+                        .to_string(),
+                    cancel_requested: body
+                        .get("cancel_requested")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false),
+                    can_continue: body.get("can_continue").and_then(Value::as_bool),
+                    run_closed_reason: body
+                        .get("run_closed_reason")
+                        .and_then(Value::as_str)
+                        .map(str::to_string),
+                    body,
+                },
+            )))
         }
         response => response,
     }
@@ -8647,10 +8647,12 @@ impl WorkflowHandle {
                 let outcome =
                     workflow_terminal_outcome(&description, &self.workflow_id, selected_run_id);
                 return Err(match outcome.kind {
-                    WorkflowTerminalKind::Failed => Error::WorkflowFailed(outcome),
-                    WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(outcome),
-                    WorkflowTerminalKind::Terminated => Error::WorkflowTerminated(outcome),
-                    WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(outcome),
+                    WorkflowTerminalKind::Failed => Error::WorkflowFailed(Box::new(outcome)),
+                    WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(Box::new(outcome)),
+                    WorkflowTerminalKind::Terminated => {
+                        Error::WorkflowTerminated(Box::new(outcome))
+                    }
+                    WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(Box::new(outcome)),
                 });
             }
             if started.elapsed() >= options.timeout {
@@ -8688,15 +8690,17 @@ impl WorkflowHandle {
                 let outcome =
                     workflow_terminal_outcome(&description, &self.workflow_id, selected_run_id);
                 return Err(match outcome.kind {
-                    WorkflowTerminalKind::Failed => Error::WorkflowFailed(outcome),
-                    WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(outcome),
-                    WorkflowTerminalKind::Terminated => Error::WorkflowTerminated(outcome),
-                    WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(outcome),
+                    WorkflowTerminalKind::Failed => Error::WorkflowFailed(Box::new(outcome)),
+                    WorkflowTerminalKind::Cancelled => Error::WorkflowCancelled(Box::new(outcome)),
+                    WorkflowTerminalKind::Terminated => {
+                        Error::WorkflowTerminated(Box::new(outcome))
+                    }
+                    WorkflowTerminalKind::TimedOut => Error::WorkflowTimedOut(Box::new(outcome)),
                 });
             }
 
             if started.elapsed() >= options.timeout {
-                return Err(Error::WorkflowTimedOut(WorkflowTerminalOutcome {
+                return Err(Error::WorkflowTimedOut(Box::new(WorkflowTerminalOutcome {
                     kind: WorkflowTerminalKind::TimedOut,
                     workflow_id: description
                         .workflow_id
@@ -8718,7 +8722,7 @@ impl WorkflowHandle {
                     )),
                     exception: None,
                     raw: description.raw_value(),
-                }));
+                })));
             }
 
             tokio::time::sleep(options.poll_interval).await;
@@ -10089,6 +10093,9 @@ impl Worker {
     /// the original handler and makes this Worker invalid, including its clones.
     /// `register`, `run`, `run_until` and `run_once` enforce this check before
     /// any network request. Build a new Worker to correct an invalid configuration.
+    // The error's fields are public, so shrinking it would be a breaking change;
+    // it is returned once, at startup.
+    #[allow(clippy::result_large_err)]
     pub fn validate_registration(&self) -> std::result::Result<(), DuplicateRegistrationError> {
         match &self.registration_error {
             Some(error) => Err(error.clone()),
@@ -11250,7 +11257,10 @@ impl Worker {
     /// Run until `shutdown` resolves or a terminal worker error occurs.
     ///
     /// On graceful shutdown, stop polling and allow admitted work to settle
-    /// for up to 25 seconds before ending its task and deregistering.
+    /// for up to 25 seconds before ending its task and deregistering. A long
+    /// poll still waiting for its response is abandoned at once, so an idle
+    /// worker returns promptly. If the Server leased a task to that response,
+    /// deregistration recovers the lease (or it expires).
     /// This has the same liveness and terminal-error contract as [`Worker::run`].
     pub async fn run_until<F>(&self, shutdown: F) -> Result<()>
     where
@@ -14963,14 +14973,14 @@ impl WorkflowContext {
                                 "scoped request lacks its consumed original delivery".into(),
                             )
                         })?;
-                    return Err(Error::CancellationScopeRequested(
+                    return Err(Error::CancellationScopeRequested(Box::new(
                         CancellationScopeRequested {
                             context: context
                                 .clone()
                                 .with_replay(Some(Arc::downgrade(&self.state))),
                             delivery: delivered.boundary.clone(),
                         },
-                    ));
+                    )));
                 }
             }
         }
@@ -16018,7 +16028,9 @@ impl WorkflowContext {
             .payload_binding_fault
             .take();
         Ok(fault.map(|fault| match fault {
-            PayloadBindingFault::Activity(mismatch) => Error::PayloadTypeMismatch(mismatch),
+            PayloadBindingFault::Activity(mismatch) => {
+                Error::PayloadTypeMismatch(Box::new(mismatch))
+            }
             PayloadBindingFault::Signal {
                 sequence,
                 value_kind_mismatch,
@@ -24103,7 +24115,7 @@ fn invalid_recorded_history(
     ))
 }
 
-type ActivityOutcome = std::result::Result<AvroValue, ActivityFailure>;
+type ActivityOutcome = std::result::Result<AvroValue, Box<ActivityFailure>>;
 
 fn activity_outcome(
     event: &HistoryEvent,
@@ -24181,7 +24193,7 @@ fn activity_outcome(
         })
         .unwrap_or_else(|| fallback_message.to_string());
 
-    Ok(Err(ActivityFailure {
+    Ok(Err(Box::new(ActivityFailure {
         kind,
         reason,
         message,
@@ -24214,10 +24226,10 @@ fn activity_outcome(
             .filter(|value| !value.is_null())
             .cloned(),
         exception,
-    }))
+    })))
 }
 
-type ChildWorkflowOutcome = std::result::Result<ChildWorkflowAvroResult, ChildWorkflowFailure>;
+type ChildWorkflowOutcome = std::result::Result<ChildWorkflowAvroResult, Box<ChildWorkflowFailure>>;
 
 fn child_workflow_outcomes(
     events: &[HistoryEvent],
@@ -24273,7 +24285,7 @@ fn child_workflow_outcomes(
                     .as_ref()
                     .and_then(|value| payload_string(value, "class"))
             });
-            outcomes.push(Err(ChildWorkflowFailure {
+            outcomes.push(Err(Box::new(ChildWorkflowFailure {
                 kind,
                 reason: reason.to_string(),
                 message,
@@ -24295,7 +24307,7 @@ fn child_workflow_outcomes(
                     .filter(|value| !value.is_null())
                     .cloned(),
                 exception,
-            }));
+            })));
             continue;
         }
 
@@ -37227,7 +37239,7 @@ mod tests {
         assert_eq!(text.request_id(), None);
         assert!(!text.is_request_id_conflict());
 
-        let rejection = Error::WorkflowCommandRejected(WorkflowCommandRejection {
+        let rejection = Error::WorkflowCommandRejected(Box::new(WorkflowCommandRejection {
             command: WorkflowCommandKind::Cancel,
             status: 409,
             reason: "request_id_conflict".to_string(),
@@ -37236,7 +37248,7 @@ mod tests {
             run_id: None,
             target_scope: None,
             body: json!({"reason": "request_id_conflict", "request_id": "k3", "conflict": []}),
-        });
+        }));
         assert!(rejection.is_request_id_conflict());
         assert_eq!(rejection.request_id().as_deref(), Some("k3"));
 

@@ -7,9 +7,6 @@ use crate::config::is_loopback;
 ///
 /// It converts into `laravel::Error` with `?`, so handlers and commands that return
 /// `laravel::Result` can use the integration directly.
-// The SDK's error is returned by value, as the SDK itself does; boxing it would only add a
-// step to every match.
-#[allow(clippy::large_enum_variant)]
 #[non_exhaustive]
 pub enum Error {
     /// The Durable Workflow SDK reported an error, such as a transport failure or a failed

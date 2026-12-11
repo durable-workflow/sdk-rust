@@ -788,6 +788,77 @@ diff --git a/src/lib.rs b/src/lib.rs
         with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
             self.assertFalse(self._guard_matches(REPLAY_GUARD))
 
+    def test_boxing_only_edit_inside_replay_function_is_not_replay(self) -> None:
+        # The variant is boxed; rustfmt rewraps one call, whose Box closes on
+        # an unchanged line.
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,13 +1,10 @@
+ enum Error {
+-    HistoryLimitExceeded(HistoryLimit),
++    HistoryLimitExceeded(Box<HistoryLimit>),
+ }
+ fn consume_history(history: &[Event]) -> Result<(), Error> {
+     if let Some(limit) = history_limit(history) {
+-        return Err(Error::HistoryLimitExceeded(limit));
++        return Err(Error::HistoryLimitExceeded(Box::new(limit)));
+     }
+-    Err(Error::Rejected(rejection(
+-        history,
+-        1,
++    Err(Error::Rejected(Box::new(
++        rejection(history, 1),
+     )))
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertFalse(self._guard_matches(REPLAY_GUARD))
+
+    def test_boxing_with_any_other_edit_stays_guarded(self) -> None:
+        for changed in (
+            "+        return Err(Error::HistoryLimitExceeded(Box::new(other)));",
+            "+        return Err(Error::HistoryLimitExceeded(Box::new(limit), 1));",
+            "+        return Err(Error::HistoryLimitExceeded(Box::new(limit));",
+        ):
+            diff = f"""\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,5 +1,5 @@
+ fn consume_history(history: &[Event]) -> Result<(), Error> {{
+     if let Some(limit) = history_limit(history) {{
+-        return Err(Error::HistoryLimitExceeded(limit));
+{changed}
+     }}
+ }}
+"""
+            with self.subTest(changed=changed), mock.patch.object(
+                VALIDATOR, "_run", side_effect=[diff, ""]
+            ):
+                self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_boxing_does_not_hide_another_hunks_replay_change(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,3 +1,3 @@
+ enum Error {
+-    HistoryLimitExceeded(HistoryLimit),
++    HistoryLimitExceeded(Box<HistoryLimit>),
+ }
+@@ -10,3 +10,3 @@
+ fn consume_history(history: &[Event]) {
+-    consume(history, 1);
++    consume(history, 2);
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_unbalanced_or_function_boxes_stay_guarded(self) -> None:
+        self.assertIsNone(VALIDATOR._without_boxing("Box::new(limit"))
+        self.assertIsNone(VALIDATOR._without_boxing("Box<dyn Fn() -> History>"))
+        self.assertEqual(VALIDATOR._without_boxing("MyBox::new(limit)"), "MyBox::new(limit)")
+        self.assertEqual(VALIDATOR._without_boxing("other::Box<Limit>"), "other::Box<Limit>")
+        self.assertEqual(VALIDATOR._without_boxing("receipt: Box<Value>,}"), "receipt:Value}")
+
     def test_commenting_out_replay_code_stays_guarded(self) -> None:
         diff = """\
 diff --git a/src/lib.rs b/src/lib.rs

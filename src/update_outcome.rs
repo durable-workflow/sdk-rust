@@ -196,10 +196,8 @@ pub(crate) fn reject_pending_update(
     from_outcome_read: bool,
 ) -> Result<Value> {
     if update_receipt_is_pending(&receipt) {
-        return Err(Error::UpdateStillPending(UpdatePending::from_receipt(
-            workflow_id,
-            receipt,
-            from_outcome_read,
+        return Err(Error::UpdateStillPending(Box::new(
+            UpdatePending::from_receipt(workflow_id, receipt, from_outcome_read),
         )));
     }
     Ok(receipt)
@@ -219,7 +217,7 @@ fn unrecognized(workflow_id: &str, update_id: &str, receipt: Value) -> Error {
     Error::UnrecognizedUpdateOutcome {
         workflow_id: workflow_id.to_string(),
         update_id: update_id.to_string(),
-        receipt,
+        receipt: Box::new(receipt),
     }
 }
 

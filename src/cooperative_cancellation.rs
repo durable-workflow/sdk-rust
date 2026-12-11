@@ -1189,10 +1189,12 @@ impl WorkflowState {
                 request.context = request.context.map(|context| {
                     context.with_replay(cancellation_replay_clock::active_binding())
                 });
-                Error::CooperativeCancellationRequested(CooperativeCancellationRequested {
-                    request,
-                    delivery: delivery.clone(),
-                })
+                Error::CooperativeCancellationRequested(Box::new(
+                    CooperativeCancellationRequested {
+                        request,
+                        delivery: delivery.clone(),
+                    },
+                ))
             }
             _ => Error::WorkflowCancellationRequested(WorkflowCancellationRequested),
         }

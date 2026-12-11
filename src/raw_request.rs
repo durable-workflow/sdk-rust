@@ -225,7 +225,7 @@ impl RawResponse {
             .map_err(|_| invalid_request("response status is not a valid HTTP status"))?;
         let body = String::from_utf8_lossy(&self.body).into_owned();
         if let Some(failure) = protocol_failure(status, &body) {
-            return Err(Error::Protocol(failure));
+            return Err(Error::Protocol(Box::new(failure)));
         }
         Err(Error::Http { status, body })
     }
@@ -299,14 +299,14 @@ pub fn worker_protocol_compatible(client: &str, server: &str) -> bool {
 }
 
 fn invalid_worker_response(status: u16, message: String, requested: &str, body: Value) -> Error {
-    Error::Protocol(ProtocolFailure {
+    Error::Protocol(Box::new(ProtocolFailure {
         status,
         reason: "invalid_worker_protocol_response".to_string(),
         message,
         supported_version: None,
         requested_version: Some(requested.to_string()),
         body,
-    })
+    }))
 }
 
 impl Client {

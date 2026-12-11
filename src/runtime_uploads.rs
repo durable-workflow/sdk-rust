@@ -433,7 +433,7 @@ impl Client {
             if !status.is_success() {
                 let body = String::from_utf8_lossy(&bytes).into_owned();
                 if let Some(failure) = protocol_failure(status, &body) {
-                    return Err(Error::Protocol(failure));
+                    return Err(Error::Protocol(Box::new(failure)));
                 }
                 let error = Error::Http { status, body };
                 if !bound_retry

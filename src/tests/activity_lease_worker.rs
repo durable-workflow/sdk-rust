@@ -1225,7 +1225,7 @@ fn failure_from(payload: Value) -> ActivityFailure {
         payload,
         raw: HashMap::new(),
     };
-    activity_outcome(&event, DEFAULT_CODEC, None)
+    *activity_outcome(&event, DEFAULT_CODEC, None)
         .unwrap()
         .unwrap_err()
 }

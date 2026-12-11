@@ -2,6 +2,44 @@
 
 ## Unreleased
 
+### Breaking
+
+- `Error` shrinks from 440 to 120 bytes, so applications that return the SDK's
+  `Result` can keep Clippy's `result_large_err` lint on (#505). The payloads
+  of the variants over 112 bytes are now boxed: `ActivityFailed`,
+  `ActivityTaskRejected`, `CancellationScopeRequested`, `ChildWorkflowFailed`,
+  `CooperativeCancellationRequested`, `PayloadTypeMismatch`, `Protocol`,
+  `QueryFailed`, `UpdateStillPending`, `WorkflowCancelled`,
+  `WorkflowCommandRejected`, `WorkflowFailed`,
+  `WorkflowTaskCompletionTooLarge`, `WorkflowTaskHistoryLimitExceeded`,
+  `WorkflowTerminated` and `WorkflowTimedOut` each hold a `Box` of the same
+  type as before, and `UnrecognizedUpdateOutcome::receipt` is a
+  `Box<serde_json::Value>`. The bound also holds when another crate enables
+  `serde_json`'s `preserve_order` feature, which makes `Value` larger.
+  This changes the public type of those variants' fields, so it is a breaking
+  change; there is no compatible way to make the enum smaller, because the
+  enum's variants are matched and built directly and the payload types have
+  public fields. Matching a variant and reading or calling
+  through its binding (`Err(Error::ActivityFailed(failure)) => failure.reason`)
+  compiles unchanged. Code that constructs one of these variants wraps the
+  payload with `Box::new(..)` or `.into()`; code that moves the payload out
+  dereferences it (`*failure`); and a nested struct pattern such as
+  `Error::ActivityFailed(ActivityFailure { kind, .. })` binds the box and
+  reads its fields instead.
+
+### Fixed
+
+- `Worker::run_until` returns promptly after its shutdown future resolves
+  when the worker is idle. An in-flight long poll that has not received a
+  response is abandoned when shutdown begins, instead of being waited out for
+  up to the 25-second drain window. A poll whose response has arrived is
+  handled and settled under the existing drain rules. If the Server leased a
+  task to a poll response that was abandoned in flight, the worker's
+  deregistration recovers the lease: Native redelivers the workflow task at
+  once and settles an activity attempt as lost (`worker_deregistered`), to be
+  retried under its retry policy; a lease that is not recovered that way
+  expires. `run_once` and direct `Client` polls are unchanged. (#505)
+
 ### Changed
 
 - The `hello_world` example and the README read the environment variable names

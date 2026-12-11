@@ -98,7 +98,7 @@ impl Digest {
         collect_tagged(&mut answer, 1, &mut learned);
         let mut changed = learned.is_some();
         if let Err(digest) = replace(&mut answer, 1, captured, &learned, fallback, &mut changed) {
-            return Err(Error::Protocol(ProtocolFailure {
+            return Err(Error::Protocol(Box::new(ProtocolFailure {
                 status,
                 reason: "server_capabilities_digest_unknown".to_owned(),
                 message: format!(
@@ -108,7 +108,7 @@ impl Digest {
                 supported_version: None,
                 requested_version: None,
                 body: Value::Object(answer),
-            }));
+            })));
         }
         if let Some(pair) = learned {
             // Later requests send the newest digest this Client has seen.

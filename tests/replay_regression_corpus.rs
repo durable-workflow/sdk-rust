@@ -2038,8 +2038,6 @@ async fn execute_expired_query_fixture(fixture: &Value) -> Result<Value, String>
 /// Run the redrive successor's first non-reused activity, which receives the
 /// successor's cooperative cancellation, then schedule a shielded cleanup
 /// activity whose arguments carry `observed` and the remaining cleanup budget.
-// The SDK workflow handler signature returns the SDK error type.
-#[allow(clippy::result_large_err)]
 async fn redrive_successor_cancellation_cleanup(
     ctx: &WorkflowContext,
     activity_type: &str,

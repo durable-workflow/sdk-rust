@@ -1986,6 +1986,54 @@ def _has_non_comment_change(root: Path, base_ref: str, matching: Sequence[str]) 
     return changed_lines == 0
 
 
+def _without_boxing(content: str) -> str | None:
+    """`content` without whitespace, trailing commas and `Box<...>`/`Box::new(...)` wrappers.
+
+    Whitespace and trailing commas are what rustfmt changes when a wrapper
+    makes a line longer. Returns None when a wrapper is unbalanced, so the
+    caller keeps the change guarded rather than guess.
+    """
+    text = re.sub(r"\s+", "", content)
+    wrapper = re.compile(r"(?<![A-Za-z0-9_])(?<!::)Box(?:::new\(|<)")
+    while (match := wrapper.search(text)) is not None:
+        opener = text[match.end() - 1]
+        closer = ")" if opener == "(" else ">"
+        depth = 0
+        for index in range(match.end() - 1, len(text)):
+            character = text[index]
+            if character == opener:
+                depth += 1
+            elif character == closer:
+                if closer == ">" and text[index - 1] == "-":
+                    return None  # `->` inside a boxed type: do not guess.
+                depth -= 1
+                if depth == 0:
+                    break
+        else:
+            return None
+        text = text[: match.start()] + text[match.end() : index] + text[index + 1 :]
+    return re.sub(r",(?=[)\]}>])", "", text)
+
+
+def _is_boxing_only(base: Sequence[str], current: Sequence[str]) -> bool:
+    """Whether a hunk's two sides differ only by boxing a value.
+
+    `base` and `current` are the hunk's code lines on each side, unchanged
+    context included, so a wrapper may close on an unchanged line. Wrapping a
+    type in `Box<...>` or a value in `Box::new(...)` keeps its behaviour: `Box`
+    delegates comparison, cloning, formatting and field access. Such a hunk,
+    for example a public error variant whose payload is boxed to keep `Result`
+    small, does not change how history or payloads are consumed. Any other
+    difference in the same hunk keeps all of it guarded.
+    """
+    base_text = "\n".join(base)
+    current_text = "\n".join(current)
+    if base_text == current_text or "Box" not in base_text + current_text:
+        return False
+    unboxed_base = _without_boxing(base_text)
+    return unboxed_base is not None and unboxed_base == _without_boxing(current_text)
+
+
 def _guard_matches(
     root: Path,
     base_ref: str,
@@ -2028,6 +2076,19 @@ def _guard_matches(
         )
         fresh_reexports = _fresh_public_reexports(diff, base_source)
     relevant_lines: list[str] = []
+    hunk_changes: list[tuple[list[str], str]] = []
+    hunk_base: list[str] = []
+    hunk_current: list[str] = []
+
+    def flush_hunk() -> None:
+        if hunk_changes and not _is_boxing_only(hunk_base, hunk_current):
+            for identities, content in hunk_changes:
+                relevant_lines.extend(identities)
+                relevant_lines.append(content)
+        hunk_changes.clear()
+        hunk_base.clear()
+        hunk_current.clear()
+
     inside_hunk = False
     enclosing_items: list[tuple[int, str]] = []
     pending_test_attribute: int | None = None
@@ -2039,11 +2100,13 @@ def _guard_matches(
     closing_scope = re.compile(r"^}\s*[,;]?$")
     for index, line in enumerate(diff.splitlines()):
         if line.startswith("diff --git "):
+            flush_hunk()
             inside_hunk = False
             enclosing_items.clear()
             pending_test_attribute = None
             test_module_indent = None
         elif line.startswith("@@"):
+            flush_hunk()
             inside_hunk = True
             enclosing_items.clear()
             pending_test_attribute = None
@@ -2052,6 +2115,9 @@ def _guard_matches(
             # --function-context supplies actual declarations below instead.
         elif inside_hunk and line.startswith(" "):
             content = line[1:]
+            if not _is_line_comment(content):
+                hunk_base.append(content)
+                hunk_current.append(content)
             stripped = content.lstrip()
             indentation = len(content) - len(stripped)
             if stripped == "#[cfg(test)]":
@@ -2075,6 +2141,8 @@ def _guard_matches(
                 ]
                 enclosing_items.append((indentation, stripped))
         elif inside_hunk and line.startswith(("+", "-")):
+            if not _is_line_comment(line[1:]):
+                (hunk_base if line[0] == "-" else hunk_current).append(line[1:])
             if index in fresh_reexports:
                 continue
             # An unchanged cfg(test) module is absent from production builds.
@@ -2093,8 +2161,8 @@ def _guard_matches(
                 line[1:].strip(),
             ):
                 continue
-            relevant_lines.extend(identity for _, identity in enclosing_items)
-            relevant_lines.append(line[1:])
+            hunk_changes.append(([identity for _, identity in enclosing_items], line[1:]))
+    flush_hunk()
     for path in matching:
         if path in untracked and (root / path).is_file():
             relevant_lines.append(

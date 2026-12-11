@@ -250,6 +250,9 @@ jobs:
       - name: Check Avro numbers with serde_json arbitrary precision
         if: ${{ matrix.rust == 'stable' }}
         run: cargo test --locked --features serde_json/arbitrary_precision --lib avro_json_numbers::tests
+      - name: Check the Error size bound with serde_json preserve_order
+        if: ${{ matrix.rust == 'stable' }}
+        run: cargo test --locked --features serde_json/preserve_order --test error_size
       - name: Check explicit Rust 1.86 compatibility without default features
         if: ${{ matrix.rust == '1.86.0' }}
         run: cargo check --locked --no-default-features --features msrv-1-86
