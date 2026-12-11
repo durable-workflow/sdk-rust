@@ -682,3 +682,63 @@ async fn workflow_lanes_hold_capacity_until_settlement_and_restore_it_afterward(
         .any(|body| { body["task_slots"]["workflow_available"] == 0 }));
     assert_eq!(worker.workflow_capacity.available(), 3);
 }
+
+#[tokio::test]
+async fn shutdown_abandons_idle_long_polls_instead_of_waiting_them_out() {
+    static RELEASE: AtomicBool = AtomicBool::new(false);
+    static HELD_POLLS: AtomicUsize = AtomicUsize::new(0);
+    fn held_long_poll(path: &str, body: &str, request: usize) -> Option<(&'static str, String)> {
+        if path.ends_with("/poll") {
+            // Hold every poll for the full 30-second wait unless released.
+            HELD_POLLS.fetch_add(1, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(30);
+            while !RELEASE.load(Ordering::SeqCst) && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(5));
+            }
+            return Some((
+                "200 OK",
+                json!({"task":null,"poll_status":"empty"}).to_string(),
+            ));
+        }
+        capacity_server(path, body, request)
+    }
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(held_long_poll),
+        concurrent_requests: true,
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = Worker::new(Client::new(server.base_url()).unwrap(), "capacity-queue")
+        .worker_id("capacity-worker")
+        .max_concurrent_workflow_tasks(2)
+        .max_concurrent_activity_tasks(2)
+        .poll_timeout(Duration::from_secs(30));
+    worker.register_workflow("capacity.workflow", |_, _| async { Ok(Value::Null) });
+    worker.register_activity("capacity.activity", |_, _| async { Ok(Value::Null) });
+    let requested = Arc::new(Mutex::new(None));
+    let shutdown = {
+        let requested = requested.clone();
+        async move {
+            while HELD_POLLS.load(Ordering::SeqCst) < 2 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            *requested.lock().unwrap() = Some(tokio::time::Instant::now());
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(40), worker.run_until(shutdown)).await;
+    let returned = tokio::time::Instant::now();
+    RELEASE.store(true, Ordering::SeqCst);
+    result.expect("run_until must return").unwrap();
+    let stopped_after = returned - requested.lock().unwrap().expect("shutdown resolved");
+    eprintln!("idle worker stopped {stopped_after:?} after shutdown was requested");
+    assert!(
+        stopped_after < Duration::from_secs(3),
+        "an idle worker must not wait out its 30-second long polls: {stopped_after:?}"
+    );
+    assert_eq!(
+        server.request_count("/api/worker/registrations/capacity-worker"),
+        1,
+        "the stopped worker still deregisters"
+    );
+    assert_eq!(worker.workflow_capacity.available(), 2);
+    assert_eq!(worker.activity_capacity.available(), 2);
+}
