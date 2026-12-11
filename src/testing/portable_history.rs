@@ -226,7 +226,7 @@ fn canonical_object(out: &mut String, value: &Map<String, Value>, envelope: bool
         .iter()
         .filter(|(key, _)| !envelope || *key != "integrity")
         .collect();
-    entries.sort_unstable_by(|(left, _), (right, _)| left.cmp(right));
+    entries.sort_unstable_by_key(|(left, _)| *left);
     out.push('{');
     for (index, (key, value)) in entries.into_iter().enumerate() {
         if index != 0 {

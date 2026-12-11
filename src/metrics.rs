@@ -221,6 +221,10 @@ impl ClientObservation {
     pub(super) fn status(&self, status: reqwest::StatusCode) {
         self.status.store(status.as_u16(), Ordering::Relaxed);
     }
+    /// Whether any response to this request has arrived.
+    fn responded(&self) -> bool {
+        self.status.load(Ordering::Relaxed) != 0
+    }
     pub(super) fn finish<T>(&mut self, result: &Result<T>) {
         if self.metrics.0.is_none() {
             return;
@@ -323,34 +327,45 @@ impl Client {
         };
         // A validator worker's workflow poll also leases update-validation tasks.
         let multiplexed = self.multiplexed_workflow_poll_body(path, body)?;
+        let abandoned = std::sync::atomic::AtomicBool::new(false);
         let result = async {
             let mut retries = 0;
             loop {
                 let response = async {
-                    let mut value: serde_json::Value = match &multiplexed {
-                        Some(multiplexed) => {
-                            Box::pin(self.send_json_with_timeout(
-                                reqwest::Method::POST,
-                                path,
-                                protocol,
-                                Some(multiplexed),
-                                options,
-                                &observation,
-                            ))
-                            .await?
-                        }
-                        None => {
-                            Box::pin(self.send_json_with_timeout(
-                                reqwest::Method::POST,
-                                path,
-                                protocol,
-                                Some(body),
-                                options,
-                                &observation,
-                            ))
-                            .await?
+                    let request = async {
+                        match &multiplexed {
+                            Some(multiplexed) => {
+                                Box::pin(self.send_json_with_timeout(
+                                    reqwest::Method::POST,
+                                    path,
+                                    protocol,
+                                    Some(multiplexed),
+                                    options,
+                                    &observation,
+                                ))
+                                .await
+                            }
+                            None => {
+                                Box::pin(self.send_json_with_timeout(
+                                    reqwest::Method::POST,
+                                    path,
+                                    protocol,
+                                    Some(body),
+                                    options,
+                                    &observation,
+                                ))
+                                .await
+                            }
                         }
                     };
+                    let Some(response) = self
+                        .unless_worker_stopped(request, || observation.responded())
+                        .await
+                    else {
+                        abandoned.store(true, Ordering::Relaxed);
+                        return Ok(stopped_poll_response());
+                    };
+                    let mut value: serde_json::Value = response?;
                     if resolve {
                         self.resolve_runtime_payloads(
                             &mut value,
@@ -381,9 +396,55 @@ impl Client {
             }
         }
         .await;
-        observation.finish(&result);
+        // An abandoned exchange stays a cancelled (`pending`) client request.
+        if !abandoned.load(Ordering::Relaxed) {
+            observation.finish(&result);
+        }
         result
     }
+}
+
+impl Client {
+    /// Run a worker long poll's HTTP exchange, abandoning it when the running
+    /// worker is asked to stop before any response arrives.
+    ///
+    /// Until a response arrives the poll holds no task the worker could
+    /// handle, so waiting out the rest of the long poll only delays shutdown.
+    /// Once a response has started (`responded`), the exchange finishes as
+    /// before: a task in it is handled under the usual drain rules, and a
+    /// refusal keeps its stop-aware admission handling. If the Server leased a
+    /// task to a response abandoned here, the worker's deregistration recovers
+    /// the lease (the workflow task is redelivered; an activity attempt is
+    /// settled as lost with `worker_deregistered` and retried under its
+    /// policy), and an unrecovered lease expires. `run_once` and direct client
+    /// polls are never abandoned.
+    async fn unless_worker_stopped<F: std::future::Future>(
+        &self,
+        request: F,
+        responded: impl Fn() -> bool,
+    ) -> Option<F::Output> {
+        let Some(admission) = &self.worker_storage_admission else {
+            return Some(request.await);
+        };
+        if admission.stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        tokio::pin!(request);
+        tokio::select! {
+            biased;
+            response = &mut request => return Some(response),
+            _ = crate::wait_for_worker_stop(&admission.stop) => {}
+        }
+        if responded() {
+            return Some(request.await);
+        }
+        None
+    }
+}
+
+/// The empty poll a stopping worker reports in place of an abandoned long poll.
+fn stopped_poll_response() -> serde_json::Value {
+    serde_json::json!({"task": null, "poll_status": "empty"})
 }
 
 /// Reviewed templates only; unknown operations use a single bounded value.

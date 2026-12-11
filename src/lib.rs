@@ -11250,7 +11250,10 @@ impl Worker {
     /// Run until `shutdown` resolves or a terminal worker error occurs.
     ///
     /// On graceful shutdown, stop polling and allow admitted work to settle
-    /// for up to 25 seconds before ending its task and deregistering.
+    /// for up to 25 seconds before ending its task and deregistering. A long
+    /// poll still waiting for its response is abandoned at once, so an idle
+    /// worker returns promptly. If the Server leased a task to that response,
+    /// deregistration recovers the lease (or it expires).
     /// This has the same liveness and terminal-error contract as [`Worker::run`].
     pub async fn run_until<F>(&self, shutdown: F) -> Result<()>
     where
