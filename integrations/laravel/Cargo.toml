@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow-laravel"
-version = "0.6.0"
+version = "0.7.0"
 edition = "2024"
 # The Rust version that the pinned Laravel for Rust release requires. The core
 # SDK keeps its own MSRV.

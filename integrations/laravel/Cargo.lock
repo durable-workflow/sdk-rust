@@ -928,7 +928,7 @@ dependencies = [
 
 [[package]]
 name = "durable-workflow-laravel"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "durable-workflow",
  "laravel-rust",
