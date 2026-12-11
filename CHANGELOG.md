@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [5.12.1] - 2026-12-11
+
 ### Changed
 
 - The `hello_world` example and the README read the environment variable names
@@ -27,6 +29,8 @@
   as lost (`worker_deregistered`), to be retried under its retry policy; a
   lease that is not recovered that way expires. `run_once` and direct
   `Client` polls are unchanged. (#505)
+
+[5.12.1]: https://github.com/durable-workflow/sdk-rust/compare/5.12.0...5.12.1
 
 ## 5.12.0
 
