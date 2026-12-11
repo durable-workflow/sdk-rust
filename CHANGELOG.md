@@ -14,6 +14,20 @@
   when both are set. The SDK library itself reads no environment variables, so
   its behavior is unchanged.
 
+### Fixed
+
+- `Worker::run_until` returns promptly after its shutdown future resolves
+  when the worker is idle. An in-flight long poll that has not started to
+  receive a response is abandoned when shutdown begins, instead of being
+  waited out for up to the 25-second drain window. A poll whose response has
+  started is read, and any task in it is handled and settled under the
+  existing drain rules. If the Server leased a task to a poll response that
+  was abandoned in flight, the worker's deregistration recovers the lease:
+  Native redelivers the workflow task at once and settles an activity attempt
+  as lost (`worker_deregistered`), to be retried under its retry policy; a
+  lease that is not recovered that way expires. `run_once` and direct
+  `Client` polls are unchanged. (#505)
+
 ## 5.12.0
 
 ### Changed
