@@ -394,7 +394,7 @@ enum CoreRecord {
         commands: Arc<Vec<Value>>,
     },
     LeaseLost,
-    Failed(Error),
+    Failed(Box<Error>),
 }
 
 struct WorkflowCore<'a> {
@@ -467,7 +467,7 @@ impl<'a> WorkflowTaskNext<'a> {
                 Err(error) => {
                     let failure = WorkflowTaskFailure::describe(&error);
                     (
-                        CoreRecord::Failed(error),
+                        CoreRecord::Failed(Box::new(error)),
                         Err(Error::WorkflowTaskFailed(failure)),
                     )
                 }
@@ -584,7 +584,7 @@ impl Worker {
             );
         };
         let result = match record {
-            CoreRecord::Failed(error) => Err(error),
+            CoreRecord::Failed(error) => Err(*error),
             CoreRecord::LeaseLost => Ok(None),
             CoreRecord::Completed {
                 mut decision,
