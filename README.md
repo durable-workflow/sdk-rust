@@ -42,12 +42,31 @@ then run the example from this repository:
 
 ```sh
 DURABLE_WORKFLOW_SERVER_URL=http://127.0.0.1:8080 \
-DURABLE_WORKFLOW_TOKEN=dev-token \
+DURABLE_WORKFLOW_AUTH_TOKEN=dev-token \
 cargo run --example hello_world
 ```
 
-Pass the Server origin without a trailing `/api`. `TASK_QUEUE` changes the
-default `rust-workers` queue, and `GREETING_NAME` changes the example input.
+Pass the Server origin without a trailing `/api`. `DURABLE_WORKFLOW_TASK_QUEUE`
+changes the default `rust-workers` queue, and `GREETING_NAME` changes the
+example input.
+
+The example reads the environment variable names that every Durable Workflow
+SDK uses. The first name is canonical; the others are accepted aliases, read
+in order, and an empty variable counts as unset.
+
+| Setting | Variable, then accepted aliases | Default |
+| --- | --- | --- |
+| Server URL | `DURABLE_WORKFLOW_SERVER_URL`, then `DURABLE_WORKFLOW_RUNTIME_URL` | `http://127.0.0.1:8080` |
+| Worker token | `DURABLE_WORKFLOW_WORKER_TOKEN`, then `DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN` | none |
+| Client token | `DURABLE_WORKFLOW_CLIENT_TOKEN`, then `DURABLE_WORKFLOW_AUTH_TOKEN`, then `DURABLE_WORKFLOW_TOKEN` | none |
+| Namespace | `DURABLE_WORKFLOW_NAMESPACE`, then `DURABLE_WORKFLOW_RUNTIME_NAMESPACE` | `default` |
+| Task queue | `DURABLE_WORKFLOW_TASK_QUEUE`, then `TASK_QUEUE` | `rust-workers` |
+
+`DURABLE_WORKFLOW_AUTH_TOKEN` serves both roles, and the role-specific tokens
+override it. The core SDK doesn't read the environment itself: pass these
+values to `Client::builder`. The
+[Laravel for Rust integration](https://github.com/durable-workflow/sdk-rust/blob/main/integrations/laravel/README.md#configure) reads
+the same names.
 
 ## Upgrade the Rust SDK
 

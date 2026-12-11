@@ -139,10 +139,11 @@ fn main() -> std::process::ExitCode {
 }
 ```
 
-Configure it with `DURABLE_WORKFLOW_RUNTIME_URL`, `DURABLE_WORKFLOW_NAMESPACE`,
+Configure it with `DURABLE_WORKFLOW_SERVER_URL`, `DURABLE_WORKFLOW_NAMESPACE`,
 `DURABLE_WORKFLOW_TASK_QUEUE` and the credential variables
-`DURABLE_WORKFLOW_TOKEN`, `DURABLE_WORKFLOW_CLIENT_TOKEN` and `DURABLE_WORKFLOW_WORKER_TOKEN`.
-The [crate README](../integrations/laravel/README.md) lists every setting.
+`DURABLE_WORKFLOW_AUTH_TOKEN`, `DURABLE_WORKFLOW_CLIENT_TOKEN` and `DURABLE_WORKFLOW_WORKER_TOKEN`.
+The [crate README](../integrations/laravel/README.md#configure) lists every setting and the
+aliases it still accepts, such as `DURABLE_WORKFLOW_RUNTIME_URL` and `DURABLE_WORKFLOW_TOKEN`.
 
 Run the worker with the `laravel` CLI during development.
 

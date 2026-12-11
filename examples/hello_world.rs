@@ -30,17 +30,31 @@ struct GreetingWorkflowResult {
     intentional_activity_failure: bool,
 }
 
+/// The first of `names` that is set to a non-empty value: the canonical variable, then its
+/// aliases. The role-specific tokens override the shared `DURABLE_WORKFLOW_AUTH_TOKEN`.
+fn setting(names: &[&str]) -> Option<String> {
+    names
+        .iter()
+        .find_map(|name| std::env::var(name).ok().filter(|value| !value.is_empty()))
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
-    let server_url = std::env::var("DURABLE_WORKFLOW_RUNTIME_URL")
-        .or_else(|_| std::env::var("DURABLE_WORKFLOW_SERVER_URL"))
-        .unwrap_or_else(|_| "http://127.0.0.1:8080".to_string());
-    let namespace = std::env::var("DURABLE_WORKFLOW_RUNTIME_NAMESPACE")
-        .unwrap_or_else(|_| "default".to_string());
-    let token = std::env::var("DURABLE_WORKFLOW_TOKEN").ok();
-    let client_token = std::env::var("DURABLE_WORKFLOW_CLIENT_TOKEN").ok();
-    let worker_token = std::env::var("DURABLE_WORKFLOW_WORKER_TOKEN").ok();
-    let task_queue = std::env::var("TASK_QUEUE").unwrap_or_else(|_| "rust-workers".to_string());
+    let server_url = setting(&[
+        "DURABLE_WORKFLOW_SERVER_URL",
+        "DURABLE_WORKFLOW_RUNTIME_URL",
+    ])
+    .unwrap_or_else(|| "http://127.0.0.1:8080".to_string());
+    let namespace = setting(&[
+        "DURABLE_WORKFLOW_NAMESPACE",
+        "DURABLE_WORKFLOW_RUNTIME_NAMESPACE",
+    ])
+    .unwrap_or_else(|| "default".to_string());
+    let token = setting(&["DURABLE_WORKFLOW_AUTH_TOKEN", "DURABLE_WORKFLOW_TOKEN"]);
+    let client_token = setting(&["DURABLE_WORKFLOW_CLIENT_TOKEN"]);
+    let worker_token = setting(&["DURABLE_WORKFLOW_WORKER_TOKEN"]);
+    let task_queue = setting(&["DURABLE_WORKFLOW_TASK_QUEUE", "TASK_QUEUE"])
+        .unwrap_or_else(|| "rust-workers".to_string());
 
     let client = Client::builder(server_url)
         .token(token)

@@ -7,7 +7,7 @@
 //! cargo run --example laravel_app
 //! ```
 //!
-//! Configure the Server with `DURABLE_WORKFLOW_RUNTIME_URL`, `DURABLE_WORKFLOW_TOKEN` and the
+//! Configure the Server with `DURABLE_WORKFLOW_SERVER_URL`, `DURABLE_WORKFLOW_AUTH_TOKEN` and the
 //! other `DURABLE_WORKFLOW_*` variables, in the environment or in `.env`.
 
 #[path = "../tests/support/app.rs"]
