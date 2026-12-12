@@ -41,9 +41,9 @@ class DocumentationIdentity(unittest.TestCase):
         self.assertIn('/blob/' + revision + '/examples/', html)
         self.assertNotIn('/blob/main/examples/', html)
 
-    def test_go_preview_link_in_landing_and_api_navigation(self):
+    def test_go_link_in_landing_and_api_navigation(self):
         identity.prepare(self.root)
-        link = '<a href="https://go.durable-workflow.com/">Go (preview)</a>'
+        link = '<a href="https://go.durable-workflow.com/">Go</a>'
         for page in (self.root / 'index.html', self.api):
             rendered = page.read_text()
             for region in ('header', 'footer'):
