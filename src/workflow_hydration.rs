@@ -142,6 +142,20 @@ impl HydrationClaim {
                                 return Err(Error::WorkflowHydrationFaultSettled);
                             }
                         }
+                        if let Err(error) = &result {
+                            if crate::failure_causes::reader_required(error) {
+                                // Server #1477: this worker's registration does not
+                                // declare the cause reader, so the task cannot
+                                // continue here. Hand it back instead of retrying.
+                                tracing::error!(
+                                    target: "durable_workflow::worker",
+                                    task_id = %claim.task.task_id,
+                                    "the Server requires activity_failure_cause_chain_reader for this workflow task; failing the task"
+                                );
+                                claim.settle(client, crate::failure_causes::reader_required_task_failure()).await?;
+                                return Err(Error::WorkflowHydrationFaultSettled);
+                            }
+                        }
                         let result = result?;
                         claim.confirm(client).await?;
                         return Ok((result, claim.pending.clone()));
@@ -161,6 +175,10 @@ impl HydrationClaim {
     async fn settle_external_payload_fault(&self, client: &Client, error: &Error) -> Result<()> {
         let failure = payload_replay_task_failure(error, client.protection_enabled())
             .expect("recorded external integrity fault");
+        self.settle(client, failure).await
+    }
+
+    async fn settle(&self, client: &Client, failure: Value) -> Result<()> {
         let (owner, run) = cooperative_cancellation::cancellation_claim(&self.task)?;
         let result = client
             .fail_workflow_task_with_failure(

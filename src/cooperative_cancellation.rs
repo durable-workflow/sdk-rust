@@ -2148,7 +2148,7 @@ impl Worker {
                     "RustActivityFailure",
                     self.client.protection_enabled(),
                 )
-                .into_wire()?;
+                .into_remote_wire(self.client.failure_cause_negotiation.bounds())?;
                 self.settle_activity_report(
                     crate::ActivityReport::Failed,
                     &guard.task_id,

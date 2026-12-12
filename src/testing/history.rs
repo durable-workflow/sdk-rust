@@ -395,6 +395,11 @@ impl WorkflowHistory {
 
 impl Client {
     /// Download a history bundle using the Server's default export revision.
+    ///
+    /// A run whose history retains activity failure causes has no bundle
+    /// form: the Server refuses it with HTTP 409
+    /// `history_export_portable_envelope_required`. Use
+    /// [`Self::export_portable_workflow_history`] for such runs.
     pub async fn export_workflow_history(&self, workflow_id: &str, run_id: &str) -> Result<Value> {
         self.download_workflow_history(workflow_id, run_id, None)
             .await
@@ -410,6 +415,38 @@ impl Client {
     ) -> Result<Value> {
         self.download_workflow_history(workflow_id, run_id, Some(revision))
             .await
+    }
+
+    /// Download the portable revision-1 history envelope
+    /// (`durable-workflow.portable.history-export`) and verify its four
+    /// members, schema, revision and outer integrity.
+    ///
+    /// The envelope carries any run, including one whose activity failures
+    /// retain a cause list. Supply the Server's export signing key to require
+    /// and verify a signature. Replay the result with
+    /// [`WorkflowHistory::from_portable_export`].
+    pub async fn export_portable_workflow_history(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        signing_key: Option<&str>,
+    ) -> Result<Value> {
+        let path = format!(
+            "/workflows/{}/runs/{}/history/export?schema={}&schema_version=1",
+            path_segment("workflow_id", workflow_id)?,
+            path_segment("run_id", run_id)?,
+            portable_history::SCHEMA,
+        );
+        let envelope: Value = self
+            .request_json(
+                reqwest::Method::GET,
+                &path,
+                RequestProtocol::ControlPlane,
+                Option::<&Value>::None,
+            )
+            .await?;
+        portable_history::verified_envelope(&envelope, signing_key)?;
+        Ok(envelope)
     }
 
     async fn download_workflow_history(

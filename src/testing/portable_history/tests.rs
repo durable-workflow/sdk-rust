@@ -204,3 +204,45 @@ fn malformed_causes_and_open_turns_are_refused_with_valid_checksums() {
     legacy["schema"] = json!("durable-workflow.v2.history-export");
     assert!(WorkflowHistory::from_export(legacy).is_err());
 }
+
+#[tokio::test]
+async fn the_client_requests_and_verifies_the_portable_envelope() {
+    let signed = seal(envelope(false), Some(SIGNING_KEY));
+    let mut tampered = signed.clone();
+    tampered["replay_body"]["history_events"][2]["payload"]["exception"]["causes"][0]["message"] =
+        json!("changed");
+    let (client, requests) = crate::update_outcome::tests::server(vec![
+        (200, signed.clone()),
+        (200, signed.clone()),
+        (200, tampered),
+        (200, envelope(false)["replay_body"].clone()),
+    ])
+    .await;
+    let exported = client
+        .export_portable_workflow_history("invoice", "invoice-run", Some(SIGNING_KEY))
+        .await
+        .unwrap();
+    assert_eq!(exported, signed);
+    assert!(WorkflowHistory::from_portable_export(exported, Some(SIGNING_KEY), None).is_ok());
+    // Without a key the checksum still binds the envelope; a signature
+    // cannot be checked, so it is refused rather than ignored.
+    assert!(client
+        .export_portable_workflow_history("invoice", "invoice-run", None)
+        .await
+        .is_err());
+    assert!(client
+        .export_portable_workflow_history("invoice", "invoice-run", Some(SIGNING_KEY))
+        .await
+        .is_err());
+    assert!(client
+        .export_portable_workflow_history("invoice", "invoice-run", None)
+        .await
+        .is_err());
+    for request in requests.await.unwrap() {
+        assert_eq!(request.method, "GET");
+        assert_eq!(
+            request.path,
+            "/api/workflows/invoice/runs/invoice-run/history/export?schema=durable-workflow.portable.history-export&schema_version=1"
+        );
+    }
+}

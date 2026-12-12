@@ -2,6 +2,29 @@
 
 ## Unreleased
 
+### Added
+
+- Portable activity failure causes (durable-workflow/server#1477).
+  `FailureCause` puts an application-authored `{type, message}` cause in an
+  activity error's source chain. When the Server advertises
+  `activity_failure_cause_chain` version 1, remote activity failure reports
+  carry `failure.causes`: the consecutive `FailureCause` links below the
+  reported layer, immediate cause first, stopped at the first other link, at
+  the advertised count, at the first blank, U+0000 or over-long type or
+  message, and before the advertised encoded size would be exceeded. Strings
+  are never trimmed or truncated. Causes never change the reported type,
+  details, `non_retryable` flag or retry. A 409
+  `activity_failure_causes_reader_unavailable` or 422
+  `invalid_activity_failure_causes` refusal is logged and the same failure is
+  sent again without the list. Local activities do not send causes.
+- Workflow workers register `activity_failure_cause_chain_reader` and expose
+  live causes through the existing `ActivityFailure::causes()`. A 409
+  `activity_failure_causes_reader_required` history page fails that workflow
+  task instead of retrying the page.
+- `Client::export_portable_workflow_history` requests the
+  `durable-workflow.portable.history-export` revision-1 envelope and verifies
+  its four members, revision and integrity before returning it.
+
 ## [5.12.1] - 2026-12-11
 
 ### Changed

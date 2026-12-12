@@ -16,6 +16,7 @@ mod cancellation_scope_replay;
 mod condition_input_order;
 mod cooperative_cancellation;
 mod external_signal;
+mod failure_causes;
 mod failure_reporting;
 pub mod interceptors;
 mod lease_credential;
@@ -97,6 +98,7 @@ pub use cancellation_scope_history::{
 #[doc(hidden)]
 pub use cancellation_scope_replay::CancellationScopeRequested;
 pub use external_signal::{ExternalSignalCall, ExternalSignalOutcome, ExternalSignalResult};
+pub use failure_causes::FailureCause;
 pub use failure_reporting::FailureReportError;
 pub use interceptors::{
     PassthroughWorkerInterceptor, QueryTaskFailure, UpdateValidationOutcome, WorkerInterceptor,
@@ -3974,6 +3976,8 @@ pub struct Client {
     signal_with_start_supported: Arc<AtomicBool>,
     activity_lease_discovery: Arc<activity_lease::Discovery>,
     activity_lease_authority: Option<Arc<activity_lease::authority::Authority>>,
+    /// Server #1477: the cause-list bounds from the newest registration.
+    failure_cause_negotiation: Arc<failure_causes::Negotiation>,
     /// server#1262: the newest capabilities digest learned from a tagged copy,
     /// shared by this Client's clones.
     capabilities_digest: server_capabilities_digest::Digest,
@@ -5426,6 +5430,8 @@ impl Client {
         };
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
+            self.failure_cause_negotiation
+                .observe(&response["server_capabilities"]);
         }
         self.remember_lease_registration_token(worker_id, &response);
         if self.sticky_cache.is_some() {
@@ -6433,10 +6439,33 @@ impl Client {
         {
             self.refuse_unsupported_protected_boundary()?;
         }
-        let body = json!({
+        let mut body = json!({
             "activity_attempt_id":activity_attempt_id,"lease_owner":lease_owner,"failure":failure
         });
         let path = format!("/worker/activity-tasks/{task_id}/fail");
+        let response = activity_task_response(
+            self.request_json(
+                reqwest::Method::POST,
+                &path,
+                RequestProtocol::DefaultWorker,
+                Some(&body),
+            )
+            .await,
+            "fail",
+            task_id,
+            activity_attempt_id,
+        );
+        // Server #1477: neither cause refusal records the failure. Send the
+        // same failure once more without the list.
+        let refused_causes = matches!(&response, Err(Error::ActivityTaskRejected(rejection))
+            if body["failure"].get("causes").is_some()
+                && failure_causes::resend_without_causes(rejection));
+        if !refused_causes {
+            return response;
+        }
+        if let Some(failure) = body["failure"].as_object_mut() {
+            failure.remove("causes");
+        }
         activity_task_response(
             self.request_json(
                 reqwest::Method::POST,
@@ -8348,6 +8377,7 @@ impl ClientBuilder {
             capabilities_digest: server_capabilities_digest::Digest::default(),
             retry_after: Arc::default(),
             activity_lease_authority: None,
+            failure_cause_negotiation: Arc::default(),
             #[cfg(feature = "telemetry")]
             execution_telemetry: None,
             #[cfg(feature = "telemetry")]
@@ -11101,6 +11131,8 @@ impl Worker {
                     Some(DURABLE_SELECTION_CAPABILITY.to_string()),
                     Some(MEMO_UPSERTS_CAPABILITY.to_string()),
                     Some(TYPED_SEARCH_ATTRIBUTES_CAPABILITY.to_string()),
+                    (!self.workflows.is_empty())
+                        .then(|| failure_causes::READER_CAPABILITY.to_string()),
                     (!self.client.protection_enabled())
                         .then(|| activity_checkpoint::CAPABILITY.to_string()),
                     (!self.activities.is_empty())
@@ -12230,7 +12262,7 @@ impl Worker {
                     "RustActivityFailure",
                     self.client.protection_enabled(),
                 )
-                .into_wire()?;
+                .into_remote_wire(self.client.failure_cause_negotiation.bounds())?;
                 self.settle_activity_report(
                     ActivityReport::Failed,
                     &task_id,
@@ -41116,6 +41148,7 @@ mod tests {
                 DURABLE_SELECTION_CAPABILITY,
                 MEMO_UPSERTS_CAPABILITY,
                 TYPED_SEARCH_ATTRIBUTES_CAPABILITY,
+                failure_causes::READER_CAPABILITY,
                 activity_checkpoint::CAPABILITY,
                 QUERY_TASKS_CAPABILITY,
                 WORKFLOW_UPDATES_CAPABILITY,

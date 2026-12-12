@@ -1,0 +1,15 @@
+[package]
+name = "activity-failure-causes-adapter"
+version = "0.0.0"
+edition = "2021"
+rust-version = "1.86"
+publish = false
+
+[workspace]
+
+[dependencies]
+durable-workflow = { path = "../../.." }
+serde_json = "1"
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
+tracing = { version = "0.1", default-features = false, features = ["std"] }
+tokio = { version = "1", features = ["fs", "macros", "rt-multi-thread", "signal"] }

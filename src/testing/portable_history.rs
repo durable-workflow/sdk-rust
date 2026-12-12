@@ -8,7 +8,7 @@ use serde_json::{value::RawValue, Map, Number};
 use sha2::{Digest, Sha256};
 use std::fmt::{self, Write};
 
-const SCHEMA: &str = "durable-workflow.portable.history-export";
+pub(super) const SCHEMA: &str = "durable-workflow.portable.history-export";
 
 pub(super) fn parse_json(bytes: &[u8]) -> Result<Value> {
     serde_json::from_slice::<&RawValue>(bytes)
@@ -69,6 +69,17 @@ pub(super) fn is_tracked(body: &Value) -> bool {
 }
 
 pub(super) fn verified_body<'a>(export: &'a Value, signing_key: Option<&str>) -> Result<&'a Value> {
+    let body = verified_envelope(export, signing_key)?;
+    validate_body(body)?;
+    Ok(body)
+}
+
+/// The four-member framing, revision and outer integrity, without the
+/// replay requirements on the body.
+pub(super) fn verified_envelope<'a>(
+    export: &'a Value,
+    signing_key: Option<&str>,
+) -> Result<&'a Value> {
     let outer = export
         .as_object()
         .filter(|outer| outer.len() == 4)
@@ -88,7 +99,6 @@ pub(super) fn verified_body<'a>(export: &'a Value, signing_key: Option<&str>) ->
     let mut canonical = String::new();
     canonical_object(&mut canonical, outer, true)?;
     verify_integrity(&export["integrity"], canonical.as_bytes(), signing_key)?;
-    validate_body(body)?;
     Ok(body)
 }
 
