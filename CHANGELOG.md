@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+## [5.13.0] - 2026-12-12
+
+Portable activity failure causes need Native Server 3.54.0 or later with
+`DW_ACTIVITY_FAILURE_CAUSES_ENABLED` on. Roll out readers, then the setting,
+then producers: upgrade every workflow worker on the queue to 5.13.0, which
+registers as a reader, then turn the setting on. A 5.13.0 activity worker
+sends causes only while the Server advertises the descriptor, so it starts
+once the setting is on. Against an older Server, or with the setting off, no
+list is sent and behavior is unchanged.
+
 ### Added
 
 - Portable activity failure causes (durable-workflow/server#1477).
@@ -24,6 +34,8 @@
 - `Client::export_portable_workflow_history` requests the
   `durable-workflow.portable.history-export` revision-1 envelope and verifies
   its four members, revision and integrity before returning it.
+
+[5.13.0]: https://github.com/durable-workflow/sdk-rust/compare/5.12.1...5.13.0
 
 ## [5.12.1] - 2026-12-11
 
