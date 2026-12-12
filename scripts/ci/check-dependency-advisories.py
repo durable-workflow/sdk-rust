@@ -22,6 +22,7 @@ LOCKS = (
     "Cargo.lock",
     "integrations/laravel/Cargo.lock",
     "scripts/acceptance/command-keys/consumer/Cargo.lock",
+    "scripts/conformance/activity_failure_causes/Cargo.lock",
     "tests/fixtures/grouped-condition-worker-consumer/Cargo.lock",
 )
 # The only source OSV's "crates.io" ecosystem describes. Cargo records crates.io
