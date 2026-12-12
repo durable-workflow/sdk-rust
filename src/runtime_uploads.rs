@@ -119,7 +119,8 @@ impl Client {
         {
             // Namespace/base URL are immutable on Client. Its clones share the
             // conservative lower cap learned through normal discovery.
-            self.failure_request_limit
+            self.failure_reports
+                .request_limit
                 .fetch_min(limit, Ordering::Relaxed);
         }
     }
@@ -159,7 +160,7 @@ impl Client {
             .map_or(crate::failure_reporting::REQUEST_BYTES, |(_, p)| {
                 p.request_bytes
             })
-            .min(self.failure_request_limit.load(Ordering::Relaxed)))
+            .min(self.failure_reports.request_limit.load(Ordering::Relaxed)))
     }
 
     pub(super) async fn externalize_runtime_payloads(

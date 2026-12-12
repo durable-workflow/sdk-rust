@@ -1525,6 +1525,52 @@ Server's whitespace/NUL trimming applied to the observed outcome. The final requ
 check never rewrites already observed local messages or unrelated business
 payloads; if those fixed inputs cannot fit, reporting refuses explicitly.
 
+### Portable activity failure causes
+
+An activity can describe why it failed with a chain of portable causes that
+any SDK's workflow can read. Put `FailureCause` values in the Rust source
+chain below the `ActivityError` the activity reports:
+
+```rust,no_run
+use durable_workflow::{ActivityError, Error, FailureCause};
+
+fn ledger_failure() -> Error {
+    ActivityError::new("ledger.limit_exceeded", "The ledger limit was exceeded")
+        .with_source(
+            FailureCause::new("ledger.storage_busy", "Storage busy")
+                .with_source(FailureCause::new("ledger.connection_reset", "Connection reset")),
+        )
+        .into()
+}
+```
+
+The worker sends `failure.causes` only when the Server advertises
+`activity_failure_cause_chain` version 1 (Native with
+`DW_ACTIVITY_FAILURE_CAUSES_ENABLED=true`). The list is immediate cause first
+and excludes the reported layer. It stops at the first link that is not a
+`FailureCause`, after the advertised maximum number of causes, at the first
+cause whose type or message is empty, whitespace only, contains U+0000 or is
+longer than its advertised UTF-8 byte limit, and before the first cause that
+would make the compact JSON list larger than its advertised size. Strings are
+never trimmed or truncated, and an empty list is not sent. Causes never change
+the reported type, message, details or `non_retryable` flag, and retry
+policies do not match them. If the Server answers
+`activity_failure_causes_reader_unavailable` (a workflow worker on the queue
+cannot read causes) or `invalid_activity_failure_causes`, the worker logs it and
+reports the same failure again without the list.
+
+Workflow workers register `activity_failure_cause_chain_reader`, and workflow
+code reads the list with `ActivityFailure::causes()`. A worker that the Server
+refuses a cause-bearing history page (`activity_failure_causes_reader_required`)
+fails that workflow task instead of retrying the page.
+
+A run with causes is exported with
+`Client::export_portable_workflow_history`, which requests the
+`durable-workflow.portable.history-export` revision-1 envelope and verifies its
+four members and integrity. Replay it with
+`WorkflowHistory::from_portable_export`. `Client::export_workflow_history`
+gets HTTP 409 `history_export_portable_envelope_required` for such a run.
+
 ### Workflow task completion size
 
 A workflow task's commands travel to the Server in one completion request.

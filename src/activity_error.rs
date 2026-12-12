@@ -160,6 +160,8 @@ impl Error {
 pub(crate) struct ActivityFailureReport<'error> {
     pub metadata: ActivityError,
     pub details: Option<&'error AvroValue>,
+    /// Portable causes below the reported layer, immediate cause first.
+    pub causes: Vec<(String, String)>,
 }
 
 impl<'error> ActivityFailureReport<'error> {
@@ -168,6 +170,7 @@ impl<'error> ActivityFailureReport<'error> {
             return Self {
                 metadata: ActivityError::unclassified(error, fallback_type, protection),
                 details: None,
+                causes: crate::failure_causes::portable_chain(error.source()),
             };
         };
         let validated = report.metadata.validated();
@@ -183,6 +186,32 @@ impl<'error> ActivityFailureReport<'error> {
         self.details
             .map(|details| crate::encode_typed_envelope(details, DEFAULT_CODEC))
             .transpose()
+    }
+
+    /// The remote report, with a bounded `causes` list when the Server
+    /// advertised the v1 descriptor (`bounds`) and a portable cause exists.
+    pub(crate) fn into_remote_wire(
+        self,
+        bounds: Option<crate::failure_causes::Bounds>,
+    ) -> Result<Value> {
+        let causes = bounds.and_then(|bounds| crate::failure_causes::bounded(&self.causes, bounds));
+        let mut failure = self.into_wire()?;
+        if let Some(causes) = causes {
+            failure["causes"] = causes;
+        }
+        Ok(failure)
+    }
+
+    /// The remote report for a handler error. Kept out of line so the
+    /// worker's large async poll frames do not grow with these temporaries.
+    #[inline(never)]
+    pub(crate) fn remote_wire(
+        error: &Error,
+        fallback_type: &str,
+        protection: bool,
+        bounds: Option<crate::failure_causes::Bounds>,
+    ) -> Result<Value> {
+        ActivityFailureReport::from_error(error, fallback_type, protection).into_remote_wire(bounds)
     }
 
     pub(crate) fn into_wire(self) -> Result<Value> {
@@ -234,7 +263,12 @@ fn classified_failure<'error>(
         if let Some((mut metadata, details)) = classified {
             non_retryable |= metadata.non_retryable;
             metadata.non_retryable = non_retryable;
-            effective = Some(ActivityFailureReport { metadata, details });
+            effective = Some(ActivityFailureReport {
+                metadata,
+                details,
+                // Causes belong to the innermost classified layer.
+                causes: crate::failure_causes::portable_chain(cause.source()),
+            });
         }
         let Some(next) = cause.source() else { break };
         cause = next;

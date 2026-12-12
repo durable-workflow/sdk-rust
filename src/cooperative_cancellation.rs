@@ -2143,12 +2143,12 @@ impl Worker {
             }
             Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
             Err(error) => {
-                let failure = crate::activity_error::ActivityFailureReport::from_error(
+                let failure = crate::activity_error::ActivityFailureReport::remote_wire(
                     &error,
                     "RustActivityFailure",
                     self.client.protection_enabled(),
-                )
-                .into_wire()?;
+                    self.client.failure_reports.causes.bounds(),
+                )?;
                 self.settle_activity_report(
                     crate::ActivityReport::Failed,
                     &guard.task_id,

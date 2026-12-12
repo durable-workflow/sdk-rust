@@ -25,6 +25,24 @@ pub enum FailureReportError {
     InvalidReport(&'static str),
 }
 
+/// A Client's shared failure-report state.
+#[derive(Debug)]
+pub(super) struct ReportState {
+    /// The newest known Server request limit for failure reports.
+    pub(super) request_limit: std::sync::atomic::AtomicUsize,
+    /// Server #1477 cause-list negotiation.
+    pub(super) causes: crate::failure_causes::Negotiation,
+}
+
+impl Default for ReportState {
+    fn default() -> Self {
+        Self {
+            request_limit: std::sync::atomic::AtomicUsize::new(REQUEST_BYTES),
+            causes: crate::failure_causes::Negotiation::default(),
+        }
+    }
+}
+
 #[derive(Default)]
 struct Count(usize);
 impl Write for Count {

@@ -16,6 +16,7 @@ mod cancellation_scope_replay;
 mod condition_input_order;
 mod cooperative_cancellation;
 mod external_signal;
+mod failure_causes;
 mod failure_reporting;
 pub mod interceptors;
 mod lease_credential;
@@ -97,6 +98,7 @@ pub use cancellation_scope_history::{
 #[doc(hidden)]
 pub use cancellation_scope_replay::CancellationScopeRequested;
 pub use external_signal::{ExternalSignalCall, ExternalSignalOutcome, ExternalSignalResult};
+pub use failure_causes::FailureCause;
 pub use failure_reporting::FailureReportError;
 pub use interceptors::{
     PassthroughWorkerInterceptor, QueryTaskFailure, UpdateValidationOutcome, WorkerInterceptor,
@@ -121,7 +123,7 @@ use std::{
     panic::Location,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex, OnceLock,
     },
     task::{Context as TaskContext, Poll},
@@ -3964,7 +3966,10 @@ pub struct Client {
     lease_registration_tokens: Arc<Mutex<HashMap<String, String>>>,
     sticky_cache: Option<Arc<Mutex<sticky_workflow_cache::StickyWorkflowCache>>>,
     runtime_upload_policy: Arc<Mutex<runtime_uploads::PolicyCache>>,
-    failure_request_limit: Arc<AtomicUsize>,
+    /// The failure request limit and, for Server #1477, the cause-list
+    /// bounds from the newest registration. One shared allocation keeps
+    /// `Client` (and every worker future holding one) the same size.
+    failure_reports: Arc<failure_reporting::ReportState>,
     activity_lease_renewal_supported: Arc<AtomicBool>,
     /// Server #1017: the Server sends sticky hits only the history after the cached sequence.
     sticky_history_suffix_supported: Arc<AtomicBool>,
@@ -5426,6 +5431,9 @@ impl Client {
         };
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
+            self.failure_reports
+                .causes
+                .observe(&response["server_capabilities"]);
         }
         self.remember_lease_registration_token(worker_id, &response);
         if self.sticky_cache.is_some() {
@@ -6433,22 +6441,36 @@ impl Client {
         {
             self.refuse_unsupported_protected_boundary()?;
         }
-        let body = json!({
+        let mut body = json!({
             "activity_attempt_id":activity_attempt_id,"lease_owner":lease_owner,"failure":failure
         });
         let path = format!("/worker/activity-tasks/{task_id}/fail");
-        activity_task_response(
-            self.request_json(
-                reqwest::Method::POST,
-                &path,
-                RequestProtocol::DefaultWorker,
-                Some(&body),
-            )
-            .await,
-            "fail",
-            task_id,
-            activity_attempt_id,
-        )
+        // One request site keeps this future small inside worker tasks.
+        loop {
+            let response = activity_task_response(
+                self.request_json(
+                    reqwest::Method::POST,
+                    &path,
+                    RequestProtocol::DefaultWorker,
+                    Some(&body),
+                )
+                .await,
+                "fail",
+                task_id,
+                activity_attempt_id,
+            );
+            // Server #1477: neither cause refusal records the failure. Send
+            // the same failure once more without the list.
+            let refused_causes = matches!(&response, Err(Error::ActivityTaskRejected(rejection))
+                if body["failure"].get("causes").is_some()
+                    && failure_causes::resend_without_causes(rejection));
+            if !refused_causes {
+                return response;
+            }
+            if let Some(failure) = body["failure"].as_object_mut() {
+                failure.remove("causes");
+            }
+        }
     }
 
     /// Record a flat map of scalar/null activity progress metadata.
@@ -8339,7 +8361,7 @@ impl ClientBuilder {
             lease_registration_tokens: Arc::default(),
             sticky_cache: None,
             runtime_upload_policy: Arc::new(Mutex::new([None, None])),
-            failure_request_limit: Arc::new(AtomicUsize::new(failure_reporting::REQUEST_BYTES)),
+            failure_reports: Arc::default(),
             activity_lease_renewal_supported: Arc::new(AtomicBool::new(false)),
             sticky_history_suffix_supported: Arc::new(AtomicBool::new(false)),
             update_outcome_reads_supported: Arc::new(AtomicBool::new(false)),
@@ -11101,6 +11123,8 @@ impl Worker {
                     Some(DURABLE_SELECTION_CAPABILITY.to_string()),
                     Some(MEMO_UPSERTS_CAPABILITY.to_string()),
                     Some(TYPED_SEARCH_ATTRIBUTES_CAPABILITY.to_string()),
+                    (!self.workflows.is_empty())
+                        .then(|| failure_causes::READER_CAPABILITY.to_string()),
                     (!self.client.protection_enabled())
                         .then(|| activity_checkpoint::CAPABILITY.to_string()),
                     (!self.activities.is_empty())
@@ -12225,12 +12249,12 @@ impl Worker {
                 settlement
             }
             Err(error) => {
-                let failure = activity_error::ActivityFailureReport::from_error(
+                let failure = activity_error::ActivityFailureReport::remote_wire(
                     &error,
                     "RustActivityFailure",
                     self.client.protection_enabled(),
-                )
-                .into_wire()?;
+                    self.client.failure_reports.causes.bounds(),
+                )?;
                 self.settle_activity_report(
                     ActivityReport::Failed,
                     &task_id,
@@ -41116,6 +41140,7 @@ mod tests {
                 DURABLE_SELECTION_CAPABILITY,
                 MEMO_UPSERTS_CAPABILITY,
                 TYPED_SEARCH_ATTRIBUTES_CAPABILITY,
+                failure_causes::READER_CAPABILITY,
                 activity_checkpoint::CAPABILITY,
                 QUERY_TASKS_CAPABILITY,
                 WORKFLOW_UPDATES_CAPABILITY,
