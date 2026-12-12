@@ -10,7 +10,7 @@
 `durable-workflow` is the first-party Rust client and worker SDK for
 [Durable Workflow](https://durable-workflow.com/). Rust applications can start
 and inspect workflows, run workflow and activity handlers, and exchange typed
-Avro values with PHP, Python, and Rust workers through one durable runtime.
+Avro values with Go, PHP, Python, and Rust workers through one durable runtime.
 
 Use the SDK with a self-hosted Durable Workflow Server. Rust workers scale
 independently from Server.
