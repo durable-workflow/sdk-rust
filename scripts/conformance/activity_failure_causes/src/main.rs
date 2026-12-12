@@ -52,7 +52,7 @@ async fn workflow(ctx: WorkflowContext, input: Value) -> Result<Value> {
         .start_to_close_timeout(Duration::from_secs(10))
         .retry_policy(
             ActivityRetryPolicy::new(3)
-                .backoff_intervals([Duration::ZERO, Duration::ZERO])
+                .backoff_intervals([Duration::ZERO])
                 .non_retryable_error_type("ledger.storage_busy"),
         );
     let failure = match ctx
@@ -110,18 +110,25 @@ async fn main() -> Result<()> {
             });
             let report = environment.replay(&history)?;
             // A replay that reaches the recorded end re-emits only the
-            // completion, with the recorded output.
+            // completion, with the recorded output. Compare decoded values:
+            // another SDK may have encoded the same map in another key order.
+            let decoded = |output: &Value| {
+                serde_json::from_value::<PayloadEnvelope>(output.clone())
+                    .ok()
+                    .and_then(|envelope| decode_payload::<Value>(&envelope).ok())
+            };
             let recorded = history
                 .events()
                 .iter()
                 .rev()
                 .find(|event| event.event_type == "WorkflowCompleted")
-                .map(|event| event.payload["output"].clone());
+                .and_then(|event| decoded(&event.payload["output"]));
             let matches = match report.commands.as_slice() {
                 [] => true,
                 [command] => {
                     command["type"] == "complete_workflow"
-                        && Some(&command["result"]) == recorded.as_ref()
+                        && recorded.is_some()
+                        && decoded(&command["result"]) == recorded
                 }
                 _ => false,
             };
