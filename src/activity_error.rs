@@ -202,6 +202,18 @@ impl<'error> ActivityFailureReport<'error> {
         Ok(failure)
     }
 
+    /// The remote report for a handler error. Kept out of line so the
+    /// worker's large async poll frames do not grow with these temporaries.
+    #[inline(never)]
+    pub(crate) fn remote_wire(
+        error: &Error,
+        fallback_type: &str,
+        protection: bool,
+        bounds: Option<crate::failure_causes::Bounds>,
+    ) -> Result<Value> {
+        ActivityFailureReport::from_error(error, fallback_type, protection).into_remote_wire(bounds)
+    }
+
     pub(crate) fn into_wire(self) -> Result<Value> {
         let details = self.details_envelope()?;
         let mut failure = crate::json!({

@@ -152,7 +152,12 @@ impl HydrationClaim {
                                     task_id = %claim.task.task_id,
                                     "the Server requires activity_failure_cause_chain_reader for this workflow task; failing the task"
                                 );
-                                claim.settle(client, crate::failure_causes::reader_required_task_failure()).await?;
+                                // Boxed: this rare path must not enlarge every hydration future.
+                                Box::pin(claim.settle(
+                                    client,
+                                    crate::failure_causes::reader_required_task_failure(),
+                                ))
+                                .await?;
                                 return Err(Error::WorkflowHydrationFaultSettled);
                             }
                         }

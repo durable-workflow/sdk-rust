@@ -123,7 +123,7 @@ use std::{
     panic::Location,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
         Arc, Mutex, OnceLock,
     },
     task::{Context as TaskContext, Poll},
@@ -3966,7 +3966,10 @@ pub struct Client {
     lease_registration_tokens: Arc<Mutex<HashMap<String, String>>>,
     sticky_cache: Option<Arc<Mutex<sticky_workflow_cache::StickyWorkflowCache>>>,
     runtime_upload_policy: Arc<Mutex<runtime_uploads::PolicyCache>>,
-    failure_request_limit: Arc<AtomicUsize>,
+    /// The failure request limit and, for Server #1477, the cause-list
+    /// bounds from the newest registration. One shared allocation keeps
+    /// `Client` (and every worker future holding one) the same size.
+    failure_reports: Arc<failure_reporting::ReportState>,
     activity_lease_renewal_supported: Arc<AtomicBool>,
     /// Server #1017: the Server sends sticky hits only the history after the cached sequence.
     sticky_history_suffix_supported: Arc<AtomicBool>,
@@ -3976,8 +3979,6 @@ pub struct Client {
     signal_with_start_supported: Arc<AtomicBool>,
     activity_lease_discovery: Arc<activity_lease::Discovery>,
     activity_lease_authority: Option<Arc<activity_lease::authority::Authority>>,
-    /// Server #1477: the cause-list bounds from the newest registration.
-    failure_cause_negotiation: Arc<failure_causes::Negotiation>,
     /// server#1262: the newest capabilities digest learned from a tagged copy,
     /// shared by this Client's clones.
     capabilities_digest: server_capabilities_digest::Digest,
@@ -5430,7 +5431,8 @@ impl Client {
         };
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
-            self.failure_cause_negotiation
+            self.failure_reports
+                .causes
                 .observe(&response["server_capabilities"]);
         }
         self.remember_lease_registration_token(worker_id, &response);
@@ -6443,41 +6445,32 @@ impl Client {
             "activity_attempt_id":activity_attempt_id,"lease_owner":lease_owner,"failure":failure
         });
         let path = format!("/worker/activity-tasks/{task_id}/fail");
-        let response = activity_task_response(
-            self.request_json(
-                reqwest::Method::POST,
-                &path,
-                RequestProtocol::DefaultWorker,
-                Some(&body),
-            )
-            .await,
-            "fail",
-            task_id,
-            activity_attempt_id,
-        );
-        // Server #1477: neither cause refusal records the failure. Send the
-        // same failure once more without the list.
-        let refused_causes = matches!(&response, Err(Error::ActivityTaskRejected(rejection))
-            if body["failure"].get("causes").is_some()
-                && failure_causes::resend_without_causes(rejection));
-        if !refused_causes {
-            return response;
+        // One request site keeps this future small inside worker tasks.
+        loop {
+            let response = activity_task_response(
+                self.request_json(
+                    reqwest::Method::POST,
+                    &path,
+                    RequestProtocol::DefaultWorker,
+                    Some(&body),
+                )
+                .await,
+                "fail",
+                task_id,
+                activity_attempt_id,
+            );
+            // Server #1477: neither cause refusal records the failure. Send
+            // the same failure once more without the list.
+            let refused_causes = matches!(&response, Err(Error::ActivityTaskRejected(rejection))
+                if body["failure"].get("causes").is_some()
+                    && failure_causes::resend_without_causes(rejection));
+            if !refused_causes {
+                return response;
+            }
+            if let Some(failure) = body["failure"].as_object_mut() {
+                failure.remove("causes");
+            }
         }
-        if let Some(failure) = body["failure"].as_object_mut() {
-            failure.remove("causes");
-        }
-        activity_task_response(
-            self.request_json(
-                reqwest::Method::POST,
-                &path,
-                RequestProtocol::DefaultWorker,
-                Some(&body),
-            )
-            .await,
-            "fail",
-            task_id,
-            activity_attempt_id,
-        )
     }
 
     /// Record a flat map of scalar/null activity progress metadata.
@@ -8368,7 +8361,7 @@ impl ClientBuilder {
             lease_registration_tokens: Arc::default(),
             sticky_cache: None,
             runtime_upload_policy: Arc::new(Mutex::new([None, None])),
-            failure_request_limit: Arc::new(AtomicUsize::new(failure_reporting::REQUEST_BYTES)),
+            failure_reports: Arc::default(),
             activity_lease_renewal_supported: Arc::new(AtomicBool::new(false)),
             sticky_history_suffix_supported: Arc::new(AtomicBool::new(false)),
             update_outcome_reads_supported: Arc::new(AtomicBool::new(false)),
@@ -8377,7 +8370,6 @@ impl ClientBuilder {
             capabilities_digest: server_capabilities_digest::Digest::default(),
             retry_after: Arc::default(),
             activity_lease_authority: None,
-            failure_cause_negotiation: Arc::default(),
             #[cfg(feature = "telemetry")]
             execution_telemetry: None,
             #[cfg(feature = "telemetry")]
@@ -12257,12 +12249,12 @@ impl Worker {
                 settlement
             }
             Err(error) => {
-                let failure = activity_error::ActivityFailureReport::from_error(
+                let failure = activity_error::ActivityFailureReport::remote_wire(
                     &error,
                     "RustActivityFailure",
                     self.client.protection_enabled(),
-                )
-                .into_remote_wire(self.client.failure_cause_negotiation.bounds())?;
+                    self.client.failure_reports.causes.bounds(),
+                )?;
                 self.settle_activity_report(
                     ActivityReport::Failed,
                     &task_id,

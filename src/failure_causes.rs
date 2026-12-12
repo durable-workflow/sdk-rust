@@ -554,7 +554,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(client.failure_cause_negotiation.bounds(), Some(v1()));
+        assert_eq!(client.failure_reports.causes.bounds(), Some(v1()));
         client
             .register_worker_with_command_contracts(
                 "worker",
@@ -568,7 +568,7 @@ mod tests {
             )
             .await
             .unwrap();
-        assert_eq!(client.failure_cause_negotiation.bounds(), None);
+        assert_eq!(client.failure_reports.causes.bounds(), None);
         requests.await.unwrap();
 
         let (client, requests) =
