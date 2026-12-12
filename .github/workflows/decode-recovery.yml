@@ -1,0 +1,45 @@
+name: Decode recovery
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/acceptance/decode-recovery/**'
+      - 'tests/fixtures/payload-decode-recovery-v1.json'
+      - '.github/workflows/decode-recovery.yml'
+  workflow_dispatch:
+    inputs:
+      native_image:
+        description: Published Native image
+        default: durableworkflow/server:3.53.0
+      sdk_version:
+        description: Exact crates.io durable-workflow version (empty for the fixture pin)
+        default: ''
+
+permissions:
+  contents: read
+
+concurrency:
+  group: decode-recovery-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  native:
+    name: Published payload decode recovery on Native
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Run the five shared cases
+        env:
+          NATIVE_IMAGE: ${{ inputs.native_image || 'durableworkflow/server:3.53.0' }}
+          DR_SDK_VERSION: ${{ inputs.sdk_version }}
+        run: scripts/acceptance/decode-recovery/run.sh "$NATIVE_IMAGE" "$RUNNER_TEMP/decode-recovery"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ always() }}
+        with:
+          name: decode-recovery-receipts
+          path: ${{ runner.temp }}/decode-recovery
+          if-no-files-found: error
