@@ -752,6 +752,11 @@ impl Worker {
                 }
                 return ManagedPollOutcome::Handled;
             }
+            // The update is not admitted, and no validator or workflow code ran.
+            Err(error @ Error::UnsupportedSdkBehaviorFlag { .. }) => Err((
+                crate::sdk_behavior_flags::UNSUPPORTED_REASON,
+                UpdateRejection::new(error.to_string()),
+            )),
             Err(error) => Err((
                 UPDATE_VALIDATION_WORKER_FAILED,
                 UpdateRejection::new(error.to_string()),

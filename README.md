@@ -1784,6 +1784,34 @@ server that does not acknowledge the capability, the worker uses its existing
 protocol and keeps declared, unmarked changes on the legacy branch. See the
 [staged patch control-plane and replay contract](https://github.com/durable-workflow/workflow/blob/main/docs/architecture/staged-workflow-patches.md).
 
+#### SDK behavior flags
+
+An SDK behavior flag lets a later SDK release change how the SDK itself replays
+a run, such as the order it records commands in, without breaking runs that
+started under the old behavior. A worker that records a flag adds a
+`SdkBehaviorFlagsActivated` event when it completes a turn, and the flag
+applies to every later turn of that run. Workflow code never reads flags.
+
+A worker that declares supported patch IDs, even an empty list, offers to read
+flags at registration whenever the Server advertises
+`sdk_behavior_flags_reader`. Native Server 3.46.0 and later advertise it. If
+the Server accepts the turn profile but doesn't acknowledge the reader,
+registration fails with `sdk_behavior_flags_reader_registration_mismatch`.
+Native only sends flagged runs to workers that acknowledged the reader.
+
+This release knows no flags yet. When a claimed turn carries a flag the worker
+doesn't know, the worker releases the claim before any workflow code runs, with
+reason `unsupported_sdk_behavior_flag`, so a worker that knows the flag can take
+it. The run stays open. A query or update validation on such a run is refused
+with the same reason. A history whose flag activations don't match the claim's
+`effective_sdk_behavior_flags` fails the task as invalid history.
+
+Offline, `WorkflowHistory::from_tracked_export` returns
+`Error::UnsupportedSdkBehaviorFlag` with the flag ID and the first turn it
+affects, before any workflow code runs. A prefix that ends at the turn that
+recorded the flag still replays. History without recorded turns can't carry
+flags, so the untracked entry points refuse an activation.
+
 ### Recovering from Server outages
 
 `run` and `run_until` outlive transient Server outages by default, such as a

@@ -54,6 +54,9 @@ mod typed_children;
 #[path = "replay_regression_corpus/update_validation.rs"]
 mod update_validation;
 
+#[path = "replay_regression_corpus/sdk_behavior_flags.rs"]
+mod sdk_behavior_flags;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TypedReplayContract {
     message: String,
@@ -575,6 +578,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "corpus.tracked-history-attempt-fence" | "corpus.tracked-history-application-event"
     ) {
         return execute_tracked_history_fixture(fixture).await;
+    }
+    if workflow_type == sdk_behavior_flags::WORKFLOW_TYPE {
+        return sdk_behavior_flags::execute(fixture);
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
         || workflow_type == update_validation::ENTRY_CLOCK_WORKFLOW_TYPE

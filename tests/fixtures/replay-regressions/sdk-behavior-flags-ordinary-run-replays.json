@@ -1,0 +1,270 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "sdk-behavior-flags-ordinary-run-replays",
+  "description": "An ordinary sdkq.flags.timer run recorded on fixture Native 3.55.0 (sdk-rust#520): no SdkBehaviorFlagsActivated, so the flag reader replays it to completion.",
+  "protocol_version": "1.24",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.sdk-behavior-flags",
+    "recorded_type": "sdkq.flags.timer",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "id": "01M9QWYJY5VP1K5AT8R1MWYGWZ",
+      "sequence": 1,
+      "type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01M9QWYJY07M6E0Z7BXRXZX5S5",
+      "recorded_at": "2026-12-13T14:29:46.053000Z",
+      "payload": {
+        "workflow_instance_id": "sdkq-rs-plain-1797172185-ordinary",
+        "workflow_run_id": "01M9QWYJY07M6E0Z7BXRXZX5S4",
+        "workflow_type": "sdkq.flags.timer",
+        "workflow_class": "sdkq.flags.timer",
+        "workflow_command_id": "01M9QWYJY07M6E0Z7BXRXZX5S5",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01M9QWYJY07M6E0Z7BXRXZX5S5",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9QWYJY07M6E0Z7BXRXZX5S4",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:e76758a55b732a183fa38564f4b6afbe7778add2490655c2674a7a4c790d77a9",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-13T14:29:46.048000Z",
+          "applied_at": "2026-12-13T14:29:46.048000Z"
+        }
+      }
+    },
+    {
+      "id": "01M9QWYJY5VP1K5AT8R1MWYGX0",
+      "sequence": 2,
+      "type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01M9QWYJY07M6E0Z7BXRXZX5S5",
+      "recorded_at": "2026-12-13T14:29:46.053000Z",
+      "payload": {
+        "workflow_instance_id": "sdkq-rs-plain-1797172185-ordinary",
+        "workflow_run_id": "01M9QWYJY07M6E0Z7BXRXZX5S4",
+        "workflow_type": "sdkq.flags.timer",
+        "workflow_class": "sdkq.flags.timer",
+        "workflow_command_id": "01M9QWYJY07M6E0Z7BXRXZX5S5",
+        "command": {
+          "id": "01M9QWYJY07M6E0Z7BXRXZX5S5",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9QWYJY07M6E0Z7BXRXZX5S4",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:e76758a55b732a183fa38564f4b6afbe7778add2490655c2674a7a4c790d77a9",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-13T14:29:46.048000Z",
+          "applied_at": "2026-12-13T14:29:46.048000Z"
+        }
+      }
+    },
+    {
+      "id": "01M9QWYK70BX9TDKA08MH82JWZ",
+      "sequence": 3,
+      "type": "TimerScheduled",
+      "workflow_task_id": "01M9QWYJY5VP1K5AT8R1MWYGX1",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:29:46.335000Z",
+      "payload": {
+        "timer_id": "01M9QWYK6ZHGSNA40MBPZ8H4AC",
+        "sequence": 1,
+        "delay_seconds": 1,
+        "fire_at": "2026-12-13T14:29:47.335000Z",
+        "task": {
+          "id": "01M9QWYJY5VP1K5AT8R1MWYGX1",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "sdkq-rs-plain-1797172185",
+          "connection": "sqlite",
+          "available_at": "2026-12-13T14:29:46.053000Z",
+          "leased_at": "2026-12-13T14:29:46.301000Z",
+          "lease_expires_at": "2026-12-13T14:29:56.301000Z",
+          "last_dispatch_attempt_at": "2026-12-13T14:29:46.053000Z",
+          "last_dispatched_at": "2026-12-13T14:29:46.053000Z",
+          "lease_owner": "sdkq-rs-plain-1797172185-writer"
+        }
+      }
+    },
+    {
+      "id": "01M9QWYM7D3T5RMTYS82FQQ7KJ",
+      "sequence": 4,
+      "type": "TimerFired",
+      "workflow_task_id": "01M9QWYK70BX9TDKA08MH82JX0",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:29:47.373000Z",
+      "payload": {
+        "timer_id": "01M9QWYK6ZHGSNA40MBPZ8H4AC",
+        "sequence": 1,
+        "delay_seconds": 1,
+        "fire_at": "2026-12-13T14:29:47.335000Z",
+        "fired_at": "2026-12-13T14:29:47.373Z",
+        "task": {
+          "id": "01M9QWYK70BX9TDKA08MH82JX0",
+          "type": "timer",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "sdkq-rs-plain-1797172185",
+          "connection": "sqlite",
+          "available_at": "2026-12-13T14:29:47.335000Z",
+          "leased_at": "2026-12-13T14:29:47.373000Z",
+          "lease_expires_at": "2026-12-13T14:29:57.373000Z",
+          "last_dispatch_attempt_at": "2026-12-13T14:29:46.336000Z",
+          "last_dispatched_at": "2026-12-13T14:29:46.336000Z",
+          "lease_owner": "01M9QWYK70BX9TDKA08MH82JX0"
+        }
+      }
+    },
+    {
+      "id": "01M9QWYRTAMERDX8MZ9WSQYYET",
+      "sequence": 5,
+      "type": "WorkflowCompleted",
+      "workflow_task_id": "01M9QWYM7D3T5RMTYS82FQQ7KK",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:29:52.074000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIZG9uZQ=="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01M9QWYM7D3T5RMTYS82FQQ7KK",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "sdkq-rs-plain-1797172185",
+          "connection": "sqlite",
+          "available_at": "2026-12-13T14:29:47.374000Z",
+          "leased_at": "2026-12-13T14:29:51.990000Z",
+          "lease_expires_at": "2026-12-13T14:30:01.990000Z",
+          "last_dispatch_attempt_at": "2026-12-13T14:29:47.374000Z",
+          "last_dispatched_at": "2026-12-13T14:29:47.374000Z",
+          "lease_owner": "sdkq-rs-plain-1797172185-rust-reader"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "history_export": {
+    "schema": "durable-workflow.v2.history-export",
+    "schema_version": 3,
+    "history_complete": true,
+    "workflow": {
+      "instance_id": "sdkq-rs-plain-1797172185-ordinary",
+      "run_id": "01M9QWYJY07M6E0Z7BXRXZX5S4",
+      "run_number": 1,
+      "workflow_type": "sdkq.flags.timer",
+      "source_runtime": "standalone_server",
+      "status": "completed",
+      "last_history_sequence": 5
+    },
+    "payloads": {
+      "codec": "avro",
+      "arguments": {
+        "available": true,
+        "data": "wwHioz3/VYAiNwwA"
+      },
+      "output": {
+        "available": true,
+        "codec": "avro",
+        "data": "wwHioz3/VYAiNwoIZG9uZQ=="
+      }
+    },
+    "workflow_task_turns": [
+      {
+        "turn_sequence": 1,
+        "history_start_sequence": 2,
+        "history_end_sequence": 3
+      },
+      {
+        "turn_sequence": 2,
+        "history_start_sequence": 4,
+        "history_end_sequence": 5
+      }
+    ],
+    "workflow_task_turn_inputs": [
+      {
+        "history_sequence": 4,
+        "turn_sequence": 2
+      }
+    ]
+  },
+  "expected": {
+    "replay": {
+      "completed": true,
+      "commands": [
+        {
+          "type": "complete_workflow",
+          "result": "done"
+        }
+      ]
+    }
+  }
+}

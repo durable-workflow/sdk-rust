@@ -1,0 +1,286 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "sdk-behavior-flags-unknown-flag-refused-offline",
+  "description": "A flagged sdkq.flags.timer run recorded on fixture Native 3.55.0 (sdk-rust#520): turn 1 activated rust.fixture-future-order, so offline replay refuses with the typed unsupported-flag error naming turn 2 before workflow code runs, and the emitter-only prefix replays.",
+  "protocol_version": "1.24",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.sdk-behavior-flags",
+    "recorded_type": "sdkq.flags.timer",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "id": "01M9QWW4E4SCPGVBWW2Z4RWGEZ",
+      "sequence": 1,
+      "type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQB",
+      "recorded_at": "2026-12-13T14:28:25.667000Z",
+      "payload": {
+        "workflow_instance_id": "sdkq-rs-flag-1797172105-flagged",
+        "workflow_run_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQA",
+        "workflow_type": "sdkq.flags.timer",
+        "workflow_class": "sdkq.flags.timer",
+        "workflow_command_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQB",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01M9QWW4DSAZS8DZ8TQ9NR2WQB",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQA",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:68c87c0985b40ab614f45366a29047035d254bcd4f5cd65090d8c864ac08ded8",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-13T14:28:25.657000Z",
+          "applied_at": "2026-12-13T14:28:25.657000Z"
+        }
+      }
+    },
+    {
+      "id": "01M9QWW4E9GR3HBPV9S7R1X4FZ",
+      "sequence": 2,
+      "type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQB",
+      "recorded_at": "2026-12-13T14:28:25.673000Z",
+      "payload": {
+        "workflow_instance_id": "sdkq-rs-flag-1797172105-flagged",
+        "workflow_run_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQA",
+        "workflow_type": "sdkq.flags.timer",
+        "workflow_class": "sdkq.flags.timer",
+        "workflow_command_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQB",
+        "command": {
+          "id": "01M9QWW4DSAZS8DZ8TQ9NR2WQB",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQA",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:68c87c0985b40ab614f45366a29047035d254bcd4f5cd65090d8c864ac08ded8",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-13T14:28:25.657000Z",
+          "applied_at": "2026-12-13T14:28:25.657000Z"
+        }
+      }
+    },
+    {
+      "id": "01M9QWWE1Z5J9SM2A63TRC28VY",
+      "sequence": 3,
+      "type": "SdkBehaviorFlagsActivated",
+      "workflow_task_id": "01M9QWW4EADVQ7QH7VDJBZRDCV",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:28:35.519000Z",
+      "payload": {
+        "schema_version": 1,
+        "turn_sequence": 1,
+        "effective_history_sequence": 3,
+        "added_sdk_behavior_flags": [
+          "rust.fixture-future-order"
+        ]
+      }
+    },
+    {
+      "id": "01M9QWWE20H2MKHQ8HB49T26GM",
+      "sequence": 4,
+      "type": "TimerScheduled",
+      "workflow_task_id": "01M9QWW4EADVQ7QH7VDJBZRDCV",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:28:35.519000Z",
+      "payload": {
+        "timer_id": "01M9QWWE1Z5J9SM2A63TRC28VZ",
+        "sequence": 1,
+        "delay_seconds": 1,
+        "fire_at": "2026-12-13T14:28:36.519000Z",
+        "task": {
+          "id": "01M9QWW4EADVQ7QH7VDJBZRDCV",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "sdkq-rs-flag-1797172105",
+          "connection": "sqlite",
+          "available_at": "2026-12-13T14:28:25.674000Z",
+          "leased_at": "2026-12-13T14:28:35.457000Z",
+          "lease_expires_at": "2026-12-13T14:28:45.457000Z",
+          "last_dispatch_attempt_at": "2026-12-13T14:28:25.674000Z",
+          "last_dispatched_at": "2026-12-13T14:28:25.674000Z",
+          "lease_owner": "sdkq-rs-flag-1797172105-writer"
+        }
+      }
+    },
+    {
+      "id": "01M9QWWF2PF08V9WQ7RP4EMWSF",
+      "sequence": 5,
+      "type": "TimerFired",
+      "workflow_task_id": "01M9QWWE20H2MKHQ8HB49T26GN",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:28:36.565000Z",
+      "payload": {
+        "timer_id": "01M9QWWE1Z5J9SM2A63TRC28VZ",
+        "sequence": 1,
+        "delay_seconds": 1,
+        "fire_at": "2026-12-13T14:28:36.519000Z",
+        "fired_at": "2026-12-13T14:28:36.564Z",
+        "task": {
+          "id": "01M9QWWE20H2MKHQ8HB49T26GN",
+          "type": "timer",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "sdkq-rs-flag-1797172105",
+          "connection": "sqlite",
+          "available_at": "2026-12-13T14:28:36.519000Z",
+          "leased_at": "2026-12-13T14:28:36.564000Z",
+          "lease_expires_at": "2026-12-13T14:28:46.564000Z",
+          "last_dispatch_attempt_at": "2026-12-13T14:28:35.520000Z",
+          "last_dispatched_at": "2026-12-13T14:28:35.520000Z",
+          "lease_owner": "01M9QWWE20H2MKHQ8HB49T26GN"
+        }
+      }
+    },
+    {
+      "id": "01M9QWYE8B2HWJVVKE7GMAKBS5",
+      "sequence": 6,
+      "type": "WorkflowCompleted",
+      "workflow_task_id": "01M9QWWF2QTWRDVJMCAK0KXG8K",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-13T14:29:41.259000Z",
+      "payload": {
+        "output": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIZG9uZQ=="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01M9QWWF2QTWRDVJMCAK0KXG8K",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 2,
+          "repair_count": 5,
+          "queue": "sdkq-rs-flag-1797172105",
+          "connection": "sqlite",
+          "available_at": "2026-12-13T14:28:36.567000Z",
+          "leased_at": "2026-12-13T14:29:41.202000Z",
+          "lease_expires_at": "2026-12-13T14:29:51.202000Z",
+          "last_dispatch_attempt_at": "2026-12-13T14:29:37.050000Z",
+          "last_dispatched_at": "2026-12-13T14:29:37.050000Z",
+          "lease_owner": "sdkq-rs-flag-1797172105-writer"
+        },
+        "command": {
+          "type": "complete_workflow",
+          "source": "worker_protocol",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin"
+        }
+      }
+    }
+  ],
+  "history_export": {
+    "schema": "durable-workflow.v2.history-export",
+    "schema_version": 3,
+    "history_complete": true,
+    "workflow": {
+      "instance_id": "sdkq-rs-flag-1797172105-flagged",
+      "run_id": "01M9QWW4DSAZS8DZ8TQ9NR2WQA",
+      "run_number": 1,
+      "workflow_type": "sdkq.flags.timer",
+      "source_runtime": "standalone_server",
+      "status": "completed",
+      "last_history_sequence": 6
+    },
+    "payloads": {
+      "codec": "avro",
+      "arguments": {
+        "available": true,
+        "data": "wwHioz3/VYAiNwwA"
+      },
+      "output": {
+        "available": true,
+        "codec": "avro",
+        "data": "wwHioz3/VYAiNwoIZG9uZQ=="
+      }
+    },
+    "workflow_task_turns": [
+      {
+        "turn_sequence": 1,
+        "history_start_sequence": 2,
+        "history_end_sequence": 4
+      },
+      {
+        "turn_sequence": 2,
+        "history_start_sequence": 5,
+        "history_end_sequence": 6
+      }
+    ],
+    "workflow_task_turn_inputs": [
+      {
+        "history_sequence": 5,
+        "turn_sequence": 2
+      }
+    ]
+  },
+  "expected": {
+    "refusal": {
+      "flag_id": "rust.fixture-future-order",
+      "turn_sequence": 2,
+      "workflow_code_ran": false
+    },
+    "emitter_prefix": {
+      "completed": false,
+      "commands": []
+    }
+  }
+}

@@ -252,6 +252,7 @@ impl CooperativeTrackedClaim {
         &mut self,
         refreshed: tracked_history::TrackedWorkflowTaskHistory,
         declared: &BTreeSet<String>,
+        flag_reader: bool,
     ) -> Result<workflow_turn_replay::Replay> {
         if refreshed.events.len() < self.history.events.len()
             || refreshed
@@ -284,7 +285,7 @@ impl CooperativeTrackedClaim {
                 "retained checkpoint changed the verified workflow history",
             ));
         }
-        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared)?;
+        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared, flag_reader)?;
         self.history = refreshed;
         Ok(replay)
     }
@@ -2331,7 +2332,11 @@ impl Worker {
                 let registration = registration.as_ref().ok_or_else(|| {
                     invalid("tracked workflow claim requires acknowledged protocol 1.24")
                 })?;
-                workflow_turn_replay::Replay::from_claim(&tracked.history, &registration.declared)
+                workflow_turn_replay::Replay::from_claim(
+                    &tracked.history,
+                    &registration.declared,
+                    registration.flag_reader,
+                )
             })
             .transpose();
         // An uncertain observation, delivery or canonical refresh cannot become
@@ -2365,6 +2370,38 @@ impl Worker {
                 self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
                 match registration
                     .release_workflow(&self.client, &claim.task, &change_id, recorded_version)
+                    .await
+                {
+                    Ok(()) => task_metrics.outcome("released"),
+                    Err(error)
+                        if workflow_task_report_is_settled(
+                            &error,
+                            &claim.task.task_id,
+                            claim.task.workflow_task_attempt,
+                            claim.task.run_id.as_deref(),
+                        ) =>
+                    {
+                        task_metrics.outcome("expired")
+                    }
+                    Err(error) => return Err(error),
+                }
+                return Ok(ManagedPollOutcome::Handled);
+            }
+            // No workflow code ran. An unconfirmed release stays a worker
+            // error and never becomes an ordinary task failure.
+            (
+                Err(Error::UnsupportedSdkBehaviorFlag {
+                    flag_id,
+                    turn_sequence,
+                }),
+                CoreProgress::NotStarted,
+            ) => {
+                let registration = registration.as_ref().ok_or_else(|| {
+                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                })?;
+                self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
+                match registration
+                    .release_unsupported_flag(&self.client, &claim.task, &flag_id, turn_sequence)
                     .await
                 {
                     Ok(()) => task_metrics.outcome("released"),
@@ -2634,8 +2671,11 @@ impl Worker {
                 let registration = registration.ok_or_else(|| {
                     invalid("tracked workflow claim requires acknowledged protocol 1.24")
                 })?;
-                self.tracked_replay =
-                    Some(Arc::new(tracked.advance(history, &registration.declared)?));
+                self.tracked_replay = Some(Arc::new(tracked.advance(
+                    history,
+                    &registration.declared,
+                    registration.flag_reader,
+                )?));
                 tracked.history.events.clone()
             }
             (None, None) => legacy(),

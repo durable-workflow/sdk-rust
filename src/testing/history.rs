@@ -64,8 +64,14 @@ fn require_untracked_history(history: &Value) -> Result<()> {
             "offline replay cannot apply logical workflow turns",
         ));
     }
+    if crate::sdk_behavior_flags::raw_contains_activation(history) {
+        return Err(invalid(SDK_BEHAVIOR_FLAGS_NEED_TURNS));
+    }
     Ok(())
 }
+
+const SDK_BEHAVIOR_FLAGS_NEED_TURNS: &str =
+    "SDK behavior flag history requires recorded workflow turns; import it with from_tracked_export or a tracked portable export";
 
 fn check_activity_causes(events: &[HistoryEvent], allow_causes: bool) -> Result<()> {
     for event in events.iter().filter(|event| {
@@ -103,6 +109,13 @@ impl WorkflowHistory {
 
     /// Import a Native revision 3 history and declare the staged decisions
     /// supported by the workflow code that will replay it.
+    ///
+    /// A history with `SdkBehaviorFlagsActivated` events is validated against
+    /// its recorded turns. If a flag this SDK does not implement is effective
+    /// at any recorded turn, this returns
+    /// [`crate::Error::UnsupportedSdkBehaviorFlag`] with the flag ID and the
+    /// first logical turn it affects, and no workflow code runs. A prefix that
+    /// ends at the emitting turn replays normally.
     pub fn from_tracked_export(export: Value, supported_patch_ids: &[&str]) -> Result<Self> {
         if portable_history::is_candidate(&export) {
             return Self::from_portable_export(export, None, Some(supported_patch_ids));
@@ -138,6 +151,8 @@ impl WorkflowHistory {
         let mut history = Self::decode_body(body, true)?;
         if let Some(supported_patch_ids) = supported_patch_ids {
             history.apply_committed_turns(body, supported_patch_ids)?;
+        } else if crate::sdk_behavior_flags::contains_activation(history.events()) {
+            return Err(invalid(SDK_BEHAVIOR_FLAGS_NEED_TURNS));
         }
         history.original_export = Some(export);
         Ok(history)
@@ -166,10 +181,13 @@ impl WorkflowHistory {
             self.events(),
         )?
         .ok_or_else(|| invalid("tracked export requires a committed turn projection"))?;
+        // An unknown effective flag is refused here, before replay invokes
+        // any workflow code (sdk-rust#520).
         let replay = crate::workflow_turn_replay::Replay::from_observation(
             self.events(),
             &observation,
             &declared,
+            true,
         )?;
         self.task
             .history_events

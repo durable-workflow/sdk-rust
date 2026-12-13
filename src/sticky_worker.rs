@@ -141,8 +141,11 @@ impl Worker {
                         .client
                         .load_tracked_history(task, task_wire, &self.worker_id)
                         .await?;
-                    let replay =
-                        workflow_turn_replay::Replay::from_claim(&history, &registration.declared);
+                    let replay = workflow_turn_replay::Replay::from_claim(
+                        &history,
+                        &registration.declared,
+                        registration.flag_reader,
+                    );
                     task.history_events = history.events;
                     task.next_history_page_token = None;
                     (
@@ -832,6 +835,7 @@ mod tests {
             "default",
             "queue",
             Arc::default(),
+            false,
         )
         .unwrap();
         assert!(matches!(
@@ -869,6 +873,7 @@ mod tests {
             "default",
             "queue",
             Arc::new(BTreeSet::from(["pricing".to_owned()])),
+            false,
         )
         .unwrap();
         worker.register_workflow("Test", |_, _| async { Ok(json!(null)) });
@@ -1030,6 +1035,7 @@ mod tests {
                     "default",
                     "queue",
                     Arc::new(BTreeSet::from(["pricing".to_owned()])),
+                    false,
                 )
                 .unwrap();
             worker.register_workflow("Test", |ctx, _| async move {
@@ -1069,6 +1075,308 @@ mod tests {
                 assert_eq!(requests[6].2["commands"][0]["type"], "complete_workflow");
             }
         }
+    }
+
+    const FLAG: &str = "rust.fixture-future-order";
+
+    fn reader_capabilities() -> Value {
+        let mut capabilities = staged_capabilities();
+        capabilities["sdk_behavior_flags_reader"] = crate::sdk_behavior_flags::descriptor();
+        capabilities
+    }
+
+    fn reader_registration() -> Value {
+        let mut registration = staged_registration("1.24");
+        registration["server_capabilities"] = reader_capabilities();
+        registration
+    }
+
+    /// Turn 1 (sequences 1-2) recorded `FLAG`; turn 2 starts at sequence 3.
+    fn flagged_events() -> Vec<Value> {
+        let mut events = history(1);
+        events.push(json!({
+            "event_type": crate::sdk_behavior_flags::ACTIVATED, "sequence": 2,
+            "payload": {"schema_version": 1, "turn_sequence": 1,
+                "effective_history_sequence": 2, "added_sdk_behavior_flags": [FLAG]},
+        }));
+        events
+            .push(json!({"event_type":"SideEffectRecorded","sequence":3,"payload":{"identity":3}}));
+        events
+    }
+
+    fn flagged_turns() -> (Value, Value) {
+        (
+            json!({"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2}),
+            json!({"turn_sequence": 2, "history_start_sequence": 3, "history_end_sequence": null}),
+        )
+    }
+
+    fn flagged_poll() -> Value {
+        let (first, next) = flagged_turns();
+        let mut poll = staged_poll(next.clone(), flagged_events());
+        poll["task"]["workflow_task_turns"] = json!([first, next]);
+        poll["task"]["staged_workflow_patch_state"]["states"] = json!({});
+        poll["task"]["effective_sdk_behavior_flags"] = json!([FLAG]);
+        poll
+    }
+
+    fn flagged_observation() -> Value {
+        let (first, next) = flagged_turns();
+        json!({
+            "workflow_id":"workflow", "run_id":"run", "workflow_type":"Test",
+            "lease_owner":"worker", "payload_codec":"avro", "last_history_sequence":3,
+            "history_events": flagged_events(),
+            "workflow_task_turns": [first, next],
+            "workflow_task_turn_inputs": [],
+        })
+    }
+
+    fn reader_worker(url: String) -> Worker {
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue")
+            .worker_id("worker")
+            .supported_patch_ids(&[])
+            .unwrap();
+        worker.register_workflow("Test", |_, _| async move {
+            panic!("a flagged claim reached the workflow")
+        });
+        worker
+    }
+
+    #[tokio::test]
+    async fn managed_worker_offers_the_flag_reader_with_the_turn_profile() {
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": reader_capabilities()}}),
+            ),
+            (200, reader_registration()),
+        ])
+        .await;
+        reader_worker(url).register().await.unwrap();
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[1].0, "/api/worker/register");
+        let manifest = &requests[1].2["capability_manifest"];
+        assert_eq!(
+            manifest["sdk_behavior_flags_reader"],
+            json!({"supported": true, "minimum_protocol_version": "1.24"})
+        );
+        assert!(manifest.get("workflow_task_turns").is_some());
+
+        // Discovery that lacks the reader gets no offer.
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": staged_capabilities()}}),
+            ),
+            (200, staged_registration("1.24")),
+        ])
+        .await;
+        reader_worker(url).register().await.unwrap();
+        let requests = requests.await.unwrap();
+        assert!(requests[1].2["capability_manifest"]
+            .get("sdk_behavior_flags_reader")
+            .is_none());
+    }
+
+    #[tokio::test]
+    async fn managed_worker_does_not_offer_the_flag_reader_without_the_turn_profile() {
+        let (url, requests) = server(vec![(
+            200,
+            json!({"registered":true,"worker_id":"worker","protocol_version":"1.20"}),
+        )])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue").worker_id("worker");
+        worker.register_workflow("Test", |_, _| async move { Ok(json!(null)) });
+        worker.register().await.unwrap();
+        let requests = requests.await.unwrap();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(requests[0].0, "/api/worker/register");
+        let manifest = &requests[0].2["capability_manifest"];
+        assert!(manifest.get("sdk_behavior_flags_reader").is_none());
+        assert!(manifest.get("workflow_task_turns").is_none());
+    }
+
+    #[tokio::test]
+    async fn managed_worker_fails_registration_when_the_reader_is_not_acknowledged() {
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": reader_capabilities()}}),
+            ),
+            (200, staged_registration("1.24")),
+        ])
+        .await;
+        let error = reader_worker(url).register().await.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("sdk_behavior_flags_reader_registration_mismatch"),
+            "{error}"
+        );
+        assert_eq!(requests.await.unwrap().len(), 2);
+    }
+
+    async fn release_flagged_claim(
+        receipt: Value,
+    ) -> (Result<ManagedPollOutcome>, Vec<(String, String, Value)>) {
+        let (url, requests) = server(vec![
+            (
+                200,
+                json!({"worker_protocol": {"server_capabilities": reader_capabilities()}}),
+            ),
+            (200, reader_registration()),
+            (200, flagged_poll()),
+            (200, receipt),
+        ])
+        .await;
+        let worker = reader_worker(url);
+        worker.register().await.unwrap();
+        let outcome = worker.poll_workflow_once_reserved().await;
+        (outcome, requests.await.unwrap())
+    }
+
+    #[tokio::test]
+    async fn managed_worker_releases_an_unknown_flag_before_running_user_code() {
+        let (outcome, requests) = release_flagged_claim(json!({
+            "task_id":"task-now", "run_id":"run", "workflow_task_attempt":7,
+            "outcome":"released", "recorded":true, "reason":"unsupported_sdk_behavior_flag",
+        }))
+        .await;
+        assert!(matches!(outcome.unwrap(), ManagedPollOutcome::Handled));
+        assert_eq!(requests.len(), 4);
+        assert_eq!(requests[3].0, "/api/worker/workflow-tasks/task-now/fail");
+        assert_eq!(requests[3].1, "1.24");
+        let body = requests[3].2.as_object().unwrap();
+        let mut keys: Vec<&str> = body.keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        assert_eq!(
+            keys,
+            [
+                "lease_owner",
+                "registration_token",
+                "sdk_behavior_flag_incompatibility",
+                "workflow_task_attempt",
+            ]
+        );
+        assert_eq!(body["lease_owner"], "worker");
+        assert_eq!(body["workflow_task_attempt"], 7);
+        assert_eq!(
+            body["registration_token"],
+            "00000000000000000000000000000000"
+        );
+        assert_eq!(
+            body["sdk_behavior_flag_incompatibility"],
+            json!({"flag_id": FLAG, "turn_sequence": 2})
+        );
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_flag_release_is_not_a_task_failure() {
+        for receipt in [
+            json!({"task_id":"task-now", "run_id":"run", "workflow_task_attempt":7,
+                "outcome":"released", "recorded":true, "reason":"unsupported_workflow_patch"}),
+            json!({"task_id":"task-now", "run_id":"run", "workflow_task_attempt":7,
+                "outcome":"failed", "recorded":true, "reason":"unsupported_sdk_behavior_flag"}),
+            json!({"task_id":"task-now", "run_id":"run", "workflow_task_attempt":7,
+                "outcome":"released", "recorded":false, "reason":"unsupported_sdk_behavior_flag"}),
+            json!({"task_id":"other", "run_id":"run", "workflow_task_attempt":7,
+                "outcome":"released", "recorded":true, "reason":"unsupported_sdk_behavior_flag"}),
+        ] {
+            let (outcome, requests) = release_flagged_claim(receipt.clone()).await;
+            let error = outcome
+                .err()
+                .unwrap_or_else(|| panic!("{receipt} was accepted"));
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid unsupported_sdk_behavior_flag workflow release receipt"),
+                "{error}"
+            );
+            // One release request, and no ordinary failure report follows it.
+            assert_eq!(requests.len(), 4);
+            assert!(requests[3].2.get("failure").is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn managed_worker_refuses_a_query_on_an_unknown_flag() {
+        let mut task = flagged_observation();
+        task["query_task_id"] = json!("query");
+        task["query_task_attempt"] = json!(4);
+        task["query_name"] = json!("status");
+        let (url, requests) = server(vec![
+            (200, json!({"task": task})),
+            (
+                200,
+                json!({"query_task_id":"query","query_task_attempt":4,
+                "outcome":"failed","recorded":true}),
+            ),
+        ])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue").worker_id("worker");
+        worker.register_workflow("Test", |_, _| async move {
+            panic!("a flagged query reached the workflow")
+        });
+        *worker.staged_registration.lock().unwrap() = workflow_turn_replay::Registration::confirm(
+            &reader_registration(),
+            "worker",
+            "default",
+            "queue",
+            Arc::default(),
+            true,
+        )
+        .unwrap();
+        assert!(matches!(
+            worker.poll_query_once().await.unwrap(),
+            ManagedPollOutcome::Handled
+        ));
+        let requests = requests.await.unwrap();
+        assert_eq!(requests[1].0, "/api/worker/query-tasks/query/fail");
+        let failure = &requests[1].2["failure"];
+        assert_eq!(failure["reason"], "unsupported_sdk_behavior_flag");
+        assert!(failure["message"].as_str().unwrap().contains(FLAG));
+    }
+
+    #[tokio::test]
+    async fn managed_worker_rejects_an_update_on_an_unknown_flag() {
+        let mut task = flagged_observation();
+        task["update_validation_task_id"] = json!("validation");
+        task["update_validation_attempt"] = json!(5);
+        task["update_name"] = json!("save");
+        task["update_arguments"] = encode_value_envelope(&json!([]), DEFAULT_CODEC).unwrap();
+        let (url, requests) = server(vec![(
+            200,
+            json!({"update_validation_task_id":"validation","update_validation_attempt":5,
+                "outcome":"rejected","recorded":true}),
+        )])
+        .await;
+        let mut worker = Worker::new(Client::new(url).unwrap(), "queue").worker_id("worker");
+        *worker.staged_registration.lock().unwrap() = workflow_turn_replay::Registration::confirm(
+            &reader_registration(),
+            "worker",
+            "default",
+            "queue",
+            Arc::default(),
+            true,
+        )
+        .unwrap();
+        worker.register_workflow("Test", |_, _| async { Ok(json!(null)) });
+        worker.register_update("Test", "save", |_, _| async { Ok(json!(null)) });
+        worker.register_update_validator("Test", "save", |_, _| {
+            panic!("a flagged update reached the validator")
+        });
+        worker.execute_update_validation_task(task).await;
+        let requests = requests.await.unwrap();
+        assert_eq!(
+            requests[0].0,
+            "/api/worker/update-validation-tasks/validation/reject"
+        );
+        let failure = &requests[0].2["failure"];
+        assert_eq!(
+            failure["reason"], "unsupported_sdk_behavior_flag",
+            "{failure}"
+        );
+        assert!(requests[0].2["registration_token"].is_string());
     }
 
     #[tokio::test]
