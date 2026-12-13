@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Added
+
+- The worker reads SDK behavior flags (sdk-rust#520), to the shared spec the
+  Go, PHP and Python SDKs follow. A worker that declares supported patch IDs
+  offers `sdk_behavior_flags_reader` at registration when the Server
+  advertises it, as Native Server 3.46.0 and later do. If the Server accepts
+  the turn profile without acknowledging the reader, registration fails with
+  `sdk_behavior_flags_reader_registration_mismatch`.
+- Before any workflow code runs, each claimed turn validates its
+  `SdkBehaviorFlagsActivated` events. The flags in effect at the turn must
+  match the claim's `effective_sdk_behavior_flags`; a mismatch is invalid
+  history.
+- No production flag exists yet. A claim that carries a flag the worker
+  doesn't know is released to
+  `/worker/workflow-tasks/{id}/fail` with an `sdk_behavior_flag_incompatibility`
+  body and no failure, and the worker checks for a `released` receipt with
+  reason `unsupported_sdk_behavior_flag`. An unconfirmed release is a worker
+  error, never a task failure.
+- Queries and update validations on such a run are refused with reason
+  `unsupported_sdk_behavior_flag`.
+- Offline replay through `WorkflowHistory::from_tracked_export` returns the new
+  `Error::UnsupportedSdkBehaviorFlag`, naming the flag and the first turn it
+  affects. A prefix that ends at the turn that recorded the flag replays. The
+  untracked entry points refuse histories that contain an activation.
+- An activation is not a command step, so it never shifts a replayed command's
+  position.
+
 ### Fixed
 
 - A Nexus call (`WorkflowContext::call_nexus_service` and

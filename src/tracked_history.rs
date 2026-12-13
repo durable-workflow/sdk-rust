@@ -82,6 +82,9 @@ pub struct TrackedWorkflowTaskHistory {
     pub pending_input: Option<WorkflowTaskInput>,
     pub pending_group_inputs: Vec<WorkflowTaskInput>,
     pub staged_patch_state: Option<StagedWorkflowPatchState>,
+    /// The SDK behavior flags effective at the open turn's original start,
+    /// as the claim states them. Empty when the claim names none.
+    pub effective_sdk_behavior_flags: Vec<String>,
 }
 
 /// The part of the original claim that a retained refresh must preserve.
@@ -98,6 +101,8 @@ pub(super) struct ClaimSnapshot {
     workflow_task_pending_group_inputs: Vec<WorkflowTaskInput>,
     #[serde(default)]
     staged_workflow_patch_state: Option<StagedWorkflowPatchState>,
+    #[serde(default)]
+    effective_sdk_behavior_flags: Option<Vec<String>>,
     #[serde(default)]
     history_after_sequence: u64,
 }
@@ -260,6 +265,10 @@ impl Client {
             pending_input: claim.workflow_task_pending_input,
             pending_group_inputs: claim.workflow_task_pending_group_inputs.clone(),
             staged_patch_state: claim.staged_workflow_patch_state.clone(),
+            effective_sdk_behavior_flags: claim
+                .effective_sdk_behavior_flags
+                .clone()
+                .unwrap_or_default(),
         };
         let mut token = if let Some(token) = refresh_page_token {
             if token.is_empty() || !cached_prefix.is_empty() {

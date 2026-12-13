@@ -51,6 +51,7 @@ mod replay_clock;
 mod run_activities;
 mod runtime_payloads;
 mod runtime_uploads;
+mod sdk_behavior_flags;
 mod server_capabilities_digest;
 mod server_retry_after;
 mod signal_with_start;
@@ -391,6 +392,16 @@ pub enum Error {
         change_id: String,
         recorded_version: i32,
     },
+    /// A recorded SDK behavior flag that this SDK does not implement is
+    /// effective from `turn_sequence` (sdk-rust#520). No workflow code ran.
+    /// A live worker releases the claim instead of returning this, so a
+    /// worker that knows the flag can take it. Offline replay
+    /// ([`testing::WorkflowHistory`]) returns it with the first logical turn
+    /// the flag affects. Its reason is `unsupported_sdk_behavior_flag`.
+    #[error(
+        "unsupported_sdk_behavior_flag: SDK behavior flag {flag_id:?} is effective from logical turn {turn_sequence} and this worker does not implement it"
+    )]
+    UnsupportedSdkBehaviorFlag { flag_id: String, turn_sequence: u64 },
     #[error("transport error: {0}")]
     Transport(#[from] reqwest::Error),
     #[error(
@@ -5311,7 +5322,7 @@ impl Client {
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
         group_policies: parallel_policy::Policies,
-        staged_offer: Option<Arc<BTreeSet<String>>>,
+        staged_offer: Option<workflow_turn_replay::Offer>,
     ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
         // This worker proves its lease requests with its registration token
         // once the Server advertises support.
@@ -5425,16 +5436,21 @@ impl Client {
             )
             .await
         };
-        let (response, staged_registration) = if let Some(change_ids) = staged_offer {
+        let (response, staged_registration) = if let Some(offer) = staged_offer {
             let mut offered_body = body.clone();
-            workflow_turn_replay::add_registration_offer(&mut offered_body, &change_ids);
+            workflow_turn_replay::add_registration_offer(
+                &mut offered_body,
+                &offer.declared,
+                offer.flag_reader,
+            );
             let offered_receipt = register(&offered_body).await?;
             let registration = workflow_turn_replay::Registration::confirm(
                 &offered_receipt,
                 worker_id,
                 &self.namespace,
                 task_queue,
-                change_ids,
+                offer.declared,
+                offer.flag_reader,
             )?;
             match registration {
                 Some(accepted) => (offered_receipt, Some(accepted)),
@@ -11254,7 +11270,9 @@ impl Worker {
         Ok(response)
     }
 
-    async fn discover_staged_workflow_patches(&self) -> Result<Option<Arc<BTreeSet<String>>>> {
+    async fn discover_staged_workflow_patches(
+        &self,
+    ) -> Result<Option<workflow_turn_replay::Offer>> {
         let Some(ids) = self.staged_patch_ids.as_ref().filter(|_| {
             self.client.worker_protocol_version == WorkerProtocolVersion::V120
                 && !self.workflows.is_empty()
@@ -11274,10 +11292,17 @@ impl Worker {
                     )
             })
             .await?;
-        Ok(workflow_turn_replay::supports_staged_turns(
-            &discovery["worker_protocol"]["server_capabilities"],
+        let advertised = &discovery["worker_protocol"]["server_capabilities"];
+        // The flag reader rides on the tracked-turn profile: a worker without
+        // turns is a non-reader, and the Server keeps flagged work from it.
+        Ok(
+            workflow_turn_replay::supports_staged_turns(advertised).then(|| {
+                workflow_turn_replay::Offer {
+                    declared: Arc::clone(ids),
+                    flag_reader: sdk_behavior_flags::advertised(advertised),
+                }
+            }),
         )
-        .then(|| Arc::clone(ids)))
     }
 
     /// Run until shutdown or a terminal worker error occurs.
@@ -11755,6 +11780,36 @@ impl Worker {
                     let result = claim
                         .registration
                         .release_workflow(&self.client, &task, &change_id, recorded_version)
+                        .await;
+                    match result {
+                        Ok(()) => {
+                            task_metrics.outcome("released");
+                        }
+                        Err(error)
+                            if workflow_task_report_is_settled(
+                                &error,
+                                &task_id,
+                                attempt,
+                                run_id.as_deref(),
+                            ) =>
+                        {
+                            task_metrics.outcome("expired");
+                        }
+                        Err(error) => return Err(error),
+                    }
+                    return Ok(ManagedPollOutcome::Handled);
+                }
+                // No workflow code ran. Release the claim so a worker that
+                // knows the flag takes this turn. An unconfirmed release stays
+                // a worker error and never becomes an ordinary task failure.
+                Err(Error::UnsupportedSdkBehaviorFlag {
+                    flag_id,
+                    turn_sequence,
+                }) => {
+                    self.discard_sticky_snapshot(snapshot.as_ref())?;
+                    let result = claim
+                        .registration
+                        .release_unsupported_flag(&self.client, &task, &flag_id, turn_sequence)
                         .await;
                     match result {
                         Ok(()) => {
@@ -12625,12 +12680,18 @@ impl Worker {
                 )
             })?;
             let mut worker = self.clone();
-            worker.tracked_replay = observed.map_err(|error| {
-                QueryTaskExecutionFailure::new(
+            worker.tracked_replay = observed.map_err(|error| match error {
+                // No query handler runs against a turn this SDK cannot replay.
+                Error::UnsupportedSdkBehaviorFlag { .. } => QueryTaskExecutionFailure::new(
+                    sdk_behavior_flags::UNSUPPORTED_REASON,
+                    error.to_string(),
+                    "UnsupportedSdkBehaviorFlag",
+                ),
+                error => QueryTaskExecutionFailure::new(
                     "query_workflow_state_unavailable",
                     error.to_string(),
                     "QueryWorkflowStateUnavailable",
-                )
+                ),
             })?;
             worker
                 .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
@@ -13126,6 +13187,14 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
+                sdk_behavior_flags::require_tracked(&history_events, self.tracked_replay.is_some())
+                    .map_err(|error| {
+                        QueryTaskExecutionFailure::new(
+                            "query_workflow_state_unavailable",
+                            error.to_string(),
+                            "QueryWorkflowStateUnavailable",
+                        )
+                    })?;
                 let mut replayed_state = WorkflowState::new_with_identity(
                     history_events.as_ref().clone(),
                     context.workflow_id.clone(),
@@ -13459,6 +13528,7 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
+        sdk_behavior_flags::require_tracked(&task.history_events, self.tracked_replay.is_some())?;
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
             self.allow_cancellation_scope_authoring,
@@ -15873,6 +15943,23 @@ impl WorkflowContext {
     /// Record or replay the standard `-1` (legacy) / `1` (patched) marker.
     pub fn patched(&self, change_id: impl Into<String>) -> Result<bool> {
         Ok(self.select_version(change_id, -1, 1, true)? == 1)
+    }
+
+    /// Whether the SDK behavior flag `id` is effective at this replay's
+    /// current logical turn (sdk-rust#520). SDK code selects a behavior with
+    /// it; workflow code never does. A flag applies to every turn after the
+    /// turn that recorded it, and the emitting turn keeps its inherited set.
+    /// Untracked history has no flags. No production flag exists yet.
+    #[allow(dead_code)]
+    pub(crate) fn sdk_behavior_flag(&self, id: &str) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(state
+            .turn_replay
+            .as_ref()
+            .is_some_and(|replay| replay.has_behavior_flag(id)))
     }
 
     /// Keep a patch marker in history after the legacy branch has been removed.
@@ -25087,6 +25174,7 @@ mod tests {
     mod run_closed_settlement;
     mod runtime_payloads;
     mod runtime_uploads;
+    mod sdk_behavior_flags;
     mod static_credentials;
     mod typed_activity_arguments;
     mod typed_signal_readers;
@@ -25555,11 +25643,12 @@ mod tests {
                     ("inactive".into(), StagedPatchReadiness::Inactive),
                 ]),
             }),
+            effective_sdk_behavior_flags: Vec::new(),
         };
         let ctx = workflow_context(history.events.clone());
         let declared = BTreeSet::from(["legacy".into(), "fresh".into(), "inactive".into()]);
         ctx.state.lock().unwrap().turn_replay =
-            Some(workflow_turn_replay::Replay::from_claim(&history, &declared).unwrap());
+            Some(workflow_turn_replay::Replay::from_claim(&history, &declared, false).unwrap());
         assert!(!ctx.patched("legacy").unwrap());
         assert!(ctx.take_commands().unwrap().is_empty());
 
@@ -25653,11 +25742,13 @@ mod tests {
                     turn_sequence: 2,
                     states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
                 }),
+                effective_sdk_behavior_flags: Vec::new(),
             };
             let ctx = workflow_context(history.events.clone());
             let replay = workflow_turn_replay::Replay::from_claim(
                 &history,
                 &BTreeSet::from(["pricing".into()]),
+                false,
             )
             .unwrap();
             ctx.state.lock().unwrap().turn_replay = Some(replay);
@@ -25744,12 +25835,14 @@ mod tests {
                     turn_sequence: 2,
                     states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
                 }),
+                effective_sdk_behavior_flags: Vec::new(),
             };
             let ctx = workflow_context(history.events.clone());
             ctx.state.lock().unwrap().turn_replay = Some(
                 workflow_turn_replay::Replay::from_claim(
                     &history,
                     &BTreeSet::from(["pricing".into()]),
+                    false,
                 )
                 .unwrap(),
             );
