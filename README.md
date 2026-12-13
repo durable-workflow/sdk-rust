@@ -143,6 +143,76 @@ values from their verified envelopes.
 Keep sensitive values out of visible metadata such as IDs, handler names,
 memo, search attributes, and application-supplied error text.
 
+### Avro JSON payloads
+
+Binary Avro is the default payload format. A Native Server can also accept
+and send payloads as Avro JSON, `{"codec":"avro-json","value":…}`, the same
+fixed Value schema written as JSON (durable-workflow/server#1598). Opt in on
+the client:
+
+```rust,no_run
+use durable_workflow::{Client, Worker};
+# fn setup() -> Result<(), Box<dyn std::error::Error>> {
+let client = Client::builder("https://workflow.internal")
+    .avro_json(true)
+    .build()?;
+let worker = Worker::new(client, "orders"); // uses the client's setting
+# Ok(())
+# }
+```
+
+An opted-in client still writes binary first, then converts an inline
+`{"codec":"avro","blob":…}` envelope to Avro JSON only where the Server
+advertises the route's switch in `GET /api/cluster/info`. Discovery is
+re-read at most once a minute. The covered payloads are:
+
+- signal input, on the current run and on a selected run, when the signal
+  has a `request_id` (the SDK always sends one);
+- signal-with-start's `signal_input`;
+- update input, with its `request_id`;
+- message-stream appends, with their `message_id`;
+- activity results, failure details and heartbeat details;
+- workflow-task commands (`complete_workflow`, `schedule_activity`,
+  `start_child_workflow`, `continue_as_new`, `complete_update`,
+  `record_side_effect`, `record_local_activity`, `start_service_operation`,
+  `upsert_memo`, `signal_external_workflow`), cancellation-scope checkpoints,
+  continuation results and commands, and query-task `result_envelope`.
+
+Start input, signal-with-start's start input, query arguments and schedules
+stay binary, as do external payload references and payloads over the
+Server's `max_payload_bytes`. The SDK writes heartbeat details as plain JSON,
+so they are sent unchanged. Raw requests (`RawRequest`) are sent and read
+exactly as given.
+
+If a Server instance has the switch off after all, it answers `422` with
+reason `unsupported_payload_codec`, or `validation_failed` with an
+`unsupported_payload_codec` message, and writes nothing. The client resends
+the same request once in binary, with the same `request_id`, `message_id` or
+task lease, and keeps that route binary until its next discovery read. Any
+other refusal is returned as before.
+
+A worker on an opted-in client also asks for Avro JSON answers:
+
+- with workflow types, it lists `avro_json_workflow_task_responses_v1` at
+  registration when the Server advertises it, and sends the registration
+  token on workflow, query and update-validation polls, history pages and
+  task completions;
+- with activity types, it lists `avro_json_activity_arguments_v1` when the
+  Server advertises it together with provisional activity delivery
+  (`activity_delivery_release_v1`), and sends the token on activity polls.
+
+The token is kept only when the registration reply confirms the flag. Every
+Avro JSON payload in a Server answer is turned into the canonical binary
+envelope before any other SDK code reads it, so workflow code, replay and the
+sticky cache see exactly the bytes a binary worker would. Longs stay exact
+64-bit integers, `-0.0` is kept, bytes are the code points U+0000 to U+00FF,
+and map keys are in UTF-8 byte order.
+
+Payload protection turns Avro JSON off: a client with a `PayloadProtection`
+keyring never sends or asks for it. Strict JSON-only workers
+(`avro_json_strict_v1`) are not exposed: an SDK worker always keeps its
+binary codec and the binary fallback.
+
 ### Signal and update request IDs
 
 Every signal and update sends a `request_id` body field: the key you pass to a

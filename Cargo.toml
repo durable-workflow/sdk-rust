@@ -27,6 +27,7 @@ include = [
     "/tests/fixtures/auth-configuration/static-credentials-v1.json",
     "/tests/fixtures/wire-time-chrono-reference.json",
     "/tests/fixtures/update-argument-decode-recovery-v1.json",
+    "/tests/fixtures/avro-json/avro-json-value-v1.json",
 ]
 
 [package.metadata.durable-workflow]

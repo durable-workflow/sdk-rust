@@ -345,6 +345,7 @@ impl Client {
             None => self.retry_cluster_info(read).await?,
         };
         self.observe_failure_request_limit(&info);
+        self.observe_avro_json_discovery(&info);
         let policy = Policy::from_info(&info)?;
         self.runtime_upload_policy
             .lock()

@@ -6,6 +6,7 @@ mod activity_error;
 mod activity_hydration;
 mod activity_lease;
 mod activity_retry;
+mod avro_json;
 mod avro_json_numbers;
 mod avro_value_de;
 mod cancellation_context;
@@ -4007,6 +4008,9 @@ pub struct Client {
     /// server#1262: the newest capabilities digest learned from a tagged copy,
     /// shared by this Client's clones.
     capabilities_digest: server_capabilities_digest::Digest,
+    /// server#1598: set when the client opted in to Avro JSON payloads, shared
+    /// by this Client's clones.
+    avro_json: Option<Arc<avro_json::State>>,
     /// The Server's newest `Retry-After` advice, shared by this Client's clones.
     retry_after: Arc<server_retry_after::Advice>,
     #[cfg(feature = "telemetry")]
@@ -4081,7 +4085,8 @@ impl std::fmt::Debug for Client {
             .field("worker_protocol_version", &self.worker_protocol_version)
             .field("worker_build_id", &self.worker_build_id)
             .field("local_activities_enabled", &self.local_activities_enabled)
-            .field("worker_sessions_enabled", &self.worker_sessions_enabled);
+            .field("worker_sessions_enabled", &self.worker_sessions_enabled)
+            .field("avro_json", &self.avro_json.is_some());
         #[cfg(feature = "payload-protection")]
         debug.field("payload_protection", &self.payload_protection);
         debug.finish_non_exhaustive()
@@ -4135,6 +4140,7 @@ impl Client {
             worker_protocol_version: WorkerProtocolVersion::default(),
             additional_root_certificates: Vec::new(),
             danger_accept_invalid_certs: false,
+            avro_json: false,
             metrics: metrics::Metrics::default(),
         }
     }
@@ -5466,6 +5472,7 @@ impl Client {
                 .observe(&response["server_capabilities"]);
         }
         self.remember_lease_registration_token(worker_id, &response);
+        self.remember_avro_json_registration(worker_id, &capabilities, &response);
         if self.sticky_cache.is_some() {
             self.confirm_sticky_registration(
                 &response,
@@ -5699,6 +5706,7 @@ impl Client {
         };
         if result.is_ok() {
             self.forget_lease_registration_token(worker_id);
+            self.forget_avro_json_registration(worker_id);
         }
         result
     }
@@ -6740,10 +6748,14 @@ impl Client {
         // again (once) if the Server refuses it as too large for a policy
         // that changed since it was cached.
         let mut unexternalized: Option<Value> = None;
+        // server#1598: the binary body of a request sent as Avro JSON, and
+        // the discovery member it was converted under, kept for one resend.
+        let mut avro_json_binary: Option<(&'static str, Vec<u8>)> = None;
         if let Some(body) = body {
             let mut body = serde_json::to_value(body)?;
             if !matches!(protocol, RequestProtocol::ControlPlane) {
                 self.attach_lease_credential(&method, path, &mut body);
+                self.attach_avro_json_token(&method, path, &mut body);
             }
             self.check_activity_lease_request(path, Some(&body))?;
             let mut report = failure_reporting::Prepared::new(
@@ -6771,16 +6783,38 @@ impl Client {
                 }
                 self.check_activity_lease_request(path, Some(&body))?;
             }
-            if let Some(mut report) = report {
-                let limit = self.known_failure_request_limit(protocol)?;
-                request = request.body(report.encode(&mut body, limit)?);
-            } else {
-                request = request.json(&body);
+            // After payload storage, so external references stay as they are.
+            // Boxed: this future is part of every request's state.
+            let converted = Box::pin(self.avro_json_request(&method, path, protocol, &body)).await;
+            let (binary, converted) = match report.as_mut() {
+                Some(report) => {
+                    let limit = self.known_failure_request_limit(protocol)?;
+                    let binary = report.encode(&mut body, limit)?;
+                    let converted = converted.and_then(|(member, mut converted, budget)| {
+                        Some((member, report.encode(&mut converted, limit).ok()?, budget))
+                    });
+                    (binary, converted)
+                }
+                None => (
+                    serde_json::to_vec(&body)?,
+                    converted.and_then(|(member, converted, budget)| {
+                        Some((member, serde_json::to_vec(&converted).ok()?, budget))
+                    }),
+                ),
+            };
+            match converted
+                .filter(|(_, converted, budget)| avro_json::accept(&binary, converted, *budget))
+            {
+                Some((member, converted, _)) => {
+                    request = request.body(converted);
+                    avro_json_binary = Some((member, binary));
+                }
+                None => request = request.body(binary),
             }
         }
 
         let mut request = request.build()?;
-        let request_body = request
+        let mut request_body = request
             .body()
             .and_then(reqwest::Body::as_bytes)
             .and_then(|body| serde_json::from_slice::<Value>(body).ok());
@@ -6790,7 +6824,7 @@ impl Client {
                 .and_then(|body| body.get("poll_request_id")?.as_str().map(str::to_owned))
                 .unwrap_or_default()
         });
-        let request_bytes = request
+        let mut request_bytes = request
             .body()
             .and_then(reqwest::Body::as_bytes)
             .map_or(0, |body| body.len() as u64);
@@ -6953,6 +6987,27 @@ impl Client {
             };
 
             if !status.is_success() {
+                // server#1598: the instance that answered has this Avro JSON
+                // switch off and wrote nothing. Resend the same request once
+                // in binary, under the same key or lease, and keep the
+                // member binary until the next discovery read.
+                if let Some((member, binary)) =
+                    avro_json_binary.take_if(|_| avro_json::refused_codec(status, &bytes))
+                {
+                    tracing::warn!(
+                        target: "durable_workflow::avro_json",
+                        path,
+                        member,
+                        "the Server refused Avro JSON; resending the request once in binary"
+                    );
+                    if let Some(state) = &self.avro_json {
+                        state.refuse(member);
+                    }
+                    request_body = serde_json::from_slice::<Value>(&binary).ok();
+                    request_bytes = binary.len() as u64;
+                    *request.body_mut() = Some(binary.into());
+                    continue;
+                }
                 let body = String::from_utf8_lossy(&bytes).to_string();
                 if let Some(protocol) = protocol_failure(status, &body) {
                     return Err(Error::Protocol(protocol));
@@ -6987,6 +7042,7 @@ impl Client {
                         .await?;
                     self.check_activity_lease_request(path, Some(&fresh))?;
                     *request.body_mut() = Some(serde_json::to_vec(&fresh)?.into());
+                    avro_json_binary = None;
                     continue;
                 }
                 let error = Error::Http { status, body };
@@ -7022,6 +7078,19 @@ impl Client {
             if bytes.is_empty() {
                 return Ok(serde_json::from_value(Value::Null)?);
             }
+
+            // server#1598: every Avro JSON payload becomes canonical binary
+            // before any other reader sees the answer.
+            let bytes = match &self.avro_json {
+                Some(_) if method == reqwest::Method::GET && path == "/cluster/info" => {
+                    if let Ok(discovery) = serde_json::from_slice::<Value>(&bytes) {
+                        self.observe_avro_json_discovery(&discovery);
+                    }
+                    bytes
+                }
+                Some(_) => avro_json::normalize_answer(&bytes)?.unwrap_or(bytes),
+                None => bytes,
+            };
 
             #[cfg(feature = "telemetry")]
             return self.decode_observability_response(
@@ -8201,6 +8270,7 @@ pub struct ClientBuilder {
     worker_protocol_version: WorkerProtocolVersion,
     additional_root_certificates: Vec<reqwest::Certificate>,
     danger_accept_invalid_certs: bool,
+    avro_json: bool,
 }
 
 impl std::fmt::Debug for ClientBuilder {
@@ -8226,7 +8296,8 @@ impl std::fmt::Debug for ClientBuilder {
             .field(
                 "danger_accept_invalid_certs",
                 &self.danger_accept_invalid_certs,
-            );
+            )
+            .field("avro_json", &self.avro_json);
         #[cfg(feature = "payload-protection")]
         debug.field("payload_protection", &self.payload_protection);
         debug.finish_non_exhaustive()
@@ -8337,6 +8408,35 @@ impl ClientBuilder {
         self
     }
 
+    /// Send and receive payloads as Avro JSON where the Server allows it
+    /// (default `false`). See the README section *Avro JSON payloads*.
+    ///
+    /// Binary Avro stays the default and the fallback. An opted-in client
+    /// sends a payload as `{"codec":"avro-json","value":…}` only on a route
+    /// whose Server switch `GET /api/cluster/info` advertises (keyed signals,
+    /// signal-with-start's `signal_input`, keyed updates, message-stream
+    /// appends, and activity and workflow-task reports), re-reading
+    /// discovery at most once a minute. Start input, query arguments and
+    /// schedules stay binary. If a Server instance refuses the format with
+    /// `422 unsupported_payload_codec`, the request is resent once in binary
+    /// under the same key or lease, and that route stays binary until the
+    /// next discovery read.
+    ///
+    /// A [`Worker`] uses its client's setting. It asks for Avro JSON
+    /// workflow-task responses, and for Avro JSON arguments on provisional
+    /// activity polls, where the Server advertises them. Every Avro JSON
+    /// payload in an answer is turned into the canonical binary envelope
+    /// before any other SDK code reads it, so everything the SDK keeps,
+    /// compares or decodes sees binary only.
+    ///
+    /// Payload protection turns this off: protected payloads are never sent
+    /// as Avro JSON. Strict JSON-only workers are not exposed; an SDK worker
+    /// always keeps its binary codec.
+    pub fn avro_json(mut self, enabled: bool) -> Self {
+        self.avro_json = enabled;
+        self
+    }
+
     pub fn build(self) -> Result<Client> {
         validate_static_credential("token", self.token.as_deref())?;
         validate_static_credential("control_token", self.control_token.as_deref())?;
@@ -8364,6 +8464,10 @@ impl ClientBuilder {
             );
             http = http.danger_accept_invalid_certs(true);
         }
+        #[cfg(feature = "payload-protection")]
+        let avro_json = self.avro_json && self.payload_protection.is_none();
+        #[cfg(not(feature = "payload-protection"))]
+        let avro_json = self.avro_json;
         Ok(Client {
             metrics: self.metrics,
             worker_dispatch_metrics: metrics::Metrics::default(),
@@ -8398,6 +8502,7 @@ impl ClientBuilder {
             signal_with_start_supported: Arc::new(AtomicBool::new(false)),
             activity_lease_discovery: Arc::new(activity_lease::Discovery::default()),
             capabilities_digest: server_capabilities_digest::Digest::default(),
+            avro_json: avro_json.then(Arc::default),
             retry_after: Arc::default(),
             activity_lease_authority: None,
             #[cfg(feature = "telemetry")]
@@ -11144,6 +11249,13 @@ impl Worker {
                 )
                 .await;
         }
+        // server#1598: ask for Avro JSON answers where discovery offers them.
+        let avro_json_flags =
+            Box::pin(self.client.avro_json_registration_flags(
+                !self.workflows.is_empty(),
+                !self.activities.is_empty(),
+            ))
+            .await;
         let (response, negotiated) = self
             .client
             .register_worker_with_definition_fingerprints(
@@ -11205,6 +11317,7 @@ impl Worker {
                 .into_iter()
                 .flatten()
                 .chain(self.resource_capabilities.iter().cloned())
+                .chain(avro_json_flags)
                 .collect(),
                 Value::Object(command_contracts),
                 Some(
@@ -25148,6 +25261,7 @@ mod tests {
     mod activity_cancellation_policies;
     mod activity_lease_worker;
     mod activity_result_binding;
+    mod avro_json;
     mod caller_argument_errors;
     mod cancellation_scope_admission;
     mod cancellation_scope_authoring;
