@@ -6750,7 +6750,7 @@ impl Client {
         let mut unexternalized: Option<Value> = None;
         // server#1598: the binary body of a request sent as Avro JSON, and
         // the discovery member it was converted under, kept for one resend.
-        let mut avro_json_binary: Option<(&'static str, Vec<u8>)> = None;
+        let mut avro_json_binary: Option<avro_json::transport::BinaryResend> = None;
         if let Some(body) = body {
             let mut body = serde_json::to_value(body)?;
             if !matches!(protocol, RequestProtocol::ControlPlane) {
@@ -6786,31 +6786,10 @@ impl Client {
             // After payload storage, so external references stay as they are.
             // Boxed: this future is part of every request's state.
             let converted = Box::pin(self.avro_json_request(&method, path, protocol, &body)).await;
-            let (binary, converted) = match report.as_mut() {
-                Some(report) => {
-                    let limit = self.known_failure_request_limit(protocol)?;
-                    let binary = report.encode(&mut body, limit)?;
-                    let converted = converted.and_then(|(member, mut converted, budget)| {
-                        Some((member, report.encode(&mut converted, limit).ok()?, budget))
-                    });
-                    (binary, converted)
-                }
-                None => (
-                    serde_json::to_vec(&body)?,
-                    converted.and_then(|(member, converted, budget)| {
-                        Some((member, serde_json::to_vec(&converted).ok()?, budget))
-                    }),
-                ),
-            };
-            match converted
-                .filter(|(_, converted, budget)| avro_json::accept(&binary, converted, *budget))
-            {
-                Some((member, converted, _)) => {
-                    request = request.body(converted);
-                    avro_json_binary = Some((member, binary));
-                }
-                None => request = request.body(binary),
-            }
+            let (sent, binary) =
+                self.encode_avro_json_request(report.as_mut(), &mut body, converted, protocol)?;
+            request = request.body(sent);
+            avro_json_binary = binary;
         }
 
         let mut request = request.build()?;
@@ -6991,18 +6970,9 @@ impl Client {
                 // switch off and wrote nothing. Resend the same request once
                 // in binary, under the same key or lease, and keep the
                 // member binary until the next discovery read.
-                if let Some((member, binary)) =
-                    avro_json_binary.take_if(|_| avro_json::refused_codec(status, &bytes))
+                if let Some(binary) =
+                    self.avro_json_resend(path, status, &bytes, &mut avro_json_binary)
                 {
-                    tracing::warn!(
-                        target: "durable_workflow::avro_json",
-                        path,
-                        member,
-                        "the Server refused Avro JSON; resending the request once in binary"
-                    );
-                    if let Some(state) = &self.avro_json {
-                        state.refuse(member);
-                    }
                     request_body = serde_json::from_slice::<Value>(&binary).ok();
                     request_bytes = binary.len() as u64;
                     *request.body_mut() = Some(binary.into());
@@ -7081,16 +7051,7 @@ impl Client {
 
             // server#1598: every Avro JSON payload becomes canonical binary
             // before any other reader sees the answer.
-            let bytes = match &self.avro_json {
-                Some(_) if method == reqwest::Method::GET && path == "/cluster/info" => {
-                    if let Ok(discovery) = serde_json::from_slice::<Value>(&bytes) {
-                        self.observe_avro_json_discovery(&discovery);
-                    }
-                    bytes
-                }
-                Some(_) => avro_json::normalize_answer(&bytes)?.unwrap_or(bytes),
-                None => bytes,
-            };
+            let bytes = self.read_avro_json_answer(&method, path, bytes)?;
 
             #[cfg(feature = "telemetry")]
             return self.decode_observability_response(

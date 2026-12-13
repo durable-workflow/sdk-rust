@@ -217,10 +217,12 @@ impl Worker {
             lanes.push(async move {
                 let mut outage = crate::Outage::default();
                 while !stop.load(Ordering::SeqCst) {
+                    // Boxed like `run_once`: a lane's poll and settlement
+                    // state stays off the stack of every lane's poll.
                     let poll = async {
                         match family {
-                            TaskFamily::Workflow => worker.poll_workflow_once().await,
-                            TaskFamily::Activity => worker.poll_activity_once().await,
+                            TaskFamily::Workflow => Box::pin(worker.poll_workflow_once()).await,
+                            TaskFamily::Activity => Box::pin(worker.poll_activity_once()).await,
                         }
                     };
                     let outcome = tokio::select! {

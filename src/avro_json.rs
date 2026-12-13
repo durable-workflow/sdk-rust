@@ -18,7 +18,7 @@
 
 pub(crate) mod transport;
 
-pub(crate) use transport::{accept, refused_codec, State};
+pub(crate) use transport::State;
 
 use crate::{AvroValue, Error};
 use serde_json::{json, Map, Value};

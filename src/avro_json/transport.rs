@@ -41,6 +41,9 @@ pub(crate) const WORKFLOW_TASK_RESPONSES: &str = "avro_json_workflow_task_respon
 /// The registration flag and descriptor for Avro JSON arguments on
 /// provisional activity polls.
 pub(crate) const ACTIVITY_ARGUMENTS: &str = "avro_json_activity_arguments_v1";
+/// The discovery member a request was converted under, and its binary body.
+pub(crate) type BinaryResend = (&'static str, Vec<u8>);
+
 /// Provisional activity delivery, which Avro JSON activity arguments need.
 const PROVISIONAL_DELIVERY: &str = crate::activity_delivery::CAPABILITY;
 
@@ -570,6 +573,88 @@ impl Client {
         if let Some(token) = state.token(method, path, body) {
             body["registration_token"] = Value::String(token);
         }
+    }
+
+    /// The body to send and, when it is the converted one, the discovery
+    /// member and binary body kept for one resend. Kept out of the request
+    /// loop so its temporaries do not enlarge every request's stack frame.
+    #[inline(never)]
+    pub(crate) fn encode_avro_json_request(
+        &self,
+        report: Option<&mut crate::failure_reporting::Prepared>,
+        body: &mut Value,
+        converted: Option<(&'static str, Value, usize)>,
+        protocol: RequestProtocol,
+    ) -> crate::Result<(Vec<u8>, Option<BinaryResend>)> {
+        let (binary, converted) = match report {
+            Some(report) => {
+                let limit = self.known_failure_request_limit(protocol)?;
+                let binary = report.encode(body, limit)?;
+                let converted = converted.and_then(|(member, mut converted, budget)| {
+                    Some((member, report.encode(&mut converted, limit).ok()?, budget))
+                });
+                (binary, converted)
+            }
+            None => (
+                serde_json::to_vec(body)?,
+                converted.and_then(|(member, converted, budget)| {
+                    Some((member, serde_json::to_vec(&converted).ok()?, budget))
+                }),
+            ),
+        };
+        Ok(
+            match converted.filter(|(_, converted, budget)| accept(&binary, converted, *budget)) {
+                Some((member, converted, _)) => (converted, Some((member, binary))),
+                None => (binary, None),
+            },
+        )
+    }
+
+    /// The binary body to resend when the Server refused a converted
+    /// request's codec: the instance that answered has the member's switch
+    /// off and wrote nothing. The member stays binary until the next
+    /// discovery read.
+    #[inline(never)]
+    pub(crate) fn avro_json_resend(
+        &self,
+        path: &str,
+        status: reqwest::StatusCode,
+        answer: &[u8],
+        sent: &mut Option<BinaryResend>,
+    ) -> Option<Vec<u8>> {
+        let (member, binary) = sent.take_if(|_| refused_codec(status, answer))?;
+        tracing::warn!(
+            target: "durable_workflow::avro_json",
+            path,
+            member,
+            "the Server refused Avro JSON; resending the request once in binary"
+        );
+        if let Some(state) = &self.avro_json {
+            state.refuse(member);
+        }
+        Some(binary)
+    }
+
+    /// A successful answer as the rest of the SDK reads it: every Avro JSON
+    /// payload becomes the canonical binary envelope. A discovery answer is
+    /// stored instead.
+    #[inline(never)]
+    pub(crate) fn read_avro_json_answer(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        bytes: Vec<u8>,
+    ) -> crate::Result<Vec<u8>> {
+        if self.avro_json.is_none() {
+            return Ok(bytes);
+        }
+        if *method == reqwest::Method::GET && path == "/cluster/info" {
+            if let Ok(discovery) = serde_json::from_slice::<Value>(&bytes) {
+                self.observe_avro_json_discovery(&discovery);
+            }
+            return Ok(bytes);
+        }
+        Ok(super::normalize_answer(&bytes)?.unwrap_or(bytes))
     }
 
     /// The converted body of a request on an advertised route, its member

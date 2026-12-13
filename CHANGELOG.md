@@ -30,6 +30,13 @@
 - Payload protection turns the option off. Strict JSON-only workers are not
   exposed.
 
+### Fixed
+
+- Each worker task lane boxes its poll, as `run_once` already did, so a
+  debug-build worker's poll and settlement state stays off the lane's stack.
+  The deepest storage-admission worker test needed just under the 2 MiB
+  default thread stack before this change and needs under 1.5 MiB after it.
+
 ## [5.14.0] - 2026-12-13
 
 Workers read recorded SDK behavior flags, and a Nexus call no longer loops on
