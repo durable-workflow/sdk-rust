@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+### Added
+
+- Optional Avro JSON payloads (durable-workflow/server#1598), to the shared
+  design the Go, PHP and Python SDKs follow. `ClientBuilder::avro_json(true)`
+  opts a client in; it is off by default and shown in the redacted `Debug`.
+  A `Worker` uses its client's setting. Binary Avro stays the default and the
+  fallback. See the README section *Avro JSON payloads* and
+  `docs/avro-json-payloads.md`.
+- An opted-in client sends keyed signals, selected-run signals,
+  signal-with-start's `signal_input`, keyed updates, message-stream appends,
+  activity results and failure details, workflow-task commands,
+  cancellation-scope checkpoints, continuation completions and query-task
+  results as `{"codec":"avro-json","value":…}`, each only where
+  `GET /api/cluster/info` advertises the route's switch. Discovery is re-read
+  at most once a minute. Start input, query arguments, schedules, external
+  payload references and raw requests are unchanged.
+- A `422 unsupported_payload_codec` refusal, in either of Native's two shapes,
+  is resent once in binary under the same key or lease, and that route stays
+  binary until the next discovery read.
+- An opted-in worker lists `avro_json_workflow_task_responses_v1`, and
+  `avro_json_activity_arguments_v1` with provisional activity delivery, where
+  the Server advertises them, and keeps the registration token only when the
+  reply confirms the flag. Every Avro JSON payload in an answer is turned into
+  the canonical binary envelope before the SDK reads it, so history, replay
+  and the sticky cache see the bytes a binary worker would.
+- Payload protection turns the option off. Strict JSON-only workers are not
+  exposed.
+
+### Fixed
+
+- Each worker task lane boxes its poll, as `run_once` already did, so a
+  debug-build worker's poll and settlement state stays off the lane's stack.
+  The deepest storage-admission worker test needed just under the 2 MiB
+  default thread stack before this change and needs under 1.5 MiB after it.
+
 ## [5.14.0] - 2026-12-13
 
 Workers read recorded SDK behavior flags, and a Nexus call no longer loops on
