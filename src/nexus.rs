@@ -379,7 +379,7 @@ impl WorkflowContext {
     ///
     /// The call needs a Server that lists `start_service_operation` in its
     /// worker `supported_workflow_task_commands`. Native Server releases
-    /// through 3.55.0 do not. Against such a Server, a call with nothing
+    /// through 3.56.0 do not. Against such a Server, a call with nothing
     /// recorded returns [`Error::ServiceOperationsUnavailable`] and nothing is
     /// sent. Workflow code may handle it; if the workflow returns it, the run
     /// fails once, non-retryable. A recorded call replays as before.

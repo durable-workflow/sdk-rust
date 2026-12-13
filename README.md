@@ -2083,7 +2083,7 @@ Calls currently run in the root workflow scope.
 A call needs a Server that lists `start_service_operation` in its worker
 `supported_workflow_task_commands`. The Worker reads that list from each
 workflow poll's `server_capabilities`; cluster-info `capabilities.nexus` doesn't
-count. Native Server releases through 3.55.0 don't list it. Against such a
+count. Native Server doesn't list it yet (through 3.56.0). Against such a
 Server, a call with nothing recorded returns `Error::ServiceOperationsUnavailable`
 and nothing is sent. Workflow code can handle it and take another path:
 
