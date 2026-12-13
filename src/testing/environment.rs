@@ -117,7 +117,7 @@ impl WorkflowEnvironment {
 
     /// Replay as a Server that does not list `start_service_operation` in its
     /// worker `supported_workflow_task_commands`, such as Native Server
-    /// through 3.55.0. A Nexus call with nothing recorded then returns
+    /// through 3.56.0. A Nexus call with nothing recorded then returns
     /// [`Error::ServiceOperationsUnavailable`] as it did live. The default is
     /// `true`.
     pub fn service_operations_supported(self, supported: bool) -> Self {

@@ -641,7 +641,7 @@ pub enum Error {
     SignalExternalWorkflowUnavailable,
     /// The connected Server does not list `start_service_operation` in its
     /// worker `supported_workflow_task_commands`, so it cannot run a Nexus
-    /// call from workflow code. Native Server releases through 3.55.0 do not
+    /// call from workflow code. Native Server does not yet (through 3.56.0)
     /// (durable-workflow/server#1746). Returned to workflow code from
     /// [`WorkflowContext::call_nexus_service`] when nothing is recorded for
     /// the call. Nothing was sent, and the call took no command sequence.

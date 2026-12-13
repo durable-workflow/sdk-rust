@@ -477,7 +477,7 @@ fn authored_nexus_payload_preserves_the_request_value_shape() {
     }
 }
 
-/// Native through 3.55.0: the command list omits `start_service_operation`,
+/// Native through 3.56.0: the command list omits `start_service_operation`,
 /// while cluster-info `capabilities.nexus` may still be true.
 fn unadvertised() -> Value {
     json!({"supported_workflow_task_commands":["start_timer","signal_external_workflow"],
