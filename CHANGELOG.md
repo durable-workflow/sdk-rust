@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [5.14.0] - 2026-12-13
+
+Workers read recorded SDK behavior flags, and a Nexus call no longer loops on
+a Server that doesn't run service operations. Native release builds don't
+author flags yet (durable-workflow/server#1784), so nothing changes until a
+Server records one. Upgrade every Rust workflow worker that declares
+supported patch IDs to 5.14.0 before flag authoring is turned on.
+
 ### Added
 
 - The worker reads SDK behavior flags (sdk-rust#520), to the shared spec the
@@ -42,13 +50,16 @@
   it, the run fails once, non-retryable, with exception type
   `ServiceOperationsUnavailable` and the PHP and Python message
   `service_operations_unavailable: the connected runtime did not advertise
-  start_service_operation support.` Before, Native Server through 3.55.0
-  refused each completion with 422 `unsupported_workflow_command` and the
-  workflow task was retried forever (server#1746). Recorded calls, including a
-  pending recorded call, replay as before.
+  start_service_operation support.` Before, Native Server, which doesn't run
+  service operations yet, refused each completion with 422
+  `unsupported_workflow_command` and the workflow task was retried forever
+  (server#1746). Recorded calls, including a pending recorded call, replay as
+  before.
 - `WorkflowEnvironment::service_operations_supported(false)` replays a history
   recorded against such a Server, so a refused call takes the same path
   offline. Offline replay still treats Nexus calls as runnable by default.
+
+[5.14.0]: https://github.com/durable-workflow/sdk-rust/compare/5.13.0...5.14.0
 
 ## [5.13.0] - 2026-12-12
 
