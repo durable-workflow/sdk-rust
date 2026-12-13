@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Fixed
+
+- A Nexus call (`WorkflowContext::call_nexus_service` and
+  `call_nexus_service_with_options`) no longer loops against a Server that
+  doesn't run it (sdk-rust#522). The Worker reads `start_service_operation`
+  from each workflow poll's `server_capabilities.supported_workflow_task_commands`,
+  the same signal the PHP and Python SDKs read. Cluster-info
+  `capabilities.nexus` doesn't count. When the command is missing, a call with
+  nothing recorded returns the new `Error::ServiceOperationsUnavailable` and
+  sends nothing; the call takes no command sequence. If the workflow returns
+  it, the run fails once, non-retryable, with exception type
+  `ServiceOperationsUnavailable` and the PHP and Python message
+  `service_operations_unavailable: the connected runtime did not advertise
+  start_service_operation support.` Before, Native Server through 3.55.0
+  refused each completion with 422 `unsupported_workflow_command` and the
+  workflow task was retried forever (server#1746). Recorded calls, including a
+  pending recorded call, replay as before.
+- `WorkflowEnvironment::service_operations_supported(false)` replays a history
+  recorded against such a Server, so a refused call takes the same path
+  offline. Offline replay still treats Nexus calls as runnable by default.
+
 ## [5.13.0] - 2026-12-12
 
 Portable activity failure causes need Native Server 3.54.0 or later with

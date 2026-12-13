@@ -628,6 +628,20 @@ pub enum Error {
         "signal_external_workflow_unavailable: the connected Server does not advertise the signal_external_workflow workflow command; nothing was submitted"
     )]
     SignalExternalWorkflowUnavailable,
+    /// The connected Server does not list `start_service_operation` in its
+    /// worker `supported_workflow_task_commands`, so it cannot run a Nexus
+    /// call from workflow code. Native Server releases through 3.55.0 do not
+    /// (durable-workflow/server#1746). Returned to workflow code from
+    /// [`WorkflowContext::call_nexus_service`] when nothing is recorded for
+    /// the call. Nothing was sent, and the call took no command sequence.
+    /// Workflow code may handle it. If the workflow returns it, the run fails
+    /// once, non-retryable. The refusal is not recorded in history, so a run
+    /// that handles it and continues replays differently once the Server runs
+    /// the command.
+    #[error(
+        "service_operations_unavailable: the connected runtime did not advertise start_service_operation support."
+    )]
+    ServiceOperationsUnavailable,
     /// [`WorkflowContext::signal_external_workflow`] was given an invalid
     /// target or signal name. Nothing was submitted.
     #[error("invalid external signal: {0}")]
@@ -9826,6 +9840,9 @@ pub struct Worker {
     /// Whether the latest workflow poll's `server_capabilities` advertised
     /// the `signal_external_workflow` command.
     signal_external_workflow_supported: Arc<AtomicBool>,
+    /// Whether the latest workflow poll's `server_capabilities` listed the
+    /// `start_service_operation` command (sdk-rust#522).
+    service_operations_supported: Arc<AtomicBool>,
     condition_input_order_supported: Arc<AtomicBool>,
     ordered_condition_claim: condition_input_order::Claim,
     staged_patch_ids: Option<Arc<BTreeSet<String>>>,
@@ -9887,6 +9904,7 @@ impl Worker {
             resource_capabilities: Vec::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             signal_external_workflow_supported: Arc::new(AtomicBool::new(false)),
+            service_operations_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
             staged_patch_ids: None,
@@ -9903,6 +9921,8 @@ impl Worker {
             external_signal::runtime_supports(capabilities),
             Ordering::SeqCst,
         );
+        self.service_operations_supported
+            .store(nexus::runtime_supports(capabilities), Ordering::SeqCst);
         self.condition_input_order_supported.store(
             capabilities.is_some_and(condition_input_order::marked),
             Ordering::SeqCst,
@@ -13124,6 +13144,10 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
+                // A Nexus call refused live must be refused here too, or the
+                // query would observe the run before its fallback path.
+                replayed_state.service_operations_supported =
+                    self.service_operations_supported.load(Ordering::SeqCst);
                 replayed_state.turn_replay = self.tracked_replay.as_deref().cloned();
                 replayed_state
                     .staged_patch_ids
@@ -13522,6 +13546,8 @@ impl Worker {
         workflow_state.signal_external_workflow_supported = self
             .signal_external_workflow_supported
             .load(Ordering::SeqCst);
+        workflow_state.service_operations_supported =
+            self.service_operations_supported.load(Ordering::SeqCst);
         workflow_state.condition_input_order_supported =
             self.condition_input_order_supported.load(Ordering::SeqCst);
         workflow_state.condition_wait_pending_input_sequence =
@@ -16234,6 +16260,9 @@ struct WorkflowState {
     /// Whether the Server that delivered this task advertises the
     /// `signal_external_workflow` command.
     signal_external_workflow_supported: bool,
+    /// Whether the Server that delivered this task lists the
+    /// `start_service_operation` command.
+    service_operations_supported: bool,
     condition_input_order_supported: bool,
     condition_wait_input_order_authoring: bool,
     parallel_policies: parallel_policy::Policies,
@@ -16682,6 +16711,7 @@ impl WorkflowState {
             message_stream_cursors,
             message_stream_waits: HashMap::new(),
             signal_external_workflow_supported: false,
+            service_operations_supported: false,
             condition_input_order_supported: false,
             condition_wait_input_order_authoring: false,
             parallel_policies: parallel_policy::Policies::default(),
@@ -24512,6 +24542,11 @@ fn workflow_failure_command(
                 "structural_limit_configured": refusal.configured_limit,
             }),
         ),
+        Error::ServiceOperationsUnavailable => (
+            "ServiceOperationsUnavailable",
+            "durable_workflow::Error",
+            json!({"reason": "service_operations_unavailable"}),
+        ),
         _ => ("RustWorkflowError", "durable_workflow::Error", Value::Null),
     };
     let non_retryable = match error {
@@ -24524,7 +24559,7 @@ fn workflow_failure_command(
         Error::WorkflowCancellationRequested(_)
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_) => true,
-        Error::NonDeterministicReplay(_) => true,
+        Error::NonDeterministicReplay(_) | Error::ServiceOperationsUnavailable => true,
         Error::WorkflowTaskCompletionTooLarge(_) | Error::WorkflowTaskHistoryLimitExceeded(_) => {
             true
         }
@@ -24572,6 +24607,7 @@ fn workflow_error_type(error: &Error) -> &'static str {
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_) => "WorkflowCancellationRequested",
         Error::NonDeterministicReplay(_) => "NonDeterministicReplay",
+        Error::ServiceOperationsUnavailable => "ServiceOperationsUnavailable",
         _ => "RustWorkflowError",
     }
 }
@@ -24587,7 +24623,8 @@ fn workflow_error_non_retryable(error: &Error) -> bool {
         Error::WorkflowCancellationRequested(_)
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_)
-        | Error::NonDeterministicReplay(_) => true,
+        | Error::NonDeterministicReplay(_)
+        | Error::ServiceOperationsUnavailable => true,
         _ => false,
     }
 }

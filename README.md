@@ -2052,6 +2052,28 @@ and acceptance-only calls return the original admission, even when a terminal
 result appears later. Committed failures use `Error::NexusOperationFailed`.
 Calls currently run in the root workflow scope.
 
+A call needs a Server that lists `start_service_operation` in its worker
+`supported_workflow_task_commands`. The Worker reads that list from each
+workflow poll's `server_capabilities`; cluster-info `capabilities.nexus` doesn't
+count. Native Server releases through 3.55.0 don't list it. Against such a
+Server, a call with nothing recorded returns `Error::ServiceOperationsUnavailable`
+and nothing is sent. Workflow code can handle it and take another path:
+
+```rust,ignore
+match ctx.call_nexus_service("billing", "invoices", "create", invoice).await {
+    Err(Error::ServiceOperationsUnavailable) => fallback(&ctx).await,
+    reply => reply?.result.deserialize(),
+}
+```
+
+If the workflow returns the error, the run fails once, non-retryable, with
+exception type `ServiceOperationsUnavailable` and the message
+`service_operations_unavailable: the connected runtime did not advertise
+start_service_operation support.` A recorded call replays as before. The
+refusal isn't recorded in history, so a run that handles it and continues
+replays differently once the Server runs the command. To replay such a history
+offline, use `WorkflowEnvironment::service_operations_supported(false)`.
+
 Enable `Worker::nexus_cooperative_cancellation(true)` for cooperative service
 waits. It enables ordinary cooperation and requires the installed Server to
 advertise protocol 1.20, both cancellation capabilities and a `workflow_run`

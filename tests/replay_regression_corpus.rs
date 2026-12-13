@@ -166,6 +166,8 @@ const AUTHORITATIVE_HISTORY: &str = "_corpus_authoritative_history";
 /// workflow-task completion with (.github#228).
 const HISTORY_LIMIT_REFUSAL: &str = "_corpus_history_limit_refusal";
 const TRACKED_HISTORY_PAGE: &str = "_corpus_tracked_history_page";
+/// The worker `server_capabilities` a fixture's workflow poll answers with.
+const POLL_SERVER_CAPABILITIES: &str = "_corpus_poll_server_capabilities";
 
 fn handle_request(
     stream: &mut TcpStream,
@@ -305,11 +307,19 @@ fn handle_request(
         .to_string(),
         "/api/worker/workflow-tasks/poll" if request_number == 1 && task.get("query_task_id").is_none() => {
             let mut delivered = task.clone();
-            if let Some(fields) = delivered.as_object_mut() {
-                fields.remove(AUTHORITATIVE_HISTORY);
-                fields.remove(HISTORY_LIMIT_REFUSAL);
+            let capabilities = delivered
+                .as_object_mut()
+                .and_then(|fields| {
+                    fields.remove(AUTHORITATIVE_HISTORY);
+                    fields.remove(HISTORY_LIMIT_REFUSAL);
+                    fields.remove(POLL_SERVER_CAPABILITIES)
+                });
+            match capabilities {
+                Some(capabilities) => {
+                    json!({"task": delivered, "server_capabilities": capabilities}).to_string()
+                }
+                None => json!({"task": delivered}).to_string(),
             }
-            json!({"task": delivered}).to_string()
         }
         path if path.starts_with("/api/worker/workflow-tasks/")
             && path.ends_with("/history")
@@ -631,6 +641,8 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.business-replay-clock-entry"
             | "corpus.nexus-result"
             | "corpus.nexus-legacy-json-number"
+            | "corpus.nexus-unadvertised-uncaught"
+            | "corpus.nexus-unadvertised-caught"
             | "corpus.schedule-origin-window"
             | "corpus.nexus-cancellation"
             | "corpus.run-closed-selection"
@@ -716,6 +728,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         if let Some(value) = fixture["worker_task"].get(field) {
             task[field] = value.clone();
         }
+    }
+    if let Some(capabilities) = fixture["worker_task"].get("server_capabilities") {
+        task[POLL_SERVER_CAPABILITIES] = capabilities.clone();
     }
     if let Some(after) = fixture["worker_task"]["history_after_sequence"].as_u64() {
         // sticky_history_suffix v1: deliver only the events after `after`; pages serve the rest.
@@ -913,6 +928,30 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     .await?
                     .result
                     .deserialize::<Value>()
+            });
+        }
+        "corpus.nexus-unadvertised-uncaught" => {
+            // sdk-rust#522: a Server without start_service_operation.
+            worker.register_workflow(workflow_type, |ctx, _| async move {
+                ctx.call_nexus_service("billing", "invoices", "create", json!({"invoice": 42}))
+                    .await?
+                    .result
+                    .deserialize::<Value>()
+            });
+        }
+        "corpus.nexus-unadvertised-caught" => {
+            worker.register_workflow(workflow_type, |ctx, _| async move {
+                match ctx
+                    .call_nexus_service("billing", "invoices", "create", json!({"invoice": 42}))
+                    .await
+                {
+                    Err(Error::ServiceOperationsUnavailable) => {
+                        ctx.sleep(Duration::from_secs(1)).await?;
+                        Ok(json!("fallback"))
+                    }
+                    Ok(reply) => reply.result.deserialize::<Value>(),
+                    Err(error) => Err(error),
+                }
             });
         }
         "corpus.nexus-legacy-json-number" => {

@@ -37,6 +37,9 @@ impl WorkflowEnvironment {
         // divergence check instead of the Server capability refusal.
         worker.signal_external_workflow_supported =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // Offline replay treats Nexus calls as runnable unless told otherwise.
+        worker.service_operations_supported =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         Self {
             worker,
             last_history: None,
@@ -110,6 +113,18 @@ impl WorkflowEnvironment {
             name.clone(),
             mock.activities.remove(&name).expect("registered mock"),
         );
+    }
+
+    /// Replay as a Server that does not list `start_service_operation` in its
+    /// worker `supported_workflow_task_commands`, such as Native Server
+    /// through 3.55.0. A Nexus call with nothing recorded then returns
+    /// [`Error::ServiceOperationsUnavailable`] as it did live. The default is
+    /// `true`.
+    pub fn service_operations_supported(self, supported: bool) -> Self {
+        self.worker
+            .service_operations_supported
+            .store(supported, std::sync::atomic::Ordering::SeqCst);
+        self
     }
 
     pub fn max_steps(mut self, limit: usize) -> Self {
