@@ -1,0 +1,172 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "nexus-unadvertised-call-fails-run",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "service_operations_unavailable": {
+    "issues": [
+      "durable-workflow/sdk-rust#522",
+      "durable-workflow/sdk-python#517",
+      "durable-workflow/server#1746"
+    ],
+    "note": "Native Server 3.55.0 does not list start_service_operation in supported_workflow_task_commands. History recorded live on published Native 3.55.0 (workflow nexus-gate-e23c9e61-d1c7-48b7-98aa-f4f92abdc65e-uncaught, run 01M9QTS4K76XWDBYA6MED3HQGK). Before sdk-rust#522 the worker sent the command and Native refused each completion with 422 unsupported_workflow_command, so the task was retried forever (server#1746). The unrecorded call now returns Error::ServiceOperationsUnavailable; uncaught, the run fails once, non-retryable. Recorded live event types: StartAccepted, WorkflowStarted, WorkflowFailed."
+  },
+  "workflow": {
+    "type": "corpus.nexus-unadvertised-uncaught",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "worker_task": {
+    "payload_codec": "avro",
+    "server_capabilities": {
+      "supported_workflow_task_commands": [
+        "schedule_activity",
+        "start_timer",
+        "start_child_workflow",
+        "open_condition_wait",
+        "open_signal_wait",
+        "record_version_marker",
+        "record_side_effect",
+        "record_local_activity",
+        "complete_workflow",
+        "fail_workflow",
+        "continue_as_new",
+        "complete_update",
+        "fail_update",
+        "cancel_selection_operation",
+        "resolve_condition_wait",
+        "upsert_search_attributes",
+        "signal_external_workflow",
+        "upsert_memo"
+      ]
+    }
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "timestamp": "2026-12-13T13:51:50.375000Z",
+      "payload": {
+        "workflow_instance_id": "nexus-gate-e23c9e61-d1c7-48b7-98aa-f4f92abdc65e-uncaught",
+        "workflow_run_id": "01M9QTS4K76XWDBYA6MED3HQGK",
+        "workflow_type": "corpus.nexus-unadvertised-uncaught",
+        "workflow_class": "corpus.nexus-unadvertised-uncaught",
+        "workflow_command_id": "01M9QTS4K76XWDBYA6MED3HQGM",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01M9QTS4K76XWDBYA6MED3HQGM",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9QTS4K76XWDBYA6MED3HQGK",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:69503ba8ed99d6f9dfd6fc9edf9d7c63f17169c6cb06c1d43d4741225e1d4c0d",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-13T13:51:50.375000Z",
+          "applied_at": "2026-12-13T13:51:50.375000Z"
+        }
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "timestamp": "2026-12-13T13:51:50.376000Z",
+      "payload": {
+        "workflow_instance_id": "nexus-gate-e23c9e61-d1c7-48b7-98aa-f4f92abdc65e-uncaught",
+        "workflow_run_id": "01M9QTS4K76XWDBYA6MED3HQGK",
+        "workflow_type": "corpus.nexus-unadvertised-uncaught",
+        "workflow_class": "corpus.nexus-unadvertised-uncaught",
+        "workflow_command_id": "01M9QTS4K76XWDBYA6MED3HQGM",
+        "declared_signals": [],
+        "declared_signal_contracts": [],
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_update_validators": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "external:corpus.nexus-unadvertised-uncaught",
+        "command": {
+          "id": "01M9QTS4K76XWDBYA6MED3HQGM",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01M9QTS4K76XWDBYA6MED3HQGK",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwA"
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:69503ba8ed99d6f9dfd6fc9edf9d7c63f17169c6cb06c1d43d4741225e1d4c0d",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-13T13:51:50.375000Z",
+          "applied_at": "2026-12-13T13:51:50.375000Z"
+        }
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "fail_workflow"
+      }
+    ],
+    "type": "fail_workflow",
+    "exception_type": "ServiceOperationsUnavailable",
+    "non_retryable": true,
+    "message": "service_operations_unavailable: the connected runtime did not advertise start_service_operation support.",
+    "exception": {
+      "type": "ServiceOperationsUnavailable",
+      "message": "service_operations_unavailable: the connected runtime did not advertise start_service_operation support.",
+      "properties": {
+        "reason": "service_operations_unavailable"
+      }
+    }
+  }
+}

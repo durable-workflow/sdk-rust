@@ -21,6 +21,20 @@ pub(super) fn installed_cooperation(capabilities: &Value) -> bool {
             .is_some_and(|kinds| kinds.iter().any(|kind| kind == "workflow_run"))
 }
 
+/// The workflow-task command an authored Nexus call sends.
+const COMMAND: &str = "start_service_operation";
+
+/// Whether the connected Server lists the `start_service_operation`
+/// workflow-task command in its worker `server_capabilities`. Like the PHP and
+/// Python SDKs, only the command list counts: cluster-info
+/// `capabilities.nexus` covers more than this command (sdk-rust#522).
+pub(super) fn runtime_supports(capabilities: Option<&Value>) -> bool {
+    capabilities
+        .and_then(|capabilities| capabilities.get("supported_workflow_task_commands"))
+        .and_then(Value::as_array)
+        .is_some_and(|commands| commands.iter().any(|command| command == COMMAND))
+}
+
 /// The catalog operation's execution mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -362,6 +376,13 @@ pub struct NexusServiceCall {
 
 impl WorkflowContext {
     /// Await a service result through durable workflow history.
+    ///
+    /// The call needs a Server that lists `start_service_operation` in its
+    /// worker `supported_workflow_task_commands`. Native Server releases
+    /// through 3.55.0 do not. Against such a Server, a call with nothing
+    /// recorded returns [`Error::ServiceOperationsUnavailable`] and nothing is
+    /// sent. Workflow code may handle it; if the workflow returns it, the run
+    /// fails once, non-retryable. A recorded call replays as before.
     pub fn call_nexus_service<T: Serialize>(
         &self,
         endpoint_name: impl Into<String>,
@@ -471,6 +492,24 @@ impl Future for NexusServiceCall {
             return Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable));
         }
         let cursor = state.command_cursor;
+        if !state.service_operations_supported
+            && !matches!(
+                state.recorded_commands.get(cursor),
+                Some(
+                    RecordedCommand::ServiceOperation { .. }
+                        | RecordedCommand::CancellationBoundary {
+                            call_kind: CancellationCallKind::ServiceOperation,
+                            ..
+                        }
+                )
+            )
+        {
+            // The Server would refuse the command on every attempt
+            // (server#1746). Nothing is sent and the cursor stays put, so a
+            // fallback path keeps the sequences the Server assigned it, even
+            // when its own recorded command sits at this position.
+            return Poll::Ready(Err(Error::ServiceOperationsUnavailable));
+        }
         let recorded = match state
             .cancellation_replay_command(cursor, CancellationCallKind::ServiceOperation)
         {
@@ -568,7 +607,7 @@ impl Future for NexusServiceCall {
         };
         let payload_codec = state.payload_codec.clone();
         state.commands.push(json!({
-            "type": "start_service_operation", "endpoint_name": self.endpoint_name,
+            "type": COMMAND, "endpoint_name": self.endpoint_name,
             "service_name": self.service_name, "operation_name": self.operation_name,
             "namespace": self.options.target_namespace, "idempotency_key": self.options.idempotency_key,
             "mode_override": self.options.mode, "wait_for": self.options.wait_for,
