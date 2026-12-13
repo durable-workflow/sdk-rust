@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [5.15.0] - 2026-12-13
+
+Clients and workers can opt in to Avro JSON payloads where a Native Server
+(3.56.0 and later) turns them on. Binary Avro stays the default and the
+fallback, and nothing changes for a client that doesn't opt in.
+
 ### Added
 
 - Optional Avro JSON payloads (durable-workflow/server#1598), to the shared
@@ -94,6 +100,7 @@ supported patch IDs to 5.14.0 before flag authoring is turned on.
   recorded against such a Server, so a refused call takes the same path
   offline. Offline replay still treats Nexus calls as runnable by default.
 
+[5.15.0]: https://github.com/durable-workflow/sdk-rust/compare/5.14.0...5.15.0
 [5.14.0]: https://github.com/durable-workflow/sdk-rust/compare/5.13.0...5.14.0
 
 ## [5.13.0] - 2026-12-12
