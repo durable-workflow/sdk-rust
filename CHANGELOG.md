@@ -2,6 +2,67 @@
 
 ## Unreleased
 
+## [6.0.0] - 2026-12-14
+
+Rust SDK 6.0.0 batches the breaking changes planned in #505 so that 6.x
+minors can grow without another major release. It changes the shape of some
+public types. It does not change how workflows replay, which payloads the SDK
+writes, or what it sends to the Server. A 6.0.0 worker replays histories that
+5.x wrote, and 5.x replays 6.0.0's, so both can run in the same fleet.
+`docs/migrate-5-to-6.md` walks through each change.
+
+### Breaking
+
+- **Rust 1.89.** The minimum supported Rust is 1.89, and the `msrv-1-86`
+  feature is removed. The SDK no longer pins `uuid`, `icu_*`, `yoke-derive`
+  or `bon` to exact versions, so an application resolves them freely,
+  including alongside the native Server library's newer Avro crate.
+- **Boxed `Error` payloads.** `Error` shrinks from 440 to 120 bytes, so
+  applications that return the SDK's `Result` can keep Clippy's
+  `result_large_err` lint on. These variants hold a `Box` of the same type as
+  before:
+  - `ActivityFailed`, `ActivityTaskRejected`, `CancellationScopeRequested`,
+    `ChildWorkflowFailed` and `CooperativeCancellationRequested`;
+  - `PayloadTypeMismatch`, `Protocol`, `QueryFailed` and `UpdateStillPending`;
+  - `WorkflowCancelled`, `WorkflowCommandRejected`, `WorkflowFailed`,
+    `WorkflowTerminated` and `WorkflowTimedOut`;
+  - `WorkflowTaskCompletionTooLarge` and `WorkflowTaskHistoryLimitExceeded`.
+
+  `UnrecognizedUpdateOutcome::receipt` is a `Box<serde_json::Value>`.
+  Matching a variant and reading through its binding compiles unchanged. Code
+  that builds one of these variants wraps the payload in `Box::new`, and code
+  that moves the payload out writes `*payload`.
+- **`TransportError`.** `Error::Transport` holds a new
+  `durable_workflow::TransportError` instead of `reqwest::Error`, so the HTTP
+  client is no longer part of the API.
+  - It keeps `is_timeout()`, `is_connect()`, `is_request()`, `is_body()` and
+    `is_decode()`.
+  - It adds `status()` and `url()`.
+  - Its `source()` is the HTTP client's error.
+
+  `From<reqwest::Error> for Error` is removed.
+- **`#[non_exhaustive]`.** 91 public types are `#[non_exhaustive]`, so a 6.x
+  minor can add a field or a variant:
+  - the kinds, outcomes and modes the Server extends;
+  - the tasks, results and failures the SDK returns;
+  - the option types.
+
+  Outside the crate, a `match` on one of these enums needs a wildcard arm. A
+  struct pattern needs `..`. An option is built with `new()` or `Default` and
+  its builder methods, or by assigning its fields. `AvroValue`,
+  `ConditionWaitResult`, `SelectionKey`, `ParallelSettledResult` and the input
+  types applications build stay exhaustive.
+
+### Added
+
+- **Builders.** `WorkflowResultOptions`, `WorkerRetryPolicy`,
+  `ChildWorkflowRetryPolicy`, `NexusServiceOptions` and
+  `CooperativeCancellationOptions` have `new()` and a builder method per
+  field, like the other option types.
+- **Test-double constructors.** `WorkflowTask::new`, `ActivityTask::new`,
+  `QueryTask::new`, `ActivityFailure::new` and `CancellationRequest::new`
+  build the types an application stubs in its own tests.
+
 ## [5.16.0] - 2026-12-14
 
 Avro JSON keeps map order (durable-workflow/server#1794). A worker lists the
@@ -127,6 +188,7 @@ supported patch IDs to 5.14.0 before flag authoring is turned on.
   recorded against such a Server, so a refused call takes the same path
   offline. Offline replay still treats Nexus calls as runnable by default.
 
+[6.0.0]: https://github.com/durable-workflow/sdk-rust/compare/5.16.0...6.0.0
 [5.16.0]: https://github.com/durable-workflow/sdk-rust/compare/5.15.0...5.16.0
 [5.15.0]: https://github.com/durable-workflow/sdk-rust/compare/5.14.0...5.15.0
 [5.14.0]: https://github.com/durable-workflow/sdk-rust/compare/5.13.0...5.14.0

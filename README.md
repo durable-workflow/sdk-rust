@@ -70,8 +70,10 @@ the same names.
 
 ## Upgrade the Rust SDK
 
-See [Migrate from Rust SDK 4 to 5](docs/migrate-4-to-5.md) for the changes
-to replay clock, heartbeat, and cancellation timestamp types.
+See [Migrate from Rust SDK 5 to 6](docs/migrate-5-to-6.md) for Rust 1.89,
+boxed `Error` payloads, `TransportError`, `#[non_exhaustive]` types and the
+new option builders. See [Migrate from Rust SDK 4 to 5](docs/migrate-4-to-5.md)
+for the changes to replay clock, heartbeat, and cancellation timestamp types.
 
 ### Migrate from Rust SDK 3 to 4
 

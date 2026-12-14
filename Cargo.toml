@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow"
-version = "5.16.0"
+version = "6.0.0"
 edition = "2021"
 description = "Rust client and worker SDK for Durable Workflow Server"
 license = "MIT"
@@ -20,6 +20,7 @@ include = [
     "/CHANGELOG.md",
     "/LICENSE",
     "/docs/migrate-4-to-5.md",
+    "/docs/migrate-5-to-6.md",
     "/tests/fixtures/activity-failure-causes-v1.json",
     "/tests/fixtures/replay-regressions/published-php-complete-explicit-backoff.json",
     "/tests/fixtures/sdk-metrics-contract.json",
@@ -32,7 +33,7 @@ include = [
 ]
 
 [package.metadata.durable-workflow]
-product-train = "5.16.0"
+product-train = "6.0.0"
 compatibility-authority = "protocol-manifests"
 supported-server-versions = "2.0.0"
 supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2" }

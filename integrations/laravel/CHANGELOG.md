@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0
 
 ### Added
 
@@ -11,6 +11,9 @@
 
 ### Changed
 
+- Requires Durable Workflow Rust SDK 6.0.0 or later in the 6.x series, which
+  the crate re-exports as `durable_workflow_laravel::durable_workflow`. See the
+  SDK's `docs/migrate-5-to-6.md` for the changes to application code.
 - `DurableWorkflowConfig` is `#[non_exhaustive]`, so a later release can add a
   setting without breaking applications. Start from
   `DurableWorkflowConfig::default()` or `DurableWorkflowConfig::from_env` and
