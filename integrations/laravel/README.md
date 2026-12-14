@@ -200,6 +200,7 @@ worker to start, then submit another request.
 | `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5`, at most `60` |
 | `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
 | `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | generated |
+| `avro_json` | `DURABLE_WORKFLOW_AVRO_JSON` | `false` |
 
 The first name in each row is canonical, and every Durable Workflow SDK and
 integration reads it. The other names are accepted aliases. A canonical name
@@ -219,6 +220,11 @@ web process can run without the worker credential. The worker uses `worker_token
 task polling and `control_token` (or `token`) for control-plane requests.
 The section's `Debug` output redacts every credential. An invalid setting stops the application
 at boot with a message that names it.
+
+`avro_json` opts both clients and the worker in to Avro JSON payloads where the Server advertises
+them, like the PHP package's `durable-workflow.avro_json` setting. Laravel reads `true`, `1`, `on`,
+`yes` and `(true)` as on. When it is off, or the Server doesn't advertise Avro JSON, every payload
+stays binary Avro.
 
 Change a setting in code with a config callback, which runs after the provider:
 

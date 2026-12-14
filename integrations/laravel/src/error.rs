@@ -17,7 +17,7 @@ pub enum Error {
         /// A configuration diagnostic for the application or worker.
         message: String,
         /// The original SDK error, available for programmatic inspection.
-        sdk_error: durable_workflow::Error,
+        sdk_error: Box<durable_workflow::Error>,
     },
     /// An active run reserves this workflow ID for a different workflow type.
     WorkflowIdReservedForType {
@@ -59,10 +59,8 @@ impl Error {
     #[must_use]
     pub fn sdk(&self) -> Option<&durable_workflow::Error> {
         match self {
-            Self::Sdk(error)
-            | Self::Runtime {
-                sdk_error: error, ..
-            } => Some(error),
+            Self::Sdk(error) => Some(error),
+            Self::Runtime { sdk_error, .. } => Some(sdk_error.as_ref()),
             _ => None,
         }
     }
@@ -201,7 +199,7 @@ impl RuntimeContext {
         };
         Error::Runtime {
             message,
-            sdk_error: source,
+            sdk_error: Box::new(source),
         }
     }
 }
