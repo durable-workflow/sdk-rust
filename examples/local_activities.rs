@@ -66,10 +66,11 @@ async fn main() -> Result<()> {
     println!(
         "{}",
         handle
-            .result(WorkflowResultOptions {
-                timeout: Duration::from_secs(30),
-                poll_interval: Duration::from_millis(100),
-            })
+            .result(
+                WorkflowResultOptions::new()
+                    .timeout(Duration::from_secs(30))
+                    .poll_interval(Duration::from_millis(100))
+            )
             .await?
     );
     Ok(())

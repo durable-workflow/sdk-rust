@@ -51,6 +51,7 @@ pub(super) fn assert_cancellation_scope_replay_supported(
 
 /// A delivery acknowledgment bound to one workflow task and durable run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CancellationDeliveryReceipt {
     pub task_id: String,
     pub run_id: String,
@@ -59,6 +60,7 @@ pub struct CancellationDeliveryReceipt {
 
 /// Delivery either commits or parks the parent until canonical child cleanup.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum CancellationDeliveryReply {
     Delivered(CancellationDeliveryReceipt),
     /// The current claim is completed. Return to polling without publishing
@@ -71,6 +73,7 @@ pub enum CancellationDeliveryReply {
 
 /// Successful renewal of the exact workflow-task claim with optional observation.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkflowTaskHeartbeat {
     pub task_id: String,
     pub workflow_task_attempt: u64,
@@ -314,6 +317,7 @@ impl CooperativeWorkflowTask {
 
 /// An explicit cooperative poll, including ordinary idle and stop outcomes.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct CooperativeWorkflowTaskPoll {
     pub task: Option<CooperativeWorkflowTask>,
     pub outcome: WorkerPollOutcome,
@@ -323,6 +327,7 @@ pub struct CooperativeWorkflowTaskPoll {
 
 /// Optional reason and runtime-owned cleanup limit for a cooperative request.
 #[derive(Clone, Debug, Default, Serialize)]
+#[non_exhaustive]
 pub struct CooperativeCancellationOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -330,8 +335,28 @@ pub struct CooperativeCancellationOptions {
     pub cleanup_timeout_seconds: Option<u64>,
 }
 
+impl CooperativeCancellationOptions {
+    /// No reason, and the Server's default cleanup limit.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// The reason recorded with the request.
+    pub fn reason(mut self, reason: impl Into<String>) -> Self {
+        self.reason = Some(reason.into());
+        self
+    }
+
+    /// How long, in seconds, the cancelled work may run its cleanup.
+    pub fn cleanup_timeout_seconds(mut self, seconds: u64) -> Self {
+        self.cleanup_timeout_seconds = Some(seconds);
+        self
+    }
+}
+
 /// The Server's original request identity and immutable cleanup deadline.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CancellationRequest {
     pub request_id: String,
     pub requested_at: String,
@@ -342,6 +367,7 @@ pub struct CancellationRequest {
 
 /// Acknowledgment of a request targeting the current durable run.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkflowCancellationRequest {
     pub workflow_id: String,
     pub run_id: String,
@@ -352,6 +378,7 @@ pub struct WorkflowCancellationRequest {
 /// Cancellation delivered at its committed authored call, with original identity.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("workflow cancellation {request_id} was requested", request_id = .request.request_id)]
+#[non_exhaustive]
 pub struct CooperativeCancellationRequested {
     pub request: CancellationRequest,
     pub delivery: CancellationDelivery,
@@ -386,6 +413,21 @@ fn text<'a>(value: &'a Value, field: &str) -> Result<&'a str> {
 }
 
 impl CancellationRequest {
+    /// A request with no history page token or authority context.
+    pub fn new(
+        request_id: impl Into<String>,
+        requested_at: impl Into<String>,
+        cleanup_deadline_at: impl Into<String>,
+    ) -> Self {
+        Self {
+            request_id: request_id.into(),
+            requested_at: requested_at.into(),
+            cleanup_deadline_at: cleanup_deadline_at.into(),
+            history_refresh_page_token: None,
+            context: None,
+        }
+    }
+
     /// Why this request was delivered, derived from its canonical context.
     ///
     /// An observation without a canonical context is an ordinary request.
@@ -463,6 +505,7 @@ pub enum CancellationCallKind {
 
 /// One committed delivery marker, bound to the original cancellation request.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct CancellationDelivery {
     pub request_id: String,
     pub sequence: u64,

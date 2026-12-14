@@ -120,21 +120,17 @@ async fn run_caller(
     } else {
         json!([operation])
     };
-    let options = if qualify_outcomes {
-        NexusServiceOptions {
-            target_namespace: input
-                .get(3)
-                .and_then(|value| value.as_str())
-                .map(str::to_owned),
-            idempotency_key: input
-                .get(2)
-                .and_then(|value| value.as_str())
-                .map(str::to_owned),
-            ..NexusServiceOptions::default()
-        }
-    } else {
-        NexusServiceOptions::default()
-    };
+    let mut options = NexusServiceOptions::new();
+    if qualify_outcomes {
+        options.target_namespace = input
+            .get(3)
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+        options.idempotency_key = input
+            .get(2)
+            .and_then(|value| value.as_str())
+            .map(str::to_owned);
+    }
     match ctx
         .call_nexus_service_with_options(endpoint, service, operation, options, arguments)
         .await
@@ -174,13 +170,12 @@ fn admission_options(
     let key = key
         .filter(|key| !key.is_empty())
         .ok_or_else(|| Error::WorkerLoop("expected original admission idempotency key".into()))?;
-    Ok(NexusServiceOptions {
-        mode,
-        wait_for,
-        idempotency_key: Some(key.to_owned()),
-        target_namespace: target_namespace.map(str::to_owned),
-        ..NexusServiceOptions::default()
-    })
+    let mut options = NexusServiceOptions::new()
+        .mode(mode)
+        .wait_for(wait_for)
+        .idempotency_key(key);
+    options.target_namespace = target_namespace.map(str::to_owned);
+    Ok(options)
 }
 
 async fn shutdown() {

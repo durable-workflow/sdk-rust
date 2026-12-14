@@ -126,8 +126,13 @@ async fn drive_reject() -> Outcome<Value> {
         "message": outcome.message, "exception": outcome.exception}}))
 }
 
+// Assigned rather than built with a struct literal, which `#[non_exhaustive]`
+// refuses from 6.0.0, so the fixture builds against 5.x baselines and 6.x.
 fn result_options() -> WorkflowResultOptions {
-    WorkflowResultOptions { poll_interval: Duration::from_millis(50), timeout: Duration::from_secs(20) }
+    let mut options = WorkflowResultOptions::default();
+    options.poll_interval = Duration::from_millis(50);
+    options.timeout = Duration::from_secs(20);
+    options
 }
 
 fn terminal(error: &Error) -> Value {
@@ -160,7 +165,9 @@ async fn lifecycle_case(mode: &str) -> Outcome<Value> {
         return expect_continued(&handle).await;
     }
     if mode == "cancel" {
-        handle.cancel(WorkflowCommandOptions { reason: Some("qualification cancellation".into()), request_id: None }).await?;
+        let mut cancel = WorkflowCommandOptions::default();
+        cancel.reason = Some("qualification cancellation".into());
+        handle.cancel(cancel).await?;
     }
     let error = handle.result(result_options()).await.expect_err("workflow must not complete");
     let observed = terminal(&error);

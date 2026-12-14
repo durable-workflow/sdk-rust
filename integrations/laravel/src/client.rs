@@ -579,10 +579,10 @@ impl WorkflowInstance {
     ///
     /// Returns the SDK's error, such as a closed run.
     pub async fn cancel(&self, reason: Option<&str>) -> Result<()> {
-        let options = WorkflowCommandOptions {
-            reason: reason.map(str::to_owned),
-            ..WorkflowCommandOptions::default()
-        };
+        let mut options = WorkflowCommandOptions::new();
+        if let Some(reason) = reason {
+            options = options.reason(reason);
+        }
         match &self.target {
             Target::Server(handle) => {
                 handle

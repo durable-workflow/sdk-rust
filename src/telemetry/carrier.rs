@@ -15,6 +15,7 @@ const SCHEMA: &str = "durable-workflow.trace-context";
 
 /// Fixed diagnostic values contain no carrier data or baggage names/values.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Diagnostic {
     /// Optional metadata is malformed, oversized, unsupported or misbound.
     Discarded,

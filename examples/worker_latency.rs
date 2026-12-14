@@ -108,10 +108,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     .start_workflow("bench.one-activity", &queue, &id, vec![payload.clone()])
                     .await?;
                 let result: String = handle
-                    .result_typed(WorkflowResultOptions {
-                        poll_interval: Duration::from_millis(5),
-                        timeout: Duration::from_secs(10),
-                    })
+                    .result_typed(
+                        WorkflowResultOptions::new()
+                            .poll_interval(Duration::from_millis(5))
+                            .timeout(Duration::from_secs(10)),
+                    )
                     .await?;
                 if result != payload {
                     return Err("echo result mismatch".into());

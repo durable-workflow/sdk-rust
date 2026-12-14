@@ -95,11 +95,12 @@ fn worker(client: Client, queue: &str, kind: &str, phase: &str) -> Worker {
     let mut worker = Worker::new(client, queue)
         .worker_id(format!("{queue}-{phase}"))
         .poll_timeout(Duration::from_secs(1))
-        .retry_policy(WorkerRetryPolicy {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(10),
-        });
+        .retry_policy(
+            WorkerRetryPolicy::new()
+                .max_retries(1)
+                .initial_backoff(Duration::from_millis(10))
+                .max_backoff(Duration::from_millis(10)),
+        );
     worker.register_workflow(kind, |ctx, _| async move {
         for step in 0..3 {
             ctx.logger().info(&format!("step-{step}"));
@@ -462,10 +463,7 @@ async fn published_logging_emits_once_per_committed_step_across_cold_worker_proc
         assert_eq!(event_count(&history, "WorkflowFailed"), 0);
     }
     let result = handle
-        .result(WorkflowResultOptions {
-            timeout: Duration::from_secs(5),
-            ..Default::default()
-        })
+        .result(WorkflowResultOptions::new().timeout(Duration::from_secs(5)))
         .await
         .unwrap();
     assert_eq!(result, json!({"steps":3}));

@@ -104,10 +104,7 @@ async fn workflow_code_signals_other_workflows_durably() {
             })
             .await
     });
-    let options = WorkflowResultOptions {
-        timeout: Duration::from_secs(60),
-        ..Default::default()
-    };
+    let options = WorkflowResultOptions::new().timeout(Duration::from_secs(60));
     macro_rules! result {
         ($handle:expr) => {
             tokio::select! {

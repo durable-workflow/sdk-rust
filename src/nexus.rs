@@ -38,6 +38,7 @@ pub(super) fn runtime_supports(capabilities: Option<&Value>) -> bool {
 /// The catalog operation's execution mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NexusOperationMode {
     #[default]
     Sync,
@@ -47,6 +48,7 @@ pub enum NexusOperationMode {
 /// Resume from durable admission or wait for the committed service result.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum NexusWaitFor {
     Accepted,
     #[default]
@@ -55,6 +57,7 @@ pub enum NexusWaitFor {
 
 /// Optional routing and waiting policy for an authored Nexus call.
 #[derive(Clone, Debug, Default)]
+#[non_exhaustive]
 pub struct NexusServiceOptions {
     pub target_namespace: Option<String>,
     pub idempotency_key: Option<String>,
@@ -74,6 +77,7 @@ impl NexusServiceOptions {
 
 /// The original durable service identity and its observed outcome.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct NexusOperationResult {
     pub service_call_id: String,
     pub status: String,
@@ -86,6 +90,7 @@ pub struct NexusOperationResult {
 /// A committed service failure delivered at the original authored call.
 #[derive(Clone, Debug, PartialEq, Error)]
 #[error("Nexus service operation {status}: {message}")]
+#[non_exhaustive]
 pub struct NexusOperationFailure {
     pub service_call_id: Option<String>,
     pub status: String,

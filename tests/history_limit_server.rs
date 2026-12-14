@@ -86,10 +86,7 @@ async fn published_worker_fails_an_over_budget_fanout_once_and_keeps_working() {
             })
             .await
     });
-    let options = WorkflowResultOptions {
-        timeout: Duration::from_secs(60),
-        ..Default::default()
-    };
+    let options = WorkflowResultOptions::new().timeout(Duration::from_secs(60));
 
     // 40 activities with 4 KB arguments: about 160 KB of ActivityScheduled
     // history in one completion, far under the completion cap but over the

@@ -173,10 +173,11 @@ async fn main() -> Result<()> {
     }
 
     let result: GreetingWorkflowResult = handle
-        .result_typed(WorkflowResultOptions {
-            poll_interval: Duration::from_millis(500),
-            timeout: Duration::from_secs(30),
-        })
+        .result_typed(
+            WorkflowResultOptions::new()
+                .poll_interval(Duration::from_millis(500))
+                .timeout(Duration::from_secs(30)),
+        )
         .await?;
 
     if result.name != request.name || !result.intentional_activity_failure {

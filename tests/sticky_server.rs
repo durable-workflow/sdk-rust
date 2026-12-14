@@ -494,17 +494,19 @@ async fn cached_cancellation_keeps_canonical_delivery_and_resumes_cold_cleanup()
     }
     assert_eq!(original.sticky_cache_metrics().unwrap().entries, 1);
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(30),
-            reason: Some("cache qualification".into()),
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new()
+                .cleanup_timeout_seconds(30)
+                .reason("cache qualification"),
+        )
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(60),
-            reason: Some("duplicate".into()),
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new()
+                .cleanup_timeout_seconds(60)
+                .reason("duplicate"),
+        )
         .await
         .unwrap();
     assert!(duplicate.duplicate);

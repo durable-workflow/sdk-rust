@@ -80,10 +80,7 @@ async fn published_worker_completes_inline_fanout_and_fails_an_oversized_batch()
             })
             .await
     });
-    let options = WorkflowResultOptions {
-        timeout: Duration::from_secs(90),
-        ..Default::default()
-    };
+    let options = WorkflowResultOptions::new().timeout(Duration::from_secs(90));
     let normal = client
         .start_workflow(
             "limits.fanout",

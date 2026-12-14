@@ -20,6 +20,7 @@ const CONTROL_PLANE_VERSION_HEADER: &str = "X-Durable-Workflow-Control-Plane-Ver
 
 /// HTTP method of a [`RawRequest`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum RawMethod {
     Get,
     Post,

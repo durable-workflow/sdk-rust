@@ -95,10 +95,7 @@ async fn unadvertised_nexus_calls_fail_once_or_fall_back() {
             })
             .await
     });
-    let options = WorkflowResultOptions {
-        timeout: Duration::from_secs(60),
-        ..Default::default()
-    };
+    let options = WorkflowResultOptions::new().timeout(Duration::from_secs(60));
 
     let uncaught = client
         .start_workflow(UNCAUGHT, &queue, &format!("{queue}-uncaught"), json!([]))

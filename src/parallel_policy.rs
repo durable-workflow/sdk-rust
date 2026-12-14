@@ -10,6 +10,7 @@ const CAUSE: &str = "parallel_group_cancellation";
 /// Failure behavior for an explicitly qualified durable parallel group.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum ParallelFailurePolicy {
     /// Raise the first failure in recorded event order.
     Propagate,

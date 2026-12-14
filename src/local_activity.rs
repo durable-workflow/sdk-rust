@@ -36,6 +36,7 @@ pub const DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT: Duration = Duration::fr
 /// [`DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT`]; an explicit timeout of
 /// any kind replaces that default.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct LocalActivityOptions {
     pub retry_policy: Option<ActivityRetryPolicy>,
     pub start_to_close_timeout: Option<Duration>,
