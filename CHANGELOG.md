@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [5.16.0] - 2026-12-14
+
 Avro JSON keeps map order (durable-workflow/server#1794). A worker lists the
 version 2 response flags where a Native Server (3.57.0 and later) advertises
 them, and reads every Avro JSON answer back to the stored bytes.
@@ -125,6 +127,7 @@ supported patch IDs to 5.14.0 before flag authoring is turned on.
   recorded against such a Server, so a refused call takes the same path
   offline. Offline replay still treats Nexus calls as runnable by default.
 
+[5.16.0]: https://github.com/durable-workflow/sdk-rust/compare/5.15.0...5.16.0
 [5.15.0]: https://github.com/durable-workflow/sdk-rust/compare/5.14.0...5.15.0
 [5.14.0]: https://github.com/durable-workflow/sdk-rust/compare/5.13.0...5.14.0
 
