@@ -16,7 +16,7 @@ from typing import Any
 
 
 ROOT = Path(__file__).resolve().parents[2]
-EXPECTED_MSRV = "1.86"
+EXPECTED_MSRV = "1.89"
 
 
 class VerificationError(RuntimeError):

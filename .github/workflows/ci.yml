@@ -137,10 +137,10 @@ jobs:
         run: python scripts/ci/test-ci-concurrency.py
       - name: Check APT retries are off before networked APT (CVE-2026-109518)
         run: python scripts/ci/test-apt-no-retries.py
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Check out the reviewed payload recovery contract
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
@@ -200,7 +200,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        rust: ['1.86.0', 'stable']
+        rust: ['1.89.0', 'stable']
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
@@ -255,14 +255,14 @@ jobs:
       - name: Check the Error size bound with serde_json preserve_order
         if: ${{ matrix.rust == 'stable' }}
         run: cargo test --locked --features serde_json/preserve_order --test error_size
-      - name: Check explicit Rust 1.86 compatibility without default features
-        if: ${{ matrix.rust == '1.86.0' }}
-        run: cargo check --locked --no-default-features --features msrv-1-86
+      - name: Check Rust 1.89 compatibility without default features
+        if: ${{ matrix.rust == '1.89.0' }}
+        run: cargo check --locked --no-default-features
       - name: Check modern native host dependency composition
         if: ${{ matrix.rust == 'stable' }}
         run: scripts/ci/check-native-composition.sh
       - name: Qualify ready-age metrics against the published native Server
-        if: ${{ matrix.rust == '1.86.0' }}
+        if: ${{ matrix.rust == '1.89.0' }}
         run: python3 scripts/ci/qualify-worker-metrics.py
       - name: Save trusted Rust test dependencies
         if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.rust-cache.outputs.cache-hit != 'true' }}
@@ -296,10 +296,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,composer,curl,git,cargo
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Require the official Apache Avro encoder
         run: |
           python3 scripts/ci/verify-official-avro-encoder.py
@@ -340,10 +340,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Build and check the documentation
         env:
           RUSTDOCFLAGS: -D warnings --html-in-header docs/analytics-head.html
@@ -387,10 +387,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Install release tooling
         run: scripts/ci/install-release-tooling.sh "${RUNNER_TEMP}/release-tooling"
       - name: Build and verify the publishable crate
@@ -487,10 +487,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Start isolated Server stack
         run: |
           docker compose up -d --build --wait --wait-timeout 300 server worker
@@ -578,10 +578,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Start the exact published runtime
         run: |
           docker compose up -d --wait --wait-timeout 300 server worker ack-proxy
@@ -708,10 +708,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Start the published native Server with a lowered history budget
         run: |
           docker pull "$SERVER_IMAGE"
@@ -799,10 +799,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
+      - name: Install Rust 1.89
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
-          toolchain: 1.86.0
+          toolchain: 1.89.0
       - name: Start the published native Server
         run: |
           docker pull "$SERVER_IMAGE"

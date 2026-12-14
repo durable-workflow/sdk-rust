@@ -11,7 +11,7 @@ adds final completion and timeout checks.
 
 Set `DURABLE_WORKFLOW_SERVER_URL` to the isolated Server, configured with the
 disposable token `test-token` and namespace `default`. Build and execute in a
-Rust 1.86 container as UID/GID 1000:1000:
+Rust 1.89 container as UID/GID 1000:1000:
 
 ```sh
 cargo build --locked --manifest-path tests/fixtures/grouped-condition-worker-consumer/Cargo.toml --target-dir target

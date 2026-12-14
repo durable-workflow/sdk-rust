@@ -47,8 +47,10 @@ jobs:
         uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
         with:
           clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.86
-        uses: dtolnay/rust-toolchain@4d407b29186a635f0cc27475ef0bc0ae605a8866  # 1.86.0
+      - name: Install Rust 1.89
+        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
+        with:
+          toolchain: 1.89.0
       - name: Install isolated approval verification tooling
         run: scripts/ci/install-release-tooling.sh "${RUNNER_TEMP}/release-tooling"
       - name: Build and check the published documentation

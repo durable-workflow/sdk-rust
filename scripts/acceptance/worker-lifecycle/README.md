@@ -32,13 +32,13 @@ retained receipt name in `.github/workflows/worker-lifecycle.yml`.
 `test_release_pin.py`, which CI runs on every pull request, fails a release
 prep that would leave it behind the newest earlier release.
 
-Build the fixture consumer with Rust 1.86. The fixture manifest pins 5.5.0
+Build the fixture consumer with Rust 1.89. The fixture manifest pins 5.5.0
 for the published counterfactual. To test the candidate, copy `fixture/`
 to a scratch directory and replace the registry dependency with a path to
 the SDK checkout. Use separate target directories for the two executables.
 
 ```sh
-cargo +1.86.0 build --manifest-path fixture/Cargo.toml --jobs 2
+cargo +1.89.0 build --manifest-path fixture/Cargo.toml --jobs 2
 python3 drain.py --binary fixture/target/debug/worker-lifecycle-fixture \
   --corpus "$CORPUS_CHECKOUT" --sdk-artifact "$SDK_ARCHIVE" \
   --sdk-version 5.5.0 --case sigterm_drain --receipt worker-lifecycle.json

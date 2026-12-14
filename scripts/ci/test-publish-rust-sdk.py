@@ -98,7 +98,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
                         "credential": bool(os.environ.get("CARGO_REGISTRY_TOKEN")),
                     }) + "\n")
             if command == "-V":
-                print(f'cargo {os.environ.get("MOCK_CARGO_VERSION", "1.86.0")} (adf9b6ad1 2025-02-28)')
+                print(f'cargo {os.environ.get("MOCK_CARGO_VERSION", "1.89.0")} (c24e10642 2025-06-23)')
                 raise SystemExit(0)
             manifest = Path(sys.argv[sys.argv.index("--manifest-path") + 1])
             package = tomllib.loads(manifest.read_text(encoding="utf-8"))["package"]
@@ -173,7 +173,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
             "rustc",
             r"""
             #!/usr/bin/env python3
-            print("rustc 1.86.0 (05f9846f8 2025-03-31)")
+            print("rustc 1.89.0 (29483883e 2025-08-04)")
             """,
         )
         self._write_executable(
@@ -413,7 +413,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
             "package": {"package": "durable-workflow", "version": PACKAGE_VERSION, "commit": RELEASE_COMMIT,
                         "crate_sha256": digest, "crate_sha256_after_cells": digest, "files": files,
                         "file_list_sha256": file_list, "vcs_info": {"git": {"sha1": RELEASE_COMMIT}, "path_in_vcs": ""},
-                        "cargo_version": "cargo 1.86.0 (adf9b6ad1 2025-02-28)"},
+                        "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)"},
             "crate": {"sha256": digest, "lock_checksum": digest, "source_commit": RELEASE_COMMIT,
                       "registry_published": False, "baselines": {"pass": True}},
             "cells": {name: {"outcome": "pass", "cluster_info": {"version": "3.0.5"}} for name in ("lifecycle", "deadline")},
@@ -426,7 +426,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
             "version": PACKAGE_VERSION,
             "commit": RELEASE_COMMIT,
             "crate_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            "cargo_version": "1.86.0",
+            "cargo_version": "1.89.0",
             "files": files,
             "file_list_sha256": file_list,
             "acceptance": {**ACCEPTANCE, "summary_sha256": hashlib.sha256(summary).hexdigest()},
@@ -1014,7 +1014,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
             protocol["legacy_search_attribute_history"],
         )
         self.assertTrue(evidence["registry_verified"])
-        self.assertEqual("1.86", evidence["fresh_consumer"]["rust_version"])
+        self.assertEqual("1.89", evidence["fresh_consumer"]["rust_version"])
         self.assertEqual(
             f'durable-workflow = "={PACKAGE_VERSION}"',
             evidence["fresh_consumer"]["exact_dependency"],
@@ -1206,7 +1206,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
         # redirected by an in-repo toolchain file.
         for step in self._steps(publish):
             if "publish-rust-sdk.sh" in step:
-                self.assertIn("RUSTUP_TOOLCHAIN: 1.86.0", step)
+                self.assertIn("RUSTUP_TOOLCHAIN: 1.89.0", step)
         # The handed-off .crate is digest-bound before any other use.
         steps = self._steps(publish)
         self.assertIn("uses: actions/download-artifact@", steps[1])

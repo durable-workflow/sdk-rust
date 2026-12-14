@@ -24,8 +24,8 @@ import run  # noqa: E402
 
 TOKEN = '0123456789abcdef'
 FOREIGN = 'fedcba9876543210'
-RUST = 'rust:1.86-bookworm'
-BUILD_STDOUT = 'rustc 1.86.0\ncargo 1.86.0\n'
+RUST = 'rust:1.89-bookworm'
+BUILD_STDOUT = 'rustc 1.89.0\ncargo 1.89.0\n'
 
 
 def done(command, returncode=0, stdout='', stderr=''):
@@ -196,7 +196,7 @@ class BuildContainerBounds(HarnessRun):
         self.assertNotIn('--privileged', command)
         self.assertEqual([command[i + 1] for i, a in enumerate(command) if a in ('-v', '--mount')],
                          ['%s:/work' % self.fixture])
-        self.assertEqual(result['toolchain'], ['rustc 1.86.0', 'cargo 1.86.0'])
+        self.assertEqual(result['toolchain'], ['rustc 1.89.0', 'cargo 1.89.0'])
         self.assertEqual((self.fixture / 'build.stdout').read_text(), BUILD_STDOUT)
 
     def test_cpus_follow_jobs_with_a_floor_of_one(self):
@@ -791,7 +791,7 @@ class MainOutcome(unittest.TestCase):
 # ---------------------------------------------------------------------------
 
 VERSION = '4.11.2'
-CARGO_V = 'cargo 1.86.0 (adf9b6ad1 2025-02-28)'
+CARGO_V = 'cargo 1.89.0 (c24e10642 2025-06-23)'
 SOURCE_MANIFEST = ('[package]\nname = "durable-workflow"\nversion = "%s"\nedition = "2021"\n\n'
                    '[package.metadata.durable-workflow]\nproduct-train = "%s"\n'
                    'supported-server-versions = "2.0.0"\n'
@@ -899,12 +899,12 @@ class FakeCargo:
         if self.tamper_install:
             self.tamper_install(entry)
         write_binary(work)(command)
-        return 'rustc 1.86.0\n' + self.cargo + '\n'
+        return 'rustc 1.89.0\n' + self.cargo + '\n'
 
 
 def package_args(checkout, commit, **overrides):
     values = dict(package_from=checkout, package_commit=commit, expect_version=VERSION, expect_package_sha256=None,
-                  package_cargo_version='1.86.0', rust_image=RUST, jobs=2, baselines='required',
+                  package_cargo_version='1.89.0', rust_image=RUST, jobs=2, baselines='required',
                   expected_baselines={'2': '2.0.0', '3': '3.0.2'})
     values.update(overrides)
     return argparse.Namespace(**values)
@@ -1241,7 +1241,7 @@ class PrePublicationOutcome(unittest.TestCase):
         self.assertEqual(approval['schema'], run.APPROVAL_SCHEMA)
         for key in ('package', 'version', 'commit', 'crate_sha256', 'files', 'file_list_sha256'):
             self.assertEqual(approval[key], self.identity[key])
-        self.assertEqual(approval['cargo_version'], '1.86.0')
+        self.assertEqual(approval['cargo_version'], '1.89.0')
         self.assertEqual(sorted(approval['acceptance']), sorted([
             'summary_sha256', 'harness_commit', 'server_index', 'executed_manifest', 'platform',
             'expected_server_version', 'expected_revision', 'expected_release_tag', 'cluster_versions',

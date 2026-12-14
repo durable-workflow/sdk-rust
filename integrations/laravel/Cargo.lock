@@ -900,11 +900,6 @@ dependencies = [
  "chacha20poly1305",
  "futures-util",
  "getrandom 0.3.4",
- "icu_collections",
- "icu_locale_core",
- "icu_normalizer",
- "icu_properties",
- "icu_provider",
  "jiff 1.0.3",
  "opentelemetry",
  "opentelemetry_sdk",
@@ -922,7 +917,6 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots",
- "yoke-derive",
  "zeroize",
 ]
 

@@ -56,7 +56,7 @@ class StableDocsTests(unittest.TestCase):
         }
         template = json.loads((Path(__file__).resolve().parents[2] / "release/approved-packages/4.11.2.json").read_bytes())
         acceptance = copy.deepcopy(template["acceptance"])
-        self.approval.update(cargo_version="1.86.0", acceptance=acceptance)
+        self.approval.update(cargo_version="1.89.0", acceptance=acceptance)
         self.summary = {
             "mode": "pre-publication", "outcome": "pass", "checks_outcome": "pass",
             "cleanup": {"pass": True, "errors": [], "local_leftovers": [], "leftover_containers": [], "leftover_networks": []},
@@ -66,7 +66,7 @@ class StableDocsTests(unittest.TestCase):
             "package": {"package": "durable-workflow", "version": VERSION, "commit": COMMIT,
                         "vcs_info": {"git": {"sha1": COMMIT}, "path_in_vcs": ""},
                         "crate_sha256": self.approval["crate_sha256"], "crate_sha256_after_cells": self.approval["crate_sha256"],
-                        "files": self.approval["files"], "file_list_sha256": self.approval["file_list_sha256"], "cargo_version": "cargo 1.86.0 (fixture)"},
+                        "files": self.approval["files"], "file_list_sha256": self.approval["file_list_sha256"], "cargo_version": "cargo 1.89.0 (fixture)"},
             "crate": {"sha256": self.approval["crate_sha256"], "lock_checksum": self.approval["crate_sha256"], "source_commit": COMMIT, "registry_published": False, "baselines": {"pass": True}},
             "cells": {name: {"outcome": "pass", "cluster_info": {"version": acceptance["expected_server_version"]}} for name in acceptance["cells"]},
         }
