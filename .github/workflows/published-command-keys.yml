@@ -128,7 +128,7 @@ jobs:
       SERVER_VERSION: ${{ inputs.server_version }}
       SERVER_REVISION: ${{ inputs.server_revision }}
       CONTAINER_PREFIX: sdk-rust-native-ci
-      RUST_IMAGE: rust@sha256:300ec56abce8cc9448ddea2172747d048ed902a3090e6b57babb2bf19f754081
+      RUST_IMAGE: rust@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff
       PYTHON_IMAGE: python@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6

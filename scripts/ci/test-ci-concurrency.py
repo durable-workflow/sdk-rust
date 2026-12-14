@@ -95,7 +95,7 @@ class ConcurrencyTest(unittest.TestCase):
             if job == GATE:
                 continue
             with self.subTest(job=job):
-                matrix = {'rust': '1.86.0'} if job == 'test' else None
+                matrix = {'rust': '1.89.0'} if job == 'test' else None
                 (a, cancel_pr), (b, _), (main_a, cancel_main), (main_b, _), (dispatch, cancel_dispatch) = self.resolve(job, [
                     context('pull_request', 'refs/pull/7/merge', 'a' * 40, matrix),
                     context('pull_request', 'refs/pull/7/merge', 'b' * 40, matrix),
@@ -125,7 +125,7 @@ class ConcurrencyTest(unittest.TestCase):
                 self.assertNotIn('github.job', group)
                 self.assertIn(f'-{job}-', literal_text(group))
                 self.assertTrue(group.startswith('${{ github.workflow }}-'), group)
-                matrix = {'rust': '1.86.0'} if job == 'test' else None
+                matrix = {'rust': '1.89.0'} if job == 'test' else None
                 (ci, _), (renamed, _) = self.resolve(job, [
                     context('pull_request', 'refs/pull/7/merge', 'a' * 40, matrix),
                     context('pull_request', 'refs/pull/7/merge', 'a' * 40, matrix, 'Other'),
@@ -152,7 +152,7 @@ class ConcurrencyTest(unittest.TestCase):
                 pr = context('pull_request', 'refs/pull/7/merge', 'a' * 40, matrix)
                 groups[(job, rust)] = self.resolve(job, [pr])[0][0]
         self.assertEqual(len(groups), len(set(groups.values())), groups)
-        self.assertIn(('test', '1.86.0'), groups)
+        self.assertIn(('test', '1.89.0'), groups)
         self.assertIn(('test', 'stable'), groups)
 
     def test_groups_do_not_collide_with_other_workflows(self):

@@ -44,7 +44,9 @@ jobs:
       - uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7 # clean-trust
         with:
           clients: python,cargo,curl,git
-      - uses: dtolnay/rust-toolchain@4d407b29186a635f0cc27475ef0bc0ae605a8866 # 1.86.0
+      - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
+        with:
+          toolchain: 1.89.0
       # The runner gives docker run 25 seconds, which an image pull can exceed.
       - name: Pull the Native images
         run: |

@@ -49,11 +49,11 @@ BUILD_CLIENT_TIMEOUT = 3600
 # late-starting history checks. It remains effective if this client dies.
 CELL_WALL_SECONDS = 600
 CELL_KILL_AFTER_SECONDS = 10
-# Pre-publication mode. The release workflow packages with Rust 1.86.0, and a
+# Pre-publication mode. The release workflow packages with Rust 1.89.0, and a
 # different Cargo writes different archive bytes, so packaging here must use the
 # same Cargo release.
 PACKAGE_NAME = 'durable-workflow'
-PACKAGE_CARGO_VERSION = '1.86.0'
+PACKAGE_CARGO_VERSION = '1.89.0'
 CRATES_IO_SOURCE = 'registry+https://github.com/rust-lang/crates.io-index'
 # Files Cargo writes into the archive instead of copying them from the commit.
 GENERATED_PACKAGE_FILES = ('.cargo_vcs_info.json', 'Cargo.toml')
@@ -316,7 +316,7 @@ def parse_args(argv=None):
     parser.add_argument('--baselines-control', type=cli_path,
                         help='a Cargo.toml that must pass the required-map check (positive control)')
     parser.add_argument('--source-tag', help='git tag the crate must match (default: the crate version)')
-    parser.add_argument('--rust-image', default='rust:1.86-bookworm')
+    parser.add_argument('--rust-image', default='rust:1.89-bookworm')
     parser.add_argument('--python-image', default='python:3.12-bookworm')
     parser.add_argument('--cells', default='lifecycle,deadline')
     parser.add_argument('--jobs', type=int, default=2, help='cargo build jobs (lab machines: keep at 2)')

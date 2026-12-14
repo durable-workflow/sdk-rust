@@ -509,7 +509,7 @@ This is an example, not another release.
                         "commit": COMMIT, "crate_sha256": digest, "crate_sha256_after_cells": digest,
                         "files": files, "file_list_sha256": file_list_sha256(files),
                         "vcs_info": {"git": {"sha1": COMMIT}, "path_in_vcs": ""},
-                        "cargo_version": "cargo 1.86.0 (adf9b6ad1 2025-02-28)"},
+                        "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)"},
             "crate": {"mode": "pre-publication", "sha256": digest, "lock_checksum": digest, "source_commit": COMMIT,
                       "registry_published": False, "baselines": {"pass": True}},
             "cells": {name: {"cell": name, "outcome": "pass", "cluster_info": {"version": "3.0.5"}}
@@ -533,7 +533,7 @@ This is an example, not another release.
             "version": self.package["version"],
             "commit": COMMIT,
             "crate_sha256": hashlib.sha256(archive.read_bytes()).hexdigest(),
-            "cargo_version": "1.86.0",
+            "cargo_version": "1.89.0",
             "files": files,
             "file_list_sha256": file_list_sha256(files),
             "acceptance": {**ACCEPTANCE, "summary_sha256": hashlib.sha256(self.summary).hexdigest()},
@@ -549,7 +549,7 @@ This is an example, not another release.
     def test_approved_archive_binds_checksum_files_commit_version_and_cargo(self) -> None:
         archive = self.archive()
         identity = verify_approved_archive(
-            archive, MANIFEST, CHANGELOG, COMMIT, self.approval_bytes(archive), self.summary, "1.86.0"
+            archive, MANIFEST, CHANGELOG, COMMIT, self.approval_bytes(archive), self.summary, "1.89.0"
         )
         self.assertEqual(hashlib.sha256(archive.read_bytes()).hexdigest(), identity["approval"]["crate_sha256"])
         self.assertEqual(COMMIT, identity["approval"]["commit"])
@@ -611,7 +611,7 @@ This is an example, not another release.
             "cells": {"lifecycle": {"cluster_info": {"version": "3.0.5"}},
                       "deadline": {"cluster_info": {"version": "3.0.5"}}},
             "package": {"package": "durable-workflow", "version": "4.11.2", "commit": COMMIT,
-                        "crate_sha256": "a" * 64, "cargo_version": "cargo 1.86.0 (adf9b6ad1 2025-02-28)",
+                        "crate_sha256": "a" * 64, "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)",
                         "files": files, "file_list_sha256": file_list_sha256(files)},
         }
         candidate = harness.approval_candidate(summary, b"{}")
@@ -961,14 +961,14 @@ This is an example, not another release.
         for arguments in (
             ["--approval-repository", str(repository)],
             ["--approval-repository", str(repository), *base],
-            [*base, "--expected-vcs-commit", COMMIT, "--cargo-version", "1.86.0"],
+            [*base, "--expected-vcs-commit", COMMIT, "--cargo-version", "1.89.0"],
             ["--archive", archive.name, "--expected-vcs-commit", COMMIT],
             ["--check-paths", *base],
         ):
             with self.subTest(arguments=arguments):
                 self.assertEqual(2, self.cli(*arguments).returncode)
         result = self.cli(*base, "--expected-vcs-commit", COMMIT,
-                          "--approval-repository", str(repository), "--cargo-version", "1.86.0")
+                          "--approval-repository", str(repository), "--cargo-version", "1.89.0")
         self.assertEqual(0, result.returncode, result.stderr)
         identity = json.loads(result.stdout)
         self.assertEqual(COMMIT, identity["approval"]["commit"])

@@ -164,7 +164,7 @@ if ((10#$package_major < 2)); then
     printf 'Rust SDK publication refuses unsupported pre-2.0 package version: %s\n' "$package_version" >&2
     exit 1
 fi
-if [[ "$package_rust_version" != "1.86" ]]; then
+if [[ "$package_rust_version" != "1.89" ]]; then
     printf 'unexpected Rust SDK minimum Rust version: %s\n' "$package_rust_version" >&2
     exit 1
 fi

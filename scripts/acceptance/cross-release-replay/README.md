@@ -1,7 +1,7 @@
 # Rust cross-release replay
 
 The release gate builds the approved `durable-workflow` archive and its
-closest lower non-yanked stable crates.io version as separate Rust 1.86
+closest lower non-yanked stable crates.io version as separate Rust 1.89
 consumers. It checks the predecessor's registry checksum against the retained
 set in the [shared corpus](https://github.com/durable-workflow/.github/tree/main/conformance/cross-release-replay)
 before building either worker. Each Cargo build uses two jobs.
@@ -19,7 +19,7 @@ first activity-result boundary. The isolated Native run retains the genuine
 history and the SDK reports the same command mismatch as offline replay.
 
 To qualify a crate locally, use Linux with Docker, Python 3.12 or later and
-Rust 1.86.0. Provide the exact archive that passed the ordinary release gate.
+Rust 1.89.0. Provide the exact archive that passed the ordinary release gate.
 For the historical 5.4.0/5.5.0 pair, use the published 5.5.0 archive as the
 candidate.
 

@@ -175,8 +175,8 @@ def main():
     version = RELEASE.fullmatch(args.version)
     if not (version and re.fullmatch("[a-f0-9]{40}", args.revision) and re.fullmatch("[a-f0-9]{64}", args.checksum)):
         parser.error("expected an exact SDK version, source revision and approved archive SHA-256")
-    if not subprocess.check_output(["rustc", "--version"], text=True).startswith("rustc 1.86.0 "):
-        raise RuntimeError("cross-release consumer builds require Rust 1.86.0")
+    if not subprocess.check_output(["rustc", "--version"], text=True).startswith("rustc 1.89.0 "):
+        raise RuntimeError("cross-release consumer builds require Rust 1.89.0")
     corpus = args.corpus.resolve()
     contract = corpus / "manifest.json"
     output = args.out.resolve()

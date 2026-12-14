@@ -220,7 +220,7 @@ commit with the same tree) produces a different package and will not match.
 2. **Package.** A bounded `--rm` container (same limits as the fixture build)
    runs `cargo package --locked --no-verify --list` and
    `cargo package --locked --no-verify`, with the source mounted read-only. The
-   container must report Cargo `--package-cargo-version` (default `1.86.0`,
+   container must report Cargo `--package-cargo-version` (default `1.89.0`,
    the release workflow's), because a different Cargo writes different bytes.
    `--no-verify` skips only Cargo's own test build. The archive is already
    written by then, and the offline fixture build compiles it.
@@ -260,7 +260,7 @@ whose checks and cleanup both pass writes `<work-dir>/approved-package.json`:
 {
   "schema": "durable-workflow.rust-sdk.approved-package/v1",
   "package": "durable-workflow", "version": "4.11.2", "commit": "<40 hex>",
-  "crate_sha256": "<64 hex>", "cargo_version": "1.86.0",
+  "crate_sha256": "<64 hex>", "cargo_version": "1.89.0",
   "files": ["..."], "file_list_sha256": "<64 hex>",
   "acceptance": {
     "summary_sha256": "<64 hex>", "harness_commit": "<40 hex>",
@@ -329,7 +329,7 @@ isolated by job, not by step:
    - Only then is the token minted, and only `cargo publish --locked
      --no-verify` sees it.
    - The tagged source is package data only. Cargo is pinned with
-     `RUSTUP_TOOLCHAIN=1.86.0`, and the publisher refuses an in-repo
+     `RUSTUP_TOOLCHAIN=1.89.0`, and the publisher refuses an in-repo
      `.cargo/config*` or `rust-toolchain*`.
 3. **`verify`** has no credential. The crates.io checksum and the downloaded
    archive must equal the approved SHA-256, and the downloaded archive must

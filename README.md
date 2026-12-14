@@ -4,7 +4,7 @@
 [![CI](https://github.com/durable-workflow/sdk-rust/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/durable-workflow/sdk-rust/actions/workflows/ci.yml)
 [![Crates.io](https://img.shields.io/crates/v/durable-workflow.svg)](https://crates.io/crates/durable-workflow)
 [![API docs](https://img.shields.io/badge/docs-rust.durable--workflow.com-0f766e.svg)](https://rust.durable-workflow.com/)
-[![Rust 1.86+](https://img.shields.io/badge/rust-1.86%2B-orange.svg)](https://github.com/durable-workflow/sdk-rust/blob/main/Cargo.toml)
+[![Rust 1.89+](https://img.shields.io/badge/rust-1.89%2B-orange.svg)](https://github.com/durable-workflow/sdk-rust/blob/main/Cargo.toml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://github.com/durable-workflow/sdk-rust/blob/main/LICENSE)
 
 `durable-workflow` is the first-party Rust client and worker SDK for
@@ -17,7 +17,7 @@ independently from Server.
 
 ## Install
 
-Rust `1.86` or newer is required.
+Rust `1.89` or newer is required.
 
 ```sh
 cargo add durable-workflow
@@ -2219,15 +2219,10 @@ Against an older Server they return `Error::SignalWithStartUnavailable` or
 
 ## Development
 
-Default builds enable `msrv-1-86`, which keeps the builder-macro dependency pin
-needed by fresh Rust 1.86 consumers. If you disable default features and still
-require Rust 1.86, explicitly enable `msrv-1-86`.
-
-A host on a newer compiler can omit that feature to compose the SDK with the
-native Server library and its newer official Avro dependency. Without the pin,
-fresh dependency resolution can require a newer compiler. The native composition
-check uses Rust 1.88 or later; this opt-out does not change SDK runtime APIs or
-protocol negotiation.
+The SDK requires Rust 1.89 or newer and pins no dependency to an exact version,
+so an application resolves `uuid`, `icu_*` and the other shared crates freely.
+`scripts/ci/check-native-composition.sh` checks that a host can also depend on
+the native Server library and its newer official Avro crate.
 
 ```sh
 cargo fmt --all --check

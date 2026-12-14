@@ -18,7 +18,7 @@ its own qualification and explicit version/digest record.
 ## Run
 
 Use a disposable state directory, a PHP CLI with `pcntl` and `posix`, Python 3.13
-and Rust 1.86 or later. Build this checkout's `nexus_cooperation` example into
+and Rust 1.89 or later. Build this checkout's `nexus_cooperation` example into
 `STATE/target`, install `composer.json` into `STATE/php` and `requirements.txt`
 into `STATE/python`. The state directory is an absolute path outside the checkout.
 Build current actors with the SDK lockfile at the repository root. Retain the

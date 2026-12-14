@@ -10,7 +10,7 @@ payload transport. Record its digest and this checkout SHA in the PR or release
 issue. For publication qualification, run the same example in a clean Cargo
 consumer with an exact registry dependency instead of a path override.
 
-From the repository root (Rust 1.86+, Docker Compose):
+From the repository root (Rust 1.89+, Docker Compose):
 
 ```sh
 cargo build --example runtime_payloads
