@@ -323,8 +323,11 @@ fn descendant_pending_ancestor_preserves_original_identity_and_range_without_cle
     }
 }
 
+/// Native prepares the outermost pending request. An intermediate scope that
+/// holds a request under a competing root keeps it, and the preparation
+/// records `CancellationScopeRequestConflicted` for it.
 #[test]
-fn descendant_pending_ancestor_cannot_bypass_competing_intermediate_request() {
+fn descendant_pending_selection_is_the_outermost_request_over_a_competing_root() {
     let fixtures: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/committed-scope-operation-projections.json"
     ))
@@ -346,10 +349,19 @@ fn descendant_pending_ancestor_cannot_bypass_competing_intermediate_request() {
         claim.workflow_id.as_deref().unwrap(),
     )
     .unwrap();
-    let error = committed
-        .pending_request_for_scope("desc-grandchild", &scopes)
-        .unwrap_err();
-    assert!(error.to_string().contains("original ancestor lineage"));
+    let prepared = fixtures["competing"]["scope_id"].as_str().unwrap();
+    for scope in ["desc-grandchild", "desc-child", prepared] {
+        let selected = committed
+            .pending_request_for_scope(scope, &scopes)
+            .unwrap()
+            .expect("a pending request");
+        assert_eq!(selected.context.scope_id(), prepared, "{scope}");
+    }
+    // A shielded scope is outside its parent's cancellation.
+    assert!(committed
+        .pending_request_for_scope("desc-shield-child", &scopes)
+        .unwrap()
+        .is_none());
 }
 
 #[test]

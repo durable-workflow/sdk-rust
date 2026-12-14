@@ -78,10 +78,22 @@ pub(super) fn boundary_scope_states(
         .ok_or_else(|| invalid("scope preparation lacks its frozen subtree"))?
     {
         let descendant = ScopedCancellationContext::from_value(&member["cancellation"])?;
-        if descendant.root_context() != context.root_context()
-            || !descendant.lineage().starts_with(context.lineage())
-            || states.contains_key(descendant.scope_id())
-        {
+        // A descendant extends its parent's request, unless it already held a
+        // request under another root: then it keeps that request, and its
+        // propagation is the recorded `CancellationScopeRequestConflicted`.
+        let parent = member["parent_scope_id"]
+            .as_str()
+            .and_then(|parent| states.get(parent))
+            .map(|(parent, _)| parent);
+        let kept_competing_root = member["propagation_history_event_id"].is_string()
+            && member["propagation_history_event_id"] != member["request_history_event_id"];
+        let extends_parent = parent.is_some_and(|parent| {
+            descendant.root_context() == parent.root_context()
+                && descendant.lineage().starts_with(parent.lineage())
+        });
+        let keeps_own_root = kept_competing_root
+            && parent.is_some_and(|parent| descendant.root_context() != parent.root_context());
+        if !(extends_parent || keeps_own_root) || states.contains_key(descendant.scope_id()) {
             return Err(invalid(
                 "scope descendant changes its original root or accepted lineage",
             ));
@@ -1189,6 +1201,11 @@ impl CommittedCancellationScopeHistory {
         Ok(committed)
     }
 
+    /// The request a call in `scope` delivers: the outermost undelivered
+    /// request of `scope` or an ancestor it is not shielded from. Native
+    /// prepares that request, and a descendant scope that already holds a
+    /// request under another root keeps it, with
+    /// `CancellationScopeRequestConflicted` recording the competing root.
     pub fn pending_request_for_scope<'a>(
         &'a self,
         scope: &str,
@@ -1203,21 +1220,9 @@ impl CommittedCancellationScopeHistory {
         let mut request = self.pending_requests.get(scope);
         while let Some(opening) = addresses.get(id).filter(|opening| !opening.shield_parent) {
             id = &opening.parent_scope_id;
-            let Some(ancestor) = self.pending_requests.get(id) else {
-                continue;
-            };
-            if request.is_some_and(|selected| {
-                ancestor.context.root_context() != selected.context.root_context()
-                    || !selected
-                        .context
-                        .lineage()
-                        .starts_with(ancestor.context.lineage())
-            }) {
-                return Err(invalid(
-                    "pending scope selection changes its original ancestor lineage",
-                ));
+            if let Some(ancestor) = self.pending_requests.get(id) {
+                request = Some(ancestor);
             }
-            request = Some(ancestor);
         }
         Ok(request)
     }

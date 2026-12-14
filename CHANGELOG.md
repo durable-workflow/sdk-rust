@@ -46,6 +46,17 @@ Native Server advertises `server_capabilities.cancellation_scopes` version 1
   always need the capability.
 - On a Server that advertises scopes, update-only workflow tasks run on runs
   with scope history. They never deliver a scope's cancellation.
+- A scope that already holds a request under another root, from workflow
+  code or a run cancellation, keeps it when an outer scope's or the run's
+  cancellation reaches it. A call in the scope delivers the outermost pending
+  request, as Native prepares it, and replay accepts the
+  `CancellationScopeRequestConflicted` that Native records. It no longer
+  fails with `pending scope selection changes its original ancestor lineage`.
+- Commands authored earlier in the same workflow task as a scope opening or a
+  scope delivery are committed through Native's `checkpoint` route first. A
+  side effect, marker, memo, activity, timer or child before an opening no
+  longer completes the task without the opening. Waits, local activities and
+  other completion-only commands still end the task before the opening.
 - `WorkflowEnvironment::replay` reads a scope history imported with
   `WorkflowHistory::from_export`. A history export bundle describes one run
   and omits the per-event namespace that the Worker API sends.
