@@ -1962,11 +1962,24 @@ def _is_line_comment(content: str) -> bool:
     return content.lstrip().startswith("//")
 
 
+def _is_exhaustiveness_attribute(content: str) -> bool:
+    # `#[non_exhaustive]` only stops other crates from building a type with a
+    # literal or matching it exhaustively. The crate's own code, and so how it
+    # consumes history and payloads, compiles and runs the same with or
+    # without it.
+    return content.strip() == "#[non_exhaustive]"
+
+
+def _is_type_only_line(content: str) -> bool:
+    return _is_line_comment(content) or _is_exhaustiveness_attribute(content)
+
+
 def _has_non_comment_change(root: Path, base_ref: str, matching: Sequence[str]) -> bool:
     """Whether a pattern-free guard's paths changed anything but line comments.
 
     A new file, a diff without text hunks (binary, mode or rename only) and
-    any changed line that is not a // comment all count as a change.
+    any changed line that is not a // comment or a `#[non_exhaustive]`
+    attribute all count as a change.
     """
     diff = _run(["git", "diff", "--no-ext-diff", "--no-color", base_ref, "--", *matching], root)
     untracked = set(_run(["git", "ls-files", "--others", "--exclude-standard"], root).splitlines())
@@ -1981,7 +1994,7 @@ def _has_non_comment_change(root: Path, base_ref: str, matching: Sequence[str]) 
             inside_hunk = True
         elif inside_hunk and line.startswith(("+", "-")):
             changed_lines += 1
-            if not _is_line_comment(line[1:]):
+            if not _is_type_only_line(line[1:]):
                 return True
     return changed_lines == 0
 
@@ -2115,7 +2128,7 @@ def _guard_matches(
             # --function-context supplies actual declarations below instead.
         elif inside_hunk and line.startswith(" "):
             content = line[1:]
-            if not _is_line_comment(content):
+            if not _is_type_only_line(content):
                 hunk_base.append(content)
                 hunk_current.append(content)
             stripped = content.lstrip()
@@ -2141,7 +2154,7 @@ def _guard_matches(
                 ]
                 enclosing_items.append((indentation, stripped))
         elif inside_hunk and line.startswith(("+", "-")):
-            if not _is_line_comment(line[1:]):
+            if not _is_type_only_line(line[1:]):
                 (hunk_base if line[0] == "-" else hunk_current).append(line[1:])
             if index in fresh_reexports:
                 continue
@@ -2150,7 +2163,7 @@ def _guard_matches(
             # change. Other production hunks in the same diff remain guarded.
             if test_module_indent is not None:
                 continue
-            if _is_line_comment(line[1:]):
+            if _is_type_only_line(line[1:]):
                 continue
             # A request-header selection does not change history consumption.
             # Keep history/replay guards for every other change in the same

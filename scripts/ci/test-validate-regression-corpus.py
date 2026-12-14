@@ -852,6 +852,48 @@ diff --git a/src/lib.rs b/src/lib.rs
         with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
             self.assertTrue(self._guard_matches(REPLAY_GUARD))
 
+    def test_non_exhaustive_attribute_on_replay_types_is_not_replay(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,6 +1,8 @@
+ #[derive(Debug)]
++#[non_exhaustive]
+ pub struct HistoryEvent {
+     pub event_type: String,
+ }
++#[non_exhaustive]
+ pub enum ReplayKind {
+     History,
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertFalse(self._guard_matches(REPLAY_GUARD))
+
+    def test_non_exhaustive_attribute_does_not_hide_a_field_change(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,4 +1,5 @@
++#[non_exhaustive]
+ pub struct HistoryEvent {
+-    pub event_type: String,
++    pub event_type: Option<String>,
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_other_attributes_stay_guarded(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,4 +1,5 @@
+ pub struct HistoryEvent {
++    #[serde(rename = "type")]
+     pub event_type: String,
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
     def test_unbalanced_or_function_boxes_stay_guarded(self) -> None:
         self.assertIsNone(VALIDATOR._without_boxing("Box::new(limit"))
         self.assertIsNone(VALIDATOR._without_boxing("Box<dyn Fn() -> History>"))
@@ -913,6 +955,18 @@ diff --git a/src/replay_clock.rs b/src/replay_clock.rs
  pub(super) enum Attestation {
 """
         self.assertFalse(self._pattern_free_guard_matches(diff))
+
+    def test_pattern_free_guard_ignores_non_exhaustive_attributes(self) -> None:
+        diff = """\
+diff --git a/src/replay_clock.rs b/src/replay_clock.rs
+@@ -1,3 +1,4 @@
+ #[derive(Debug)]
++#[non_exhaustive]
+ pub enum Attestation {
+"""
+        self.assertFalse(self._pattern_free_guard_matches(diff))
+        attribute_and_code = diff + "-const ENTRY: u8 = 1;\n+const ENTRY: u8 = 2;\n"
+        self.assertTrue(self._pattern_free_guard_matches(attribute_and_code))
 
     def test_pattern_free_guard_still_guards_code_new_files_and_hunkless_diffs(self) -> None:
         code = """\
