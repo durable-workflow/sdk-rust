@@ -35,10 +35,23 @@ fn queue() -> String {
     format!("rust-scope-{}", durable_workflow::Uuid::new_v4())
 }
 
+/// One Worker tick. These tests drive `run_once` without the heartbeat loop,
+/// so a Server that has marked the worker stale gets a fresh registration.
+async fn tick(worker: &Worker) {
+    match worker.run_once().await {
+        Ok(_) => {}
+        Err(error) if error.to_string().contains("stale_worker_registration") => {
+            eprintln!("re-registering a worker the Server marked stale");
+            worker.register().await.expect("re-registration");
+        }
+        Err(error) => panic!("actual Worker tick: {error:?}"),
+    }
+}
+
 async fn tick_until_closed(worker: &Worker, handle: &WorkflowHandle) -> Value {
     let result = tokio::time::timeout(Duration::from_secs(60), async {
         loop {
-            worker.run_once().await.expect("actual Worker tick");
+            tick(worker).await;
             if let Ok(result) = handle
                 .result_selected_run(
                     WorkflowResultOptions::new().timeout(Duration::from_millis(10)),
@@ -196,7 +209,7 @@ async fn server_scope_is_cancelled_after_a_signal_and_updates_run_beside_it() {
         let stop = stop.clone();
         tokio::spawn(async move {
             while !stop.load(std::sync::atomic::Ordering::SeqCst) {
-                worker.run_once().await.expect("actual Worker tick");
+                tick(&worker).await;
             }
         })
     };
@@ -245,7 +258,20 @@ async fn server_scope_request_rides_a_continue_as_new_batch() {
         .await
         .unwrap();
     let first_run = handle.run_id.clone().unwrap();
-    let result = tick_until_closed(&worker, &handle).await;
+    // The chain's final outcome is the successor's.
+    let result = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tick(&worker).await;
+            if let Ok(result) = handle
+                .result(WorkflowResultOptions::new().timeout(Duration::from_millis(10)))
+                .await
+            {
+                return result;
+            }
+        }
+    })
+    .await
+    .expect("the continued chain closes within 60s");
     println!("continued result: {result}");
     let mut first = handle.clone();
     first.run_id = Some(first_run);

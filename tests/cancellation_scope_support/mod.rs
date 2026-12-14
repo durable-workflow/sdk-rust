@@ -115,7 +115,9 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         let abandon = scoped
             .activity_with_options(
                 STALLED,
-                ActivityOptions::new().cancellation_policy(CancellationPolicy::Abandon),
+                ActivityOptions::new()
+                    .schedule_to_close_timeout(Duration::from_secs(60))
+                    .cancellation_policy(CancellationPolicy::Abandon),
                 json!([]),
             )
             .await;

@@ -46,6 +46,9 @@ Native Server advertises `server_capabilities.cancellation_scopes` version 1
   always need the capability.
 - On a Server that advertises scopes, update-only workflow tasks run on runs
   with scope history. They never deliver a scope's cancellation.
+- `WorkflowEnvironment::replay` reads a scope history imported with
+  `WorkflowHistory::from_export`. A history export bundle describes one run
+  and omits the per-event namespace that the Worker API sends.
 
 ## [6.0.0] - 2026-12-14
 

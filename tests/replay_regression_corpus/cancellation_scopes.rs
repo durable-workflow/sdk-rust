@@ -3,7 +3,7 @@
 //! (durable-workflow/server#1800), replayed offline with the same workflow
 //! code (`tests/cancellation_scope_support`).
 //!
-//! Each fixture holds the run's history export. Replay must reach the
+//! Each fixture holds the run's history export bundle. Replay must reach the
 //! recorded scope request step before it delivers, raise the scoped
 //! cancellation at the recorded delivery, and finish with the recorded
 //! result. As on a Server without scopes, the same history is refused with

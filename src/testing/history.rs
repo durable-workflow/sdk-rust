@@ -18,6 +18,9 @@ pub struct WorkflowHistory {
     pub(super) replay_clock: Option<Value>,
     tracked: Option<Arc<crate::workflow_turn_replay::Replay>>,
     original_export: Option<Value>,
+    /// Imported from a single-run export bundle, whose events may omit the
+    /// namespace that the Worker API sends on every event.
+    pub(super) export_bundle: bool,
 }
 
 /// Wire revision to request for a portable workflow history export.
@@ -149,6 +152,7 @@ impl WorkflowHistory {
             ));
         }
         let mut history = Self::decode_body(body, true)?;
+        history.export_bundle = true;
         if let Some(supported_patch_ids) = supported_patch_ids {
             history.apply_committed_turns(body, supported_patch_ids)?;
         } else if crate::sdk_behavior_flags::contains_activation(history.events()) {
@@ -204,7 +208,9 @@ impl WorkflowHistory {
         if export["schema"] != HISTORY_EXPORT_SCHEMA {
             return Err(invalid("expected durable-workflow.v2.history-export"));
         }
-        Self::decode_body(export, false)
+        let mut history = Self::decode_body(export, false)?;
+        history.export_bundle = true;
+        Ok(history)
     }
 
     fn decode_body(export: &Value, allow_causes: bool) -> Result<Self> {
@@ -360,6 +366,7 @@ impl WorkflowHistory {
             replay_clock: None,
             tracked: None,
             original_export: None,
+            export_bundle: false,
         })
     }
 

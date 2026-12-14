@@ -169,7 +169,7 @@ impl WorkflowEnvironment {
         }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();
-        let scope_history = if worker.tracked_replay.is_some() {
+        let scope_history = if worker.tracked_replay.is_some() || history.export_bundle {
             crate::cancellation_scope::HistorySource::PortableExport
         } else {
             crate::cancellation_scope::HistorySource::Worker

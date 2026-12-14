@@ -313,22 +313,41 @@ fn cancellation_scope_authoring_all_supported_operation_futures_keep_creation_co
         panic!("scope must replay");
     };
     let mut activity = scoped.activity("remote", json!([]));
-    let mut child =
-        scoped.start_child_workflow("child", ChildWorkflowOptions::new("queue"), json!([]));
+    let mut timer = scoped.sleep(Duration::from_secs(1));
+    assert!(poll(&mut activity).is_pending());
+    assert!(poll(&mut timer).is_pending());
+    // Native's scope contract refuses waits before anything is sent, and a
+    // scoped child needs the advertised capability.
     let mut signal = scoped.wait_signal("resume");
     let mut condition = scoped
         .wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
             Ok(false)
         });
-    assert!(poll(&mut activity).is_pending());
+    assert!(matches!(
+        poll(&mut signal),
+        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
+    ));
+    assert!(matches!(
+        poll(&mut condition),
+        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
+    ));
+    let mut child =
+        scoped.start_child_workflow("child", ChildWorkflowOptions::new("queue"), json!([]));
+    assert!(matches!(
+        poll(&mut child),
+        Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable))
+    ));
+    ctx.state.lock().unwrap().cancellation_scopes =
+        Some(crate::cancellation_scope_capability::ScopeCapability::native_v1());
+    let mut child =
+        scoped.start_child_workflow("child", ChildWorkflowOptions::new("queue"), json!([]));
     assert!(poll(&mut child).is_pending());
-    assert!(poll(&mut signal).is_pending());
-    assert!(poll(&mut condition).is_pending());
     let wire = ctx.take_commands().unwrap();
-    assert_eq!(wire.len(), 4);
-    for command in wire {
+    assert_eq!(wire.len(), 3);
+    for command in &wire {
         assert_eq!(command["cancellation_scope_id"], "outer");
     }
+    assert_eq!(wire[2]["type"], "start_child_workflow");
     assert_eq!(ctx.cancellation_scope_id, "root");
 }
 

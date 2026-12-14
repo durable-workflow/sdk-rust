@@ -220,8 +220,10 @@ impl ScopeReplay {
         tree: &cancellation_scope::CancellationScopeHistory,
         run: &str,
         workflow: &str,
+        source: cancellation_scope::HistorySource,
     ) -> Result<Self> {
-        let canonical = CommittedCancellationScopeHistory::read(history, run, workflow)?;
+        let canonical =
+            CommittedCancellationScopeHistory::read_from(history, run, workflow, source)?;
         let mut boundary_states = BTreeMap::new();
         for preparation in canonical.preparations.values() {
             let boundary = &preparation.boundary;
@@ -585,15 +587,33 @@ impl WorkflowState {
         else {
             return Ok(false);
         };
-        if replay.contexts.contains_key(request.context.scope_id())
-            || !self.scope_request_authored(request.context.request_id())
-        {
+        if replay.contexts.contains_key(request.context.scope_id()) {
             return Ok(false);
         }
         let sequence = self.recorded_commands.get(index).map_or_else(
             || self.next_scope_cancellation_sequence(),
             |command| Ok(command.sequence()),
         )?;
+        if !self.scope_request_authored(request.context.request_id()) {
+            // A call started before workflow code made the request, and
+            // prepared as its boundary, stays open until it is awaited: a
+            // delivery that waited for a child's close is delivered there.
+            let prepared_here = path.is_empty()
+                && index < self.recorded_commands.len()
+                && replay
+                    .canonical
+                    .preparations
+                    .get(request.context.scope_id())
+                    .is_some_and(|prepared| {
+                        prepared.boundary.sequence == sequence
+                            && prepared.boundary.call_kind == kind
+                    });
+            if prepared_here {
+                self.matched_recorded_pending = true;
+                self.command_cursor = index + 1;
+            }
+            return Ok(prepared_here);
+        }
         if self
             .history_events
             .iter()
@@ -834,6 +854,21 @@ impl WorkflowContext {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
+        // The scope's cancellation was delivered at another call: awaiting
+        // any other open call in the scope returns it too.
+        if state.cancellation_shield_depth == 0
+            && state
+                .scope_delivery
+                .as_ref()
+                .is_some_and(|replay| replay.contexts.contains_key(&self.cancellation_scope_id))
+        {
+            drop(state);
+            return Poll::Ready(self.throw_if_cancellation_requested().and_then(|()| {
+                Err(Error::InvalidCooperativeCancellation(
+                    "scoped request lacks its consumed original delivery".into(),
+                ))
+            }));
+        }
         match state.prepare_started_cancellation(&self.cancellation_scope_id, sequence, kind) {
             Ok(_) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),

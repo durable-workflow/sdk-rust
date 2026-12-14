@@ -16867,6 +16867,7 @@ impl WorkflowState {
                 &scopes,
                 run_id.as_deref().unwrap_or_default(),
                 workflow_id.as_deref().unwrap_or_default(),
+                scope_history,
             )?)
         } else {
             None
@@ -20665,6 +20666,9 @@ impl ActivityCall {
                     ) {
                         Ok(true) => {
                             self.scheduled = true;
+                            self.pending_sequence = (self.parallel_group_path.is_empty()
+                                && !self.local)
+                                .then_some(sequence);
                             return Poll::Pending;
                         }
                         Ok(false) => {}
@@ -20905,6 +20909,8 @@ impl TimerCall {
                         Ok(true) => {
                             self.scheduled = true;
                             self.matched_pending = true;
+                            self.pending_sequence =
+                                self.parallel_group_path.is_empty().then_some(sequence);
                             return Poll::Pending;
                         }
                         Ok(false) => {}
@@ -21971,6 +21977,8 @@ impl ChildWorkflowCall {
                         Ok(true) => {
                             self.scheduled = true;
                             self.matched_pending = true;
+                            self.pending_sequence =
+                                self.parallel_group_path.is_empty().then_some(sequence);
                             return Poll::Pending;
                         }
                         Ok(false) => {}
