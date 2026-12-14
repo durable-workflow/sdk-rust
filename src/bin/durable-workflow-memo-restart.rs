@@ -219,10 +219,11 @@ async fn exercise(server_url: &str, token: Option<String>) -> std::result::Resul
     ));
 
     let result = handle
-        .result_avro_value(WorkflowResultOptions {
-            poll_interval: Duration::from_millis(100),
-            timeout: Duration::from_secs(30),
-        })
+        .result_avro_value(
+            WorkflowResultOptions::new()
+                .poll_interval(Duration::from_millis(100))
+                .timeout(Duration::from_secs(30)),
+        )
         .await
         .map_err(|error| error.to_string())?;
     replacement_stop.store(true, Ordering::SeqCst);

@@ -46,6 +46,7 @@ pub mod payload_protection {
     pub use crate::protected_value::{PayloadProtection, ProtectionContext, ProtectionError};
 }
 
+mod constructors;
 mod query_authority;
 mod raw_request;
 mod replay_clock;
@@ -948,6 +949,7 @@ fn request_id_ambiguous(status: u16, body: Value) -> Option<RequestIdAmbiguous> 
 
 /// Handler namespaces checked independently within a Worker.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum RegistrationKind {
     Workflow,
     Activity,
@@ -989,6 +991,7 @@ impl std::fmt::Display for HandlerRegistration {
 /// Ambiguous local configuration, rejected before contacting Server.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("duplicate_registration: {handler_kind} name {handler_name:?} in workflow scope {workflow_type:?}; first {first_definition}; conflicting {second_definition}")]
+#[non_exhaustive]
 pub struct DuplicateRegistrationError {
     pub handler_kind: RegistrationKind,
     pub handler_name: String,
@@ -1006,6 +1009,7 @@ impl From<DuplicateRegistrationError> for Error {
 
 /// Validation failure for a durable condition-wait definition.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ConditionWaitOptionsError {
     #[error("condition_key must be non-empty")]
     EmptyKey,
@@ -1163,6 +1167,7 @@ const MAX_SEARCH_ATTRIBUTE_UPDATE_BYTES: usize = 65_536;
 
 /// Validation failure for a typed workflow search-attribute update.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum SearchAttributeUpdateError {
     #[error("search-attribute update requires at least one attribute")]
     Empty,
@@ -1190,6 +1195,7 @@ pub enum SearchAttributeUpdateError {
 
 /// One public typed search-attribute value.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum SearchAttributeValue {
     String(String),
     Keyword(String),
@@ -1434,6 +1440,7 @@ fn validate_search_attribute_key(key: &str) -> std::result::Result<(), SearchAtt
 
 /// The registered handler family reported by [`Error::HandlerType`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HandlerKind {
     Workflow,
     Activity,
@@ -1450,6 +1457,7 @@ impl std::fmt::Display for HandlerKind {
 
 /// Whether a typed handler failed to adapt its input or result.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum HandlerValueKind {
     Input,
     Result,
@@ -1466,6 +1474,7 @@ impl std::fmt::Display for HandlerValueKind {
 
 /// The lifecycle command sent to a workflow execution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WorkflowCommandKind {
     Cancel,
     Terminate,
@@ -1482,6 +1491,7 @@ impl WorkflowCommandKind {
 
 /// Optional structured fields for a cancellation or termination request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct WorkflowCommandOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
@@ -1499,6 +1509,7 @@ pub struct WorkflowCommandOptions {
 /// [`Error::WorkflowTimedOut`] outcome whose reason is `execution_timeout` or
 /// `run_timeout`.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkflowStartOptions {
     /// Time allowed across runs in the same execution, or zero to omit.
     pub execution_timeout_seconds: u64,
@@ -1560,6 +1571,7 @@ pub struct WorkflowStartReceipt {
 /// Omitted values retain the current workflow type and task queue. Server-owned
 /// instance metadata is not accepted here and is carried by the server.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ContinueAsNewOptions {
     pub workflow_type: Option<String>,
     pub task_queue: Option<String>,
@@ -1567,6 +1579,7 @@ pub struct ContinueAsNewOptions {
 
 /// How the successor's build is selected at continue-as-new admission.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ContinueAsNewTarget {
     /// Keep the predecessor's build pin.
     Inherited,
@@ -1625,6 +1638,7 @@ impl ContinueAsNewOptions {
 /// A stable validation error raised before a continue-as-new command is emitted.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("invalid continue-as-new option {field}: {message}")]
+#[non_exhaustive]
 pub struct ContinueAsNewOptionsError {
     pub field: &'static str,
     pub message: String,
@@ -1632,6 +1646,7 @@ pub struct ContinueAsNewOptionsError {
 
 /// Public history-budget information attached to the current workflow task.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkflowHistoryBudget {
     pub event_count: u64,
     pub size_bytes: Option<u64>,
@@ -1665,6 +1680,7 @@ impl WorkflowCommandOptions {
 
 /// The accepted, machine-readable result of a lifecycle command.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct WorkflowCommandResult {
     pub command: WorkflowCommandKind,
     pub workflow_id: String,
@@ -1677,6 +1693,7 @@ pub struct WorkflowCommandResult {
 
 /// A new run continuing a failed run from its recorded activity boundary.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct WorkflowRedriveResult {
     pub workflow_id: String,
     pub source_run_id: String,
@@ -1688,6 +1705,7 @@ pub struct WorkflowRedriveResult {
 /// A stable rejection returned by instance- or selected-run lifecycle commands.
 #[derive(Clone, Debug, Error)]
 #[error("workflow {command:?} rejected ({reason}, HTTP {status}): {message}")]
+#[non_exhaustive]
 pub struct WorkflowCommandRejection {
     pub command: WorkflowCommandKind,
     pub status: u16,
@@ -1701,6 +1719,7 @@ pub struct WorkflowCommandRejection {
 
 /// Stable terminal categories returned by [`WorkflowHandle::result`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WorkflowTerminalKind {
     Failed,
     Cancelled,
@@ -1715,6 +1734,7 @@ pub enum WorkflowTerminalKind {
 /// server did not publish that metadata.
 #[derive(Clone, Debug, Error)]
 #[error("workflow {workflow_id} run {run_id:?} ended as {kind:?} ({reason})")]
+#[non_exhaustive]
 pub struct WorkflowTerminalOutcome {
     pub kind: WorkflowTerminalKind,
     pub workflow_id: String,
@@ -1733,6 +1753,7 @@ pub struct WorkflowTerminalOutcome {
 /// A worker-side activity settlement or heartbeat rejected by durable state.
 #[derive(Clone, Debug, Error)]
 #[error("activity task {operation} rejected ({reason}, HTTP {status})")]
+#[non_exhaustive]
 pub struct ActivityTaskRejection {
     pub operation: String,
     pub status: u16,
@@ -1747,6 +1768,7 @@ pub struct ActivityTaskRejection {
 
 /// Stable validation categories for [`ActivityOptions`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActivityOptionsErrorKind {
     EmptyTaskQueue,
     EmptyRetryPolicy,
@@ -1766,6 +1788,7 @@ pub enum ActivityOptionsErrorKind {
 /// A machine-readable activity-options validation failure.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("invalid activity options ({kind:?}, {field:?}): {message}")]
+#[non_exhaustive]
 pub struct ActivityOptionsError {
     pub kind: ActivityOptionsErrorKind,
     pub field: Option<&'static str>,
@@ -1788,6 +1811,7 @@ impl ActivityOptionsError {
 
 /// Stable terminal categories returned when an awaited activity does not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActivityFailureKind {
     Failed,
     Cancelled,
@@ -1800,6 +1824,7 @@ pub enum ActivityFailureKind {
 /// `failure_category`, or `timeout_kind`; display text is only diagnostic.
 #[derive(Clone, Debug, Error, PartialEq)]
 #[error("activity failed ({reason}): {message}")]
+#[non_exhaustive]
 pub struct ActivityFailure {
     pub kind: ActivityFailureKind,
     pub reason: String,
@@ -1821,6 +1846,7 @@ pub struct ActivityFailure {
 
 /// An application-authored cause recorded with a remote activity failure.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ActivityFailureCause<'a> {
     pub failure_type: &'a str,
     pub message: &'a str,
@@ -1905,6 +1931,7 @@ impl ActivityFailure {
 
 /// Stable terminal categories returned when an awaited child does not succeed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ChildWorkflowFailureKind {
     Failed,
     Cancelled,
@@ -1918,6 +1945,7 @@ pub enum ChildWorkflowFailureKind {
 /// relationship recorded in durable history across worker restarts.
 #[derive(Clone, Debug, Error)]
 #[error("child workflow failed ({reason}): {message}")]
+#[non_exhaustive]
 pub struct ChildWorkflowFailure {
     pub kind: ChildWorkflowFailureKind,
     pub reason: String,
@@ -1992,6 +2020,7 @@ impl ScheduleOrigin {
 
 /// A successful child result together with its durable parent-child identity.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ChildWorkflowResult {
     pub parent: WorkflowIdentity,
     pub child: WorkflowIdentity,
@@ -2001,6 +2030,7 @@ pub struct ChildWorkflowResult {
 
 /// Lossless successful child result for fixed Avro Value workflows.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ChildWorkflowAvroResult {
     pub parent: WorkflowIdentity,
     pub child: WorkflowIdentity,
@@ -2037,6 +2067,7 @@ impl From<&str> for SelectionKey {
 /// Typed result of explicitly awaiting a cancelled non-winning operation.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("selected {operation_kind} operation {operation_identity} was explicitly cancelled")]
+#[non_exhaustive]
 pub struct DurableOperationCancelled {
     pub selection_group_id: String,
     pub member_key: SelectionKey,
@@ -2051,6 +2082,7 @@ pub struct DurableOperationCancelled {
 /// workflow command in the group. Nested leaves carry an outer-to-inner path;
 /// no Rust-specific wire command is introduced.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[non_exhaustive]
 pub struct ParallelGroupMetadata {
     pub parallel_group_id: String,
     pub parallel_group_kind: String,
@@ -2073,6 +2105,7 @@ pub struct ParallelGroupMetadata {
 
 /// One input-ordered result returned by [`WorkflowContext::parallel`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ParallelResult {
     Activity(Value),
     ChildWorkflow(ChildWorkflowResult),
@@ -2084,6 +2117,7 @@ pub enum ParallelResult {
 
 /// Lossless fixed-Avro counterpart to [`ParallelResult`].
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub enum ParallelAvroResult {
     Activity(AvroValue),
     ChildWorkflow(ChildWorkflowAvroResult),
@@ -2123,6 +2157,7 @@ impl ParallelAvroResult {
 
 /// One successful leaf retained when another parallel member failed.
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct ParallelCompletion {
     pub member_path: Vec<usize>,
     pub result: ParallelResult,
@@ -2137,6 +2172,7 @@ pub struct ParallelCompletion {
 /// positional failure.
 #[derive(Debug, Error)]
 #[error("parallel group {group_id} member {member_path:?} failed: {cause}")]
+#[non_exhaustive]
 pub struct ParallelFailure {
     pub group_id: String,
     pub member_path: Vec<usize>,
@@ -2149,6 +2185,7 @@ pub struct ParallelFailure {
 /// Stable validation error returned before an invalid group emits commands.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("invalid deterministic parallel group ({reason}): {message}")]
+#[non_exhaustive]
 pub struct ParallelGroupError {
     pub reason: &'static str,
     pub member_path: Vec<usize>,
@@ -2165,6 +2202,7 @@ pub struct WorkflowCancellationRequested;
 #[error(
     "saga forward execution failed; compensation activity {compensation_activity_type} (registration {compensation_registration_order}) also failed: {compensation_failure}"
 )]
+#[non_exhaustive]
 pub struct SagaCompensationFailure {
     pub initiating_failure: Box<Error>,
     pub compensation_failure: Box<Error>,
@@ -2174,6 +2212,7 @@ pub struct SagaCompensationFailure {
 
 /// Server behavior when a parent closes while its child is still open.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ParentClosePolicy {
     #[default]
     Abandon,
@@ -2220,6 +2259,7 @@ impl CancellationPolicy {
 
 /// Durable retry policy for one child workflow invocation.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChildWorkflowRetryPolicy {
     pub max_attempts: Option<u32>,
     pub backoff_seconds: Vec<u64>,
@@ -2230,6 +2270,7 @@ pub struct ChildWorkflowRetryPolicy {
 ///
 /// The task queue is mandatory so routing is explicit and replay-stable.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ChildWorkflowOptions {
     pub task_queue: String,
     pub parent_close_policy: ParentClosePolicy,
@@ -2279,6 +2320,7 @@ impl ChildWorkflowOptions {
 
 /// Backoff intervals for one durable activity retry policy.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ActivityBackoff {
     /// Use these intervals between attempts. The server repeats the final
     /// interval if the retry budget contains more attempts than entries.
@@ -2294,6 +2336,7 @@ pub enum ActivityBackoff {
 
 /// Durable server-side retry policy for one activity execution.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ActivityRetryPolicy {
     pub max_attempts: Option<u32>,
     pub backoff: Option<ActivityBackoff>,
@@ -2360,6 +2403,7 @@ impl ActivityRetryPolicy {
 /// Durations are rounded up to whole seconds when encoded, so the server never
 /// receives a shorter timeout or backoff than the caller requested.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct ActivityOptions {
     pub task_queue: Option<String>,
     pub retry_policy: Option<ActivityRetryPolicy>,
@@ -2496,6 +2540,7 @@ impl ActivityOptions {
 /// Constructors capture arguments but perform no I/O. The join validates the
 /// complete tree, attaches the existing parallel-group metadata to every
 /// ordinary command, schedules all leaves, and then suspends.
+#[non_exhaustive]
 pub enum ParallelOperation {
     Activity {
         activity_type: String,
@@ -2758,6 +2803,7 @@ fn validate_activity_retry_policy(
 /// reconstructs the durable command stream recorded in history.
 #[derive(Clone, Debug, Error)]
 #[error("non-deterministic workflow replay ({reason}) at sequence {sequence:?}: {message}")]
+#[non_exhaustive]
 pub struct ReplayFailure {
     pub reason: String,
     pub sequence: Option<u64>,
@@ -2962,6 +3008,7 @@ impl ReplayFailure {
 /// A stable, machine-readable workflow query or query-task settlement failure.
 #[derive(Clone, Debug, Error)]
 #[error("query failed ({reason}, HTTP {status}): {message}")]
+#[non_exhaustive]
 pub struct QueryFailure {
     pub status: u16,
     pub reason: String,
@@ -2972,6 +3019,7 @@ pub struct QueryFailure {
 /// A stable failure returned when a server rejects an SDK protocol version.
 #[derive(Clone, Debug, Error)]
 #[error("protocol rejected ({reason}, HTTP {status}): {message}")]
+#[non_exhaustive]
 pub struct ProtocolFailure {
     pub status: u16,
     pub reason: String,
@@ -3002,6 +3050,7 @@ pub const WORKFLOW_TASK_COMPLETION_BYTES_LIMIT_KIND: &str = "workflow_task_compl
 /// workflows, or continue as new; offload large payloads with external payload
 /// storage.
 #[derive(Clone, Debug, Error)]
+#[non_exhaustive]
 pub struct WorkflowTaskCompletionTooLarge {
     pub status: u16,
     pub limit_kind: String,
@@ -3057,6 +3106,7 @@ pub const WORKFLOW_TASK_HISTORY_LIMIT_REASONS: [&str; 2] = [
 /// exceeded:`, so the run fails with failure category `structural_limit`
 /// instead of retrying the task forever.
 #[derive(Clone, Debug, Error)]
+#[non_exhaustive]
 pub struct WorkflowTaskHistoryLimitExceeded {
     pub status: u16,
     pub reason: String,
@@ -8839,6 +8889,7 @@ impl WorkflowHandle {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct WorkflowResultOptions {
     pub poll_interval: Duration,
     pub timeout: Duration,
@@ -8854,6 +8905,7 @@ impl Default for WorkflowResultOptions {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct WorkflowDescription {
     pub workflow_id: Option<String>,
     pub run_id: Option<String>,
@@ -8881,6 +8933,7 @@ pub struct WorkflowDescription {
 
 /// Lifecycle and backlog metadata for one run-scoped Workflow Stream.
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct WorkflowStreamDescription {
     pub stream_name: String,
     pub status: String,
@@ -8977,6 +9030,7 @@ impl WorkflowStreamAppendItem {
 
 /// One durable item at its stable zero-based offset.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WorkflowStreamItem {
     pub offset: u64,
     pub payload: Option<Value>,
@@ -8994,6 +9048,7 @@ pub struct WorkflowStreamItem {
 
 /// One bounded at-least-once subscription page.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WorkflowStreamPage {
     pub stream: WorkflowStreamDescription,
     pub items: Vec<WorkflowStreamItem>,
@@ -9003,6 +9058,7 @@ pub struct WorkflowStreamPage {
 
 /// Durable acceptance and deduplication outcome for an append request.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WorkflowStreamAppendResult {
     pub stream: WorkflowStreamDescription,
     pub accepted_offsets: Vec<u64>,
@@ -9245,6 +9301,7 @@ fn workflow_terminal_outcome(
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct RegisterWorkerResponse {
     pub worker_id: String,
     pub registered: bool,
@@ -9263,6 +9320,7 @@ struct WorkerRegistrationCapabilities {
 
 /// Result of gracefully removing a worker-plane registration.
 #[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct WorkerDeregistrationEnvelope {
     pub worker_id: String,
     pub outcome: String,
@@ -9270,6 +9328,7 @@ pub struct WorkerDeregistrationEnvelope {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct PollWorkflowTaskResponse {
     #[serde(default)]
     pub task: Option<WorkflowTask>,
@@ -9322,6 +9381,7 @@ fn commands_use_workflow_memo_updates(commands: &[Value]) -> bool {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct PollActivityTaskResponse {
     #[serde(default)]
     pub task: Option<ActivityTask>,
@@ -9343,6 +9403,7 @@ impl PollActivityTaskResponse {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct PollQueryTaskResponse {
     #[serde(default)]
     pub task: Option<QueryTask>,
@@ -9365,6 +9426,7 @@ impl PollQueryTaskResponse {
 
 /// Stable classification for worker poll responses.
 #[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum WorkerPollOutcome {
     /// A task was leased and is available on the response.
     Task,
@@ -9410,6 +9472,7 @@ fn worker_poll_outcome(
 
 /// An ephemeral server-routed query task.
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct QueryTask {
     pub query_task_id: String,
     /// Optional, untrusted observability metadata. Receiving it does not authorize execution.
@@ -9447,6 +9510,7 @@ pub struct QueryTask {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct WorkflowTask {
     pub task_id: String,
     /// Optional, untrusted observability metadata. Receiving it does not authorize execution.
@@ -9525,6 +9589,7 @@ struct WorkflowTaskHistoryPage {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct ActivityTask {
     pub task_id: String,
     #[serde(default)]
@@ -9559,6 +9624,7 @@ pub struct ActivityTask {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct HistoryEvent {
     #[serde(alias = "type")]
     pub event_type: String,
@@ -9644,6 +9710,7 @@ impl QueryContext {
 }
 
 #[derive(Clone, Debug, Deserialize)]
+#[non_exhaustive]
 pub struct ActivityHeartbeatResponse {
     #[serde(default)]
     pub cancel_requested: bool,
@@ -9806,6 +9873,7 @@ enum RegisteredQuery {
 }
 
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct WorkerHeartbeatObservation {
     pub worker_id: String,
     pub task_queue: String,
@@ -9832,6 +9900,7 @@ pub struct WorkerHeartbeatObservation {
 /// ordinary retries in either mode. A `Retry-After` header on a 429 or 5xx
 /// answer lengthens any retry delay to at least that long, capped at 30 s.
 #[derive(Clone, Copy, Debug)]
+#[non_exhaustive]
 pub struct WorkerRetryPolicy {
     /// Number of retries after the initial request fails.
     pub max_retries: usize,
@@ -14464,6 +14533,7 @@ impl<S: Clone> WorkflowInstance<S> {
 }
 
 #[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
 pub struct MessageStreamMessage {
     pub stream_name: String,
     pub message_id: String,
@@ -19111,6 +19181,7 @@ impl DurableOperationHandle {
 
 /// The one winner committed for a durable selection group.
 #[derive(Debug)]
+#[non_exhaustive]
 pub struct SelectionResult {
     pub key: SelectionKey,
     pub index: usize,

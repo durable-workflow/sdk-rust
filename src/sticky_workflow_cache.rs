@@ -21,6 +21,7 @@ pub(crate) struct ResumeCursor {
 
 /// Replay counters and retained encoded history. Decoding/replay memory is additional.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[non_exhaustive]
 pub struct StickyCacheMetrics {
     pub hit: u64,
     pub miss: u64,

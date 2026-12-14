@@ -128,10 +128,7 @@ async fn flagged_turns_are_released_and_ordinary_turns_complete() {
     if expect == "completed" {
         let result = client
             .workflow_handle(&workflow_id, Some(run_id.clone()))
-            .result(WorkflowResultOptions {
-                timeout: Duration::from_secs(10),
-                ..Default::default()
-            })
+            .result(WorkflowResultOptions::new().timeout(Duration::from_secs(10)))
             .await
             .unwrap();
         assert_eq!(result, json!("done"));

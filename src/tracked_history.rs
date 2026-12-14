@@ -55,6 +55,7 @@ pub struct WorkflowTaskInput {
 /// The producer's frozen readiness for a patch in this claim.
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+#[non_exhaustive]
 pub enum StagedPatchReadiness {
     Unready,
     Inactive,

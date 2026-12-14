@@ -84,11 +84,12 @@ fn worker(
     let mut worker = Worker::new(client, queue)
         .worker_id(format!("{queue}-phase-{phase}"))
         .poll_timeout(Duration::from_millis(100))
-        .retry_policy(WorkerRetryPolicy {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(10),
-            max_backoff: Duration::from_millis(10),
-        });
+        .retry_policy(
+            WorkerRetryPolicy::new()
+                .max_retries(1)
+                .initial_backoff(Duration::from_millis(10))
+                .max_backoff(Duration::from_millis(10)),
+        );
     let saved = observations.clone();
     worker.register_activity(&prefix, move |_, _| {
         let saved = saved.clone();

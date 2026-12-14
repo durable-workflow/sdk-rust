@@ -101,10 +101,7 @@ async fn published_worker_emits_the_pinned_contract_and_prometheus_exposition() 
     for (fail, handle) in handles {
         assert_eq!(
             handle
-                .result(WorkflowResultOptions {
-                    timeout: Duration::from_secs(45),
-                    ..Default::default()
-                })
+                .result(WorkflowResultOptions::new().timeout(Duration::from_secs(45)))
                 .await
                 .unwrap(),
             if fail { json!("handled") } else { json!("ok") }

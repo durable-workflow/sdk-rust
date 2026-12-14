@@ -14,6 +14,7 @@ pub(crate) const PROTECTED_VALUE_V1_HEADER: [u8; 10] =
 
 /// The logical payload boundary authenticated with the owning namespace.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Boundary {
     WorkflowInput,
     WorkflowResult,

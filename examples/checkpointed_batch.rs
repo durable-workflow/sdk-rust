@@ -281,10 +281,11 @@ async fn main() -> Result<()> {
         })
         .await?;
     let result = handle
-        .result(WorkflowResultOptions {
-            poll_interval: Duration::from_millis(250),
-            timeout: Duration::from_secs(3),
-        })
+        .result(
+            WorkflowResultOptions::new()
+                .poll_interval(Duration::from_millis(250))
+                .timeout(Duration::from_secs(3)),
+        )
         .await?;
     println!("{result}");
     Ok(())

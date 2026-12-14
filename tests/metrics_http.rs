@@ -118,11 +118,9 @@ async fn installed_backpressure_keeps_http_error_and_worker_outcome_distinct() {
     let server=Server::start(|_|Some((429,json!({"poll_status":"long_poll_capacity_exhausted","retryable":true,"retry_after_seconds":0})))).await;
     let recorder = Arc::new(PrometheusMetrics::new().unwrap());
     let worker = Worker::new(server.client(recorder.clone()), "bounded-queue").retry_policy(
-        WorkerRetryPolicy {
-            max_retries: 0,
-            initial_backoff: Duration::from_millis(1),
-            ..Default::default()
-        },
+        WorkerRetryPolicy::new()
+            .max_retries(0)
+            .initial_backoff(Duration::from_millis(1)),
     );
     assert_eq!(worker.run_once().await.unwrap(), 0);
     let text = text(&recorder);

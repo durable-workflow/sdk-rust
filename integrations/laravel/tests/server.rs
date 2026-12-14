@@ -245,10 +245,11 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
     // An instance addressed by ID, as another request would build it, waits for the result.
     let first_receipt: Receipt = workflows
         .workflow(&workflow_id)
-        .result_with(WorkflowResultOptions {
-            poll_interval: Duration::from_millis(250),
-            timeout: Duration::from_secs(60),
-        })
+        .result_with(
+            WorkflowResultOptions::new()
+                .poll_interval(Duration::from_millis(250))
+                .timeout(Duration::from_secs(60)),
+        )
         .await
         .expect("the workflow addressed by ID completes");
     assert_eq!(first_receipt.order_id, first);
@@ -279,10 +280,11 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
         .await
         .expect("the signal reaches the Server");
     let receipt: Receipt = instance
-        .result_with(WorkflowResultOptions {
-            poll_interval: Duration::from_millis(250),
-            timeout: Duration::from_secs(60),
-        })
+        .result_with(
+            WorkflowResultOptions::new()
+                .poll_interval(Duration::from_millis(250))
+                .timeout(Duration::from_secs(60)),
+        )
         .await
         .expect("the workflow completes");
     assert_eq!(receipt.order_id, second);
@@ -298,10 +300,11 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
 
     let numbers = workflows.start(NUMBERS_WORKFLOW, ()).await.unwrap();
     numbers
-        .result_with::<Value>(WorkflowResultOptions {
-            poll_interval: Duration::from_millis(250),
-            timeout: Duration::from_secs(60),
-        })
+        .result_with::<Value>(
+            WorkflowResultOptions::new()
+                .poll_interval(Duration::from_millis(250))
+                .timeout(Duration::from_secs(60)),
+        )
         .await
         .unwrap();
     let history = workflows

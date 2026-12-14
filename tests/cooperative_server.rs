@@ -301,10 +301,11 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         .await
         .unwrap();
     let result = handle
-        .result_selected_run(WorkflowResultOptions {
-            timeout: Duration::from_secs(20),
-            poll_interval: Duration::from_millis(50),
-        })
+        .result_selected_run(
+            WorkflowResultOptions::new()
+                .timeout(Duration::from_secs(20))
+                .poll_interval(Duration::from_millis(50)),
+        )
         .await;
     assert!(
         matches!(result, Err(Error::WorkflowCancelled(_))),
@@ -354,10 +355,13 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
         .await
         .unwrap();
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(if terminate { 60 } else { 5 }),
-            ..CooperativeCancellationOptions::default()
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new().cleanup_timeout_seconds(if terminate {
+                60
+            } else {
+                5
+            }),
+        )
         .await
         .unwrap();
     let run = tokio::spawn(async move {
@@ -379,12 +383,13 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
             .unwrap();
     }
     let result = handle
-        .result_selected_run(WorkflowResultOptions {
+        .result_selected_run(
             // Include the production ten-second repair cadence without extending
             // the original cleanup deadline.
-            timeout: Duration::from_secs(25),
-            poll_interval: Duration::from_millis(50),
-        })
+            WorkflowResultOptions::new()
+                .timeout(Duration::from_secs(25))
+                .poll_interval(Duration::from_millis(50)),
+        )
         .await;
     if terminate {
         assert!(
@@ -650,10 +655,11 @@ async fn tick_until_count(
 
 async fn assert_cancelled(handle: &WorkflowHandle, request_id: &str, cleanup: bool) -> Value {
     let result = handle
-        .result_selected_run(WorkflowResultOptions {
-            timeout: Duration::from_secs(5),
-            poll_interval: Duration::from_millis(50),
-        })
+        .result_selected_run(
+            WorkflowResultOptions::new()
+                .timeout(Duration::from_secs(5))
+                .poll_interval(Duration::from_millis(50)),
+        )
         .await;
     assert!(
         matches!(result, Err(Error::WorkflowCancelled(_))),
@@ -841,10 +847,7 @@ async fn server_scope_authoring_replays_nested_tree_and_deferred_membership_on_r
         .is_none_or(|id| id == "root"));
     assert_eq!(
         handle
-            .result_selected_run(WorkflowResultOptions {
-                timeout: Duration::from_secs(10),
-                ..WorkflowResultOptions::default()
-            })
+            .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(10)))
             .await
             .unwrap(),
         json!("replayed original scopes")
@@ -1087,10 +1090,7 @@ async fn qualify_scope_cleanup_replacement(grouped: bool, descendants: bool) {
         assert_eq!(count(&final_history, kind), 0, "{kind}");
     }
     let result = handle
-        .result_selected_run(WorkflowResultOptions {
-            timeout: Duration::from_secs(5),
-            ..WorkflowResultOptions::default()
-        })
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(5)))
         .await
         .unwrap();
     assert_eq!(result["context"], accepted["payload"]["cancellation"]);
@@ -1305,10 +1305,11 @@ async fn qualify_scoped_remote_stop(grouped: bool, policy: CancellationPolicy) {
     let context =
         ScopedCancellationContext::from_value(&accepted["payload"]["cancellation"]).unwrap();
     let result = handle
-        .result_selected_run(WorkflowResultOptions {
-            timeout: Duration::from_secs(20),
-            poll_interval: Duration::from_millis(50),
-        })
+        .result_selected_run(
+            WorkflowResultOptions::new()
+                .timeout(Duration::from_secs(20))
+                .poll_interval(Duration::from_millis(50)),
+        )
         .await
         .unwrap();
     assert_eq!(result, context.to_value());
@@ -1473,10 +1474,11 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     };
     observe(1).await;
     let accepted = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            reason: Some("bounded scope cleanup".into()),
-            cleanup_timeout_seconds: Some(30),
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new()
+                .reason("bounded scope cleanup")
+                .cleanup_timeout_seconds(30),
+        )
         .await
         .unwrap();
     let cleaning = observe(2).await;
@@ -1505,10 +1507,11 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     original.0.kill().unwrap();
     assert_eq!(original.0.wait().unwrap().signal(), Some(9));
     let duplicate = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            reason: Some("duplicate request".into()),
-            cleanup_timeout_seconds: Some(90),
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new()
+                .reason("duplicate request")
+                .cleanup_timeout_seconds(90),
+        )
         .await
         .unwrap();
     assert!(duplicate.duplicate);
@@ -1629,17 +1632,19 @@ async fn server_duplicate_request_preserves_identity_and_cleanup_deadline() {
         .await
         .unwrap();
     let first = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(60),
-            reason: Some("first".into()),
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new()
+                .cleanup_timeout_seconds(60)
+                .reason("first"),
+        )
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(120),
-            reason: Some("duplicate".into()),
-        })
+        .request_cancellation(
+            CooperativeCancellationOptions::new()
+                .cleanup_timeout_seconds(120)
+                .reason("duplicate"),
+        )
         .await
         .unwrap();
     assert!(duplicate.duplicate);
@@ -1694,10 +1699,7 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
         .await
         .unwrap();
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(30),
-            ..CooperativeCancellationOptions::default()
-        })
+        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
         .await
         .unwrap();
     let pending = tick_until(&original, &handle, "ActivityScheduled").await;
@@ -1883,17 +1885,15 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         .unwrap()
         .expect("actual blocked callback entered");
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(30),
-            ..CooperativeCancellationOptions::default()
-        })
+        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
         .await
         .unwrap();
     let result = handle
-        .result_selected_run(WorkflowResultOptions {
-            timeout: Duration::from_secs(20),
-            poll_interval: Duration::from_millis(50),
-        })
+        .result_selected_run(
+            WorkflowResultOptions::new()
+                .timeout(Duration::from_secs(20))
+                .poll_interval(Duration::from_millis(50)),
+        )
         .await;
     assert!(
         matches!(result, Err(Error::WorkflowCancelled(_))),
@@ -2159,17 +2159,11 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
         .unwrap()
         .unwrap();
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(30),
-            ..CooperativeCancellationOptions::default()
-        })
+        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(300),
-            ..CooperativeCancellationOptions::default()
-        })
+        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(300))
         .await
         .unwrap();
     assert!(duplicate.duplicate);

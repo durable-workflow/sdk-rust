@@ -797,11 +797,12 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     let mut worker = Worker::new(client, "regression-corpus")
         .worker_id("regression-corpus-worker")
         .poll_timeout(Duration::from_millis(10))
-        .retry_policy(WorkerRetryPolicy {
-            max_retries: 1,
-            initial_backoff: Duration::from_millis(1),
-            max_backoff: Duration::from_millis(1),
-        });
+        .retry_policy(
+            WorkerRetryPolicy::new()
+                .max_retries(1)
+                .initial_backoff(Duration::from_millis(1))
+                .max_backoff(Duration::from_millis(1)),
+        );
     let sticky_capacity = fixture["worker_task"]["sticky_cache_capacity"].as_u64();
     if let Some(capacity) = sticky_capacity {
         worker = worker

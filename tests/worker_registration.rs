@@ -234,10 +234,8 @@ async fn every_worker_network_entry_point_rejects_without_connecting() {
     .timeout(Duration::from_millis(100))
     .build()
     .expect("client");
-    let mut worker = Worker::new(client, "registration-tests").retry_policy(WorkerRetryPolicy {
-        max_retries: 0,
-        ..WorkerRetryPolicy::default()
-    });
+    let mut worker = Worker::new(client, "registration-tests")
+        .retry_policy(WorkerRetryPolicy::new().max_retries(0));
     workflow_adapters()[0].1(&mut worker, "", "same");
     workflow_adapters()[1].1(&mut worker, "", "same");
     for entry in 0..4 {

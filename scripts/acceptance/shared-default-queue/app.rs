@@ -40,12 +40,10 @@ async fn verify(workflows: Inject<DurableWorkflow>, console: &mut Console) -> la
 
     let workflow_type = "shared-default.rust-workflow";
     let workflow = workflows.start(workflow_type, ()).await?;
-    let result: String = workflow
-        .result_with(WorkflowResultOptions {
-            timeout: Duration::from_secs(30),
-            poll_interval: Duration::from_millis(200),
-        })
-        .await?;
+    let mut wait = WorkflowResultOptions::default();
+    wait.timeout = Duration::from_secs(30);
+    wait.poll_interval = Duration::from_millis(200);
+    let result: String = workflow.result_with(wait).await?;
     if result != "php" {
         return Err(Error::Config(format!(
             "{workflow_type} returned {result:?}, expected \"php\""
