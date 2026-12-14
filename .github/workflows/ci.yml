@@ -181,6 +181,8 @@ jobs:
         run: python -B -m unittest discover -s scripts/acceptance/command-keys -p 'test_*.py'
       - name: Test the one-shot Colima window with fake native controls
         run: python -B -m unittest discover -s scripts/acceptance/colima-window -p 'test_*.py'
+      - name: Check that the lifecycle job runs the newest published crate
+        run: python -B -m unittest discover -s scripts/acceptance/worker-lifecycle -p 'test_*.py'
       - name: Check committed Cargo locks for known advisories
         run: python scripts/ci/check-dependency-advisories.py
 

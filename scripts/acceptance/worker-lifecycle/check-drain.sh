@@ -10,9 +10,11 @@ repo=$(cd -- "$here/../../.." && pwd)
 counterfactual_version=5.5.0
 counterfactual_checksum=5ab5feb37be7084d05676d009a94ea5f0cc9ca3763ed20465ac73a614d956513
 counterfactual_native=ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
-# The newest published crate runs the full matrix beside the source candidate.
-release_version=5.13.0
-release_checksum=59c6b67b7d63c973141f2df59b5857547897364501e9adfc1a0f2b2f1a46d8df
+# The newest published crate runs the provisional matrix beside the source
+# candidate. Move it after each release, with the replay corpus pin;
+# test_release_pin.py refuses a release prep that leaves it behind.
+release_version=5.16.0
+release_checksum=6d8c600307c672db470f7c2a56e996540576c68e7a701a9095e26de55f3b3beb
 mkdir -p -- "$work_dir"
 for consumer in published candidate release; do
   cp -R -- "$here/fixture" "$work_dir/$consumer"
@@ -81,7 +83,11 @@ grep -F 'sigterm_drain: worker exited 0, durable outcome missing, scheduled retr
   "$work_dir/$counterfactual_version.log"
 python3 -I "$here/drain.py" --binary "$work_dir/candidate-worker" --corpus "$corpus" \
   --sdk-artifact "$work_dir/candidate-worker" --sdk-version "source-$(git -C "$repo" rev-parse HEAD)" \
-  --full-matrix --receipt "$work_dir/candidate.json"
+  --provisional-matrix --receipt "$work_dir/candidate.json"
 python3 -I "$here/drain.py" --binary "$work_dir/release-worker" --corpus "$corpus" \
   --sdk-artifact "$work_dir/durable-workflow-$release_version.crate" --sdk-version "$release_version" \
-  --full-matrix --receipt "$work_dir/$release_version.json"
+  --provisional-matrix --receipt "$work_dir/$release_version.json"
+# Check both receipts again with the shared validator's own command line.
+for receipt in candidate "$release_version"; do
+  python3 -I "$corpus/conformance/lifecycle/check_receipts.py" "$work_dir/$receipt.json" --provisional-matrix
+done
