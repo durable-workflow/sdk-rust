@@ -43,10 +43,3 @@ url = "2.5.9"
 [dev-dependencies]
 serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "net", "io-util", "process", "rt", "time"] }
-
-[lints.clippy]
-# This crate's own `Error` keeps the SDK error by value beside a diagnostic
-# (`Error::Runtime`), so it stays over the lint's 128-byte threshold even
-# though `durable_workflow::Error` itself is below it. Boxing it would change
-# this crate's public API.
-result_large_err = "allow"

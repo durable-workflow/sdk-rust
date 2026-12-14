@@ -1,5 +1,26 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `DurableWorkflowConfig::avro_json`, read from `DURABLE_WORKFLOW_AVRO_JSON`
+  and off by default, opts both clients and the worker in to Avro JSON payloads
+  where the Server advertises them, as the PHP package's
+  `durable-workflow.avro_json` setting does.
+
+### Changed
+
+- `DurableWorkflowConfig` is `#[non_exhaustive]`, so a later release can add a
+  setting without breaking applications. Start from
+  `DurableWorkflowConfig::default()` or `DurableWorkflowConfig::from_env` and
+  assign fields; a struct literal no longer compiles outside the crate.
+- `Error::Runtime::sdk_error` is a `Box<durable_workflow::Error>`, which keeps
+  `Error` small enough for `clippy::result_large_err`. `Error::sdk()` still
+  returns `Option<&durable_workflow::Error>`; a pattern that binds `sdk_error`
+  reads through the box as before, and code that moves the error out writes
+  `*sdk_error`.
+
 ## 0.7.0
 
 ### Changed

@@ -66,6 +66,7 @@ fn resolve(env: &Env, names: &[&str]) -> Option<String> {
 /// | `poll_timeout_seconds` | `DURABLE_WORKFLOW_POLL_TIMEOUT_SECONDS` | `5` (at most 60) |
 /// | `request_timeout_seconds` | `DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS` | the SDK's 60 seconds |
 /// | `worker_id` | `DURABLE_WORKFLOW_WORKER_ID` | an SDK-generated ID |
+/// | `avro_json` | `DURABLE_WORKFLOW_AVRO_JSON` | `false` |
 ///
 /// The first name in each row is canonical and is the name every Durable Workflow SDK and
 /// integration reads. A canonical name wins over its aliases, and a variable that is empty (or
@@ -81,7 +82,15 @@ fn resolve(env: &Env, names: &[&str]) -> Option<String> {
 /// requests. The section's `Debug` output redacts every credential.
 /// The application provider supplies the development credential in Laravel's
 /// local environment for a loopback runtime when no credential is configured.
+///
+/// `avro_json` opts both clients and the worker in to Avro JSON payloads where the Server
+/// advertises them, as the PHP package's `durable-workflow.avro_json` setting does. When it is
+/// off, or the Server doesn't advertise them, every payload stays binary Avro.
+///
+/// The section is `#[non_exhaustive]`: start from [`Default`] or
+/// [`from_env`](Self::from_env) and assign fields, so a later release can add a setting.
 #[derive(Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct DurableWorkflowConfig {
     /// The Server origin or complete Cloud namespace runtime URL.
     pub runtime_url: String,
@@ -101,6 +110,9 @@ pub struct DurableWorkflowConfig {
     pub request_timeout_seconds: Option<u64>,
     /// The worker ID reported to the Server, or `None` for an SDK-generated ID.
     pub worker_id: Option<String>,
+    /// Whether the clients and the worker ask for Avro JSON payloads where the Server
+    /// advertises them.
+    pub avro_json: bool,
 }
 
 impl Default for DurableWorkflowConfig {
@@ -115,6 +127,7 @@ impl Default for DurableWorkflowConfig {
             poll_timeout_seconds: DEFAULT_POLL_TIMEOUT_SECONDS,
             request_timeout_seconds: None,
             worker_id: None,
+            avro_json: false,
         }
     }
 }
@@ -154,6 +167,9 @@ impl DurableWorkflowConfig {
                 .unwrap_or(defaults.poll_timeout_seconds),
             request_timeout_seconds: env.get("DURABLE_WORKFLOW_REQUEST_TIMEOUT_SECONDS"),
             worker_id: env.get("DURABLE_WORKFLOW_WORKER_ID"),
+            avro_json: env
+                .get("DURABLE_WORKFLOW_AVRO_JSON")
+                .unwrap_or(defaults.avro_json),
         }
     }
 
@@ -215,7 +231,8 @@ impl DurableWorkflowConfig {
         let builder = Client::builder(self.runtime_url.trim())
             .namespace(self.namespace.clone())
             .token(self.token.clone())
-            .control_token(self.control_token.clone());
+            .control_token(self.control_token.clone())
+            .avro_json(self.avro_json);
         Ok(match self.request_timeout_seconds {
             Some(seconds) => builder.timeout(Duration::from_secs(seconds)),
             None => builder,
@@ -257,6 +274,7 @@ impl fmt::Debug for DurableWorkflowConfig {
             .field("poll_timeout_seconds", &self.poll_timeout_seconds)
             .field("request_timeout_seconds", &self.request_timeout_seconds)
             .field("worker_id", &self.worker_id)
+            .field("avro_json", &self.avro_json)
             .finish()
     }
 }
@@ -326,6 +344,27 @@ mod tests {
         assert_eq!(config.token, None);
         assert_eq!(config.poll_timeout_seconds, 2);
         assert_eq!(from_env(&[]), DurableWorkflowConfig::default());
+    }
+
+    /// `DURABLE_WORKFLOW_AVRO_JSON` reaches both clients, with the PHP package's default of off.
+    #[test]
+    fn avro_json_reads_the_environment_and_reaches_both_clients() {
+        let enabled_in = |client: &Client| format!("{client:?}").contains("avro_json: true");
+        let off = from_env(&[("DURABLE_WORKFLOW_SERVER_URL", "https://runtime.example")]);
+        assert!(!off.avro_json);
+        assert!(!enabled_in(&off.client().unwrap()));
+        assert!(!enabled_in(&off.worker_client().unwrap()));
+        for value in ["true", "1", "(true)"] {
+            let on = from_env(&[
+                ("DURABLE_WORKFLOW_SERVER_URL", "https://runtime.example"),
+                ("DURABLE_WORKFLOW_AVRO_JSON", value),
+            ]);
+            assert!(on.avro_json, "{value}");
+            assert!(enabled_in(&on.client().unwrap()));
+            assert!(enabled_in(&on.worker_client().unwrap()));
+            assert!(format!("{on:?}").contains("avro_json: true"));
+        }
+        assert!(!from_env(&[("DURABLE_WORKFLOW_AVRO_JSON", "false")]).avro_json);
     }
 
     /// Each setting reads its canonical name, then each alias in order, then the default.
