@@ -10,14 +10,18 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, CancellationPolicy, Client, Value, Worker, WorkflowHandle, WorkflowResultOptions,
+    json, CancellationPolicy, Client, CooperativeCancellationOptions, Value, Worker,
+    WorkflowHandle, WorkflowResultOptions,
 };
 use std::time::Duration;
 
 #[path = "cancellation_scope_support/mod.rs"]
 mod support;
 
-use support::{scope_worker, CONTINUED, NESTED, PARENT, REFUSED, SIGNALLED};
+use support::{
+    scope_worker, CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT,
+    SIGNALLED,
+};
 
 const UNSUPPORTED: &str = "tests.rust-scope-unsupported";
 
@@ -280,6 +284,118 @@ async fn server_scope_request_rides_a_continue_as_new_batch() {
     assert_eq!(events(&export, "WorkflowContinuedAsNew").len(), 1);
     assert_eq!(events(&export, "CancellationScopeDelivered").len(), 0);
     assert!(result["successor_scope"].is_string(), "{result}");
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_scope_opens_after_a_side_effect_in_the_same_turn() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(PREFIXED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("prefixed result: {result}");
+    assert_eq!(result["before"], 5, "{result}");
+    let export = export(&client, &handle, "scope-after-side-effect").await;
+    let sequence = |kind: &str| events(&export, kind)[0]["payload"]["sequence"].as_u64();
+    assert_eq!(sequence("SideEffectRecorded"), Some(1));
+    assert_eq!(sequence("CancellationScopeOpened"), Some(2));
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_run_cancellation_reaches_a_scope_that_already_holds_a_request() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(RUN_CONFLICT, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    // Two turns: the request, then its task, which delivers nothing because
+    // the workflow waits outside the scope.
+    for _ in 0..4 {
+        tick(&worker).await;
+    }
+    // These ticks are not the heartbeat loop: refresh the registration so
+    // that Native keeps offering this worker the run's tasks.
+    worker.register().await.unwrap();
+    let asked = std::time::Instant::now();
+    let request = handle
+        .request_cancellation(CooperativeCancellationOptions::default())
+        .await;
+    println!(
+        "run cancellation answered in {:?}: {request:?}",
+        asked.elapsed()
+    );
+    request.unwrap();
+    let closed = tokio::time::timeout(Duration::from_secs(60), async {
+        loop {
+            tick(&worker).await;
+            let description = handle.describe().await.unwrap();
+            if description.is_terminal() {
+                return description;
+            }
+        }
+    })
+    .await
+    .expect("the cancelled run closes within 60s");
+    println!("run conflict status: {closed:?}");
+    let export = export(&client, &handle, "scope-then-run-cancelled").await;
+    for kind in [
+        "ScopeCancellationRequested",
+        "CooperativeCancellationRequested",
+        "CancellationScopeRequestConflicted",
+        "CooperativeCancellationDelivered",
+        "WorkflowCancelled",
+    ] {
+        assert_eq!(events(&export, kind).len(), 1, "{kind}");
+    }
+    // The run's cancellation is delivered at the wait outside the scope.
+    assert_eq!(
+        events(&export, "CooperativeCancellationDelivered")[0]["payload"]["sequence"],
+        4
+    );
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_outer_scope_cancellation_reaches_an_inner_scope_with_its_own_request() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(NESTED_CONFLICT, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("nested conflict result: {result}");
+    let export = export(&client, &handle, "scope-inner-then-outer").await;
+    assert_eq!(events(&export, "ScopeCancellationRequested").len(), 2);
+    assert_eq!(
+        events(&export, "CancellationScopeRequestConflicted").len(),
+        1,
+        "{export}"
+    );
+    assert_eq!(result["inner"]["scope_cancelled"], result["inner_scope"]);
     replays(
         scope_worker(&client, &queue, CancellationPolicy::TryCancel),
         export,

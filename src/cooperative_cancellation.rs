@@ -111,6 +111,153 @@ struct CooperativeTrackedClaim {
     history: tracked_history::TrackedWorkflowTaskHistory,
 }
 
+/// The commands a turn authored before a scope opening or a scope delivery,
+/// committed under the claim through the `checkpoint` route (Server #1800)
+/// before the opening or delivery. Without it, the turn would complete
+/// without the opening, and a prefix that wakes nothing (a side effect, a
+/// marker, a memo) would leave the run waiting.
+struct ScopePrefix<'a> {
+    start: u64,
+    boundary: u64,
+    commands: &'a [Value],
+}
+
+impl<'a> ScopePrefix<'a> {
+    fn before_boundary(decision: &'a WorkflowTaskDecision) -> Option<Self> {
+        let boundary = decision
+            .cancellation_scope_opening
+            .as_ref()
+            .map(|opening| opening.sequence)
+            .or_else(|| {
+                decision
+                    .cancellation_scope_delivery
+                    .as_ref()
+                    .map(|delivery| delivery.boundary.sequence)
+            })?;
+        let commands = &decision.commands;
+        if commands.is_empty()
+            || commands.len() > 100
+            || decision.condition_resolution_confirmation.is_some()
+            || !decision.message_stream_cursors.is_empty()
+            || !decision.message_stream_waits.is_empty()
+            || !commands.iter().all(scope_prefix_command)
+        {
+            return None;
+        }
+        let start = boundary
+            .checked_sub(commands.len() as u64)
+            .filter(|start| *start > 0)?;
+        Some(Self {
+            start,
+            boundary,
+            commands,
+        })
+    }
+
+    /// Checkpoint the prefix, then read the claim's history with it.
+    async fn checkpoint(
+        &self,
+        client: &Client,
+        task: &mut WorkflowTask,
+        tracked: Option<&CooperativeTrackedClaim>,
+    ) -> Result<Option<tracked_history::TrackedWorkflowTaskHistory>> {
+        let (owner, run_id) = cancellation_claim(task)?;
+        let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
+        let checkpoint_id = format!("rust-scope-prefix-{}", self.start);
+        let body = json!({
+            "checkpoint_id":checkpoint_id, "start_sequence":self.start,
+            "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
+            "commands":self.commands,
+        });
+        let path = format!(
+            "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
+            percent_encode_path_segment(&task.task_id)
+        );
+        let receipt = tokio::time::timeout(CONTROL_BUDGET, async {
+            let send = || {
+                client.request_json::<Value, _>(
+                    reqwest::Method::POST,
+                    &path,
+                    RequestProtocol::Worker("1.20"),
+                    Some(&body),
+                )
+            };
+            match send().await {
+                Err(error) if worker_operation_is_retryable(&error) => send().await,
+                result => result,
+            }
+        })
+        .await
+        .map_err(|_| Error::Timeout)??;
+        if receipt["checkpointed"] != true
+            || receipt["duplicate"].as_bool().is_none()
+            || receipt.get("reason") != Some(&Value::Null)
+            || receipt["task_id"] != task.task_id
+            || receipt["workflow_run_id"] != run_id
+            || receipt["workflow_task_attempt"] != task.workflow_task_attempt
+            || receipt["lease_owner"] != owner
+            || receipt["checkpoint_id"] != checkpoint_id
+            || receipt["start_sequence"] != self.start
+            || receipt["next_sequence"] != self.boundary
+            || !receipt["fingerprint"].is_string()
+            || !receipt["created_task_ids"].is_array()
+        {
+            return Err(invalid(
+                "checkpoint did not commit the turn's commands before the scope boundary",
+            ));
+        }
+        let tracked_history = match tracked {
+            Some(tracked) => {
+                let token = text(&receipt, "history_refresh_page_token")?;
+                let history = client
+                    .refresh_tracked_workflow_task_history(&tracked.snapshot, token)
+                    .await?;
+                task.history_events = history.events.clone();
+                Some(history)
+            }
+            None => {
+                // The legacy start token reads a fresh view under the lease.
+                task.history_events.clear();
+                task.next_history_page_token = Some("MA==".into());
+                client.load_claim_task_history(task).await?;
+                None
+            }
+        };
+        for sequence in self.start..self.boundary {
+            if !task
+                .history_events
+                .iter()
+                .any(|event| event.payload["sequence"] == sequence)
+            {
+                return Err(invalid(
+                    "checkpoint history omitted a command of the turn's prefix",
+                ));
+            }
+        }
+        Ok(tracked_history)
+    }
+}
+
+/// Commands the checkpoint route commits under a retained claim: not a
+/// terminal command, a wait, a local report, a selection cancellation, a
+/// scope request, a child start turn or an external signal, which belong to
+/// the task's completion.
+fn scope_prefix_command(command: &Value) -> bool {
+    let kind = command["type"].as_str().unwrap_or_default();
+    !matches!(
+        kind,
+        "" | "record_local_activity"
+            | "open_condition_wait"
+            | "open_signal_wait"
+            | "complete_workflow"
+            | "fail_workflow"
+            | "continue_as_new"
+            | "cancel_selection_operation"
+            | "signal_external_workflow"
+            | cancellation_scope_capability::REQUEST_COMMAND
+    ) && !(kind == "start_child_workflow" && command["await"] == "started")
+}
+
 struct StagedScopePrefix<'a> {
     start: u64,
     boundary: u64,
@@ -1082,6 +1229,17 @@ impl WorkflowState {
         if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
             return Ok(false);
         }
+        // A call in a scope takes only its scopes' cancellations. Native
+        // carries the run's cancellation into each unshielded scope as a
+        // scope request (or records the scope's competing root), and the
+        // run's own reaches the next call outside every scope.
+        if self
+            .scope_delivery
+            .as_ref()
+            .is_some_and(|replay| replay.active_scope != "root")
+        {
+            return Ok(false);
+        }
         // Group leaves validate their recorded calls before the enclosing
         // parallel/select future suspends. They never choose scalar delivery.
         if !group_path.is_empty() && self.cancellation_delivery_intent.is_none() {
@@ -1719,9 +1877,15 @@ impl Client {
         &self,
         claim: &mut CooperativeWorkflowTask,
     ) -> Result<()> {
-        let (owner, _) = cancellation_claim(&claim.task)?;
+        self.load_claim_task_history(&mut claim.task).await
+    }
+
+    /// Page the claim's history from `task.next_history_page_token` into
+    /// `task.history_events`, under the claim's lease.
+    async fn load_claim_task_history(&self, task: &mut WorkflowTask) -> Result<()> {
+        let (owner, _) = cancellation_claim(task)?;
         let owner = owner.to_owned();
-        let mut token = claim.task.next_history_page_token.clone();
+        let mut token = task.next_history_page_token.clone();
         let mut seen = BTreeSet::new();
         while let Some(current) = token.take() {
             if current.trim().is_empty()
@@ -1733,7 +1897,7 @@ impl Client {
                 ));
             }
             let body = json!({
-                "lease_owner":owner,"workflow_task_attempt":claim.task.workflow_task_attempt,
+                "lease_owner":owner,"workflow_task_attempt":task.workflow_task_attempt,
                 "next_history_page_token":current,"history_page_size":WORKFLOW_HISTORY_PAGE_SIZE,
             });
             let value: Value = self
@@ -1741,14 +1905,14 @@ impl Client {
                     reqwest::Method::POST,
                     &format!(
                         "/worker/workflow-tasks/{}/history",
-                        percent_encode_path_segment(&claim.task.task_id)
+                        percent_encode_path_segment(&task.task_id)
                     ),
                     RequestProtocol::Worker("1.20"),
                     Some(&body),
                 )
                 .await?;
-            if value["task_id"].as_str() != Some(claim.task.task_id.as_str())
-                || value["workflow_task_attempt"].as_u64() != Some(claim.task.workflow_task_attempt)
+            if value["task_id"].as_str() != Some(task.task_id.as_str())
+                || value["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
             {
                 return Err(invalid(
                     "claim history changed the selected task or attempt",
@@ -1778,7 +1942,7 @@ impl Client {
             {
                 return Err(invalid("claim history event type must be non-empty"));
             }
-            claim.task.append_history_page(page);
+            task.append_history_page(page);
         }
         Ok(())
     }
@@ -2564,6 +2728,22 @@ impl Worker {
                     continue;
                 }
             }
+            if observation.is_none() {
+                if let Some(prefix) = ScopePrefix::before_boundary(&decision) {
+                    let history = prefix
+                        .checkpoint(&self.client, &mut task, tracked.as_ref())
+                        .await?;
+                    let events = task.history_events.clone();
+                    worker.apply_cooperative_refresh(
+                        &mut task,
+                        tracked.as_mut(),
+                        registration,
+                        history,
+                        || events,
+                    )?;
+                    continue;
+                }
+            }
             let snapshot = tracked.as_ref().map(|tracked| &tracked.snapshot);
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
                 if !decision.commands.is_empty() {
@@ -3073,5 +3253,72 @@ mod reopen_order_tests {
             state.next_cancellation_sequence().expect("next sequence"),
             4
         );
+    }
+}
+
+#[cfg(test)]
+mod scope_prefix_tests {
+    use super::*;
+
+    fn decision(commands: Vec<Value>, opening_sequence: u64) -> WorkflowTaskDecision {
+        WorkflowTaskDecision {
+            commands,
+            condition_resolution_confirmation: None,
+            message_stream_cursors: Vec::new(),
+            message_stream_waits: Vec::new(),
+            cancellation_delivery: None,
+            cancellation_scope_opening: Some(cancellation_scope::CancellationScopeOpening {
+                sequence: opening_sequence,
+                parent_scope_id: "root".into(),
+                shield_parent: false,
+                command_count: 0,
+            }),
+            cancellation_scope_delivery: None,
+        }
+    }
+
+    #[test]
+    fn a_side_effect_and_operations_before_an_opening_are_checkpointed() {
+        let prefix = decision(
+            vec![
+                json!({"type":"record_side_effect","result":{"codec":"avro","blob":"AA=="}}),
+                json!({"type":"start_timer","delay_seconds":1}),
+                json!({"type":"schedule_activity","activity_type":"a"}),
+            ],
+            4,
+        );
+        let checkpoint = ScopePrefix::before_boundary(&prefix).expect("checkpointed prefix");
+        assert_eq!((checkpoint.start, checkpoint.boundary), (1, 4));
+        assert_eq!(checkpoint.commands.len(), 3);
+    }
+
+    #[test]
+    fn completion_only_commands_keep_the_opening_for_a_later_turn() {
+        for command in [
+            json!({"type":"open_signal_wait","signal_name":"go"}),
+            json!({"type":"open_condition_wait"}),
+            json!({"type":"record_local_activity"}),
+            json!({"type":"request_scope_cancellation","scope_id":"s"}),
+            json!({"type":"cancel_selection_operation"}),
+            json!({"type":"signal_external_workflow"}),
+            json!({"type":"start_child_workflow","await":"started"}),
+        ] {
+            let prefix = decision(
+                vec![json!({"type":"record_side_effect"}), command.clone()],
+                3,
+            );
+            assert!(ScopePrefix::before_boundary(&prefix).is_none(), "{command}");
+        }
+        // Nothing to checkpoint, or no boundary.
+        assert!(ScopePrefix::before_boundary(&decision(Vec::new(), 1)).is_none());
+        let mut plain = decision(vec![json!({"type":"start_timer"})], 2);
+        plain.cancellation_scope_opening = None;
+        assert!(ScopePrefix::before_boundary(&plain).is_none());
+        // A prefix longer than the sequences before the boundary is invalid.
+        assert!(ScopePrefix::before_boundary(&decision(
+            vec![json!({"type":"start_timer"}), json!({"type":"start_timer"})],
+            2
+        ))
+        .is_none());
     }
 }

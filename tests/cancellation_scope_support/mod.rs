@@ -15,6 +15,9 @@ pub const REFUSED: &str = "tests.rust-scope-refused";
 pub const STALLED: &str = "tests.rust-scope-unpolled-activity";
 pub const SIGNALLED: &str = "tests.rust-scope-signalled";
 pub const CONTINUED: &str = "tests.rust-scope-continued";
+pub const PREFIXED: &str = "tests.rust-scope-after-side-effect";
+pub const RUN_CONFLICT: &str = "tests.rust-scope-then-run-cancelled";
+pub const NESTED_CONFLICT: &str = "tests.rust-scope-inner-then-outer";
 
 /// The workflow's outcome for one awaited scope member, as a short label.
 pub fn outcome(result: durable_workflow::Result<Value>) -> Value {
@@ -107,6 +110,40 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         }
         scope.context().sleep(Duration::from_secs(1)).await?;
         Ok(json!({"successor_scope": scope.id()}))
+    });
+    // A side effect earlier in the turn is checkpointed before the opening.
+    worker.register_workflow(PREFIXED, |ctx, _| async move {
+        let before: u64 = ctx.side_effect(|| 5)?;
+        let scope = ctx.open_cancellation_scope(false).await?;
+        scope.context().sleep(Duration::from_secs(1)).await?;
+        Ok(json!({"before": before, "scope": scope.id()}))
+    });
+    // Workflow code cancels a scope, then the run is cancelled while the
+    // workflow waits outside it: the scope keeps its own request, and Native
+    // records the competing root as a conflict.
+    worker.register_workflow(RUN_CONFLICT, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let _held = ctx.start(scope.context().sleep(Duration::from_secs(3600)));
+        scope.cancel(Some("scope first"))?;
+        match ctx.sleep(Duration::from_secs(3600)).await {
+            Err(Error::CooperativeCancellationRequested(cancelled)) => {
+                Err(Error::CooperativeCancellationRequested(cancelled))
+            }
+            other => Ok(json!({"unexpected": format!("{other:?}")})),
+        }
+    });
+    // An inner scope is cancelled directly, then its outer scope.
+    worker.register_workflow(NESTED_CONFLICT, |ctx, _| async move {
+        let outer = ctx.open_cancellation_scope(false).await?;
+        let inner = outer.context().open_cancellation_scope(false).await?;
+        let inner_timer = ctx.start(inner.context().sleep(Duration::from_secs(3600)));
+        let outer_timer = ctx.start(outer.context().sleep(Duration::from_secs(3600)));
+        inner.cancel(Some("inner first"))?;
+        outer.cancel(Some("outer second"))?;
+        let inner_outcome = outcome(inner_timer.await.map(|()| Value::Null));
+        let outer_outcome = outcome(outer_timer.await.map(|()| Value::Null));
+        Ok(json!({"inner": inner_outcome, "outer": outer_outcome,
+            "inner_scope": inner.id(), "outer_scope": outer.id()}))
     });
     worker.register_workflow(REFUSED, |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(false).await?;
