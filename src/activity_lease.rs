@@ -252,7 +252,13 @@ mod tests {
                     body: (length > 0)
                         .then(|| serde_json::from_slice(&bytes[offset..offset + length]).unwrap()),
                 });
-                tokio::time::sleep(delay).await;
+                // Hold the reply for `delay`, or until the client hangs up
+                // (a request that timed out), whichever comes first.
+                let mut probe = [0; 1];
+                tokio::select! {
+                    () = tokio::time::sleep(delay) => {}
+                    _ = stream.read(&mut probe) => {}
+                }
                 let body = reply.to_string();
                 // Deadline controls deliberately close the client before this write.
                 let _ = stream.write_all(format!("HTTP/1.1 {status} Reply\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await;
@@ -352,39 +358,56 @@ mod tests {
         }
     }
 
+    // The timing tests below leave the request whole seconds to reach the
+    // stub, so a loaded runner can't expire the window before it arrives
+    // (#538). A held reply is released when the client hangs up.
+    const WINDOW: Duration = Duration::from_secs(1);
+
     #[tokio::test]
     async fn discovery_is_inside_the_total_request_window() {
-        let (client, requests) = server(vec![(
-            200,
-            discovery(json!(true)),
-            Duration::from_millis(200),
-        )])
-        .await;
+        // Discovery is held far past the window: only the window can end it.
+        let (client, requests) =
+            server(vec![(200, discovery(json!(true)), Duration::from_secs(30))]).await;
+        let started = tokio::time::Instant::now();
         let error = client
-            .renew_activity_task_lease("task", "attempt", "owner", Duration::from_millis(50))
+            .renew_activity_task_lease("task", "attempt", "owner", WINDOW)
             .await
             .unwrap_err();
         assert!(matches!(error, Error::Timeout), "{error:?}");
+        assert!(
+            started.elapsed() >= WINDOW,
+            "timed out early: {:?}",
+            started.elapsed()
+        );
+        // The renewal itself was never sent.
         assert_eq!(requests.await.unwrap().len(), 1);
     }
 
     #[tokio::test]
     async fn renewal_does_not_restart_the_discovery_deadline() {
+        // Discovery takes 300 ms and the renewal reply 800 ms after it
+        // arrives. Within one 1 s window that is at least 1.1 s, so the call
+        // times out however slow the runner is. If renewal restarted the
+        // window, it would succeed instead: 800 ms fits a fresh 1 s window.
         let (client, requests) = server(vec![
-            (200, discovery(json!(true)), Duration::from_millis(100)),
+            (200, discovery(json!(true)), Duration::from_millis(300)),
             (
                 200,
                 json!({"lease_renewed":true}),
-                Duration::from_millis(200),
+                Duration::from_millis(800),
             ),
         ])
         .await;
-        assert!(matches!(
-            client
-                .renew_activity_task_lease("task", "attempt", "owner", Duration::from_millis(200))
-                .await,
-            Err(Error::Timeout)
-        ));
+        let started = tokio::time::Instant::now();
+        let result = client
+            .renew_activity_task_lease("task", "attempt", "owner", WINDOW)
+            .await;
+        assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
+        assert!(
+            started.elapsed() >= WINDOW,
+            "timed out early: {:?}",
+            started.elapsed()
+        );
         assert_eq!(requests.await.unwrap().len(), 2);
     }
 
