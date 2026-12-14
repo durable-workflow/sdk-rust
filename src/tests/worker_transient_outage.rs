@@ -426,7 +426,7 @@ async fn completion_resends_stop_when_the_lease_ends() {
 #[test]
 fn only_this_attempts_own_recorded_outcome_counts_as_a_duplicate() {
     let rejection = |body: Value| {
-        Error::ActivityTaskRejected(ActivityTaskRejection {
+        Error::ActivityTaskRejected(Box::new(ActivityTaskRejection {
             operation: "complete".into(),
             status: 409,
             reason: body["reason"].as_str().unwrap_or_default().into(),
@@ -436,7 +436,7 @@ fn only_this_attempts_own_recorded_outcome_counts_as_a_duplicate() {
             can_continue: None,
             run_closed_reason: None,
             body,
-        })
+        }))
     };
     let own: Value = serde_json::from_str(&duplicate_completion()).unwrap();
     let check = |body: &Value, report| {

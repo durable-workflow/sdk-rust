@@ -788,6 +788,176 @@ diff --git a/src/lib.rs b/src/lib.rs
         with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
             self.assertFalse(self._guard_matches(REPLAY_GUARD))
 
+    def test_boxing_only_edit_inside_replay_function_is_not_replay(self) -> None:
+        # The variant is boxed; rustfmt rewraps one call, whose Box closes on
+        # an unchanged line.
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,13 +1,10 @@
+ enum Error {
+-    HistoryLimitExceeded(HistoryLimit),
++    HistoryLimitExceeded(Box<HistoryLimit>),
+ }
+ fn consume_history(history: &[Event]) -> Result<(), Error> {
+     if let Some(limit) = history_limit(history) {
+-        return Err(Error::HistoryLimitExceeded(limit));
++        return Err(Error::HistoryLimitExceeded(Box::new(limit)));
+     }
+-    Err(Error::Rejected(rejection(
+-        history,
+-        1,
++    Err(Error::Rejected(Box::new(
++        rejection(history, 1),
+     )))
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertFalse(self._guard_matches(REPLAY_GUARD))
+
+    def test_boxing_with_any_other_edit_stays_guarded(self) -> None:
+        for changed in (
+            "+        return Err(Error::HistoryLimitExceeded(Box::new(other)));",
+            "+        return Err(Error::HistoryLimitExceeded(Box::new(limit), 1));",
+            "+        return Err(Error::HistoryLimitExceeded(Box::new(limit));",
+        ):
+            diff = f"""\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,5 +1,5 @@
+ fn consume_history(history: &[Event]) -> Result<(), Error> {{
+     if let Some(limit) = history_limit(history) {{
+-        return Err(Error::HistoryLimitExceeded(limit));
+{changed}
+     }}
+ }}
+"""
+            with self.subTest(changed=changed), mock.patch.object(
+                VALIDATOR, "_run", side_effect=[diff, ""]
+            ):
+                self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_boxing_does_not_hide_another_hunks_replay_change(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,3 +1,3 @@
+ enum Error {
+-    HistoryLimitExceeded(HistoryLimit),
++    HistoryLimitExceeded(Box<HistoryLimit>),
+ }
+@@ -10,3 +10,3 @@
+ fn consume_history(history: &[Event]) {
+-    consume(history, 1);
++    consume(history, 2);
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_non_exhaustive_attribute_on_replay_types_is_not_replay(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,6 +1,8 @@
+ #[derive(Debug)]
++#[non_exhaustive]
+ pub struct HistoryEvent {
+     pub event_type: String,
+ }
++#[non_exhaustive]
+ pub enum ReplayKind {
+     History,
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertFalse(self._guard_matches(REPLAY_GUARD))
+
+    def test_non_exhaustive_attribute_does_not_hide_a_field_change(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,4 +1,5 @@
++#[non_exhaustive]
+ pub struct HistoryEvent {
+-    pub event_type: String,
++    pub event_type: Option<String>,
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_other_attributes_stay_guarded(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,4 +1,5 @@
+ pub struct HistoryEvent {
++    #[serde(rename = "type")]
+     pub event_type: String,
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_unbalanced_or_function_boxes_stay_guarded(self) -> None:
+        self.assertIsNone(VALIDATOR._without_boxing("Box::new(limit"))
+        self.assertIsNone(VALIDATOR._without_boxing("Box<dyn Fn() -> History>"))
+        self.assertIsNone(VALIDATOR._without_boxing("Box::new(Box::new(limit))"))
+        self.assertIsNone(VALIDATOR._without_boxing('let kind = "History'))
+        self.assertEqual(VALIDATOR._without_boxing("MyBox::new(limit)"), "MyBox :: new ( limit )")
+        self.assertEqual(VALIDATOR._without_boxing("other::Box<Limit>"), "other :: Box < Limit >")
+        self.assertEqual(VALIDATOR._without_boxing("receipt: Box<Value>,}"), "receipt : Value }")
+        self.assertEqual(VALIDATOR._without_boxing("f(Box::new(x),)"), "f ( x )")
+        self.assertEqual(VALIDATOR._without_boxing("return (x,)"), "return ( x , )")
+
+    def test_boxing_does_not_hide_a_lexical_change_in_the_same_hunk(self) -> None:
+        # Each pair is otherwise equal once whitespace and trailing commas
+        # are ignored; the hunk also boxes a value, so only the token-level
+        # comparison keeps it guarded.
+        for removed, added in (
+            (
+                ['    let kind = "WorkflowExecution Started";'],
+                ['    let kind = "WorkflowExecutionStarted";'],
+            ),
+            (
+                ["    let value = serde_json::to_value((history_len(history)))?;"],
+                ["    let value = serde_json::to_value((history_len(history),))?;"],
+            ),
+            (
+                ["    record(history); // then", "    apply(history);"],
+                ["    record(history); // then apply(history);"],
+            ),
+            (
+                ["    let ready = ready(history) && apply(history);"],
+                ["    let ready = ready(history) & &apply(history);"],
+            ),
+        ):
+            hunk = "\n".join(
+                ["-" + line for line in removed]
+                + ["+" + line for line in added]
+            )
+            diff = f"""\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,6 +1,6 @@
+ fn consume_history(history: &[Event]) -> Result<(), Error> {{
+-    let failure = Error::Protocol(failure);
++    let failure = Error::Protocol(Box::new(failure));
+{hunk}
+     Err(failure)
+ }}
+"""
+            with self.subTest(added=added), mock.patch.object(
+                VALIDATOR, "_run", side_effect=[diff, ""]
+            ):
+                self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_a_comma_only_change_is_not_boxing(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn consume_history(history: &[Event]) -> Box<Result<(), Error>> {
+-    consume(history, 1)
++    consume(history, 1,)
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
     def test_commenting_out_replay_code_stays_guarded(self) -> None:
         diff = """\
 diff --git a/src/lib.rs b/src/lib.rs
@@ -842,6 +1012,18 @@ diff --git a/src/replay_clock.rs b/src/replay_clock.rs
  pub(super) enum Attestation {
 """
         self.assertFalse(self._pattern_free_guard_matches(diff))
+
+    def test_pattern_free_guard_ignores_non_exhaustive_attributes(self) -> None:
+        diff = """\
+diff --git a/src/replay_clock.rs b/src/replay_clock.rs
+@@ -1,3 +1,4 @@
+ #[derive(Debug)]
++#[non_exhaustive]
+ pub enum Attestation {
+"""
+        self.assertFalse(self._pattern_free_guard_matches(diff))
+        attribute_and_code = diff + "-const ENTRY: u8 = 1;\n+const ENTRY: u8 = 2;\n"
+        self.assertTrue(self._pattern_free_guard_matches(attribute_and_code))
 
     def test_pattern_free_guard_still_guards_code_new_files_and_hunkless_diffs(self) -> None:
         code = """\

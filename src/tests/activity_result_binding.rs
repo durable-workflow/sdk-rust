@@ -97,7 +97,7 @@ fn assert_fixture_fault(error: Error, rust_type: &str) -> PayloadTypeMismatch {
     assert_eq!(failure["sequence"], expected["failure"]["sequence"]);
     assert!(failure["sequence"].is_u64(), "sequence must be an integer");
     assert_eq!(failure["type"], "RustWorkflowPayloadTypeMismatch");
-    mismatch
+    *mismatch
 }
 
 #[test]

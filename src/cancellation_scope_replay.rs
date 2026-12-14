@@ -677,12 +677,12 @@ impl WorkflowState {
             } else {
                 1
             };
-        Err(Error::CancellationScopeRequested(
+        Err(Error::CancellationScopeRequested(Box::new(
             CancellationScopeRequested {
                 context: active_context.with_replay(cancellation_replay_clock::active_binding()),
                 delivery: delivered.boundary,
             },
-        ))
+        )))
     }
 }
 

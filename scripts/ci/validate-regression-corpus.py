@@ -1962,11 +1962,24 @@ def _is_line_comment(content: str) -> bool:
     return content.lstrip().startswith("//")
 
 
+def _is_exhaustiveness_attribute(content: str) -> bool:
+    # `#[non_exhaustive]` only stops other crates from building a type with a
+    # literal or matching it exhaustively. The crate's own code, and so how it
+    # consumes history and payloads, compiles and runs the same with or
+    # without it.
+    return content.strip() == "#[non_exhaustive]"
+
+
+def _is_type_only_line(content: str) -> bool:
+    return _is_line_comment(content) or _is_exhaustiveness_attribute(content)
+
+
 def _has_non_comment_change(root: Path, base_ref: str, matching: Sequence[str]) -> bool:
     """Whether a pattern-free guard's paths changed anything but line comments.
 
     A new file, a diff without text hunks (binary, mode or rename only) and
-    any changed line that is not a // comment all count as a change.
+    any changed line that is not a // comment or a `#[non_exhaustive]`
+    attribute all count as a change.
     """
     diff = _run(["git", "diff", "--no-ext-diff", "--no-color", base_ref, "--", *matching], root)
     untracked = set(_run(["git", "ls-files", "--others", "--exclude-standard"], root).splitlines())
@@ -1981,9 +1994,152 @@ def _has_non_comment_change(root: Path, base_ref: str, matching: Sequence[str]) 
             inside_hunk = True
         elif inside_hunk and line.startswith(("+", "-")):
             changed_lines += 1
-            if not _is_line_comment(line[1:]):
+            if not _is_type_only_line(line[1:]):
                 return True
     return changed_lines == 0
+
+
+_RUST_TOKEN = re.compile(
+    r"""
+    (?P<space>\s+)
+    | (?P<comment>//[^\n]*|/\*.*?\*/)
+    | (?P<raw>b?r(?P<hashes>\#*)".*?"(?P=hashes))
+    | (?P<string>b?"(?:\\.|[^"\\])*")
+    | (?P<char>b?'(?:\\u\{[0-9A-Fa-f]+\}|\\.|[^'\\])')
+    | (?P<lifetime>'[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<word>(?:r\#)?[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<number>[0-9][A-Za-z0-9_]*(?:\.[0-9][A-Za-z0-9_]*)?)
+    | (?P<punct>::|->|=>|==|!=|&&|\|\||\.\.=|\.\.\.|\.\.|[-+*/%^&|]=|<<=|>>=|[^\sA-Za-z0-9_"'])
+    """,
+    re.S | re.X,
+)
+# A `(` after one of these words opens a parenthesized or tuple expression,
+# where `(x,)` and `(x)` differ, rather than an argument list.
+_EXPRESSION_KEYWORDS = frozenset(
+    {"as", "box", "break", "else", "for", "if", "in", "let", "match", "move",
+     "mut", "ref", "return", "while", "yield"}
+)
+
+
+def _rust_tokens(content: str) -> list[str] | None:
+    """`content` as Rust tokens, without whitespace and comments.
+
+    Literals stay whole, so whitespace inside a string still counts, and a
+    comment can never absorb code. Returns None when the text does not
+    tokenize, for example inside an unterminated literal.
+    """
+    tokens: list[str] = []
+    position = 0
+    while position < len(content):
+        match = _RUST_TOKEN.match(content, position)
+        if match is None:
+            return None
+        position = match.end()
+        if match.lastgroup not in ("space", "comment"):
+            tokens.append(match.group())
+    return tokens
+
+
+def _closing_index(tokens: Sequence[str], opening: int) -> int | None:
+    opener = tokens[opening]
+    closer = ")" if opener == "(" else ">"
+    depth = 0
+    for index in range(opening, len(tokens)):
+        if tokens[index] == opener:
+            depth += 1
+        elif tokens[index] == closer:
+            depth -= 1
+            if depth == 0:
+                return index
+        elif closer == ">" and tokens[index] in ("->", "=>"):
+            return None  # A function type inside a boxed type: do not guess.
+    return None
+
+
+def _box_wrapper(tokens: Sequence[str], index: int) -> int | None:
+    """The index of the `(` or `<` that opens a `Box` wrapper at `index`."""
+    if tokens[index] != "Box" or (index > 0 and tokens[index - 1] == "::"):
+        return None
+    if tokens[index + 1 : index + 4] == ["::", "new", "("]:
+        return index + 3
+    if tokens[index + 1 : index + 2] == ["<"]:
+        return index + 1
+    return None
+
+
+def _without_trailing_commas(tokens: Sequence[str]) -> list[str]:
+    """Drop the trailing commas that rustfmt adds or removes when it rewraps.
+
+    A trailing comma is dropped before `]`, `}` or `>`, and before the `)` of
+    an argument list. It is kept before the `)` of a parenthesized or tuple
+    expression, where `(x,)` is a tuple and `(x)` is not.
+    """
+    openers: list[int] = []
+    result: list[str] = []
+    for token in tokens:
+        if token in ("(", "[", "{"):
+            openers.append(len(result))
+        elif token in (")", "]", "}") and result and result[-1] == ",":
+            opening = openers[-1] if openers else None
+            before = result[opening - 1] if opening else ""
+            call = re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", before) is not None and (
+                before not in _EXPRESSION_KEYWORDS
+            )
+            if token != ")" or call or before in (">", ")", "]", "!"):
+                result.pop()
+        elif token == ">" and result and result[-1] == ",":
+            result.pop()
+        if token in (")", "]", "}") and openers:
+            openers.pop()
+        result.append(token)
+    return result
+
+
+def _without_boxing(content: str) -> str | None:
+    """`content`'s tokens without `Box<...>`/`Box::new(...)` wrappers or trailing commas.
+
+    Trailing commas are what rustfmt changes when a wrapper makes a line
+    longer. Returns None when the text does not tokenize, when a wrapper is
+    unbalanced, or when one `Box` directly wraps another, so the caller keeps
+    the change guarded rather than guess.
+    """
+    tokens = _rust_tokens(content)
+    if tokens is None:
+        return None
+    index = 0
+    while index < len(tokens):
+        opening = _box_wrapper(tokens, index)
+        if opening is None:
+            index += 1
+            continue
+        closing = _closing_index(tokens, opening)
+        if closing is None or _box_wrapper(tokens, opening + 1) is not None:
+            return None
+        tokens = tokens[:index] + tokens[opening + 1 : closing] + tokens[closing + 1 :]
+    return " ".join(_without_trailing_commas(tokens))
+
+
+def _is_boxing_only(base: Sequence[str], current: Sequence[str]) -> bool:
+    """Whether a hunk's two sides differ only by boxing a value.
+
+    `base` and `current` are the hunk's code lines on each side, unchanged
+    context included, so a wrapper may close on an unchanged line. Wrapping a
+    type in `Box<...>` or a value in `Box::new(...)` keeps its behaviour: `Box`
+    delegates comparison, cloning, formatting and field access. Such a hunk,
+    for example a public error variant whose payload is boxed to keep `Result`
+    small, does not change how history or payloads are consumed. The two sides
+    are compared as Rust tokens, so literals, operators and comments keep
+    their meaning. Any other difference in the same hunk, including a hunk
+    that only moves commas, keeps all of it guarded.
+    """
+    base_tokens = _rust_tokens("\n".join(base))
+    current_tokens = _rust_tokens("\n".join(current))
+    if base_tokens is None or current_tokens is None:
+        return False
+    if _without_trailing_commas(base_tokens) == _without_trailing_commas(current_tokens):
+        return False
+    unboxed_base = _without_boxing("\n".join(base))
+    return unboxed_base is not None and unboxed_base == _without_boxing("\n".join(current))
 
 
 def _guard_matches(
@@ -2028,6 +2184,19 @@ def _guard_matches(
         )
         fresh_reexports = _fresh_public_reexports(diff, base_source)
     relevant_lines: list[str] = []
+    hunk_changes: list[tuple[list[str], str]] = []
+    hunk_base: list[str] = []
+    hunk_current: list[str] = []
+
+    def flush_hunk() -> None:
+        if hunk_changes and not _is_boxing_only(hunk_base, hunk_current):
+            for identities, content in hunk_changes:
+                relevant_lines.extend(identities)
+                relevant_lines.append(content)
+        hunk_changes.clear()
+        hunk_base.clear()
+        hunk_current.clear()
+
     inside_hunk = False
     enclosing_items: list[tuple[int, str]] = []
     pending_test_attribute: int | None = None
@@ -2039,11 +2208,13 @@ def _guard_matches(
     closing_scope = re.compile(r"^}\s*[,;]?$")
     for index, line in enumerate(diff.splitlines()):
         if line.startswith("diff --git "):
+            flush_hunk()
             inside_hunk = False
             enclosing_items.clear()
             pending_test_attribute = None
             test_module_indent = None
         elif line.startswith("@@"):
+            flush_hunk()
             inside_hunk = True
             enclosing_items.clear()
             pending_test_attribute = None
@@ -2052,6 +2223,9 @@ def _guard_matches(
             # --function-context supplies actual declarations below instead.
         elif inside_hunk and line.startswith(" "):
             content = line[1:]
+            if not _is_type_only_line(content):
+                hunk_base.append(content)
+                hunk_current.append(content)
             stripped = content.lstrip()
             indentation = len(content) - len(stripped)
             if stripped == "#[cfg(test)]":
@@ -2075,6 +2249,8 @@ def _guard_matches(
                 ]
                 enclosing_items.append((indentation, stripped))
         elif inside_hunk and line.startswith(("+", "-")):
+            if not _is_type_only_line(line[1:]):
+                (hunk_base if line[0] == "-" else hunk_current).append(line[1:])
             if index in fresh_reexports:
                 continue
             # An unchanged cfg(test) module is absent from production builds.
@@ -2082,7 +2258,7 @@ def _guard_matches(
             # change. Other production hunks in the same diff remain guarded.
             if test_module_indent is not None:
                 continue
-            if _is_line_comment(line[1:]):
+            if _is_type_only_line(line[1:]):
                 continue
             # A request-header selection does not change history consumption.
             # Keep history/replay guards for every other change in the same
@@ -2093,8 +2269,8 @@ def _guard_matches(
                 line[1:].strip(),
             ):
                 continue
-            relevant_lines.extend(identity for _, identity in enclosing_items)
-            relevant_lines.append(line[1:])
+            hunk_changes.append(([identity for _, identity in enclosing_items], line[1:]))
+    flush_hunk()
     for path in matching:
         if path in untracked and (root / path).is_file():
             relevant_lines.append(
