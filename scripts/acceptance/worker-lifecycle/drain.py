@@ -22,8 +22,8 @@ from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 CORPUS_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
-# Native 3.55.0's published image index.
-NATIVE_IMAGE = "ghcr.io/durable-workflow/server@sha256:98a796c523137e33b60156f9e923d568a16ea376939d9d3333a8d672b5de56e5"
+# Native 3.57.0's published image index.
+NATIVE_IMAGE = "ghcr.io/durable-workflow/server@sha256:50e353f1dc3b243867200b2573fffe047c2b567655e2dc2e57d8ab94175fd3ac"
 DELIVERY_CAPABILITY = "activity_delivery_release_v1"
 DRAIN_CASES = ("sigterm_drain", "terminal_report")
 LEASE_CASES = ("shutdown_expiry", "fenced_worker_release", "stale_report")
@@ -691,11 +691,13 @@ def main():
     parser.add_argument("--sdk-version", required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--native-image", default=NATIVE_IMAGE,
-                        help="immutable published Native image index (default: Native 3.55.0)")
+                        help="immutable published Native image index (default: Native 3.57.0)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--case", choices=(*CASES, *PROVISIONAL_DELIVERY_CASES), action="append")
     selection.add_argument("--full-matrix", action="store_true",
                            help="all seven cells, with the provisional delivery cells when the worker negotiates them")
+    selection.add_argument("--provisional-matrix", action="store_true",
+                           help="the seven provisional cells; refused unless the worker negotiates delivery admission")
     args = parser.parse_args()
     pinned = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=args.corpus, text=True).strip()
     if pinned != CORPUS_COMMIT:
@@ -713,7 +715,7 @@ def main():
         "runtime": {"name": "durable-workflow/server", "sha256": image.rsplit(":", 1)[1]},
         "cases": {},
     }
-    requested = None if args.full_matrix else args.case or DRAIN_CASES
+    requested = None if args.full_matrix or args.provisional_matrix else args.case or DRAIN_CASES
     lease = RECOVERY_LEASE_SECONDS if requested is None or set(LEASE_CASES).intersection(requested) else None
     with runtime.native(image, "worker-lifecycle", activity_lease_seconds=lease) as endpoint:
         env = {**os.environ, **endpoint}
@@ -728,6 +730,8 @@ def main():
         receipt["runtime"]["version"] = identity["version"]
         provisional = negotiates_delivery_admission(args.binary.resolve(), env)
         print(f"Activity delivery admission negotiated: {provisional}", flush=True)
+        if args.provisional_matrix and not provisional:
+            raise RuntimeError("--provisional-matrix: the worker did not negotiate activity delivery admission")
         if requested is None:
             selected = PROVISIONAL_CASES if provisional else CASES
         else:

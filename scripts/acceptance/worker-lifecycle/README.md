@@ -6,7 +6,7 @@ held poll reply, lease expiry, a worker's fenced release, a late report refusal,
 and canonical cancellation. The runner uses the shared receipt
 validator at durable-workflow/.github commit
 `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` and starts a disposable published
-Native 3.55.0 container by its image index. It reads the release from
+Native 3.57.0 container by its image index. It reads the release from
 `/api/cluster/info`, and records original attempt identity, callback count,
 durable outcomes and elapsed time.
 
@@ -18,8 +18,19 @@ requires one accepted activity report with no scheduled retry.
 
 The credential-free Worker lifecycle workflow calls `check-drain.sh`. It
 builds the exact registry counterfactual, the source candidate and the newest
-published crate (5.13.0), checks both registry crates against their lockfiles,
-then retains the results with the run.
+published crate (5.16.0), checks both registry crates against their lockfiles,
+then retains the results with the run. The candidate and the published crate
+both run with `--provisional-matrix`: `drain.py` refuses unless the worker
+negotiates provisional delivery, and `check-drain.sh` checks each receipt again
+with the shared validator's `check_receipts.py --provisional-matrix`.
+
+The published crate moves to each new release after it is published, in the
+same pull request as the replay corpus pin in `release.yml`: update
+`release_version` and `release_checksum` (the `crate_sha256` of
+`release/approved-packages/<version>.json`) in `check-drain.sh` and the
+retained receipt name in `.github/workflows/worker-lifecycle.yml`.
+`test_release_pin.py`, which CI runs on every pull request, fails a release
+prep that would leave it behind the newest earlier release.
 
 Build the fixture consumer with Rust 1.86. The fixture manifest pins 5.5.0
 for the published counterfactual. To test the candidate, copy `fixture/`
