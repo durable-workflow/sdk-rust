@@ -4298,7 +4298,7 @@ pub(super) fn register_coordinator_timer(
         async move {
             match ctx.sleep(Duration::from_secs(5)).await {
                 Err(Error::CooperativeCancellationRequested(request)) => {
-                    observed.lock().unwrap().push(request)
+                    observed.lock().unwrap().push(*request)
                 }
                 result => result?,
             }
@@ -6081,7 +6081,7 @@ fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
     let commands = timeout_cleanup_commands(true, Vec::new(), move |_ctx, _| {
         let context = context.clone();
         async move {
-            Err(Error::CooperativeCancellationRequested(
+            Err(Error::CooperativeCancellationRequested(Box::new(
                 CooperativeCancellationRequested {
                     request: CancellationRequest {
                         request_id: "request-1".into(),
@@ -6099,7 +6099,7 @@ fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
                         operation_sequence_span: 1,
                     },
                 },
-            ))
+            )))
         }
     });
     assert_unmarked(&commands);

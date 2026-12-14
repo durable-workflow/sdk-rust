@@ -460,7 +460,7 @@ async fn a_success_that_is_not_a_receipt_for_the_update_is_never_an_outcome() {
     let Error::UnrecognizedUpdateOutcome { receipt, .. } = error else {
         panic!("expected UnrecognizedUpdateOutcome");
     };
-    assert_eq!(receipt, describe);
+    assert_eq!(*receipt, describe);
 }
 
 #[tokio::test]
