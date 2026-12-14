@@ -660,7 +660,8 @@ async fn connection_diagnostic_suggests_the_development_server_and_runtime_setti
         panic!("expected the original SDK transport error");
     };
     assert!(transport.is_connect());
-    let request_path = transport.url().unwrap().path();
+    let request_url = url::Url::parse(transport.url().unwrap()).unwrap();
+    let request_path = request_url.path();
     assert!(request_path.starts_with("/api/"));
     let message = error.to_string();
     assert!(!message.contains(request_path));

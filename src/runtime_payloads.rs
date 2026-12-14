@@ -178,7 +178,7 @@ impl Client {
         if let Some(token) = self.auth_token(protocol)? {
             request = request.bearer_auth(token);
         }
-        let mut response = request.send().await?;
+        let mut response = request.send().await.map_err(TransportError::error)?;
         let status = response.status();
         let limit = if status.is_success() {
             reference.size_bytes
@@ -192,7 +192,7 @@ impl Client {
             return Err(oversized());
         }
         let mut bytes = Vec::new();
-        while let Some(chunk) = response.chunk().await? {
+        while let Some(chunk) = response.chunk().await.map_err(TransportError::error)? {
             if chunk.len() > limit.saturating_sub(bytes.len()) {
                 return Err(oversized());
             }

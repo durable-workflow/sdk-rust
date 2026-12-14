@@ -61,6 +61,7 @@ mod sticky_workflow_cache;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 pub mod testing;
+mod transport_error;
 pub use pagination::{
     PaginationError, WorkflowHistoryIterator, WorkflowHistoryOptions, WorkflowHistoryPage,
     WorkflowIterator, WorkflowListOptions, WorkflowListPage, WorkflowSummary,
@@ -153,6 +154,7 @@ use sha2::{Digest, Sha256};
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 use thiserror::Error;
+pub use transport_error::TransportError;
 pub use update_outcome::{UpdateExecutionFailed, UpdatePending, UpdateWaitStage};
 pub use uuid::Uuid;
 pub use worker_session::{WorkerSession, WorkerSessionOptions};
@@ -403,8 +405,9 @@ pub enum Error {
         "unsupported_sdk_behavior_flag: SDK behavior flag {flag_id:?} is effective from logical turn {turn_sequence} and this worker does not implement it"
     )]
     UnsupportedSdkBehaviorFlag { flag_id: String, turn_sequence: u64 },
+    /// The request failed before the Server's answer was read.
     #[error("transport error: {0}")]
-    Transport(#[from] reqwest::Error),
+    Transport(#[source] TransportError),
     #[error(
         "invalid Durable Workflow base URL: omit the SDK-owned /api suffix and pass the Server or Cloud runtime base URL; the SDK appends /api automatically"
     )]
@@ -6788,7 +6791,7 @@ impl Client {
             avro_json_binary = binary;
         }
 
-        let mut request = request.build()?;
+        let mut request = request.build().map_err(TransportError::error)?;
         let mut request_body = request
             .body()
             .and_then(reqwest::Body::as_bytes)
@@ -6817,7 +6820,8 @@ impl Client {
                     .execute(request.try_clone().ok_or_else(|| {
                         Error::WorkerLoop("worker request body cannot be retried".to_string())
                     })?)
-                    .await?;
+                    .await
+                    .map_err(TransportError::error)?;
                 let status = response.status();
                 observation.status(status);
                 let retry_after = response
@@ -8205,7 +8209,7 @@ pub(crate) async fn read_capped_body(
     limit: usize,
 ) -> Result<Vec<u8>> {
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await? {
+    while let Some(chunk) = response.chunk().await.map_err(TransportError::error)? {
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(Error::ResponseBodyTooLarge { limit_bytes: limit });
         }
@@ -8432,7 +8436,7 @@ impl ClientBuilder {
         Ok(Client {
             metrics: self.metrics,
             worker_dispatch_metrics: metrics::Metrics::default(),
-            http: http.build()?,
+            http: http.build().map_err(TransportError::error)?,
             hydration_timeout: self.timeout,
             base_url,
             token: self.token,

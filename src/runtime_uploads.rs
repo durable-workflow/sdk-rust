@@ -271,7 +271,8 @@ impl Client {
                     .header("X-Durable-Workflow-Payload-Size", upload.blob.len())
                     .header("X-Durable-Workflow-Payload-SHA256", &upload.sha256)
                     .body(upload.blob)
-                    .build()?;
+                    .build()
+                    .map_err(TransportError::error)?;
                 let response = self
                     .runtime_payload_json(request, protocol, 64 * 1024, completion)
                     .await?;
@@ -312,7 +313,8 @@ impl Client {
         let read = || async {
             let request = self
                 .runtime_payload_request(reqwest::Method::GET, "/cluster/info", protocol, true)?
-                .build()?;
+                .build()
+                .map_err(TransportError::error)?;
             self.runtime_payload_json(request, protocol, 2 * 1024 * 1024, None)
                 .await
         };
@@ -413,7 +415,11 @@ impl Client {
                         .insert(COMPLETION_HEADER, context.clone());
                 }
             }
-            let mut response = self.http.execute(attempt).await?;
+            let mut response = self
+                .http
+                .execute(attempt)
+                .await
+                .map_err(TransportError::error)?;
             let status = response.status();
             if response
                 .content_length()
@@ -424,7 +430,7 @@ impl Client {
                 ));
             }
             let mut bytes = Vec::new();
-            while let Some(chunk) = response.chunk().await? {
+            while let Some(chunk) = response.chunk().await.map_err(TransportError::error)? {
                 if chunk.len() > limit.saturating_sub(bytes.len()) {
                     return Err(unsupported(
                         "runtime transport response exceeds its byte limit",

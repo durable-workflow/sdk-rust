@@ -12,7 +12,7 @@ use serde_json::Value;
 
 use crate::{
     metrics::ClientObservation, percent_encode_path_segment, protocol_failure, Client, Error,
-    ProtocolFailure, RequestProtocol, Result, CONTROL_PLANE_VERSION,
+    ProtocolFailure, RequestProtocol, Result, TransportError, CONTROL_PLANE_VERSION,
 };
 
 const PROTOCOL_VERSION_HEADER: &str = "X-Durable-Workflow-Protocol-Version";
@@ -395,7 +395,7 @@ impl Client {
         }
 
         // Timeouts stay Error::Transport, as for typed calls.
-        let response = builder.send().await?;
+        let response = builder.send().await.map_err(TransportError::error)?;
         let status = response.status();
         observation.status(status);
         let headers = response.headers().clone();
