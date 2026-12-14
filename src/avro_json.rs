@@ -8,21 +8,27 @@
 //! schema, and replaces every Avro JSON payload in a Server answer with the
 //! canonical binary envelope before any other SDK code reads it.
 //!
-//! The canonical form writes map entries in UTF-8 key order (the order of a
-//! [`std::collections::BTreeMap`] of Rust strings, which the SDK's own encoder
-//! already uses), an exact signed 64-bit `long`, a finite `double` that keeps
-//! `-0.0`, and `bytes` as the code points U+0000 to U+00FF. The reader follows
-//! the Server's: JSON whitespace only, duplicate names refused, an exact
-//! decimal `long`, fully qualified union branches. It is checked against the
-//! Server's shared vectors (`tests/fixtures/avro-json/`).
+//! The writer converts only the SDK's canonical frames, whose map entries are
+//! in UTF-8 key order (the order of a [`std::collections::BTreeMap`] of Rust
+//! strings, which the SDK's own encoder uses). It writes an exact signed
+//! 64-bit `long`, a finite `double` that keeps `-0.0`, and `bytes` as the code
+//! points U+0000 to U+00FF. The reader follows the Server's: JSON whitespace
+//! only, duplicate names refused, an exact decimal `long`, fully qualified
+//! union branches, and each map's entries written in the order its JSON
+//! members arrived (server#1794). A Server projects a map in its stored
+//! order, so the binary frame read from an Avro JSON answer is the stored
+//! frame byte for byte, even when another SDK stored the map unsorted. Both
+//! directions are checked against the Server's shared vectors
+//! (`tests/fixtures/avro-json/`).
 
 pub(crate) mod transport;
 
 pub(crate) use transport::State;
 
 use crate::{AvroValue, Error};
+use apache_avro::types::Value as AvroDatum;
 use serde_json::{json, Map, Value};
-use std::collections::BTreeMap;
+use std::collections::HashSet;
 
 /// The Avro JSON payload codec name.
 pub(crate) const CODEC: &str = "avro-json";
@@ -173,7 +179,7 @@ pub(crate) fn convert_envelope(envelope: &Value, payload_limit: usize) -> Option
 // Avro JSON text -> binary --------------------------------------------------
 
 /// Read one Avro JSON Value datum the way the Server does and return its
-/// canonical base64 frame.
+/// base64 frame, with each map's entries in member order.
 #[cfg(test)]
 pub(crate) fn datum_text_to_blob(text: &str) -> Result<String, CodecError> {
     let node = Parser::document(text).map_err(|_| CodecError::InvalidDatum)?;
@@ -181,63 +187,93 @@ pub(crate) fn datum_text_to_blob(text: &str) -> Result<String, CodecError> {
 }
 
 fn node_to_blob(node: &Node<'_>) -> Result<String, CodecError> {
+    use base64::{engine::general_purpose::STANDARD, Engine as _};
     let mut budget = MAX_VALUES;
-    let value = read_value(node, 0, &mut budget)?;
-    crate::encode_avro_value(&value)
-        .map(|envelope| envelope.blob)
-        .map_err(|_| CodecError::InvalidDatum)
+    let datum = read_value(node, 0, &mut budget)?;
+    // The SDK encoder's ordered-map schema writes each map as its entries in
+    // the datum's order, which here is JSON member order.
+    let schema =
+        crate::avro_value_ordered_map_encoding_schema().map_err(|_| CodecError::InvalidDatum)?;
+    let body = apache_avro::to_avro_datum(schema, datum).map_err(|_| CodecError::InvalidDatum)?;
+    let mut frame = Vec::with_capacity(body.len() + 10);
+    frame.extend_from_slice(&crate::AVRO_SINGLE_OBJECT_MAGIC);
+    frame.extend_from_slice(&crate::AVRO_VALUE_SCHEMA_FINGERPRINT);
+    frame.extend_from_slice(&body);
+    Ok(STANDARD.encode(frame))
 }
 
-fn read_value(node: &Node<'_>, depth: usize, budget: &mut usize) -> Result<AvroValue, CodecError> {
+/// One Value datum in the encoder's ordered-map form, so each map keeps the
+/// order of its JSON members instead of being re-sorted through
+/// [`AvroValue::Map`].
+fn read_value(node: &Node<'_>, depth: usize, budget: &mut usize) -> Result<AvroDatum, CodecError> {
     spend(depth, budget)?;
     let union = single_member(node, "value")?;
     let (branch, record) = match &union.json {
-        Json::Null => return Ok(AvroValue::Null),
+        Json::Null => return Ok(value_record(AvroDatum::Union(0, Box::new(AvroDatum::Null)))),
         Json::Object(members) => match members.as_slice() {
             [(name, record)] => (name.as_str(), record),
             _ => return Err(CodecError::InvalidDatum),
         },
         _ => return Err(CodecError::InvalidDatum),
     };
-    let (branch, field) = branch
+    let (index, (branch, field)) = branch
         .strip_prefix(NAMESPACE)
-        .and_then(|branch| BRANCHES.iter().find(|(name, _)| *name == branch))
-        .copied()
+        .and_then(|branch| {
+            BRANCHES
+                .iter()
+                .enumerate()
+                .find(|(_, (name, _))| *name == branch)
+        })
         .ok_or(CodecError::InvalidDatum)?;
     let inner = single_member(record, field)?;
-    match (branch, &inner.json) {
-        ("BooleanValue", Json::Bool(value)) => Ok(AvroValue::Boolean(*value)),
-        ("BooleanValue", _) => Err(CodecError::InvalidDatum),
-        ("LongValue", Json::Bare(text)) => read_long(text).map(AvroValue::Long),
-        ("LongValue", _) => Err(CodecError::InvalidLong),
-        ("DoubleValue", Json::Bare(text)) => read_double(text).map(AvroValue::Double),
-        ("DoubleValue", _) => Err(CodecError::InvalidDouble),
+    let inner = match (*branch, &inner.json) {
+        ("BooleanValue", Json::Bool(value)) => AvroDatum::Boolean(*value),
+        ("BooleanValue", _) => return Err(CodecError::InvalidDatum),
+        ("LongValue", Json::Bare(text)) => AvroDatum::Long(read_long(text)?),
+        ("LongValue", _) => return Err(CodecError::InvalidLong),
+        ("DoubleValue", Json::Bare(text)) => AvroDatum::Double(read_double(text)?),
+        ("DoubleValue", _) => return Err(CodecError::InvalidDouble),
         ("BytesValue", Json::String(text)) => text
             .chars()
             .map(|character| u8::try_from(u32::from(character)))
             .collect::<Result<Vec<_>, _>>()
-            .map(AvroValue::Bytes)
-            .map_err(|_| CodecError::InvalidBytes),
-        ("BytesValue", _) => Err(CodecError::InvalidBytes),
-        ("StringValue", Json::String(text)) => Ok(AvroValue::String(text.clone())),
-        ("ArrayValue", Json::Array(items)) => items
-            .iter()
-            .map(|item| read_value(item, depth + 1, budget))
-            .collect::<Result<Vec<_>, _>>()
-            .map(AvroValue::Array),
+            .map(AvroDatum::Bytes)
+            .map_err(|_| CodecError::InvalidBytes)?,
+        ("BytesValue", _) => return Err(CodecError::InvalidBytes),
+        ("StringValue", Json::String(text)) => AvroDatum::String(text.clone()),
+        ("ArrayValue", Json::Array(items)) => AvroDatum::Array(
+            items
+                .iter()
+                .map(|item| read_value(item, depth + 1, budget))
+                .collect::<Result<Vec<_>, _>>()?,
+        ),
         ("MapValue", Json::Object(members)) => {
-            let mut entries = BTreeMap::new();
+            let mut keys = HashSet::with_capacity(members.len());
+            let mut entries = Vec::with_capacity(members.len());
             for (key, item) in members {
-                if entries.contains_key(key) {
+                if !keys.insert(key.as_str()) {
                     return Err(CodecError::DuplicateMapKey);
                 }
-                let item = read_value(item, depth + 1, budget)?;
-                entries.insert(key.clone(), item);
+                entries.push(AvroDatum::Record(vec![
+                    ("key".to_owned(), AvroDatum::String(key.clone())),
+                    ("value".to_owned(), read_value(item, depth + 1, budget)?),
+                ]));
             }
-            Ok(AvroValue::Map(entries))
+            AvroDatum::Array(entries)
         }
-        _ => Err(CodecError::InvalidDatum),
-    }
+        _ => return Err(CodecError::InvalidDatum),
+    };
+    // Branch 0 is null; the record branches follow in `BRANCHES` order.
+    let index = u32::try_from(index + 1).expect("seven Value branches");
+    Ok(value_record(AvroDatum::Union(
+        index,
+        Box::new(AvroDatum::Record(vec![((*field).to_owned(), inner)])),
+    )))
+}
+
+/// The `Value` record around one union branch.
+fn value_record(union: AvroDatum) -> AvroDatum {
+    AvroDatum::Record(vec![("value".to_owned(), union)])
 }
 
 /// The only member of a record object, which must be named `name`.

@@ -2,6 +2,31 @@
 
 ## Unreleased
 
+Avro JSON keeps map order (durable-workflow/server#1794). A worker lists the
+version 2 response flags where a Native Server (3.57.0 and later) advertises
+them, and reads every Avro JSON answer back to the stored bytes.
+
+### Added
+
+- An opted-in worker lists `avro_json_workflow_task_responses_v2`, and
+  `avro_json_activity_arguments_v2` with provisional activity delivery, where
+  the Server advertises each with `version: 2`. Where only version 1 is
+  advertised (Native up to 3.56.0), it lists `_v1` as before: this SDK's maps
+  are sorted, so that Server's sorted Avro JSON input stores the same bytes.
+  Each projection is listed once, and either confirmed version grants it.
+- The SDK's copy of the Server's v2 Avro JSON Value vectors
+  (`tests/fixtures/avro-json/avro-json-value-v2.json`, server
+  `e40083a2`), checked both ways next to the v1 copy.
+
+### Fixed
+
+- An Avro JSON payload in a Server answer is turned back into binary with
+  each map's entries in the order the Server sent them, at every depth,
+  instead of in UTF-8 key order. A map another SDK stored unsorted (a binary
+  PHP or Python worker, or an Avro JSON signal on Native 3.57.0) now
+  reads back to its stored bytes, as a binary worker receives them. Decoded
+  values were already the same, because Rust maps are `BTreeMap`s.
+
 ## [5.15.0] - 2026-12-13
 
 Clients and workers can opt in to Avro JSON payloads where a Native Server

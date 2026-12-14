@@ -25,8 +25,9 @@ only place that converts, resends or normalizes:
    in the binary body and sends again under the same key or lease. The member
    is then binary until the next discovery read.
 5. A successful answer is normalized before it is decoded: every
-   `{"codec":"avro-json","value":…}` object becomes the canonical binary
-   envelope at the same position, and the rest of the bytes are untouched.
+   `{"codec":"avro-json","value":…}` object becomes the binary envelope at
+   the same position, with each map's entries in JSON member order, and the
+   rest of the bytes are untouched.
    An invalid one is `Error::Codec("invalid_avro_json_payload: …")`.
 
 `RawRequest` uses its own path and is never rewritten. External payload
@@ -40,9 +41,11 @@ minute. A failed read advertises nothing until the next read.
 ## Codec
 
 `avro_json.rs` converts between the single-object binary frame and the Avro
-JSON datum of the fixed Value schema. It passes the Server's 26 valid vectors
-both ways and refuses its 40 invalid ones with the Server's error names
-(`tests/fixtures/avro-json/`, pinned by SHA-256).
+JSON datum of the fixed Value schema. It checks the Server's v1 and v2
+vectors (`tests/fixtures/avro-json/`, each pinned by SHA-256): all 28 valid
+v2 vectors read as exactly their binary frame, the 26 whose maps are sorted
+also convert back, and the 40 invalid ones of each file are refused with the
+Server's error names.
 
 - Binary to JSON decodes with the SDK's own codec and converts only if
   re-encoding gives back the same bytes. A non-canonical frame, a protected
@@ -52,6 +55,12 @@ both ways and refuses its 40 invalid ones with the Server's error names
   code points U+0000 to U+00FF. Union branches must be fully qualified.
   Duplicate map keys are refused. Depth is bounded at 64 Values and the count
   at 16,384, as on the Server.
+- JSON to binary keeps each map's member order at every depth
+  (server#1794). The reader builds the encoder's ordered-map datum directly
+  instead of an `AvroValue::Map`, which is a `BTreeMap` and would sort it.
+  Since Native 3.57.0 the Server stores Avro JSON input in member order and
+  projects every map in stored order, so the normalized frame equals the
+  stored frame byte for byte.
 - Answers are read with a small strict JSON reader that keeps byte spans and
   its own stack, so a deep Avro JSON answer cannot exceed `serde_json`'s
   nesting limit or the thread stack before it is normalized.
@@ -61,24 +70,37 @@ values the SDK reads, and is unchanged.
 
 ## Registration
 
-`Worker::register` lists `avro_json_workflow_task_responses_v1` when the
+`Worker::register` lists `avro_json_workflow_task_responses_v2` when the
 client opted in, has no payload protection, the worker has workflow types and
-`worker_protocol.server_capabilities` advertises the flag. It lists
-`avro_json_activity_arguments_v1` on the same terms for activity types, and
-only when provisional delivery (`activity_delivery_release_v1`) is advertised
-too. The registration token is kept per worker ID only if the reply is
-registered for that worker, carries a well-formed token and confirms the flag
-(and, for activity arguments, provisional delivery). Deregistration forgets
-it.
+`worker_protocol.server_capabilities` advertises that descriptor with
+`version: 2`, or else `avro_json_workflow_task_responses_v1` when that one is
+advertised with `version: 1`. It lists `avro_json_activity_arguments_v2` or
+`_v1` on the same terms for activity types, and only when provisional
+delivery (`activity_delivery_release_v1`) is advertised too. Each projection
+is listed once. The registration token is kept per worker ID only if the
+reply is registered for that worker, carries a well-formed token and confirms
+the listed flag at its version (and, for activity arguments, provisional
+delivery). Deregistration forgets it.
+
+Version 2 (server#1794) promises maps in stored order both ways. Falling back
+to version 1 on a Server that advertises only version 1 (Native up to 3.56.0)
+is safe for this SDK, unlike for SDKs whose maps keep insertion order. Such a
+Server sorts the maps of Avro JSON input, but this SDK sends Avro JSON only
+for canonical frames, whose maps are already sorted, so the stored bytes are
+the same. Its projection already wrote maps in stored order, which the
+normalizer keeps. And the SDK reads every map as a `BTreeMap`, so no order
+reaches workflow code.
 
 ## Replay audit
 
 Normalization happens before any SDK code reads an answer, so recorded
 history, the sticky cache and replay only ever hold binary envelopes. The
-Server stores Avro JSON as the canonical binary frame, and the SDK's own
-encoder already writes canonical frames: maps are `BTreeMap`s, so keys are in
-UTF-8 byte order. A payload therefore has the same bytes whichever format
-carried it.
+SDK's own encoder writes canonical frames: maps are `BTreeMap`s, so keys are
+in UTF-8 byte order, and only such frames are sent as Avro JSON. Every
+Server stores them with the same bytes. A map stored in another order, by
+another SDK's binary worker or by a Server from 3.57.0 on, is projected in
+that order and normalized back to the stored frame. A payload therefore has
+the same bytes whichever format carried it.
 
 Places that compare payloads:
 
@@ -93,11 +115,14 @@ Places that compare payloads:
 No comparison of raw payload bytes across formats was found, and none of
 these files changed.
 
-The PHP SDK keeps `record_side_effect`, `record_local_activity` and the
-continuation result binary because its encoder may write map keys in
-insertion order, so a conversion could change recorded bytes. The Rust
-encoder is canonical, and conversion is refused unless re-encoding reproduces
-the original bytes, so Rust converts these members as the Go SDK does.
+The PHP and Python SDKs keep `record_side_effect`, `record_local_activity`
+and the continuation result binary because their maps keep insertion order,
+which a Server up to Native 3.56.0 sorted on Avro JSON input, so a conversion
+could change recorded bytes. The Rust encoder is canonical, and conversion is
+refused unless re-encoding reproduces the original bytes. A sorted map is
+stored with the same bytes by a Server that sorts and by one that keeps
+member order, so Rust converts these members as the Go SDK does, on every
+Server version.
 
 Workflow code gets a side effect's own value on the first run and the decoded
 stored value on replay. That holds in binary mode too, and the stored bytes
