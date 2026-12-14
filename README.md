@@ -2190,13 +2190,92 @@ Use a cancellation shield for durable cleanup. See
 target workers. Ordinary cooperative workers keep their existing registration
 behavior when Nexus cooperation is disabled.
 
+### Cancellation scopes
+
+A cancellation scope groups activities, timers and child workflows so that
+workflow code can cancel them together while the rest of the workflow keeps
+running. Scopes need a cooperative worker
+(`Worker::cooperative_cancellation(true)`) and a Server that advertises
+`server_capabilities.cancellation_scopes` version 1: Native Server after
+3.57.0. The worker reads the capability when it registers.
+
+```rust,no_run
+use durable_workflow::{
+    json, CancellationPolicy, ChildWorkflowOptions, Error, Value, Worker,
+};
+use std::time::Duration;
+# fn configure(worker: &mut Worker) {
+
+worker.register_workflow("order", |ctx, _input| async move {
+    let scope = ctx.open_cancellation_scope(false).await?;
+    let work = scope.context();
+    // Start the scope's work without waiting for it.
+    let payment = ctx.start(work.activity("charge-card", json!([42])));
+    let hold = ctx.start(work.sleep(Duration::from_secs(3600)));
+    let shipping = ctx.start(work.start_child_workflow(
+        "ship",
+        ChildWorkflowOptions::new("shipping")
+            .cancellation_policy(CancellationPolicy::TryCancel),
+        json!([42]),
+    ));
+    scope.cancel(Some("customer withdrew"))?;
+    match shipping.await {
+        Err(Error::CancellationScopeRequested(cancelled)) => {
+            let _ = cancelled.context.scope_id();
+        }
+        other => {
+            other?;
+        }
+    }
+    let _ = (payment.await, hold.await);
+    // The workflow keeps running after its scope was cancelled.
+    Ok(Value::Null)
+});
+# }
+```
+
+- `ctx.open_cancellation_scope(shield_parent)` opens a scope under the
+  current one and returns a `CancellationScope`. Work started from
+  `scope.context()` joins the scope. `ctx.cancellation_scope(shield_parent,
+  body)` runs a body inside a new scope, and
+  `ctx.current_cancellation_scope()` returns its handle there. Scopes nest. A
+  scope opened with `shield_parent: true` is not reached by its parent's
+  cancellation, which suits cleanup.
+- `ctx.start(call)` authors an activity, timer or child workflow call without
+  waiting for its result. Await the returned `StartedCall` later.
+- `scope.cancel(reason)` and `scope.cancel_with_cleanup_timeout(reason,
+  timeout)` author `request_scope_cancellation`. The request is recorded when
+  the workflow task completes. The Server then fences the scope's activities
+  and timers, and asks its child workflows to cancel under their
+  `cancellation_policy` (`TryCancel`, `WaitCancellationCompleted` or
+  `Abandon`). On a later workflow task the scope call that the workflow is
+  awaiting returns `Error::CancellationScopeRequested`, and replay raises it
+  at the same call. Nothing is raised when the request is made.
+- A run cancellation still reaches every unshielded scope. A scope belongs to
+  one run: a continued run starts with none.
+- Signal and condition waits, local activities and activities with
+  `CancellationPolicy::Abandon` can't join a scope. Workflow code gets
+  `Error::CancellationScopeMemberRefused`
+  (`cancellation_scope_member_not_supported: …`) before anything is sent.
+- Without the capability, or on a worker without cooperative cancellation,
+  opening a scope returns `Error::CancellationScopeExecutionUnavailable`
+  (`cancellation_scope_execution_not_supported: …`). Native Server 3.57.0 and
+  earlier don't advertise it. Update handlers are read-only and can't request
+  a scope's cancellation.
+
+`WorkflowEnvironment` replays a cooperative worker's scope histories as on a
+Server that advertises scopes. Use
+`WorkflowEnvironment::cancellation_scopes_supported(false)` to replay as on a
+Server that doesn't.
+
 ## Compatibility
 
 The SDK supports cooperative requests and bounded,
 replayable cleanup. Enable `Worker::cooperative_cancellation(true)` against a
 Server that advertises protocol 1.20 and the required capabilities. This profile
 supervises async Activity futures independently of application heartbeats.
-Independently cancellable scopes remain disabled. See the
+Cancellation scopes need `server_capabilities.cancellation_scopes` version 1
+(see [Cancellation scopes](#cancellation-scopes)). See the
 [cancellation guide](https://github.com/durable-workflow/sdk-rust/blob/main/docs/cooperative-cancellation-design.md)
 and [v3 migration guide](https://github.com/durable-workflow/sdk-rust/blob/main/docs/migrating-to-v3.md).
 

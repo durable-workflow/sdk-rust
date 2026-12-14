@@ -57,6 +57,9 @@ mod update_validation;
 #[path = "replay_regression_corpus/sdk_behavior_flags.rs"]
 mod sdk_behavior_flags;
 
+#[path = "replay_regression_corpus/cancellation_scopes.rs"]
+mod cancellation_scopes;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TypedReplayContract {
     message: String,
@@ -581,6 +584,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == sdk_behavior_flags::WORKFLOW_TYPE {
         return sdk_behavior_flags::execute(fixture);
+    }
+    if workflow_type == cancellation_scopes::WORKFLOW_TYPE {
+        return cancellation_scopes::execute(fixture);
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
         || workflow_type == update_validation::ENTRY_CLOCK_WORKFLOW_TYPE

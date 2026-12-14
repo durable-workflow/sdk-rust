@@ -1,4 +1,5 @@
-//! Candidate scope delivery. Admission remains private and disabled by default.
+//! Scope delivery: replaying a scope's recorded cancellation request and
+//! raising it at the recorded awaited call.
 
 use super::*;
 use crate::cancellation_scope_history::{
@@ -6,7 +7,12 @@ use crate::cancellation_scope_history::{
 };
 use crate::wire_time::Timestamp;
 
-#[doc(hidden)]
+/// A cancellation scope's cancellation, raised at the scope call the workflow
+/// was awaiting when the Server delivered it (as
+/// [`Error::CancellationScopeRequested`]).
+///
+/// `context` holds the request's reason, cleanup budget and scope ancestry.
+/// `delivery` names the awaited call. Code outside the scope keeps running.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("scope cancellation {request_id} was requested", request_id = .context.request_id())]
 pub struct CancellationScopeRequested {
@@ -31,6 +37,10 @@ pub(super) struct ScopeReplay {
     pub boundary_states: BTreeMap<String, BTreeMap<String, (ScopedCancellationContext, Timestamp)>>,
     pub cleanup_timers: BTreeMap<u64, Value>,
     pub intent: Option<ScopeDeliveryIntent>,
+    /// Requests workflow code authored (`ScopeCancellationRequested` with
+    /// `request_outcome: accepted`), by request id, at their step sequence.
+    /// Replay delivers such a request only after it has replayed the step.
+    pub authored: BTreeMap<String, u64>,
 }
 
 fn invalid(sequence: u64, detail: &str) -> Error {
@@ -277,6 +287,19 @@ impl ScopeReplay {
                     (row.payload["sequence"].as_u64().unwrap(), json!({"scope_id":snapshot["scope_id"],
                      "request_id":snapshot["request_id"], "delivery_history_event_id":snapshot["delivery_history_event_id"]})))).collect(),
             intent: None,
+            authored: history
+                .iter()
+                .filter(|row| {
+                    row.event_type == "ScopeCancellationRequested"
+                        && row.payload["request_outcome"] == "accepted"
+                })
+                .filter_map(|row| {
+                    Some((
+                        row.payload["request_id"].as_str()?.to_owned(),
+                        row.payload["sequence"].as_u64()?,
+                    ))
+                })
+                .collect(),
         })
     }
 
@@ -412,7 +435,9 @@ impl WorkflowState {
         else {
             return Ok(false);
         };
-        if replay.contexts.contains_key(request.context.scope_id()) {
+        if replay.contexts.contains_key(request.context.scope_id())
+            || !self.scope_request_authored(request.context.request_id())
+        {
             return Ok(false);
         }
         if descriptors
@@ -560,7 +585,9 @@ impl WorkflowState {
         else {
             return Ok(false);
         };
-        if replay.contexts.contains_key(request.context.scope_id()) {
+        if replay.contexts.contains_key(request.context.scope_id())
+            || !self.scope_request_authored(request.context.request_id())
+        {
             return Ok(false);
         }
         let sequence = self.recorded_commands.get(index).map_or_else(
@@ -627,6 +654,111 @@ impl WorkflowState {
         Ok(true)
     }
 
+    /// Whether replay has reached the step where workflow code requested
+    /// `request_id`. A request made by workflow code is never delivered
+    /// before its own request in workflow order. Other requests (a run
+    /// cancellation's, or a request the scope already held) are not steps.
+    fn scope_request_authored(&self, request_id: &str) -> bool {
+        let Some(step) = self
+            .scope_delivery
+            .as_ref()
+            .and_then(|replay| replay.authored.get(request_id))
+        else {
+            return true;
+        };
+        self.recorded_commands
+            .iter()
+            .take(self.command_cursor)
+            .any(|command| {
+                matches!(command, RecordedCommand::ScopeCancellationRequest { sequence, .. }
+                    if sequence == step)
+            })
+    }
+
+    /// A call started earlier and awaited now (see [`WorkflowContext::start`])
+    /// is the boundary where a pending scope's or the run's cancellation is
+    /// delivered. The command cursor stays where replay has reached.
+    pub(super) fn prepare_started_cancellation(
+        &mut self,
+        scope: &str,
+        sequence: u64,
+        kind: CancellationCallKind,
+    ) -> Result<bool> {
+        if self.cancellation_shield_depth > 0 {
+            return Ok(false);
+        }
+        if let Some(replay) = &mut self.scope_delivery {
+            replay.active_scope = scope.to_owned();
+            if replay.intent.is_some() {
+                self.matched_recorded_pending = true;
+                return Ok(true);
+            }
+            if let Some(request) = replay
+                .canonical
+                .pending_request_for_scope(scope, &replay.tree)?
+                .cloned()
+            {
+                if !replay.contexts.contains_key(request.context.scope_id())
+                    && self.scope_request_authored(request.context.request_id())
+                    && !self
+                        .history_events
+                        .iter()
+                        .take(request.history_index)
+                        .any(|event| {
+                            durable_event_sequence(event) == Some(sequence)
+                                && scope_operation_terminal(&event.event_type)
+                        })
+                {
+                    if !scalar(kind) {
+                        return Err(Error::CancellationScopeExecutionUnavailable);
+                    }
+                    let boundary = CancellationDelivery {
+                        request_id: request.context.request_id().into(),
+                        sequence,
+                        call_kind: kind,
+                        sequence_span: 1,
+                        operation_sequence: None,
+                        operation_sequence_span: 1,
+                    };
+                    let replay = self.scope_delivery.as_ref().unwrap();
+                    if replay
+                        .canonical
+                        .preparations
+                        .get(request.context.scope_id())
+                        .is_some_and(|prepared| prepared.boundary != boundary)
+                    {
+                        return Err(invalid(
+                            sequence,
+                            "prepared scope changed its original awaited call",
+                        ));
+                    }
+                    self.scope_delivery.as_mut().unwrap().intent = Some(ScopeDeliveryIntent {
+                        context: request.context,
+                        boundary,
+                        command_count: self.commands.len(),
+                    });
+                    self.matched_recorded_pending = true;
+                    return Ok(true);
+                }
+            }
+        }
+        if scope != "root" {
+            return Ok(false);
+        }
+        let Some(request) = self.cancellation_history.request.as_ref() else {
+            return Ok(false);
+        };
+        let delivery = CancellationDelivery {
+            request_id: request.request_id.clone(),
+            sequence,
+            call_kind: kind,
+            sequence_span: 1,
+            operation_sequence: None,
+            operation_sequence_span: 1,
+        };
+        self.prepare_cancellation_delivery(delivery)
+    }
+
     fn next_scope_cancellation_sequence(&self) -> Result<u64> {
         self.max_recorded_sequence()
             .checked_add(self.commands.len() as u64)
@@ -687,6 +819,27 @@ impl WorkflowState {
 }
 
 impl WorkflowContext {
+    /// Poll a call that matched an open recorded command earlier in this
+    /// replay. Its result can't arrive in this replay, but awaiting it can be
+    /// a cancellation boundary.
+    pub(super) fn poll_started_call<T>(
+        &self,
+        sequence: Option<u64>,
+        kind: CancellationCallKind,
+    ) -> Poll<Result<T>> {
+        let Some(sequence) = sequence else {
+            return Poll::Pending;
+        };
+        let mut state = match self.state.lock() {
+            Ok(state) => state,
+            Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
+        };
+        match state.prepare_started_cancellation(&self.cancellation_scope_id, sequence, kind) {
+            Ok(_) => Poll::Pending,
+            Err(error) => Poll::Ready(Err(error)),
+        }
+    }
+
     /// Original metadata only after consuming this context's committed scope delivery.
     #[doc(hidden)]
     pub fn scoped_cancellation_context(&self) -> Result<Option<ScopedCancellationContext>> {

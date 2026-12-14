@@ -452,8 +452,9 @@ impl ScopedCancellationLineage {
     }
 }
 
-/// Original scope ancestry carried by a candidate cooperative child request.
-/// Reading this immutable metadata does not authorize entering a scope body.
+/// A scope cancellation's original request and scope ancestry: the reason
+/// and cleanup budget (through [`ScopedCancellationContext::root_context`]),
+/// the cancelled scope and its ancestors. Reading it does not enter a scope.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScopedCancellationContext {
     root_context: CancellationContext,
