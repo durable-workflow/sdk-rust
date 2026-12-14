@@ -211,9 +211,28 @@ major-version decision. Source qualification, protocol freeze and the published
 mixed-language cancellation acceptance scenario remain release gates. The
 candidate does not change a published artifact.
 
+## Native cancellation scopes
+
+Native Server advertises `server_capabilities.cancellation_scopes` version 1
+(durable-workflow/server#1800). A cooperative worker reads it at registration
+and refreshes it from each workflow poll. With it, workflow code opens scopes
+(`WorkflowContext::open_cancellation_scope`), starts activities, timers and
+child workflows in them, and requests a scope's cancellation with
+`CancellationScope::cancel`, which authors `request_scope_cancellation` at the
+next authored sequence. Replay matches the command to its
+`ScopeCancellationRequested` step and delivers the request only after replay
+has passed that step, at the scope call the workflow then awaits. A call
+started with `WorkflowContext::start` is that boundary when it is awaited.
+Scoped children carry `cancellation_scope_id`. A delivery that Native holds with
+`cancellation_scope_child_completion_not_established` completes the turn
+without commands, and the child's close wakes the run for the next delivery.
+Signal and condition waits, local activities and `Abandon` activities are
+refused in a scope before anything is sent. Without the capability, scopes keep
+returning `cancellation_scope_execution_not_supported`.
+
 ## Candidate scoped delivery
 
-The private scope opt-ins consume scalar calls and flat or nested `parallel`
+The private scope opt-ins (now superseded by the capability above) consume scalar calls and flat or nested `parallel`
 groups of remote activities, timers, children and conditions. The complete group
 is checked against its original definitions, policies, member addresses and paths
 before workflow code receives `CancellationScopeRequested`. Earlier completed
@@ -231,9 +250,7 @@ scope retain its own request, the ancestor receipt and its narrower authority
 ceiling. Replacement replay preserves the recorded clock and immutable metadata.
 Pending ancestor requests keep the original authored boundary without entering
 cleanup. Competing roots, overlapping deliveries, subtree local callbacks and
-root/scope composition remain gated. These opt-ins remain disabled by default
-and do not advertise general scoped execution. Exact connected qualification
-and the published acceptance scenario remain separate gates.
+root/scope composition remain gated.
 
 ## Remaining qualification
 

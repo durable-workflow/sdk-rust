@@ -1,4 +1,5 @@
 use super::*;
+use crate::cancellation_scope_capability::ScopeCapability;
 
 const OPEN_BUDGET: Duration = Duration::from_secs(5);
 const MAX_SCOPE_SEQUENCE: u64 = i64::MAX as u64;
@@ -291,23 +292,52 @@ impl WorkflowContext {
         Ok(())
     }
 
-    pub(super) fn apply_scope_membership(&self, command: &mut serde_json::Map<String, Value>) {
-        if self.cancellation_scope_id != "root" {
-            command.insert(
-                "cancellation_scope_id".into(),
-                json!(self.cancellation_scope_id),
-            );
+    /// Put a new command in this context's scope, or refuse a member that
+    /// Native's scope contract does not admit, before anything is sent.
+    pub(super) fn apply_scope_membership(
+        &self,
+        state: &WorkflowState,
+        command: &mut serde_json::Map<String, Value>,
+        member: ScopeMember,
+    ) -> Result<()> {
+        if self.cancellation_scope_id == "root" {
+            return Ok(());
         }
+        admit_member(member, command, state.cancellation_scopes.as_ref())?;
+        command.insert(
+            "cancellation_scope_id".into(),
+            json!(self.cancellation_scope_id),
+        );
+        Ok(())
     }
 
-    /// Await the original durable opening, then run a body with its own context.
-    /// Operations created from that context retain their scope when awaited later.
-    /// Candidate authoring remains disabled on ordinary workers.
+    /// Open a cancellation scope, then run `body` with a context in it.
+    ///
+    /// Activities, timers and child workflows started from the body's context
+    /// belong to the scope, also when they are awaited later. Inside the body,
+    /// [`WorkflowContext::current_cancellation_scope`] returns a handle that can
+    /// [`CancellationScope::cancel`] it. With `shield_parent` the scope is
+    /// outside the propagation of its parent's cancellation, for cleanup.
+    ///
+    /// Needs a cooperative worker ([`Worker::cooperative_cancellation`]) and a
+    /// Server that advertises `server_capabilities.cancellation_scopes` version
+    /// 1. Otherwise this returns `cancellation_scope_execution_not_supported`.
     pub async fn cancellation_scope<F, Fut, T>(&self, shield_parent: bool, body: F) -> Result<T>
     where
         F: FnOnce(WorkflowContext) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
+        let scope = self.open_cancellation_scope(shield_parent).await?;
+        body(scope.ctx).await
+    }
+
+    /// Open a cancellation scope under this context's scope and return its handle.
+    ///
+    /// The opening is durable: replay returns the same scope. Start the scope's
+    /// work from [`CancellationScope::context`], and cancel it with
+    /// [`CancellationScope::cancel`]. Needs the same capability as
+    /// [`WorkflowContext::cancellation_scope`].
+    pub async fn open_cancellation_scope(&self, shield_parent: bool) -> Result<CancellationScope> {
         let scope_id = ScopeOpeningCall {
             ctx: self.clone(),
             shield_parent,
@@ -315,8 +345,315 @@ impl WorkflowContext {
         .await?;
         let mut scoped = self.clone();
         scoped.cancellation_scope_id = scope_id;
-        body(scoped).await
+        Ok(CancellationScope { ctx: scoped })
     }
+
+    /// The cancellation scope this context's operations join, or `None` at the
+    /// workflow's root.
+    pub fn current_cancellation_scope(&self) -> Option<CancellationScope> {
+        (self.cancellation_scope_id != "root").then(|| CancellationScope { ctx: self.clone() })
+    }
+
+    /// Author `call`'s command in this workflow turn without waiting for its
+    /// result, and return a future for the result.
+    ///
+    /// Workflow code awaits one call at a time, so use this to start several
+    /// activities, timers or child workflows (for example in a cancellation
+    /// scope) before awaiting any of them. Calls are started in the order of
+    /// these calls, so replay sees the same commands.
+    pub fn start<F>(&self, mut call: F) -> StartedCall<F>
+    where
+        F: Future + Unpin,
+    {
+        let output = match Pin::new(&mut call).poll(&mut TaskContext::from_waker(noop_waker_ref()))
+        {
+            Poll::Ready(output) => Some(output),
+            Poll::Pending => None,
+        };
+        StartedCall { call, output }
+    }
+}
+
+/// A call started with [`WorkflowContext::start`]. Await it for the call's result.
+#[must_use = "await a started call to read its result"]
+pub struct StartedCall<F: Future> {
+    call: F,
+    output: Option<F::Output>,
+}
+
+impl<F: Future + Unpin> Future for StartedCall<F>
+where
+    F::Output: Unpin,
+{
+    type Output = F::Output;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Some(output) = self.output.take() {
+            return Poll::Ready(output);
+        }
+        Pin::new(&mut self.call).poll(cx)
+    }
+}
+
+/// Native's scope member rules: refuse what `cancellation_scopes` version 1
+/// does not admit before anything is sent.
+fn admit_member(
+    member: ScopeMember,
+    command: &serde_json::Map<String, Value>,
+    capability: Option<&ScopeCapability>,
+) -> Result<()> {
+    let refused = |detail: &str| Err(Error::CancellationScopeMemberRefused(detail.into()));
+    match member {
+        ScopeMember::LocalActivity => {
+            return refused(
+                "a local activity can't run in a cancellation scope; call it outside the scope or use a remote activity",
+            );
+        }
+        ScopeMember::SignalWait => {
+            return refused(
+                "a signal wait can't join a cancellation scope; wait for the signal outside the scope",
+            );
+        }
+        ScopeMember::ConditionWait => {
+            return refused(
+                "a condition wait can't join a cancellation scope; wait for the condition outside the scope",
+            );
+        }
+        ScopeMember::Activity => {
+            let policy = command
+                .get("cancellation_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("try_cancel");
+            if policy == "abandon" {
+                return refused(
+                    "a scoped activity can't use CancellationPolicy::Abandon; use TryCancel or WaitCancellationCompleted, or start the activity outside the scope",
+                );
+            }
+            if let Some(capability) = capability {
+                if !capability.admits_member("activity")
+                    || !capability.admits_activity_policy(policy)
+                {
+                    return refused(&format!(
+                        "the Server's cancellation_scopes does not admit a scoped activity with policy {policy}"
+                    ));
+                }
+            }
+        }
+        ScopeMember::Timer => {
+            if capability.is_some_and(|capability| !capability.admits_member("timer")) {
+                return refused("the Server's cancellation_scopes does not admit a scoped timer");
+            }
+        }
+        ScopeMember::ChildWorkflow => {
+            // Only Native's advertised scopes run scoped children.
+            let Some(capability) = capability else {
+                return Err(Error::CancellationScopeExecutionUnavailable);
+            };
+            let policy = command
+                .get("cancellation_policy")
+                .and_then(Value::as_str)
+                .unwrap_or("abandon");
+            if !capability.admits_member("child_workflow")
+                || !capability.admits_child_policy(policy)
+            {
+                return refused(&format!(
+                    "the Server's cancellation_scopes does not admit a scoped child workflow with policy {policy}"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The scope kinds a command can join, for Native's member refusals.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ScopeMember {
+    Activity,
+    LocalActivity,
+    Timer,
+    ChildWorkflow,
+    SignalWait,
+    ConditionWait,
+}
+
+/// A durable cancellation scope (Server #1800, `cancellation_scopes` version 1).
+///
+/// Work started from [`CancellationScope::context`] joins the scope:
+/// activities, timers and child workflows. [`CancellationScope::cancel`]
+/// requests the scope's cancellation. The request is recorded when the
+/// workflow task completes. The Server then fences the scope's activities and
+/// timers and asks its child workflows to cancel under their
+/// `cancellation_policy`. On a later workflow task the call the workflow is
+/// awaiting in the scope returns [`Error::CancellationScopeRequested`]. The
+/// rest of the workflow keeps running.
+#[derive(Clone)]
+pub struct CancellationScope {
+    ctx: WorkflowContext,
+}
+
+impl std::fmt::Debug for CancellationScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellationScope")
+            .field("scope_id", &self.ctx.cancellation_scope_id)
+            .finish()
+    }
+}
+
+/// The longest reason a scope request takes, in characters.
+const MAX_REQUEST_REASON: usize = 1000;
+/// The cleanup budget a scope request takes, in seconds.
+const CLEANUP_TIMEOUT_SECONDS: std::ops::RangeInclusive<u64> = 1..=3600;
+
+impl CancellationScope {
+    /// The Server's scope identity, recorded in history.
+    pub fn id(&self) -> &str {
+        &self.ctx.cancellation_scope_id
+    }
+
+    /// A workflow context whose activities, timers and child workflows join
+    /// this scope.
+    pub fn context(&self) -> &WorkflowContext {
+        &self.ctx
+    }
+
+    /// Request this scope's cancellation, with the Server's default cleanup
+    /// budget (30 seconds).
+    ///
+    /// The request is recorded when the workflow task completes, at this
+    /// call's place in the workflow's command order. The cancellation reaches
+    /// workflow code later, as [`Error::CancellationScopeRequested`] from the
+    /// scope's call that the workflow is awaiting. Requesting a scope that
+    /// already holds a request (from an earlier call or the run's own
+    /// cancellation) records the request and keeps the first one.
+    pub fn cancel(&self, reason: Option<&str>) -> Result<()> {
+        self.request(reason, None)
+    }
+
+    /// [`CancellationScope::cancel`] with a cleanup budget of 1 to 3600
+    /// seconds. The run's execution and run deadlines still cap it.
+    pub fn cancel_with_cleanup_timeout(
+        &self,
+        reason: Option<&str>,
+        cleanup_timeout: Duration,
+    ) -> Result<()> {
+        self.request(reason, Some(cleanup_timeout))
+    }
+
+    fn request(&self, reason: Option<&str>, cleanup_timeout: Option<Duration>) -> Result<()> {
+        let cleanup_timeout_seconds = request_arguments(reason, cleanup_timeout)?;
+        let scope_id = self.id();
+        let mut state = self
+            .ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        if state.cancellation_scopes.is_none() {
+            return Err(Error::CancellationScopeExecutionUnavailable);
+        }
+        if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
+            return match recorded {
+                RecordedCommand::ScopeCancellationRequest {
+                    scope_id: original, ..
+                } if original == scope_id => {
+                    state.command_cursor += 1;
+                    Ok(())
+                }
+                RecordedCommand::ScopeCancellationRequest {
+                    sequence,
+                    scope_id: original,
+                } => Err(invalid_recorded_history(
+                    "scope_cancellation_request_changed",
+                    sequence,
+                    &original,
+                    scope_id,
+                    "workflow code requested another scope's cancellation than history recorded",
+                )),
+                other => Err(command_mismatch(&other, "scope cancellation request")),
+            };
+        }
+        let mut command =
+            json!({"type": cancellation_scope_capability::REQUEST_COMMAND, "scope_id": scope_id});
+        if let Some(reason) = reason {
+            command["reason"] = json!(reason);
+        }
+        if let Some(seconds) = cleanup_timeout_seconds {
+            command["cleanup_timeout_seconds"] = json!(seconds);
+        }
+        state.commands.push(command);
+        Ok(())
+    }
+}
+
+/// Validate a scope request's reason and cleanup budget, and return the
+/// budget in whole seconds (rounded up).
+fn request_arguments(
+    reason: Option<&str>,
+    cleanup_timeout: Option<Duration>,
+) -> Result<Option<u64>> {
+    if reason.is_some_and(|reason| reason.chars().count() > MAX_REQUEST_REASON) {
+        return Err(Error::InvalidCooperativeCancellation(format!(
+            "invalid_scope_cancellation_request: a scope cancellation reason is at most {MAX_REQUEST_REASON} characters"
+        )));
+    }
+    cleanup_timeout
+        .map(|timeout| {
+            let seconds = timeout
+                .as_secs()
+                .saturating_add(u64::from(timeout.subsec_nanos() > 0));
+            CLEANUP_TIMEOUT_SECONDS
+                .contains(&seconds)
+                .then_some(seconds)
+                .ok_or_else(|| {
+                    Error::InvalidCooperativeCancellation(
+                        "invalid_scope_cancellation_request: a scope cleanup timeout is 1 to 3600 seconds".into(),
+                    )
+                })
+        })
+        .transpose()
+}
+
+/// `ScopeCancellationRequested` step events as recorded commands at their
+/// authored sequences (Server #1800).
+pub(super) fn recorded_scope_requests(
+    events: &[HistoryEvent],
+    scopes: &CancellationScopeHistory,
+    run_id: &str,
+) -> Result<Vec<RecordedCommand>> {
+    let mut requests = Vec::new();
+    for event in events
+        .iter()
+        .filter(|event| event.event_type == "ScopeCancellationRequested")
+    {
+        let payload = &event.payload;
+        let sequence = payload["sequence"]
+            .as_u64()
+            .filter(|sequence| *sequence > 0 && *sequence <= MAX_SCOPE_SEQUENCE);
+        let scope_id = payload["scope_id"].as_str().filter(|value| identity(value));
+        let (Some(sequence), Some(scope_id)) = (sequence, scope_id) else {
+            return Err(invalid_history("invalid scope cancellation request step"));
+        };
+        let opened_before = scopes
+            .openings
+            .iter()
+            .any(|(opening, scope)| *opening < sequence && scope.scope_id == scope_id);
+        if payload["schema"] != "durable-workflow.scope-cancellation-request/v1"
+            || payload["workflow_run_id"].as_str() != Some(run_id)
+            || !matches!(
+                payload["request_outcome"].as_str(),
+                Some("accepted" | "existing")
+            )
+            || !opened_before
+        {
+            return Err(invalid_history(
+                "scope cancellation request names no scope opened before it",
+            ));
+        }
+        requests.push(RecordedCommand::ScopeCancellationRequest {
+            sequence,
+            scope_id: scope_id.into(),
+        });
+    }
+    Ok(requests)
 }
 
 struct ScopeOpeningCall {
@@ -645,5 +982,108 @@ impl Client {
             CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)
                 .map(|proved| (proved, None))
         }).await.map_err(|_| Error::Timeout)?
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn command(policy: Option<&str>) -> serde_json::Map<String, Value> {
+        let mut command = serde_json::Map::new();
+        if let Some(policy) = policy {
+            command.insert("cancellation_policy".into(), json!(policy));
+        }
+        command
+    }
+
+    fn refusal(member: ScopeMember, policy: Option<&str>) -> String {
+        match admit_member(
+            member,
+            &command(policy),
+            Some(&ScopeCapability::native_v1()),
+        ) {
+            Err(Error::CancellationScopeMemberRefused(detail)) => detail,
+            other => panic!("{member:?} with {policy:?} was not refused: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn native_scopes_admit_activities_timers_and_children() {
+        let native = ScopeCapability::native_v1();
+        for (member, policy) in [
+            (ScopeMember::Activity, None),
+            (ScopeMember::Activity, Some("try_cancel")),
+            (ScopeMember::Activity, Some("wait_cancellation_completed")),
+            (ScopeMember::Timer, None),
+            (ScopeMember::ChildWorkflow, None),
+            (ScopeMember::ChildWorkflow, Some("try_cancel")),
+            (
+                ScopeMember::ChildWorkflow,
+                Some("wait_cancellation_completed"),
+            ),
+            (ScopeMember::ChildWorkflow, Some("abandon")),
+        ] {
+            admit_member(member, &command(policy), Some(&native))
+                .unwrap_or_else(|error| panic!("{member:?} {policy:?}: {error}"));
+        }
+    }
+
+    #[test]
+    fn waits_local_activities_and_abandoned_activities_are_refused() {
+        assert!(refusal(ScopeMember::SignalWait, None).contains("signal wait"));
+        assert!(refusal(ScopeMember::ConditionWait, None).contains("condition wait"));
+        assert!(refusal(ScopeMember::LocalActivity, None).contains("local activity"));
+        assert!(refusal(ScopeMember::Activity, Some("abandon")).contains("Abandon"));
+        // Without the capability the same members are still refused.
+        assert!(matches!(
+            admit_member(ScopeMember::SignalWait, &command(None), None),
+            Err(Error::CancellationScopeMemberRefused(_))
+        ));
+        let error = Error::CancellationScopeMemberRefused("detail".into());
+        assert!(error
+            .to_string()
+            .starts_with("cancellation_scope_member_not_supported: "));
+    }
+
+    #[test]
+    fn a_scoped_child_needs_the_advertised_capability() {
+        assert!(matches!(
+            admit_member(ScopeMember::ChildWorkflow, &command(None), None),
+            Err(Error::CancellationScopeExecutionUnavailable)
+        ));
+        let unsupported = Error::CancellationScopeExecutionUnavailable.to_string();
+        assert!(unsupported.starts_with("cancellation_scope_execution_not_supported: Rust worker"));
+        assert!(unsupported.contains("server_capabilities.cancellation_scopes version 1"));
+    }
+
+    #[test]
+    fn a_request_takes_a_short_reason_and_a_bounded_cleanup_budget() {
+        assert_eq!(request_arguments(None, None).unwrap(), None);
+        assert_eq!(
+            request_arguments(Some("customer withdrew"), Some(Duration::from_secs(120))).unwrap(),
+            Some(120)
+        );
+        assert_eq!(
+            request_arguments(None, Some(Duration::from_millis(1500))).unwrap(),
+            Some(2)
+        );
+        assert_eq!(
+            request_arguments(Some(&"é".repeat(1000)), Some(Duration::from_secs(3600))).unwrap(),
+            Some(3600)
+        );
+        for (reason, timeout) in [
+            (Some("x".repeat(1001)), None),
+            (None, Some(Duration::ZERO)),
+            (None, Some(Duration::from_secs(3601))),
+        ] {
+            let error = request_arguments(reason.as_deref(), timeout).unwrap_err();
+            assert!(
+                error
+                    .to_string()
+                    .contains("invalid_scope_cancellation_request"),
+                "{error}"
+            );
+        }
     }
 }

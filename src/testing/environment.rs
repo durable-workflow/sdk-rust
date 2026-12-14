@@ -40,6 +40,15 @@ impl WorkflowEnvironment {
         // Offline replay treats Nexus calls as runnable unless told otherwise.
         worker.service_operations_supported =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // A cooperative worker replays as on a Native Server that advertises
+        // cancellation scopes (Server #1800), as its registration would.
+        if worker.cooperative_cancellation_enabled {
+            worker.cooperative_registration_confirmed =
+                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+            worker.cancellation_scopes = std::sync::Arc::new(std::sync::Mutex::new(Some(
+                crate::cancellation_scope_capability::ScopeCapability::native_v1(),
+            )));
+        }
         Self {
             worker,
             last_history: None,
@@ -127,6 +136,19 @@ impl WorkflowEnvironment {
         self
     }
 
+    /// Replay as a Server that does not advertise
+    /// `server_capabilities.cancellation_scopes`, such as Native Server through
+    /// 3.57.0. A cancellation scope then returns
+    /// `cancellation_scope_execution_not_supported` as it did live. A
+    /// cooperative worker's default is `true`.
+    pub fn cancellation_scopes_supported(self, supported: bool) -> Self {
+        if let Ok(mut scopes) = self.worker.cancellation_scopes.lock() {
+            *scopes = (supported && self.worker.cooperative_cancellation_enabled)
+                .then(crate::cancellation_scope_capability::ScopeCapability::native_v1);
+        }
+        self
+    }
+
     pub fn max_steps(mut self, limit: usize) -> Self {
         self.max_steps = limit.max(1);
         self
@@ -147,7 +169,7 @@ impl WorkflowEnvironment {
         }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();
-        let scope_history = if worker.tracked_replay.is_some() {
+        let scope_history = if worker.tracked_replay.is_some() || history.export_bundle {
             crate::cancellation_scope::HistorySource::PortableExport
         } else {
             crate::cancellation_scope::HistorySource::Worker

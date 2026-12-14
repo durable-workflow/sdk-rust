@@ -12,6 +12,7 @@ mod avro_value_de;
 mod cancellation_context;
 mod cancellation_replay_clock;
 mod cancellation_scope;
+mod cancellation_scope_capability;
 mod cancellation_scope_history;
 mod cancellation_scope_replay;
 mod condition_input_order;
@@ -95,11 +96,11 @@ pub use cancellation_context::{
     ScopedCancellationLineage,
 };
 pub use cancellation_scope::CancellationScopeOpenReceipt;
+pub use cancellation_scope::{CancellationScope, StartedCall};
 #[doc(hidden)]
 pub use cancellation_scope_history::{
     CancellationScopeDeliveryBudget, CancellationScopeDeliveryReceipt,
 };
-#[doc(hidden)]
 pub use cancellation_scope_replay::CancellationScopeRequested;
 pub use external_signal::{ExternalSignalCall, ExternalSignalOutcome, ExternalSignalResult};
 pub use failure_causes::FailureCause;
@@ -692,8 +693,17 @@ pub enum Error {
     },
     #[error("cooperative cancellation is unavailable: {0}")]
     CooperativeCancellationUnavailable(String),
-    #[error("cancellation_scope_execution_not_supported: Rust worker cannot replay scoped cancellation history")]
+    /// Cancellation scopes need a cooperative worker
+    /// ([`Worker::cooperative_cancellation`]) and a Server that advertises
+    /// `server_capabilities.cancellation_scopes` version 1 (Native after
+    /// 3.57.0). The same error refuses scoped history this worker can't replay.
+    #[error("cancellation_scope_execution_not_supported: Rust worker cannot run this cancellation scope; scopes need a cooperative worker and a Server that advertises server_capabilities.cancellation_scopes version 1")]
     CancellationScopeExecutionUnavailable,
+    /// Workflow code put an operation in a cancellation scope that the scope
+    /// contract does not admit: a signal or condition wait, a local activity,
+    /// or an activity with `CancellationPolicy::Abandon`. Nothing was sent.
+    #[error("cancellation_scope_member_not_supported: {0}")]
+    CancellationScopeMemberRefused(String),
     #[error("invalid cooperative cancellation: {0}")]
     InvalidCooperativeCancellation(String),
     #[error("activity execution no longer owns its claim: {0}")]
@@ -9983,6 +9993,9 @@ pub struct Worker {
     nexus_cooperative_cancellation_enabled: bool,
     allow_cancellation_scope_authoring: bool,
     allow_cancellation_scope_delivery: bool,
+    /// The Server's confirmed `cancellation_scopes` version 1 block, set by a
+    /// cooperative registration and refreshed from each workflow poll.
+    cancellation_scopes: Arc<Mutex<Option<cancellation_scope_capability::ScopeCapability>>>,
     cooperative_registration_confirmed: Arc<AtomicBool>,
     nexus_registration_confirmed: Arc<AtomicBool>,
     local_registration_confirmed: Arc<AtomicBool>,
@@ -10049,6 +10062,7 @@ impl Worker {
             nexus_cooperative_cancellation_enabled: false,
             allow_cancellation_scope_authoring: false,
             allow_cancellation_scope_delivery: false,
+            cancellation_scopes: Arc::new(Mutex::new(None)),
             cooperative_registration_confirmed: Arc::new(AtomicBool::new(false)),
             nexus_registration_confirmed: Arc::new(AtomicBool::new(false)),
             local_registration_confirmed: Arc::new(AtomicBool::new(false)),
@@ -10083,11 +10097,49 @@ impl Worker {
             capabilities.is_some_and(condition_input_order::marked),
             Ordering::SeqCst,
         );
+        // A poll that carries capabilities refreshes the scope block, so a
+        // Server rolled back to a release without scopes stops new scopes.
+        if let Some(capabilities) = capabilities {
+            if let Ok(mut scopes) = self.cancellation_scopes.lock() {
+                if scopes.is_some() {
+                    *scopes =
+                        cancellation_scope_capability::ScopeCapability::advertised(capabilities);
+                }
+            }
+        }
+    }
+
+    /// The Server's confirmed scope block, for this worker's cooperative claims.
+    fn confirmed_cancellation_scopes(
+        &self,
+    ) -> Option<cancellation_scope_capability::ScopeCapability> {
+        if !self.cooperative_cancellation_enabled
+            || !self
+                .cooperative_registration_confirmed
+                .load(Ordering::SeqCst)
+        {
+            return None;
+        }
+        self.cancellation_scopes
+            .lock()
+            .ok()
+            .and_then(|scopes| scopes.clone())
+    }
+
+    /// Scope authoring: the advertised capability, or the earlier candidate opt-in.
+    fn cancellation_scope_authoring(&self) -> bool {
+        self.allow_cancellation_scope_authoring || self.confirmed_cancellation_scopes().is_some()
+    }
+
+    /// Scope delivery: the advertised capability, or the earlier candidate opt-in.
+    fn cancellation_scope_delivery(&self) -> bool {
+        self.allow_cancellation_scope_delivery || self.confirmed_cancellation_scopes().is_some()
     }
 
     pub fn worker_id(mut self, worker_id: impl Into<String>) -> Self {
         self.worker_id = worker_id.into();
         self.cooperative_registration_confirmed = Arc::new(AtomicBool::new(false));
+        self.cancellation_scopes = Arc::new(Mutex::new(None));
         self.nexus_registration_confirmed = Arc::new(AtomicBool::new(false));
         self.local_registration_confirmed = Arc::new(AtomicBool::new(false));
         self.session_registration_confirmed = Arc::new(AtomicBool::new(false));
@@ -10183,6 +10235,7 @@ impl Worker {
         self.cooperative_cancellation_enabled = enabled;
         self.client.cooperative_worker_protocol = enabled;
         self.cooperative_registration_confirmed = Arc::new(AtomicBool::new(false));
+        self.cancellation_scopes = Arc::new(Mutex::new(None));
         self.nexus_registration_confirmed = Arc::new(AtomicBool::new(false));
         if !enabled {
             self.nexus_cooperative_cancellation_enabled = false;
@@ -10206,6 +10259,11 @@ impl Worker {
     }
 
     /// Enable candidate scope authoring without advertising scoped execution.
+    ///
+    /// Not needed any more: a cooperative worker enables cancellation scopes
+    /// when the Server advertises `server_capabilities.cancellation_scopes`
+    /// version 1. Scope requests and scoped child workflows always need that
+    /// capability.
     #[doc(hidden)]
     pub fn candidate_cancellation_scope_authoring(mut self, enabled: bool) -> Self {
         self.allow_cancellation_scope_authoring = enabled;
@@ -10213,6 +10271,8 @@ impl Worker {
     }
 
     /// Enable the candidate scoped call consumer with canonical authoring.
+    ///
+    /// Not needed any more; see [`Worker::cooperative_cancellation`].
     #[doc(hidden)]
     pub fn candidate_cancellation_scope_delivery(mut self, enabled: bool) -> Self {
         self.allow_cancellation_scope_delivery = enabled;
@@ -11264,6 +11324,10 @@ impl Worker {
 
         self.cooperative_registration_confirmed
             .store(false, Ordering::SeqCst);
+        *self
+            .cancellation_scopes
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
         #[cfg(feature = "telemetry")]
         if self
             .telemetry
@@ -11389,6 +11453,21 @@ impl Worker {
             self.cooperative_registration_confirmed
                 .store(true, Ordering::SeqCst);
         }
+        // Server #1800: scopes need protocol 1.20, a cooperative registration
+        // and the advertised version 1 block.
+        *self
+            .cancellation_scopes
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = (self.cooperative_cancellation_enabled
+            && response.registered
+            && self.client.worker_protocol_version == WorkerProtocolVersion::V120)
+            .then(|| {
+                response
+                    .server_capabilities
+                    .as_ref()
+                    .and_then(cancellation_scope_capability::ScopeCapability::advertised)
+            })
+            .flatten();
         if self.nexus_cooperative_cancellation_enabled && response.registered {
             self.nexus_registration_confirmed
                 .store(true, Ordering::SeqCst);
@@ -13651,7 +13730,7 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
-        if (self.allow_cancellation_scope_authoring || self.allow_cancellation_scope_delivery)
+        if (self.cancellation_scope_authoring() || self.cancellation_scope_delivery())
             && !self.cooperative_cancellation_enabled
         {
             return Err(Error::CancellationScopeExecutionUnavailable);
@@ -13680,10 +13759,13 @@ impl Worker {
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         sdk_behavior_flags::require_tracked(&task.history_events, self.tracked_replay.is_some())?;
+        let scope_capability = self.confirmed_cancellation_scopes();
+        let scope_authoring = self.cancellation_scope_authoring();
+        let scope_delivery = self.cancellation_scope_delivery();
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
-            self.allow_cancellation_scope_authoring,
-            self.allow_cancellation_scope_delivery,
+            scope_authoring,
+            scope_delivery,
         )?;
         let cancellation_history = if let Some(observation) = observation {
             observation.validate_observation()?;
@@ -13707,7 +13789,10 @@ impl Worker {
             .as_deref()
             .filter(|update_id| !update_id.is_empty())
         {
-            if self.allow_cancellation_scope_delivery {
+            // An update-only claim never delivers a scope's cancellation, so
+            // Native's advertised scopes leave update handlers running. The
+            // candidate opt-in alone keeps its earlier refusal.
+            if self.allow_cancellation_scope_delivery && scope_capability.is_none() {
                 return Err(Error::CancellationScopeExecutionUnavailable);
             }
             CancellationHistory::from_events(
@@ -13750,8 +13835,8 @@ impl Worker {
             task.payload_codec.clone(),
             resume_signal,
             CancellationScopeAllowance {
-                authoring: self.allow_cancellation_scope_authoring,
-                delivery: self.allow_cancellation_scope_delivery,
+                authoring: scope_authoring,
+                delivery: scope_delivery,
                 history: scope_history,
             },
         )?;
@@ -13759,6 +13844,7 @@ impl Worker {
             self.confirmed_parallel_policies.load(Ordering::SeqCst),
         ))?;
         workflow_state.adopt_replay_entry(self.ordered_condition_claim.replay_entry);
+        workflow_state.cancellation_scopes = scope_capability;
         workflow_state.observation_namespace = Some(self.client.namespace.clone());
         workflow_state.continue_as_new_target_supported =
             self.client.worker_supports_continue_as_new_target(
@@ -15040,6 +15126,7 @@ impl WorkflowContext {
             worker_session: None,
             args: Some(args),
             scheduled: false,
+            pending_sequence: None,
             local: false,
             local_result: None,
             parallel_group_path: Vec::new(),
@@ -15114,6 +15201,7 @@ impl WorkflowContext {
             worker_session: None,
             args: Some(encoded),
             scheduled: false,
+            pending_sequence: None,
             local: false,
             local_result: None,
             parallel_group_path: Vec::new(),
@@ -15571,6 +15659,7 @@ impl WorkflowContext {
             ctx: self.clone(),
             delay_seconds,
             scheduled: false,
+            pending_sequence: None,
             matched_pending: false,
             parallel_group_path: Vec::new(),
         }
@@ -16202,6 +16291,7 @@ impl WorkflowContext {
             options,
             args: Some(args),
             scheduled: false,
+            pending_sequence: None,
             matched_pending: false,
             parallel_group_path: Vec::new(),
         }
@@ -16472,6 +16562,9 @@ struct WorkflowState {
     cancellation_delivery_intent: Option<CancellationDelivery>,
     cancellation_delivery_command_count: usize,
     allow_cancellation_scope_authoring: bool,
+    /// The Server's confirmed `cancellation_scopes` block. Scope requests and
+    /// scoped child workflows need it; the candidate opt-ins do not grant it.
+    cancellation_scopes: Option<cancellation_scope_capability::ScopeCapability>,
     cancellation_scope_opening: Option<cancellation_scope::CancellationScopeOpening>,
     cancellation_scope_memberships: BTreeMap<u64, String>,
     scope_delivery: Option<cancellation_scope_replay::ScopeReplay>,
@@ -16774,6 +16867,7 @@ impl WorkflowState {
                 &scopes,
                 run_id.as_deref().unwrap_or_default(),
                 workflow_id.as_deref().unwrap_or_default(),
+                scope_history,
             )?)
         } else {
             None
@@ -16805,6 +16899,25 @@ impl WorkflowState {
                 parent_scope_id: opening.parent_scope_id.clone(),
                 shield_parent: opening.shield_parent,
             });
+        }
+        for request in cancellation_scope::recorded_scope_requests(
+            &history,
+            &scopes,
+            run_id.as_deref().unwrap_or_default(),
+        )? {
+            if recorded_commands
+                .iter()
+                .any(|command| command.sequence() == request.sequence())
+            {
+                return Err(invalid_recorded_history(
+                    "invalid_cancellation_scope_history",
+                    request.sequence(),
+                    "distinct authored scope cancellation request",
+                    "operation collision",
+                    "scope cancellation request collides with a command",
+                ));
+            }
+            recorded_commands.push(request);
         }
         recorded_commands.sort_by_key(RecordedCommand::sequence);
         if let Some(replay) = &scope_delivery {
@@ -16928,6 +17041,7 @@ impl WorkflowState {
             cancellation_delivery_intent: None,
             cancellation_delivery_command_count: 0,
             allow_cancellation_scope_authoring,
+            cancellation_scopes: None,
             cancellation_scope_opening: None,
             cancellation_scope_memberships: scopes.memberships,
             scope_delivery,
@@ -17043,6 +17157,11 @@ enum RecordedCommand {
         scope_id: String,
         parent_scope_id: String,
         shield_parent: bool,
+    },
+    /// Workflow code's `request_scope_cancellation` (`ScopeCancellationRequested`).
+    ScopeCancellationRequest {
+        sequence: u64,
+        scope_id: String,
     },
     CancellationGroup {
         sequence: u64,
@@ -17874,6 +17993,7 @@ impl RecordedCommand {
         match self {
             Self::CancellationGroup { sequence, .. }
             | Self::CancellationScope { sequence, .. }
+            | Self::ScopeCancellationRequest { sequence, .. }
             | Self::CancellationBoundary { sequence, .. }
             | Self::Activity { sequence, .. }
             | Self::Timer { sequence, .. }
@@ -17892,6 +18012,7 @@ impl RecordedCommand {
     fn shape(&self) -> &'static str {
         match self {
             Self::CancellationScope { .. } => "cancellation scope",
+            Self::ScopeCancellationRequest { .. } => "scope cancellation request",
             Self::CancellationBoundary { .. } | Self::CancellationGroup { .. } => {
                 "cooperative cancellation"
             }
@@ -18353,6 +18474,7 @@ fn parallel_leaf_call(
             worker_session: None,
             args: Some(arguments),
             scheduled: false,
+            pending_sequence: None,
             local: false,
             local_result: None,
             parallel_group_path,
@@ -18367,6 +18489,7 @@ fn parallel_leaf_call(
             options,
             args: Some(arguments),
             scheduled: false,
+            pending_sequence: None,
             matched_pending: false,
             parallel_group_path,
         }),
@@ -18379,6 +18502,7 @@ fn parallel_leaf_call(
                 ctx: ctx.clone(),
                 delay_seconds,
                 scheduled: false,
+                pending_sequence: None,
                 matched_pending: false,
                 parallel_group_path,
             })
@@ -19894,6 +20018,7 @@ fn recorded_selection_member_is_terminal(
             RecordedCommand::ConditionWait { result, .. } => result.is_some(),
             RecordedCommand::SearchAttributes { .. }
             | RecordedCommand::CancellationScope { .. }
+            | RecordedCommand::ScopeCancellationRequest { .. }
             | RecordedCommand::SideEffect { .. }
             | RecordedCommand::VersionMarker { .. }
             | RecordedCommand::Memo { .. }
@@ -20265,6 +20390,9 @@ pub struct ActivityCall {
     worker_session: Option<WorkerSessionOptions>,
     args: Option<Result<AvroValue>>,
     scheduled: bool,
+    /// The recorded sequence of a call matched while still open. Awaiting
+    /// it later (see [`WorkflowContext::start`]) is a cancellation boundary.
+    pending_sequence: Option<u64>,
     local: bool,
     local_result: Option<Arc<Mutex<Option<ActivityOutcome>>>>,
     parallel_group_path: Vec<ParallelGroupMetadata>,
@@ -20347,7 +20475,13 @@ impl ActivityCall {
             };
         }
         if self.scheduled {
-            return Poll::Pending;
+            drop(state);
+            let kind = if self.local {
+                CancellationCallKind::LocalActivity
+            } else {
+                CancellationCallKind::Activity
+            };
+            return ctx.poll_started_call(self.pending_sequence, kind);
         }
 
         let options = match self.options.validate() {
@@ -20532,6 +20666,9 @@ impl ActivityCall {
                     ) {
                         Ok(true) => {
                             self.scheduled = true;
+                            self.pending_sequence = (self.parallel_group_path.is_empty()
+                                && !self.local)
+                                .then_some(sequence);
                             return Poll::Pending;
                         }
                         Ok(false) => {}
@@ -20563,6 +20700,8 @@ impl ActivityCall {
                     state.matched_recorded_pending = true;
                     state.observation_pending = true;
                     self.scheduled = true;
+                    self.pending_sequence =
+                        (self.parallel_group_path.is_empty() && !self.local).then_some(sequence);
                     return Poll::Pending;
                 }
                 other => {
@@ -20629,7 +20768,14 @@ impl ActivityCall {
                 command.insert("worker_session".into(), session);
             }
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
-            ctx.apply_scope_membership(&mut command);
+            let member = if self.local {
+                cancellation_scope::ScopeMember::LocalActivity
+            } else {
+                cancellation_scope::ScopeMember::Activity
+            };
+            if let Err(error) = ctx.apply_scope_membership(&state, &mut command, member) {
+                return Poll::Ready(Err(error));
+            }
             match state.prepare_scalar_cancellation(cursor, call_kind, &self.parallel_group_path) {
                 Ok(true) => {
                     self.scheduled = true;
@@ -20677,6 +20823,7 @@ pub struct TimerCall {
     ctx: WorkflowContext,
     delay_seconds: Option<u64>,
     scheduled: bool,
+    pending_sequence: Option<u64>,
     matched_pending: bool,
     parallel_group_path: Vec<ParallelGroupMetadata>,
 }
@@ -20694,7 +20841,9 @@ impl Future for TimerCall {
 impl TimerCall {
     fn poll_history(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.matched_pending {
-            return Poll::Pending;
+            return self
+                .ctx
+                .poll_started_call(self.pending_sequence, CancellationCallKind::Timer);
         }
 
         let ctx = self.ctx.clone();
@@ -20760,6 +20909,8 @@ impl TimerCall {
                         Ok(true) => {
                             self.scheduled = true;
                             self.matched_pending = true;
+                            self.pending_sequence =
+                                self.parallel_group_path.is_empty().then_some(sequence);
                             return Poll::Pending;
                         }
                         Ok(false) => {}
@@ -20781,6 +20932,7 @@ impl TimerCall {
                     state.observation_pending = true;
                     self.scheduled = true;
                     self.matched_pending = true;
+                    self.pending_sequence = self.parallel_group_path.is_empty().then_some(sequence);
                     return Poll::Pending;
                 }
                 other => return Poll::Ready(Err(command_mismatch(&other, "timer"))),
@@ -20800,7 +20952,13 @@ impl TimerCall {
                 Err(error) => return Poll::Ready(Err(error)),
             }
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
-            ctx.apply_scope_membership(&mut command);
+            if let Err(error) = ctx.apply_scope_membership(
+                &state,
+                &mut command,
+                cancellation_scope::ScopeMember::Timer,
+            ) {
+                return Poll::Ready(Err(error));
+            }
             match state.prepare_scalar_cancellation(
                 cursor,
                 CancellationCallKind::Timer,
@@ -21611,7 +21769,13 @@ impl ConditionWaitCall {
             }
         }
         state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
-        ctx.apply_scope_membership(&mut command);
+        if let Err(error) = ctx.apply_scope_membership(
+            &state,
+            &mut command,
+            cancellation_scope::ScopeMember::ConditionWait,
+        ) {
+            return Poll::Ready(Err(error));
+        }
         state.commands.push(Value::Object(command));
         drop(state);
         self.opened_wait = true;
@@ -21644,6 +21808,7 @@ fn recorded_command_follows_unrecorded_condition(
             (Some(recorded), Some(current)) if recorded > current
         ),
         RecordedCommand::CancellationScope { .. }
+        | RecordedCommand::ScopeCancellationRequest { .. }
         | RecordedCommand::CancellationGroup { .. }
         | RecordedCommand::CancellationBoundary { .. } => false,
         _ => true,
@@ -21724,6 +21889,7 @@ pub struct ChildWorkflowCall {
     options: ChildWorkflowOptions,
     args: Option<Result<AvroValue>>,
     scheduled: bool,
+    pending_sequence: Option<u64>,
     matched_pending: bool,
     parallel_group_path: Vec<ParallelGroupMetadata>,
 }
@@ -21742,7 +21908,9 @@ impl ChildWorkflowCall {
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
         if self.matched_pending {
-            return Poll::Pending;
+            return self
+                .ctx
+                .poll_started_call(self.pending_sequence, CancellationCallKind::Child);
         }
 
         let ctx = self.ctx.clone();
@@ -21809,6 +21977,8 @@ impl ChildWorkflowCall {
                         Ok(true) => {
                             self.scheduled = true;
                             self.matched_pending = true;
+                            self.pending_sequence =
+                                self.parallel_group_path.is_empty().then_some(sequence);
                             return Poll::Pending;
                         }
                         Ok(false) => {}
@@ -21827,6 +21997,7 @@ impl ChildWorkflowCall {
                     state.observation_pending = true;
                     self.scheduled = true;
                     self.matched_pending = true;
+                    self.pending_sequence = self.parallel_group_path.is_empty().then_some(sequence);
                     return Poll::Pending;
                 }
                 other => {
@@ -21919,7 +22090,13 @@ impl ChildWorkflowCall {
                 object.insert("run_timeout_seconds".to_string(), json!(seconds));
             }
             state.apply_parallel_group_path(object, &self.parallel_group_path);
-            ctx.apply_scope_membership(object);
+            if let Err(error) = ctx.apply_scope_membership(
+                &state,
+                object,
+                cancellation_scope::ScopeMember::ChildWorkflow,
+            ) {
+                return Poll::Ready(Err(error));
+            }
             match state.prepare_scalar_cancellation(
                 cursor,
                 CancellationCallKind::Child,
@@ -22156,7 +22333,13 @@ impl SignalCall {
                 ("signal_name".to_string(), json!(self.signal_name)),
             ]);
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
-            ctx.apply_scope_membership(&mut command);
+            if let Err(error) = ctx.apply_scope_membership(
+                &state,
+                &mut command,
+                cancellation_scope::ScopeMember::SignalWait,
+            ) {
+                return Poll::Ready(Err(error));
+            }
             state.commands.push(Value::Object(command));
             self.opened_wait = true;
         }

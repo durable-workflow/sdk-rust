@@ -871,7 +871,21 @@ fn assert_complete_group(
 
 impl CommittedCancellationScopeHistory {
     pub fn read(history: &[HistoryEvent], run: &str, workflow: &str) -> Result<Self> {
-        let scopes = cancellation_scope::CancellationScopeHistory::read(history, run)?;
+        Self::read_from(
+            history,
+            run,
+            workflow,
+            cancellation_scope::HistorySource::Worker,
+        )
+    }
+
+    pub(super) fn read_from(
+        history: &[HistoryEvent],
+        run: &str,
+        workflow: &str,
+        source: cancellation_scope::HistorySource,
+    ) -> Result<Self> {
+        let scopes = cancellation_scope::CancellationScopeHistory::read_from(history, run, source)?;
         let addresses: BTreeMap<_, _> = scopes
             .openings
             .iter()

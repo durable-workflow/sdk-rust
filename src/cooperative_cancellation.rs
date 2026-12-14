@@ -12,6 +12,13 @@ enum CooperativePollMode {
     Managed { tracked: bool },
 }
 
+/// Native's 409 while a scoped child's close is not yet resolved (Server #1800).
+fn scope_child_completion_pending(error: &Error) -> bool {
+    matches!(error, Error::Http { status, body }
+        if *status == reqwest::StatusCode::CONFLICT
+            && body.contains("cancellation_scope_child_completion_not_established"))
+}
+
 pub(super) fn assert_cancellation_scope_replay_supported(
     events: &[HistoryEvent],
     allow_authoring: bool,
@@ -24,6 +31,7 @@ pub(super) fn assert_cancellation_scope_replay_supported(
         let scope_marker = matches!(
             event.event_type.as_str(),
             "CancellationScopeRequested"
+                | "ScopeCancellationRequested"
                 | "CancellationScopeDeliveryPrepared"
                 | "CancellationScopeDelivered"
                 | "CancellationScopeRequestConflicted"
@@ -1022,7 +1030,10 @@ impl WorkflowState {
         )
     }
 
-    fn prepare_cancellation_delivery(&mut self, delivery: CancellationDelivery) -> Result<bool> {
+    pub(super) fn prepare_cancellation_delivery(
+        &mut self,
+        delivery: CancellationDelivery,
+    ) -> Result<bool> {
         if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
             return Ok(false);
         }
@@ -2572,10 +2583,21 @@ impl Worker {
                     )
                     .await?;
                 budget.restrict_instant(prepared.authority_deadline_instant())?;
-                let (delivered, history) = self
+                let (delivered, history) = match self
                     .client
                     .deliver_cancellation_scope_with_history(&task, &prepared, &budget, snapshot)
-                    .await?;
+                    .await
+                {
+                    // A `wait_cancellation_completed` child (or one that had
+                    // closed) holds the barrier until its close is resolved.
+                    // Complete this turn without commands: the child's close
+                    // wakes the run, and replay delivers again at the same call.
+                    Err(error) if scope_child_completion_pending(&error) => {
+                        decision.cancellation_scope_delivery = None;
+                        return Ok(Some(decision));
+                    }
+                    delivered => delivered?,
+                };
                 worker.apply_cooperative_refresh(
                     &mut task,
                     tracked.as_mut(),

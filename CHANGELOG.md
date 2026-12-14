@@ -2,6 +2,54 @@
 
 ## Unreleased
 
+Cancellation scopes (sdk-rust#546). A cooperative worker runs them where a
+Native Server advertises `server_capabilities.cancellation_scopes` version 1
+(durable-workflow/server#1800), which ships in the Native release after 3.57.0.
+
+### Added
+
+- `WorkflowContext::open_cancellation_scope` returns a `CancellationScope`.
+  Activities, timers and child workflows started from
+  `CancellationScope::context()` join the scope, and scopes nest.
+  `CancellationScope::cancel` and `cancel_with_cleanup_timeout` author the
+  `request_scope_cancellation` command. The Server fences the scope's
+  activities and timers and asks its child workflows to cancel under their
+  `cancellation_policy`. The scope call the workflow is awaiting then returns
+  `Error::CancellationScopeRequested`, and the rest of the workflow keeps
+  running. Replay matches the request to its `ScopeCancellationRequested`
+  step, and raises the cancellation only at the recorded delivery.
+- `WorkflowContext::current_cancellation_scope` returns the handle inside
+  `WorkflowContext::cancellation_scope`.
+- `WorkflowContext::start` authors a call's command without waiting for its
+  result, so workflow code can start several scope members before awaiting
+  one. Awaiting a started call is a cancellation boundary.
+- Scoped child workflows carry `cancellation_scope_id`. A
+  `WaitCancellationCompleted` child holds the delivery until it closes: the
+  worker completes the turn and delivers again on the task the child's close
+  creates.
+- `Error::CancellationScopeMemberRefused`
+  (`cancellation_scope_member_not_supported`) refuses a signal or condition
+  wait, a local activity, or an `Abandon` activity in a scope before anything
+  is sent.
+- `WorkflowEnvironment::cancellation_scopes_supported(false)` replays as on a
+  Server without scopes. A cooperative worker otherwise replays scope
+  histories as on Native.
+
+### Changed
+
+- Scope authoring and delivery follow the advertised capability instead of
+  the hidden `candidate_cancellation_scope_authoring` and
+  `candidate_cancellation_scope_delivery` builder methods. The methods still
+  compile and keep their earlier effect. Without the capability, opening a
+  scope returns `cancellation_scope_execution_not_supported`, whose message now
+  names the capability it needs. A scope request and a scoped child workflow
+  always need the capability.
+- On a Server that advertises scopes, update-only workflow tasks run on runs
+  with scope history. They never deliver a scope's cancellation.
+- `WorkflowEnvironment::replay` reads a scope history imported with
+  `WorkflowHistory::from_export`. A history export bundle describes one run
+  and omits the per-event namespace that the Worker API sends.
+
 ## [6.0.0] - 2026-12-14
 
 Rust SDK 6.0.0 batches the breaking changes planned in #505 so that 6.x
