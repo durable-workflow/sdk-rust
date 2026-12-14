@@ -4,10 +4,15 @@ use base64::{engine::general_purpose::STANDARD, Engine as _};
 use sha2::{Digest, Sha256};
 
 const VECTORS: &str = include_str!("../../tests/fixtures/avro-json/avro-json-value-v1.json");
+const VECTORS_V2: &str = include_str!("../../tests/fixtures/avro-json/avro-json-value-v2.json");
 const POST: reqwest::Method = reqwest::Method::POST;
 
 fn vectors() -> Value {
     serde_json::from_str(VECTORS).unwrap()
+}
+
+fn vectors_v2() -> Value {
+    serde_json::from_str(VECTORS_V2).unwrap()
 }
 
 fn blob(value: &AvroValue) -> String {
@@ -22,55 +27,133 @@ fn datum_text(value: &AvroValue) -> String {
     blob_to_datum(&blob(value)).unwrap().to_string()
 }
 
-#[test]
-fn the_vectors_are_the_pinned_server_file() {
-    assert_eq!(
-        format!("{:x}", Sha256::digest(VECTORS.as_bytes())),
-        "4e92cd40b63e946b6761ea5ca8fc85257ebe92df7af665e1e52f803b1e7e606f"
-    );
-    let vectors = vectors();
+fn check_pinned(text: &str, sha256: &str, version: u64, valid: usize) {
+    assert_eq!(format!("{:x}", Sha256::digest(text.as_bytes())), sha256);
+    let vectors: Value = serde_json::from_str(text).unwrap();
     assert_eq!(
         vectors["fixture_schema"],
-        "durable-workflow.server-parity-avro-json-value/v1"
+        format!("durable-workflow.server-parity-avro-json-value/v{version}")
     );
     assert_eq!(
         vectors["protocol"],
         json!({"codec": "avro", "fingerprint": crate::AVRO_VALUE_SCHEMA_FINGERPRINT_HEX})
     );
-    assert_eq!(vectors["valid"].as_array().unwrap().len(), 26);
+    assert_eq!(vectors["valid"].as_array().unwrap().len(), valid);
     assert_eq!(vectors["invalid"].as_array().unwrap().len(), 40);
 }
 
 #[test]
-fn every_valid_vector_converts_both_ways() {
-    for vector in vectors()["valid"].as_array().unwrap() {
+fn the_vectors_are_the_pinned_server_files() {
+    check_pinned(
+        VECTORS,
+        "4e92cd40b63e946b6761ea5ca8fc85257ebe92df7af665e1e52f803b1e7e606f",
+        1,
+        26,
+    );
+    check_pinned(
+        VECTORS_V2,
+        "974c20d169f5c5927df2ef8f7da0d8cb62e35c403a589b6d3329d467e5361626",
+        2,
+        28,
+    );
+}
+
+/// Checks one valid vector's binary-to-JSON direction: a canonical frame
+/// writes Avro JSON that reads back as the same frame, and any other frame
+/// stays binary while its Avro JSON reads as the same value. Returns whether
+/// the frame was canonical.
+fn check_binary_to_json(id: &str, text: &str, wire: &str) -> bool {
+    let decoded = crate::decode_avro_value_blob(wire).unwrap();
+    let from_json = crate::decode_avro_value_blob(&datum_text_to_blob(text).unwrap()).unwrap();
+    assert_eq!(from_json, decoded, "{id}: JSON and binary are one value");
+    if blob(&decoded) != wire {
+        assert_eq!(
+            blob_to_datum(wire),
+            Err(CodecError::NotConvertible),
+            "{id}: a frame that is not canonical stays binary"
+        );
+        return false;
+    }
+    let written = blob_to_datum(wire).unwrap_or_else(|error| panic!("{id}: {error:?}"));
+    assert_eq!(
+        datum_text_to_blob(&written.to_string()).as_deref(),
+        Ok(wire),
+        "{id}: binary to JSON and back"
+    );
+    true
+}
+
+#[test]
+fn every_valid_v2_vector_converts_both_ways() {
+    let vectors = vectors_v2();
+    let mut kept_binary = Vec::new();
+    for vector in vectors["valid"].as_array().unwrap() {
         let id = vector["id"].as_str().unwrap();
         let text = vector["avro_json"].as_str().unwrap();
         let wire = vector["wire_base64"].as_str().unwrap();
         assert_eq!(
             datum_text_to_blob(text).as_deref(),
             Ok(wire),
-            "{id}: JSON to binary"
+            "{id}: JSON to binary in member order"
         );
-        let written = blob_to_datum(wire).unwrap_or_else(|error| panic!("{id}: {error:?}"));
-        assert_eq!(
-            datum_text_to_blob(&written.to_string()).as_deref(),
-            Ok(wire),
-            "{id}: binary to JSON and back"
+        if !check_binary_to_json(id, text, wire) {
+            kept_binary.push(id);
+        }
+    }
+    // The SDK's maps are BTreeMaps, so it never writes these member-order
+    // frames itself; it reads them byte for byte.
+    assert_eq!(
+        kept_binary,
+        ["nested-map-reversed", "map-member-order-kept"]
+    );
+}
+
+#[test]
+fn every_valid_v1_vector_reads_as_the_same_value() {
+    let v2 = vectors_v2();
+    let v2_wire = |id: &str| {
+        v2["valid"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|vector| vector["id"] == id)
+            .map(|vector| vector["wire_base64"].as_str().unwrap().to_owned())
+            .unwrap()
+    };
+    for vector in vectors()["valid"].as_array().unwrap() {
+        let id = vector["id"].as_str().unwrap();
+        let text = vector["avro_json"].as_str().unwrap();
+        let wire = vector["wire_base64"].as_str().unwrap();
+        let read = datum_text_to_blob(text).unwrap();
+        if id == "nested-map-reversed" {
+            // v1 pinned the sorted frame for reversed members. Read in member
+            // order, they give v2's frame, which is the same value.
+            assert_ne!(read, wire, "{id}");
+            assert_eq!(read, v2_wire(id), "{id}");
+            assert_eq!(
+                crate::decode_avro_value_blob(&read).unwrap(),
+                crate::decode_avro_value_blob(wire).unwrap(),
+                "{id}"
+            );
+        } else {
+            assert_eq!(read, wire, "{id}: JSON to binary");
+        }
+        assert!(
+            check_binary_to_json(id, text, wire),
+            "{id}: v1 frames are canonical"
         );
-        // The SDK's own encoder writes the Server's canonical frame.
-        let decoded = crate::decode_avro_value_blob(wire).unwrap();
-        assert_eq!(blob(&decoded), wire, "{id}: canonical encoder");
     }
 }
 
 #[test]
 fn every_invalid_vector_is_refused_with_the_server_error() {
-    for vector in vectors()["invalid"].as_array().unwrap() {
-        let id = vector["id"].as_str().unwrap();
-        let text = vector["avro_json"].as_str().unwrap();
-        let error = datum_text_to_blob(text).expect_err(id);
-        assert_eq!(error.code(), vector["error"].as_str().unwrap(), "{id}");
+    for vectors in [vectors(), vectors_v2()] {
+        for vector in vectors["invalid"].as_array().unwrap() {
+            let id = vector["id"].as_str().unwrap();
+            let text = vector["avro_json"].as_str().unwrap();
+            let error = datum_text_to_blob(text).expect_err(id);
+            assert_eq!(error.code(), vector["error"].as_str().unwrap(), "{id}");
+        }
     }
 }
 
@@ -272,6 +355,49 @@ fn answers_are_normalized_in_place_to_canonical_binary() {
         value["task"]["history_events"][1]["payload"]["result"],
         envelope(&AvroValue::Boolean(true))
     );
+}
+
+/// server#1794: a map another SDK stored unsorted (a binary Python or PHP
+/// worker, or an Avro JSON signal written "b" then "a") is projected in its
+/// stored order. The answer is read back to exactly the stored frame, the
+/// frame a binary worker receives, and decodes to the same value.
+#[test]
+fn an_unsorted_stored_map_is_read_back_to_its_stored_frame() {
+    let stored = unsorted_map_frame();
+    let projected = r#"{"value":{"durable_workflow.protocol.MapValue":{"entries":{"b":{"value":null},"a":{"value":null}}}}}"#;
+    let answer = format!(
+        r#"{{"task":{{"arguments":{{"codec":"avro-json","value":{projected}}},
+        "history_events":[{{"payload":{{"result":{{"codec":"avro","blob":"{stored}"}}}}}}]}}}}"#
+    );
+    let normalized = normalize_answer(answer.as_bytes()).unwrap().unwrap();
+    let value: Value = serde_json::from_slice(&normalized).unwrap();
+    assert_eq!(value["task"]["arguments"]["blob"], stored);
+    assert_eq!(
+        value["task"]["arguments"],
+        value["task"]["history_events"][0]["payload"]["result"]
+    );
+    let sorted = AvroValue::Map(
+        [("a", AvroValue::Null), ("b", AvroValue::Null)]
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    );
+    assert_eq!(crate::decode_avro_value_blob(&stored).unwrap(), sorted);
+    assert_ne!(stored, blob(&sorted));
+    // Nested maps keep their members' order too.
+    let nested = format!(
+        r#"{{"value":{{"durable_workflow.protocol.ArrayValue":{{"items":[{projected}]}}}}}}"#
+    );
+    let frame = STANDARD
+        .decode(datum_text_to_blob(&nested).unwrap())
+        .unwrap();
+    let inner = STANDARD.decode(&stored).unwrap();
+    // Array branch 6, one block of one item, the map's datum, the end block.
+    let mut expected = inner[..10].to_vec();
+    expected.extend_from_slice(&[0x0c, 0x02]);
+    expected.extend_from_slice(&inner[10..]);
+    expected.push(0x00);
+    assert_eq!(frame, expected);
 }
 
 #[test]
@@ -566,13 +692,16 @@ fn both_native_refusal_shapes_are_recognized() {
 }
 
 #[test]
-fn a_member_counts_only_when_it_is_exactly_supported_version_one() {
-    assert!(transport::advertised(Some(
-        &json!({"supported": true, "version": 1})
-    )));
-    assert!(transport::advertised(Some(
-        &json!({"supported": true, "version": 1, "extra": "kept"})
-    )));
+fn a_member_counts_only_when_it_is_exactly_supported_at_its_version() {
+    let v1 = transport::SIGNAL_INPUT;
+    assert!(transport::advertised(
+        v1,
+        Some(&json!({"supported": true, "version": 1}))
+    ));
+    assert!(transport::advertised(
+        v1,
+        Some(&json!({"supported": true, "version": 1, "extra": "kept"}))
+    ));
     for descriptor in [
         json!(true),
         json!({"supported": true}),
@@ -582,16 +711,49 @@ fn a_member_counts_only_when_it_is_exactly_supported_version_one() {
         json!({"supported": true, "version": "1"}),
         json!({"supported": false, "version": 1}),
     ] {
-        assert!(!transport::advertised(Some(&descriptor)), "{descriptor}");
+        assert!(
+            !transport::advertised(v1, Some(&descriptor)),
+            "{descriptor}"
+        );
     }
-    assert!(!transport::advertised(None));
+    assert!(!transport::advertised(v1, None));
+
+    // The version 2 response descriptors count only at version 2.
+    for v2 in [
+        transport::WORKFLOW_TASK_RESPONSES_V2,
+        transport::ACTIVITY_ARGUMENTS_V2,
+    ] {
+        assert!(transport::advertised(
+            v2,
+            Some(&json!({"supported": true, "version": 2}))
+        ));
+        for descriptor in [
+            json!({"supported": true, "version": 1}),
+            json!({"supported": true, "version": 3}),
+            json!({"supported": true, "version": 2.0}),
+            json!({"supported": true}),
+            json!({"supported": false, "version": 2}),
+        ] {
+            assert!(
+                !transport::advertised(v2, Some(&descriptor)),
+                "{v2} {descriptor}"
+            );
+        }
+    }
+}
+
+/// A descriptor at the member's own version: 2 for the version 2 response
+/// descriptors, 1 for the rest.
+fn descriptor(name: &str) -> Value {
+    let version = if name.ends_with("_v2") { 2 } else { 1 };
+    json!({"supported": true, "version": version})
 }
 
 fn discovery(members: &[&str], worker: &[&str]) -> Value {
     let supported = |names: &[&str]| -> Value {
         names
             .iter()
-            .map(|name| ((*name).to_owned(), json!({"supported": true, "version": 1})))
+            .map(|name| ((*name).to_owned(), descriptor(name)))
             .collect::<Map<_, _>>()
             .into()
     };
@@ -620,6 +782,29 @@ fn discovery_gates_each_member_until_a_refusal_or_the_next_read() {
     assert_eq!(transport_available(&state, &completion), Some((4096, 8192)));
     assert!(state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES));
     assert!(!state.worker_advertised(transport::ACTIVITY_ARGUMENTS));
+    assert!(!state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES_V2));
+
+    // Version 2 descriptors count at version 2 only.
+    let mut v2 = discovery(
+        &[transport::SIGNAL_INPUT, transport::WORKFLOW_WORKER_INPUT],
+        &[
+            transport::WORKFLOW_TASK_RESPONSES,
+            transport::WORKFLOW_TASK_RESPONSES_V2,
+            transport::ACTIVITY_ARGUMENTS_V2,
+        ],
+    );
+    state.observe(&v2);
+    assert!(state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES));
+    assert!(state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES_V2));
+    assert!(state.worker_advertised(transport::ACTIVITY_ARGUMENTS_V2));
+    v2["worker_protocol"]["server_capabilities"][transport::WORKFLOW_TASK_RESPONSES_V2] =
+        json!({"supported": true, "version": 1});
+    state.observe(&v2);
+    assert!(!state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES_V2));
+    state.observe(&discovery(
+        &[transport::SIGNAL_INPUT, transport::WORKFLOW_WORKER_INPUT],
+        &[transport::WORKFLOW_TASK_RESPONSES],
+    ));
 
     state.refuse(transport::SIGNAL_INPUT);
     assert_eq!(transport_available(&state, &signal), None);
@@ -747,6 +932,39 @@ fn a_confirmed_registration_token_rides_on_the_listed_requests() {
         token("/worker/workflow-tasks/poll", json!({"worker_id": "w1"})),
         None
     );
+}
+
+#[test]
+fn either_version_of_a_confirmed_flag_grants_the_projection() {
+    let state = State::default();
+    let token = |path: &str| state.token(&POST, path, &json!({"worker_id": "w1"}));
+    let v2 = [
+        transport::WORKFLOW_TASK_RESPONSES_V2,
+        transport::ACTIVITY_ARGUMENTS_V2,
+        crate::activity_delivery::CAPABILITY,
+    ];
+    state.remember_registration("w1", &listed(&v2), &ack("w1", &v2));
+    assert!(token("/worker/workflow-tasks/poll").is_some());
+    assert!(token("/worker/activity-tasks/poll").is_some());
+
+    // A version 2 flag confirmed at version 1 is not confirmed.
+    let mut stale = ack("w1", &[crate::activity_delivery::CAPABILITY]);
+    for flag in &v2[..2] {
+        stale["server_capabilities"][*flag] = json!({"supported": true, "version": 1});
+    }
+    state.remember_registration("w1", &listed(&v2), &stale);
+    assert_eq!(token("/worker/workflow-tasks/poll"), None);
+    assert_eq!(token("/worker/activity-tasks/poll"), None);
+
+    // Listing v2 does not borrow a confirmation of v1, which was not listed.
+    let v1 = [
+        transport::WORKFLOW_TASK_RESPONSES,
+        transport::ACTIVITY_ARGUMENTS,
+        crate::activity_delivery::CAPABILITY,
+    ];
+    state.remember_registration("w1", &listed(&v2), &ack("w1", &v1));
+    assert_eq!(token("/worker/workflow-tasks/poll"), None);
+    assert_eq!(token("/worker/activity-tasks/poll"), None);
 }
 
 #[test]

@@ -193,20 +193,26 @@ other refusal is returned as before.
 
 A worker on an opted-in client also asks for Avro JSON answers:
 
-- with workflow types, it lists `avro_json_workflow_task_responses_v1` at
-  registration when the Server advertises it, and sends the registration
-  token on workflow, query and update-validation polls, history pages and
-  task completions;
-- with activity types, it lists `avro_json_activity_arguments_v1` when the
-  Server advertises it together with provisional activity delivery
+- with workflow types, it lists `avro_json_workflow_task_responses_v2` at
+  registration when the Server advertises that descriptor with version 2
+  (Native 3.57.0 and later), or else `avro_json_workflow_task_responses_v1`
+  when the Server advertises that one, and sends the registration token on
+  workflow, query and update-validation polls, history pages and task
+  completions;
+- with activity types, it lists `avro_json_activity_arguments_v2`, or else
+  `avro_json_activity_arguments_v1`, on the same terms, only when the Server
+  also advertises provisional activity delivery
   (`activity_delivery_release_v1`), and sends the token on activity polls.
 
 The token is kept only when the registration reply confirms the flag. Every
-Avro JSON payload in a Server answer is turned into the canonical binary
-envelope before any other SDK code reads it, so workflow code, replay and the
-sticky cache see exactly the bytes a binary worker would. Longs stay exact
-64-bit integers, `-0.0` is kept, bytes are the code points U+0000 to U+00FF,
-and map keys are in UTF-8 byte order.
+Avro JSON payload in a Server answer is turned back into the binary envelope
+before any other SDK code reads it, with each map's entries in the order the
+Server sent them, which is their stored order. Workflow code, replay and the
+sticky cache therefore see exactly the bytes a binary worker would, even for
+a map another SDK stored unsorted. Longs stay exact 64-bit integers, `-0.0`
+is kept, and bytes are the code points U+0000 to U+00FF. Rust maps are
+`BTreeMap`s, so the SDK writes map keys in UTF-8 byte order in either
+encoding.
 
 Payload protection turns Avro JSON off: a client with a `PayloadProtection`
 keyring never sends or asks for it. Strict JSON-only workers
