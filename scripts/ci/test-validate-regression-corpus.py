@@ -897,9 +897,66 @@ diff --git a/src/lib.rs b/src/lib.rs
     def test_unbalanced_or_function_boxes_stay_guarded(self) -> None:
         self.assertIsNone(VALIDATOR._without_boxing("Box::new(limit"))
         self.assertIsNone(VALIDATOR._without_boxing("Box<dyn Fn() -> History>"))
-        self.assertEqual(VALIDATOR._without_boxing("MyBox::new(limit)"), "MyBox::new(limit)")
-        self.assertEqual(VALIDATOR._without_boxing("other::Box<Limit>"), "other::Box<Limit>")
-        self.assertEqual(VALIDATOR._without_boxing("receipt: Box<Value>,}"), "receipt:Value}")
+        self.assertIsNone(VALIDATOR._without_boxing("Box::new(Box::new(limit))"))
+        self.assertIsNone(VALIDATOR._without_boxing('let kind = "History'))
+        self.assertEqual(VALIDATOR._without_boxing("MyBox::new(limit)"), "MyBox :: new ( limit )")
+        self.assertEqual(VALIDATOR._without_boxing("other::Box<Limit>"), "other :: Box < Limit >")
+        self.assertEqual(VALIDATOR._without_boxing("receipt: Box<Value>,}"), "receipt : Value }")
+        self.assertEqual(VALIDATOR._without_boxing("f(Box::new(x),)"), "f ( x )")
+        self.assertEqual(VALIDATOR._without_boxing("return (x,)"), "return ( x , )")
+
+    def test_boxing_does_not_hide_a_lexical_change_in_the_same_hunk(self) -> None:
+        # Each pair is otherwise equal once whitespace and trailing commas
+        # are ignored; the hunk also boxes a value, so only the token-level
+        # comparison keeps it guarded.
+        for removed, added in (
+            (
+                ['    let kind = "WorkflowExecution Started";'],
+                ['    let kind = "WorkflowExecutionStarted";'],
+            ),
+            (
+                ["    let value = serde_json::to_value((history_len(history)))?;"],
+                ["    let value = serde_json::to_value((history_len(history),))?;"],
+            ),
+            (
+                ["    record(history); // then", "    apply(history);"],
+                ["    record(history); // then apply(history);"],
+            ),
+            (
+                ["    let ready = ready(history) && apply(history);"],
+                ["    let ready = ready(history) & &apply(history);"],
+            ),
+        ):
+            hunk = "\n".join(
+                ["-" + line for line in removed]
+                + ["+" + line for line in added]
+            )
+            diff = f"""\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,6 +1,6 @@
+ fn consume_history(history: &[Event]) -> Result<(), Error> {{
+-    let failure = Error::Protocol(failure);
++    let failure = Error::Protocol(Box::new(failure));
+{hunk}
+     Err(failure)
+ }}
+"""
+            with self.subTest(added=added), mock.patch.object(
+                VALIDATOR, "_run", side_effect=[diff, ""]
+            ):
+                self.assertTrue(self._guard_matches(REPLAY_GUARD))
+
+    def test_a_comma_only_change_is_not_boxing(self) -> None:
+        diff = """\
+diff --git a/src/lib.rs b/src/lib.rs
+@@ -1,3 +1,3 @@
+ fn consume_history(history: &[Event]) -> Box<Result<(), Error>> {
+-    consume(history, 1)
++    consume(history, 1,)
+ }
+"""
+        with mock.patch.object(VALIDATOR, "_run", side_effect=[diff, ""]):
+            self.assertTrue(self._guard_matches(REPLAY_GUARD))
 
     def test_commenting_out_replay_code_stays_guarded(self) -> None:
         diff = """\
