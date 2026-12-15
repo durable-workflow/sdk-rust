@@ -8,7 +8,7 @@ exact crates.io `durable-workflow` release and a published Native image, using
 SQLite:
 
 ```sh
-scripts/acceptance/decode-recovery/run.sh durableworkflow/server:3.53.0 /tmp/decode-recovery
+scripts/acceptance/decode-recovery/run.sh ghcr.io/durable-workflow/server:3.53.0 /tmp/decode-recovery
 ```
 
 `DR_SDK_VERSION` selects another registry version; the fixture pins 5.12.1.

@@ -94,6 +94,34 @@ while IFS=: read -r file line content; do
   status=1
 done < <(git grep -n -I -F -e "$provider_context_pattern" -- "${pathspec[@]}" || true)
 
+# --- CI image registry guard (begin) ---------------------------------------
+# Our CI and automation pull Durable Workflow images from GHCR
+# (ghcr.io/durable-workflow/<name>), so Docker Hub pull counts reflect outside
+# users and CI is not rate-limited. Docker Hub stays the documented public
+# address. Any Docker Hub reference to an image GHCR also publishes fails here
+# unless its file is allow-listed below: release push and Docker Hub
+# verification paths, and reader-facing files that CI overrides through an
+# image variable. Waterline is not on GHCR yet, so it is not matched.
+dockerhub_ci_image='(^|[^A-Za-z0-9._/])((docker|index\.docker|registry-1\.docker)\.io/)?durableworkflow/(server|sample-app-devcontainer)([^A-Za-z0-9_-]|$)'
+dockerhub_ci_scope=(
+  .github
+  scripts
+  tests/nexus
+  ':(glob)**/*compose*.yml'
+  ':(glob)**/*compose*.yaml'
+  ':(glob)**/Dockerfile*'
+  ':(exclude,glob)**/*.md'
+)
+dockerhub_ci_allow=(
+  ':!scripts/ci/test-release-package.py'  # release-approval verifier test: a recorded receipt may name the Docker Hub copy
+)
+while IFS=: read -r file line _; do
+  [[ -n "${file:-}" ]] || continue
+  printf 'public-boundary: CI pulls Durable Workflow images from ghcr.io/durable-workflow, not Docker Hub, at %s:%s\n' "$file" "$line" >&2
+  status=1
+done < <(git grep -n -I -E -e "$dockerhub_ci_image" -- "${dockerhub_ci_scope[@]}" "${dockerhub_ci_allow[@]}" || true)
+# --- CI image registry guard (end) -----------------------------------------
+
 if [[ -n "${PUBLIC_BOUNDARY_GIT_RANGE:-}" ]]; then
   read -r -a rev_args <<< "$PUBLIC_BOUNDARY_GIT_RANGE"
 else
