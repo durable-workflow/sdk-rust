@@ -2,9 +2,12 @@
 
 ## Unreleased
 
+## [6.1.0] - 2026-12-15
+
 Cancellation scopes (sdk-rust#546). A cooperative worker runs them where a
 Native Server advertises `server_capabilities.cancellation_scopes` version 1
-(durable-workflow/server#1800), which ships in the Native release after 3.57.0.
+(durable-workflow/server#1800). Native 3.58.0 is the first published release
+that does. Histories that 6.0.0 wrote replay unchanged.
 
 ### Added
 
