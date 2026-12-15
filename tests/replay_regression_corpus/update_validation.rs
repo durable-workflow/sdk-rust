@@ -12,6 +12,12 @@ pub(super) const WORKFLOW_TYPE: &str = "corpus.update-validation";
 /// The same validated workflow, except that its body reads `replay_now()` at
 /// entry and tolerates the unavailable result (.github#215).
 pub(super) const ENTRY_CLOCK_WORKFLOW_TYPE: &str = "corpus.update-validation-entry-clock";
+/// The same validated workflow, except that after a one-second timer a side
+/// effect lowers the limit to 0 (sdk-rust#553). A snapshot that ends at the
+/// timer's unprocessed `TimerFired` must validate against the start limit
+/// without running the side-effect callback.
+pub(super) const SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE: &str =
+    "corpus.update-validation-side-effect-frontier";
 
 #[derive(Clone, Default)]
 struct OrderLimit {
@@ -59,9 +65,19 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| json!([]));
     let workflow_type = fixture["workflow"]["type"]
         .as_str()
-        .filter(|kind| [WORKFLOW_TYPE, ENTRY_CLOCK_WORKFLOW_TYPE].contains(kind))
+        .filter(|kind| {
+            [
+                WORKFLOW_TYPE,
+                ENTRY_CLOCK_WORKFLOW_TYPE,
+                SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE,
+            ]
+            .contains(kind)
+        })
         .ok_or("update validation fixture names an unregistered workflow type")?;
     let reads_entry_clock = workflow_type == ENTRY_CLOCK_WORKFLOW_TYPE;
+    let lowers_limit = workflow_type == SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE;
+    let side_effect_calls = Arc::new(AtomicUsize::new(0));
+    let side_effects = Arc::clone(&side_effect_calls);
     task["workflow_type"] = json!(workflow_type);
     task["workflow_arguments"] = envelope(&fixture["workflow"]["input"])?;
     task["update_arguments"] = envelope(&update_input)?;
@@ -80,20 +96,31 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
     worker.register_replayed_workflow(
         workflow_type,
         OrderLimit::default,
-        move |ctx, input, state| async move {
-            if reads_entry_clock {
-                // A tolerant entry read: the rebuild must not answer from it
-                // unless the task attests the run's entry instant.
-                let _entry = ctx.replay_now().ok();
+        move |ctx, input, state| {
+            let side_effects = Arc::clone(&side_effects);
+            async move {
+                if reads_entry_clock {
+                    // A tolerant entry read: the rebuild must not answer from it
+                    // unless the task attests the run's entry instant.
+                    let _entry = ctx.replay_now().ok();
+                }
+                let limit = input[0].as_u64().unwrap_or_default();
+                let kept = ctx.clone();
+                state.update(move |order| {
+                    order.limit = limit;
+                    order.context = Some(kept);
+                })?;
+                if lowers_limit {
+                    ctx.sleep(Duration::from_secs(1)).await?;
+                    let lowered: u64 = ctx.side_effect(|| {
+                        side_effects.fetch_add(1, Ordering::SeqCst);
+                        0
+                    })?;
+                    state.update(move |order| order.limit = lowered)?;
+                }
+                ctx.sleep(Duration::from_secs(3600)).await?;
+                Ok(Value::Null)
             }
-            let limit = input[0].as_u64().unwrap_or_default();
-            let kept = ctx.clone();
-            state.update(move |order| {
-                order.limit = limit;
-                order.context = Some(kept);
-            })?;
-            ctx.sleep(Duration::from_secs(3600)).await?;
-            Ok(Value::Null)
         },
     );
     let handler_calls = Arc::new(AtomicUsize::new(0));
@@ -170,6 +197,7 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         "validation_completions": completions,
         "workflow_task_reports": workflow_task_reports,
         "handler_invocations": handler_calls.load(Ordering::SeqCst),
+        "side_effect_callbacks": side_effect_calls.load(Ordering::SeqCst),
     });
     fixture_matches(&fixture["expected"], &actual, "update validation")?;
     Ok(actual)
