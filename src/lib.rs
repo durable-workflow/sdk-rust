@@ -579,6 +579,14 @@ pub enum Error {
     },
     #[error("workflow future yielded without emitting a durable command")]
     WorkflowYieldedWithoutCommand,
+    /// Query or update-validator replay reached a side effect that has no
+    /// recorded result. The replay stops there without running the callback,
+    /// and the observation reads the workflow state at that point. Workflow
+    /// code should propagate this error with `?`.
+    #[error(
+        "observation_frontier: query or update-validator replay stopped at a side effect past the recorded history"
+    )]
+    ObservationFrontier,
     #[error(
         "workflow_stream_command_identity_missing: workflow stream authoring requires a non-empty server-provided workflow_command_id or task_id"
     )]
@@ -13525,7 +13533,26 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     ));
                 }
+                let frontier = workflow_context.observation_frontier().map_err(|error| {
+                    QueryTaskExecutionFailure::new(
+                        "query_workflow_state_unavailable",
+                        error.to_string(),
+                        "QueryWorkflowStateUnavailable",
+                    )
+                })?;
                 match outcome {
+                    // The replay stopped at a side effect past the recorded
+                    // history: the state there is what the run has committed
+                    // (sdk-rust#553).
+                    Poll::Pending | Poll::Ready(Err(_)) if frontier => {}
+                    Poll::Ready(Ok(_)) if frontier => {
+                        return Err(QueryTaskExecutionFailure::new(
+                            "query_workflow_state_unavailable",
+                            "workflow replay completed after a side effect past the recorded \
+                             history refused to run; propagate Error::ObservationFrontier with `?`",
+                            "QueryWorkflowStateUnavailable",
+                        ));
+                    }
                     Poll::Ready(Err(Error::ContinueAsNew(request)))
                         if has_recorded_continuation =>
                     {
@@ -15677,6 +15704,10 @@ impl WorkflowContext {
     /// sequence-matched `SideEffectRecorded` event using the workflow's payload
     /// codec. Use this for UUIDs, wall-clock snapshots, random values, and other
     /// small values that must remain fixed for the lifetime of a workflow run.
+    ///
+    /// Replay for a replayed query or update validator never runs the
+    /// callback: past the recorded history it returns
+    /// [`Error::ObservationFrontier`], and the observation reads the state there.
     pub fn side_effect<T, F>(&self, callback: F) -> Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -15706,6 +15737,7 @@ impl WorkflowContext {
                 };
             }
             state.reject_unrecorded_probe_side_effect()?;
+            self.stop_observation_at_side_effect(&mut state)?;
         }
 
         let value = callback();
@@ -15744,6 +15776,7 @@ impl WorkflowContext {
                 };
             }
             state.reject_unrecorded_probe_side_effect()?;
+            self.stop_observation_at_side_effect(&mut state)?;
         }
 
         let value = callback();
@@ -16427,6 +16460,28 @@ impl WorkflowContext {
         }))
     }
 
+    /// A query or update-validator replay reads committed history only. A side
+    /// effect with no recorded result is where that history ends, as a new
+    /// timer or activity is, so the replay stops there without running the
+    /// callback and the observation reads the state at that point
+    /// (sdk-rust#553; Go sdk-go#340, Python). Workflow-task replay records the
+    /// side effect as before.
+    fn stop_observation_at_side_effect(&self, state: &mut WorkflowState) -> Result<()> {
+        if replay_clock::observation_mode(self) == Some(true) {
+            state.observation_frontier = true;
+            return Err(Error::ObservationFrontier);
+        }
+        Ok(())
+    }
+
+    fn observation_frontier(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(state.observation_frontier)
+    }
+
     fn matched_recorded_pending(&self) -> Result<bool> {
         let state = self
             .state
@@ -16606,6 +16661,9 @@ struct WorkflowState {
     condition_input_view: Option<condition_input_order::View>,
     /// This claim's condition wait resolution clock evidence (.github#525).
     condition_resolution_claim: replay_clock::resolution::Claim,
+    /// A query or update-validator replay reached a side effect past the
+    /// recorded history and stopped there (sdk-rust#553).
+    observation_frontier: bool,
     /// The marked physical wait this execution confirmed satisfied.
     condition_resolution_confirmation: Option<String>,
     /// Open marked waits that already completed in history earlier tasks
@@ -17075,6 +17133,7 @@ impl WorkflowState {
             condition_wait_pending_input_sequence: None,
             condition_input_view: None,
             condition_resolution_claim: replay_clock::resolution::Claim::default(),
+            observation_frontier: false,
             condition_resolution_confirmation: None,
             condition_resolution_passed: HashSet::new(),
             payload_binding_fault: None,
@@ -25504,6 +25563,7 @@ mod tests {
     mod interceptors;
     mod local_activity;
     mod nexus;
+    mod observation_side_effect;
     mod path_segments;
     mod payload_decode_recovery;
     #[cfg(feature = "payload-protection")]
