@@ -18,7 +18,7 @@ requires one accepted activity report with no scheduled retry.
 
 The credential-free Worker lifecycle workflow calls `check-drain.sh`. It
 builds the exact registry counterfactual, the source candidate and the newest
-published crate (6.1.0), checks both registry crates against their lockfiles,
+published crate (6.2.0), checks both registry crates against their lockfiles,
 then retains the results with the run. The candidate and the published crate
 both run with `--provisional-matrix`: `drain.py` refuses unless the worker
 negotiates provisional delivery, and `check-drain.sh` checks each receipt again
