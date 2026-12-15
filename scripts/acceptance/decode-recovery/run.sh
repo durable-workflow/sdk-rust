@@ -10,7 +10,7 @@
 set -euo pipefail
 here=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd "$here/../../.." && pwd)
-image=${1:-durableworkflow/server:3.53.0}
+image=${1:-ghcr.io/durable-workflow/server:3.53.0}
 results=${2:-$here/results}
 prefix=${DR_PREFIX:-decode-recovery}
 rust_image=${DR_RUST_IMAGE:-rust:1.99}

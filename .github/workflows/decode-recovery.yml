@@ -11,7 +11,7 @@ on:
     inputs:
       native_image:
         description: Published Native image
-        default: durableworkflow/server:3.53.0
+        default: ghcr.io/durable-workflow/server:3.53.0
       sdk_version:
         description: Exact crates.io durable-workflow version (empty for the fixture pin)
         default: ''
@@ -34,7 +34,7 @@ jobs:
           persist-credentials: false
       - name: Run the five shared cases
         env:
-          NATIVE_IMAGE: ${{ inputs.native_image || 'durableworkflow/server:3.53.0' }}
+          NATIVE_IMAGE: ${{ inputs.native_image || 'ghcr.io/durable-workflow/server:3.53.0' }}
           DR_SDK_VERSION: ${{ inputs.sdk_version }}
         run: scripts/acceptance/decode-recovery/run.sh "$NATIVE_IMAGE" "$RUNNER_TEMP/decode-recovery"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7

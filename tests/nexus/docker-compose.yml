@@ -16,7 +16,7 @@ x-runtime-env: &runtime-env
   DW_WORKER_PROTOCOL_VERSION: "1.20"
 
 x-runtime: &runtime
-  image: "${NEXUS_SERVER_IMAGE:-durableworkflow/server@sha256:64fa21868ca41582575f2893ce4fda49b0f4eb7f1ade464145ff09adec21df19}"
+  image: "${NEXUS_SERVER_IMAGE:-ghcr.io/durable-workflow/server@sha256:64fa21868ca41582575f2893ce4fda49b0f4eb7f1ade464145ff09adec21df19}"
   environment: *runtime-env
   mem_limit: 512m
   cpus: 1
