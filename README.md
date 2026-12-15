@@ -383,7 +383,11 @@ variant also gets a detached snapshot of the workflow's state, reconstructed as
 for a replayed query. A validator has no way to schedule durable work, and if
 one adds a workflow command through a context kept in state, the update is
 rejected with failure type `UpdateValidatorCommandRefused` and nothing is
-scheduled. State changes are discarded. Validators are not part of workflow
+scheduled. State changes are discarded. Replay for a replayed query or
+validator reads only committed history: it stops at the first `side_effect`
+that has no recorded result, without running the callback, and the query or
+validator reads the state at that point, as the Go and Python SDKs do. The
+stopped call returns `Error::ObservationFrontier`; propagate it with `?`. Validators are not part of workflow
 history, so they never run during replay. A validator that panics, or that the
 worker cannot run (for example because replay fails), reports
 `update_validation_worker_failed`, which is distinct from a rejection.

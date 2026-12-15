@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+### Fixed
+
+- A replayed query or update validator no longer runs a `side_effect` callback
+  past the processed history (sdk-rust#553). A committed snapshot can end at a
+  `TimerFired` that no workflow task has processed yet. Replay for the
+  observation used to run on into the next side effect and call its callback,
+  so the query answered with a freshly computed value. Replay now stops at the
+  first side effect with no recorded result, as it does at a new timer or
+  activity, and reads the state there. The Go SDK (since sdk-go#340) and the
+  Python SDK do the same. The stopped call returns the new
+  `Error::ObservationFrontier`. A body that swallows it and completes is
+  refused with `query_workflow_state_unavailable`. Workflow-task replay still
+  records the side effect.
+
 ## [6.1.0] - 2026-12-15
 
 Cancellation scopes (sdk-rust#546). A cooperative worker runs them where a
