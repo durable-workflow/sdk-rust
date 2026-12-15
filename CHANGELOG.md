@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [6.2.0] - 2026-12-15
+
+Query and update-validator replay stops at the first side effect past the
+processed history (sdk-rust#553). It adds `Error::ObservationFrontier`.
+Histories that 6.1.0 wrote replay unchanged.
+
 ### Fixed
 
 - A replayed query or update validator no longer runs a `side_effect` callback
