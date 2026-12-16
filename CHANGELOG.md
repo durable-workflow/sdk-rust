@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Added
+
+- Update handlers can cancel a cancellation scope (sdk-rust#551).
+  `QueryContext::cancellation_scope_id` names the scope of the operation the
+  run is waiting on. `QueryContext::request_scope_cancellation` and
+  `request_scope_cancellation_with_cleanup_timeout` send
+  `request_scope_cancellation` in the same completion as the update's
+  `complete_update`, and the Server delivers it on a later workflow task. A
+  failed update sends no request, and query handlers stay read-only.
+- Workflow replay leaves a scope request that an update made out of workflow
+  code's recorded commands. It identifies the request by the update's workflow
+  task in history.
+
 ## [6.2.0] - 2026-12-15
 
 Query and update-validator replay stops at the first side effect past the

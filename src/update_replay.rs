@@ -143,6 +143,7 @@ pub(super) fn context(
         replay_time: replay_clock::update_time(history, update_id),
         history_events: Arc::new(history.to_vec()),
         signal_events: Arc::new(signal_events),
+        update_scopes: None,
     })
 }
 

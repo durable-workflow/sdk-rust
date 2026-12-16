@@ -487,7 +487,7 @@ fn entry_reading_run_answers_an_update_task_carrying_the_carrier() {
         "replay_clock":carrier("run_started_at", ENTRY),
     }))
     .unwrap();
-    let commands = worker.execute_update_task(&task, "u1").unwrap();
+    let commands = worker.execute_update_task(&task, "u1", false).unwrap();
     assert_eq!(commands[0]["type"], "complete_update");
 }
 

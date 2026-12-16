@@ -586,7 +586,7 @@ impl CancellationScope {
 
 /// Validate a scope request's reason and cleanup budget, and return the
 /// budget in whole seconds (rounded up).
-fn request_arguments(
+pub(super) fn request_arguments(
     reason: Option<&str>,
     cleanup_timeout: Option<Duration>,
 ) -> Result<Option<u64>> {
@@ -620,10 +620,14 @@ pub(super) fn recorded_scope_requests(
     run_id: &str,
 ) -> Result<Vec<RecordedCommand>> {
     let mut requests = Vec::new();
-    for event in events
-        .iter()
-        .filter(|event| event.event_type == "ScopeCancellationRequested")
-    {
+    // An update handler's requests are not workflow code's steps (#551).
+    let updates = crate::update_scope::update_request_sequences(events);
+    for event in events.iter().filter(|event| {
+        event.event_type == "ScopeCancellationRequested"
+            && !event.payload["sequence"]
+                .as_u64()
+                .is_some_and(|sequence| updates.contains(&sequence))
+    }) {
         let payload = &event.payload;
         let sequence = payload["sequence"]
             .as_u64()

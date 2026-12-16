@@ -277,6 +277,7 @@ impl ScopeReplay {
                 }
             }
         }
+        let updates = crate::update_scope::update_request_sequences(history);
         Ok(Self {
             canonical,
             tree: tree.clone(),
@@ -294,6 +295,9 @@ impl ScopeReplay {
                 .filter(|row| {
                     row.event_type == "ScopeCancellationRequested"
                         && row.payload["request_outcome"] == "accepted"
+                        && !row.payload["sequence"]
+                            .as_u64()
+                            .is_some_and(|sequence| updates.contains(&sequence))
                 })
                 .filter_map(|row| {
                     Some((
