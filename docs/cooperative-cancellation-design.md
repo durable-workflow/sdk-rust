@@ -230,6 +230,16 @@ Signal and condition waits, local activities and `Abandon` activities are
 refused in a scope before anything is sent. Without the capability, scopes keep
 returning `cancellation_scope_execution_not_supported`.
 
+An update handler can request a scope's cancellation through its
+`QueryContext` (sdk-rust#551). The worker puts the handler's
+`request_scope_cancellation` commands ahead of `complete_update` in the update's
+completion, so Native records each at the next authored sequence. An update-only
+claim never delivers. Rust doesn't replay update handlers, so workflow replay
+leaves out a `ScopeCancellationRequested` step that shares its
+`workflow_task_id` with the run's `UpdateApplied` or `UpdateCompleted`. That
+step is neither a recorded command nor an authored request that holds back
+delivery.
+
 ## Candidate scoped delivery
 
 The private scope opt-ins (now superseded by the capability above) consume scalar calls and flat or nested `parallel`

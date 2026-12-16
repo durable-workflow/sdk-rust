@@ -20,7 +20,7 @@ mod support;
 
 use support::{
     scope_worker, CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT,
-    SIGNALLED,
+    SIGNALLED, UPDATED,
 };
 
 const UNSUPPORTED: &str = "tests.rust-scope-unsupported";
@@ -244,6 +244,84 @@ async fn server_scope_is_cancelled_after_a_signal_and_updates_run_beside_it() {
     let step = events(&export, "ScopeCancellationRequested");
     assert_eq!(step[0]["payload"]["cleanup_timeout_seconds"], 120);
     assert_eq!(events(&export, "UpdateCompleted").len(), 1, "{export}");
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_update_handler_cancels_the_scope_the_run_waits_in() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(UPDATED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let ticking = {
+        let worker = worker.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                tick(&worker).await;
+            }
+        })
+    };
+    // Wait until the run waits on the scope's timer, then send the update.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let history = client
+                .export_workflow_history(&handle.workflow_id, handle.run_id.as_deref().unwrap())
+                .await
+                .expect("history export");
+            if !events(&history, "TimerScheduled").is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+    })
+    .await
+    .expect("the scope's timer was scheduled");
+    let scope = client
+        .update_workflow(&handle.workflow_id, "stop", json!([]), None)
+        .await
+        .expect("the stop update");
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    ticking.await.unwrap();
+    println!("updated result: {result}");
+    assert_eq!(scope, result["scope"], "{result}");
+    assert_eq!(
+        result["held"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    assert_eq!(
+        result["held"]["reason"], "the stop update arrived",
+        "{result}"
+    );
+    assert_eq!(result["after"], 9, "{result}");
+    let export = export(&client, &handle, "scope-update-cancel").await;
+    let request = events(&export, "ScopeCancellationRequested");
+    assert_eq!(request.len(), 1, "{export}");
+    assert_eq!(request[0]["payload"]["cleanup_timeout_seconds"], 30);
+    let completed = events(&export, "UpdateCompleted");
+    assert_eq!(completed.len(), 1, "{export}");
+    // The request rides in the update's completion: replay recognises it as
+    // the update's by the workflow task the two share.
+    assert!(request[0]["workflow_task_id"].is_string(), "{export}");
+    assert_eq!(
+        request[0]["workflow_task_id"],
+        completed[0]["workflow_task_id"]
+    );
+    assert_eq!(events(&export, "CancellationScopeDelivered").len(), 1);
+    assert_eq!(events(&export, "TimerCancelled").len(), 1);
     replays(
         scope_worker(&client, &queue, CancellationPolicy::TryCancel),
         export,

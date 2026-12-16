@@ -18,6 +18,7 @@ pub const CONTINUED: &str = "tests.rust-scope-continued";
 pub const PREFIXED: &str = "tests.rust-scope-after-side-effect";
 pub const RUN_CONFLICT: &str = "tests.rust-scope-then-run-cancelled";
 pub const NESTED_CONFLICT: &str = "tests.rust-scope-inner-then-outer";
+pub const UPDATED: &str = "tests.rust-scope-update-cancelled";
 
 /// The workflow's outcome for one awaited scope member, as a short label.
 pub fn outcome(result: durable_workflow::Result<Value>) -> Value {
@@ -144,6 +145,33 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         let outer_outcome = outcome(outer_timer.await.map(|()| Value::Null));
         Ok(json!({"inner": inner_outcome, "outer": outer_outcome,
             "inner_scope": inner.id(), "outer_scope": outer.id()}))
+    });
+    // sdk-rust#551: an update handler cancels the scope the run waits in.
+    // The cancellation reaches the scope's timer on a later workflow task,
+    // and the run keeps going outside the scope.
+    worker.register_workflow(UPDATED, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let held = outcome(
+            scope
+                .context()
+                .sleep(Duration::from_secs(3600))
+                .await
+                .map(|()| Value::Null),
+        );
+        let after: u64 = ctx.side_effect(|| 9)?;
+        ctx.sleep(Duration::from_secs(1)).await?;
+        Ok(json!({"held": held, "after": after, "scope": scope.id()}))
+    });
+    worker.register_update(UPDATED, "stop", |ctx, _| async move {
+        let scope = ctx.cancellation_scope_id();
+        if let Some(scope) = scope.as_deref() {
+            ctx.request_scope_cancellation_with_cleanup_timeout(
+                scope,
+                Some("the stop update arrived"),
+                Duration::from_secs(30),
+            )?;
+        }
+        Ok(json!(scope))
     });
     worker.register_workflow(REFUSED, |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(false).await?;

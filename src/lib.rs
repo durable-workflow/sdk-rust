@@ -74,6 +74,7 @@ mod tls;
 pub mod tracked_history;
 mod update_outcome;
 mod update_replay;
+mod update_scope;
 mod update_validation;
 mod wire_time;
 mod worker_capacity;
@@ -9685,6 +9686,8 @@ pub struct QueryContext {
     history_events: Arc<Vec<HistoryEvent>>,
     signal_events: Arc<Vec<QuerySignal>>,
     replay_time: Option<wire_time::Timestamp>,
+    /// An update handler's scope requests; `None` for a query.
+    update_scopes: Option<update_scope::UpdateScopeRequests>,
 }
 
 impl QueryContext {
@@ -13392,6 +13395,7 @@ impl Worker {
             replay_time: replay_clock::snapshot_time(&history_events, &task.payload_codec),
             history_events: Arc::clone(&history_events),
             signal_events: Arc::new(signal_events),
+            update_scopes: None,
         };
 
         let mut reconstructed: Option<(WorkflowContext, usize)> = None;
@@ -13827,8 +13831,10 @@ impl Worker {
                 task.run_id.as_deref().unwrap_or_default(),
                 None,
             )?;
+            let scopes_advertised =
+                self.cooperative_cancellation_enabled && scope_capability.is_some();
             return self
-                .execute_update_task(&task, update_id)
+                .execute_update_task(&task, update_id, scopes_advertised)
                 .map(WorkflowTaskDecision::without_message_streams)
                 .map(PreparedWorkflowTask::Decision);
         }
@@ -14218,7 +14224,12 @@ impl Worker {
         })
     }
 
-    fn execute_update_task(&self, task: &WorkflowTask, update_id: &str) -> Result<Vec<Value>> {
+    fn execute_update_task(
+        &self,
+        task: &WorkflowTask,
+        update_id: &str,
+        scopes_advertised: bool,
+    ) -> Result<Vec<Value>> {
         if !self.workflows.contains_key(&task.workflow_type) {
             return Err(Error::WorkflowNotRegistered(task.workflow_type.clone()));
         }
@@ -14262,13 +14273,21 @@ impl Worker {
         let Ok(arguments) = arguments else {
             return Ok(vec![update_replay::argument_decode_failure(update_id)]);
         };
-        let context = update_replay::context(task, &task.history_events, update_id)?;
+        let mut context = update_replay::context(task, &task.history_events, update_id)?;
+        let scope_requests = update_scope::UpdateScopeRequests::new(scopes_advertised);
+        context.update_scopes = Some(scope_requests.clone());
         match update_replay::poll_handler(handler, context, arguments) {
-            Poll::Ready(Ok(result)) => Ok(vec![json!({
-                "type": "complete_update",
-                "update_id": update_id,
-                "result": encode_typed_envelope(&result, &task.payload_codec)?,
-            })]),
+            // Scope requests go ahead of the outcome (sdk-rust#551): the
+            // Server records each at the next authored sequence.
+            Poll::Ready(Ok(result)) => {
+                let mut commands = scope_requests.take();
+                commands.push(json!({
+                    "type": "complete_update",
+                    "update_id": update_id,
+                    "result": encode_typed_envelope(&result, &task.payload_codec)?,
+                }));
+                Ok(commands)
+            }
             Poll::Ready(Err(Error::UpdateArgumentDecode)) => {
                 Ok(vec![update_replay::argument_decode_failure(update_id)])
             }

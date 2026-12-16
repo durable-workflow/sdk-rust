@@ -2264,8 +2264,44 @@ worker.register_workflow("order", |ctx, _input| async move {
 - Without the capability, or on a worker without cooperative cancellation,
   opening a scope returns `Error::CancellationScopeExecutionUnavailable`
   (`cancellation_scope_execution_not_supported: …`). Native Server 3.57.0 and
-  earlier don't advertise it. Update handlers are read-only and can't request
-  a scope's cancellation.
+  earlier don't advertise it.
+- An update handler can cancel a scope; a query handler can't. See below.
+
+#### Cancel a scope from an update
+
+An update handler's `QueryContext` reads the run's committed history.
+`cancellation_scope_id()` names the scope of the operation the run is waiting
+on, or returns `None` when that operation runs outside every scope.
+`request_scope_cancellation(scope_id, reason)` and
+`request_scope_cancellation_with_cleanup_timeout(scope_id, reason, timeout)`
+request the cancellation of a scope this run opened:
+
+```rust,no_run
+use durable_workflow::{json, Worker};
+# fn configure(worker: &mut Worker) {
+
+worker.register_update("orders.ship", "stop_shipping", |ctx, _| async move {
+    let scope = ctx.cancellation_scope_id();
+    if let Some(scope) = scope.as_deref() {
+        ctx.request_scope_cancellation(scope, Some("the customer cancelled shipping"))?;
+    }
+    Ok(json!(scope))
+});
+# }
+```
+
+- The worker sends `request_scope_cancellation` ahead of the update's
+  `complete_update`, in the same workflow task completion. A handler that
+  returns an error sends only `fail_update`, so no request is committed.
+- The Server delivers the cancellation on a later workflow task, as for
+  `scope.cancel`: the scope call the workflow awaits returns
+  `Error::CancellationScopeRequested`.
+- Replay identifies the update's `ScopeCancellationRequested` by the workflow
+  task it shares with the update's `UpdateApplied` and `UpdateCompleted`.
+  Workflow code doesn't author it.
+- A query handler that calls it gets `Error::InvalidCooperativeCancellation`,
+  because queries stay read-only. Without the capability the call returns
+  `Error::CancellationScopeExecutionUnavailable`, and the update fails.
 
 `WorkflowEnvironment` replays a cooperative worker's scope histories as on a
 Server that advertises scopes. Use

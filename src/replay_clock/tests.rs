@@ -335,7 +335,7 @@ async fn replay_now_actual_query_and_update_callbacks_use_their_own_prefix() {
         START,
     );
     let task:WorkflowTask=serde_json::from_value(json!({"task_id":"u1","workflow_type":"clock","payload_codec":DEFAULT_CODEC,"workflow_update_id":"u1","update_name":"inspect","history_events":[accepted]})).unwrap();
-    let commands = worker.execute_update_task(&task, "u1").unwrap();
+    let commands = worker.execute_update_task(&task, "u1", false).unwrap();
     assert_eq!(commands[0]["type"], "complete_update");
     assert_eq!(
         decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
@@ -343,7 +343,7 @@ async fn replay_now_actual_query_and_update_callbacks_use_their_own_prefix() {
     );
     let mut unbound = task;
     unbound.history_events.clear();
-    let commands = worker.execute_update_task(&unbound, "u1").unwrap();
+    let commands = worker.execute_update_task(&unbound, "u1", false).unwrap();
     assert_eq!(
         decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
         Value::Null
