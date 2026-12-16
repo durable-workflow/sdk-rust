@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [6.3.0] - 2026-12-16
+
+Update handlers can cancel a cancellation scope (sdk-rust#551). This works on
+Native 3.58.0 and later, the same Servers that run scopes. Histories that
+6.2.0 wrote replay unchanged.
+
 ### Added
 
 - Update handlers can cancel a cancellation scope (sdk-rust#551).
