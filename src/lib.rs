@@ -25559,6 +25559,7 @@ mod tests {
     mod continue_as_new_target;
     mod cooperative_cancellation;
     mod external_signal;
+    mod formal_compensation;
     mod history_transaction_limit;
     mod interceptors;
     mod local_activity;
