@@ -167,6 +167,28 @@ impl WorkflowEnvironment {
         if let Some(queue) = &history.task_queue {
             worker.task_queue = queue.clone();
         }
+        // A history that records no scoped signal or condition wait may come
+        // from a Server that refused them (before Native 3.63.0, Server
+        // #1808): replay refuses a new one as that run did.
+        let scoped_waits = history.events().iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "SignalWaitOpened" | "ConditionWaitOpened"
+            ) && event.payload["cancellation_scope_id"]
+                .as_str()
+                .is_some_and(|scope| scope != "root")
+        });
+        if !scoped_waits {
+            let scopes = worker
+                .cancellation_scopes
+                .lock()
+                .ok()
+                .and_then(|scopes| scopes.clone());
+            worker.cancellation_scopes =
+                std::sync::Arc::new(std::sync::Mutex::new(scopes.map(
+                    crate::cancellation_scope_capability::ScopeCapability::without_wait_members,
+                )));
+        }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();
         let scope_history = if worker.tracked_replay.is_some() || history.export_bundle {

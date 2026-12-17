@@ -243,6 +243,7 @@ fn replay_now_signal_first_run_equals_replay_of_the_applied_record() {
                     values: vec![AvroValue::String("delivery-2".into())],
                     history_sequence: None,
                 },
+                wait_id: None,
             });
         }
         let inner = ctx.clone();
@@ -320,6 +321,7 @@ fn replay_now_signal_task_resume_without_applied_record_keeps_the_prior_value() 
                 values: vec![AvroValue::String("task-delivery".into())],
                 history_sequence: None,
             },
+            wait_id: None,
         });
         let inner = ctx.clone();
         ready(

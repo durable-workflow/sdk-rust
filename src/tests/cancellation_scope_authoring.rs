@@ -261,6 +261,98 @@ fn cancellation_scope_authoring_timer_replay_checks_membership_and_consumes_open
     }
 }
 
+/// Server #1808: a signal or condition wait joins a scope only when the
+/// Server's `cancellation_scopes.member_kinds` lists it.
+#[test]
+fn cancellation_scope_authoring_admits_waits_only_when_the_server_lists_them() {
+    use crate::cancellation_scope_capability::ScopeCapability;
+    let ctx = context(vec![started(), opening(1, "outer", "root", false, 2)]);
+    let mut scope = Box::pin(ctx.cancellation_scope(false, |scoped| async move { Ok(scoped) }));
+    let Poll::Ready(Ok(scoped)) = poll(&mut scope) else {
+        panic!("scope must replay");
+    };
+    let waits = |scoped: &WorkflowContext| {
+        (
+            scoped.wait_signal("resume"),
+            scoped.wait_condition(
+                ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(60)),
+                || Ok(false),
+            ),
+        )
+    };
+    // Native before 3.63.0 lists neither wait.
+    ctx.state.lock().unwrap().cancellation_scopes =
+        Some(ScopeCapability::native_v1().without_wait_members());
+    let (mut signal, mut condition) = waits(&scoped);
+    assert!(matches!(
+        poll(&mut signal),
+        Poll::Ready(Err(Error::CancellationScopeMemberRefused(detail)))
+            if detail.contains("signal_wait")
+    ));
+    assert!(matches!(
+        poll(&mut condition),
+        Poll::Ready(Err(Error::CancellationScopeMemberRefused(detail)))
+            if detail.contains("condition_wait")
+    ));
+    assert!(ctx.take_commands().unwrap().is_empty());
+    // Native 3.63.0 lists both.
+    ctx.state.lock().unwrap().cancellation_scopes = Some(ScopeCapability::native_v1());
+    let (mut signal, mut condition) = waits(&scoped);
+    assert!(poll(&mut signal).is_pending());
+    assert!(poll(&mut condition).is_pending());
+    let wire = ctx.take_commands().unwrap();
+    assert_eq!(wire.len(), 2, "{wire:?}");
+    assert_eq!(wire[0]["type"], "open_signal_wait");
+    assert_eq!(wire[1]["type"], "open_condition_wait");
+    assert_eq!(wire[1]["timeout_seconds"], 60);
+    for command in &wire {
+        assert_eq!(command["cancellation_scope_id"], "outer");
+        // A scoped wait never uses the task-start resolution clock.
+        assert!(command
+            .get(crate::replay_clock::resolution::POLICY_FIELD)
+            .is_none());
+    }
+}
+
+/// A scoped wait that history doesn't record was refused when the run
+/// executed (before Native 3.63.0): replay refuses it again rather than
+/// reporting a changed workflow, also on a Server that now lists waits.
+#[test]
+fn cancellation_scope_authoring_replays_a_recorded_wait_refusal() {
+    let history = vec![
+        started(),
+        opening(1, "outer", "root", false, 2),
+        event(
+            "TimerScheduled",
+            json!({"sequence":2,"timer_id":"timer-one","delay_seconds":1,"cancellation_scope_id":"outer"}),
+            3,
+        ),
+    ];
+    let ctx = context(history);
+    ctx.state.lock().unwrap().cancellation_scopes =
+        Some(crate::cancellation_scope_capability::ScopeCapability::native_v1());
+    let mut scope = Box::pin(ctx.cancellation_scope(false, |scoped| async move { Ok(scoped) }));
+    let Poll::Ready(Ok(scoped)) = poll(&mut scope) else {
+        panic!("scope must replay");
+    };
+    let mut signal = scoped.wait_signal("resume");
+    assert!(matches!(
+        poll(&mut signal),
+        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
+    ));
+    let mut condition = scoped
+        .wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
+            Ok(false)
+        });
+    assert!(matches!(
+        poll(&mut condition),
+        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
+    ));
+    // The recorded timer is still next.
+    let mut timer = scoped.sleep(Duration::from_secs(1));
+    assert!(poll(&mut timer).is_pending());
+}
+
 #[test]
 fn cancellation_scope_authoring_unimplemented_delivery_and_closed_history_refuse() {
     for kind in [

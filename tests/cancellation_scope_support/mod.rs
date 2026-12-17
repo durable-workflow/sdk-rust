@@ -4,7 +4,8 @@
 #![allow(dead_code)]
 
 use durable_workflow::{
-    json, ActivityOptions, CancellationPolicy, ChildWorkflowOptions, Client, Error, Value, Worker,
+    json, ActivityOptions, CancellationPolicy, ChildWorkflowOptions, Client, ConditionWaitOptions,
+    Error, ParallelOperation, Value, Worker,
 };
 use std::time::Duration;
 
@@ -19,6 +20,12 @@ pub const PREFIXED: &str = "tests.rust-scope-after-side-effect";
 pub const RUN_CONFLICT: &str = "tests.rust-scope-then-run-cancelled";
 pub const NESTED_CONFLICT: &str = "tests.rust-scope-inner-then-outer";
 pub const UPDATED: &str = "tests.rust-scope-update-cancelled";
+pub const WAIT_SIGNAL: &str = "tests.rust-scope-wait-signal";
+pub const WAIT_CONDITION: &str = "tests.rust-scope-wait-condition";
+pub const WAIT_RESOLVED: &str = "tests.rust-scope-wait-resolved";
+pub const WAIT_KEPT: &str = "tests.rust-scope-wait-kept";
+pub const WAIT_SELECTED: &str = "tests.rust-scope-wait-selected";
+pub const WAIT_GROUP: &str = "tests.rust-scope-wait-group";
 
 /// The workflow's outcome for one awaited scope member, as a short label.
 pub fn outcome(result: durable_workflow::Result<Value>) -> Value {
@@ -173,10 +180,155 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         }
         Ok(json!(scope))
     });
+    // Server #1808: a scoped signal wait, started and then awaited after its
+    // scope's cancellation, returns the scope's cancellation. A signal sent
+    // after the fence is not applied to the cancelled wait: it stays
+    // buffered for the run, and the next read of its name takes it.
+    worker.register_workflow(WAIT_SIGNAL, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let wait = ctx.start(scope.context().wait_signal("approve"));
+        scope.cancel(Some("approval withdrawn"))?;
+        let cancelled = outcome(wait.await.map(|values| json!(values)));
+        // No wait is open while this timer runs, so the test's signal is
+        // buffered for the run.
+        ctx.sleep(Duration::from_secs(3)).await?;
+        let late = ctx.next_signal("approve").await?;
+        Ok(json!({"wait": cancelled, "late": late, "scope": scope.id()}))
+    });
+    worker
+        .declare_workflow_signals(WAIT_SIGNAL, &["approve"])
+        .expect("declared signal");
+    // A scoped condition wait with a timeout: the scope's cancellation
+    // cancels the wait and fences its timeout timer in the same transaction.
+    worker.register_workflow(WAIT_CONDITION, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let wait = ctx.start(
+            scope.context().wait_condition(
+                ConditionWaitOptions::new("ready", "sha256:never-ready")
+                    .timeout(Duration::from_secs(3600)),
+                || Ok(false),
+            ),
+        );
+        scope.cancel(Some("no longer needed"))?;
+        let cancelled = outcome(wait.await.map(|result| json!(format!("{result:?}"))));
+        let after: u64 = ctx.side_effect(|| 11)?;
+        Ok(json!({"wait": cancelled, "after": after, "scope": scope.id()}))
+    });
+    // Waits that resolved before the cancellation keep their results; the
+    // cancellation reaches the scope's timer.
+    worker.register_workflow(WAIT_RESOLVED, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let scoped = scope.context().clone();
+        let signal = scoped.wait_signal("approve").await?;
+        let reads = scoped.clone();
+        let condition = scoped
+            .wait_condition(
+                ConditionWaitOptions::new("go", "sha256:go-received")
+                    .timeout(Duration::from_secs(3600)),
+                move || Ok(!reads.signals("go")?.is_empty()),
+            )
+            .await?;
+        let timer = ctx.start(scoped.sleep(Duration::from_secs(3600)));
+        scope.cancel(None)?;
+        let timer = outcome(timer.await.map(|()| Value::Null));
+        Ok(
+            json!({"signal": signal, "condition": format!("{condition:?}"), "timer": timer,
+            "scope": scope.id()}),
+        )
+    });
+    worker
+        .declare_workflow_signals(WAIT_RESOLVED, &["approve", "go"])
+        .expect("declared signals");
+    // Server #1882: an update cancels the scope while a signal for its open
+    // wait is received. The scope's fence keeps the signal as the wait's
+    // outcome, the wait returns the cancellation, and a later workflow task
+    // applies the signal.
+    worker.register_workflow(WAIT_KEPT, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let wait = outcome(
+            scope
+                .context()
+                .wait_signal("approve")
+                .await
+                .map(|values| json!(values)),
+        );
+        ctx.sleep(Duration::from_secs(2)).await?;
+        let received = ctx.signals("approve")?;
+        Ok(json!({"wait": wait, "received": received, "scope": scope.id()}))
+    });
+    worker
+        .declare_workflow_signals(WAIT_KEPT, &["approve"])
+        .expect("declared signal");
+    worker.register_update(WAIT_KEPT, "stop", |ctx, _| async move {
+        let scope = ctx.cancellation_scope_id();
+        if let Some(scope) = scope.as_deref() {
+            ctx.request_scope_cancellation(scope, Some("stopped while approving"))?;
+        }
+        Ok(json!(scope))
+    });
+    // Server #1808: a scoped selection over two signal waits resolves with
+    // one; the other stays open. Awaiting its handle after the scope's
+    // cancellation is a selection-handle delivery, which fences the open
+    // wait and returns the scope's cancellation.
+    worker.register_workflow(WAIT_SELECTED, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let selected = scope
+            .context()
+            .select_keyed(vec![
+                ("approve", ParallelOperation::signal("approve")),
+                ("reject", ParallelOperation::signal("reject")),
+            ])
+            .await?;
+        let loser = selected
+            .handles
+            .iter()
+            .find(|handle| handle.key != selected.key)
+            .cloned()
+            .expect("the other member's handle");
+        scope.cancel(Some("decided"))?;
+        let other = outcome(
+            loser
+                .await_result()
+                .await
+                .map(|result| json!(format!("{result:?}"))),
+        );
+        Ok(
+            json!({"winner": format!("{:?}", selected.key), "other": other,
+            "scope": scope.id()}),
+        )
+    });
+    worker
+        .declare_workflow_signals(WAIT_SELECTED, &["approve", "reject"])
+        .expect("declared signals");
+    // A scoped group holds a timed condition wait and a timer. An update
+    // cancels the scope while the workflow awaits the group: its delivery at
+    // the group fences the wait, its timeout and the timer.
+    worker.register_workflow(WAIT_GROUP, |ctx, _| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let group = scope
+            .context()
+            .parallel(vec![
+                ParallelOperation::condition(
+                    ConditionWaitOptions::new("ready", "sha256:never-ready")
+                        .timeout(Duration::from_secs(3600)),
+                    || Ok(false),
+                ),
+                ParallelOperation::timer(Duration::from_secs(3600)),
+            ])
+            .await;
+        let group = outcome(group.map(|results| json!(format!("{results:?}"))));
+        Ok(json!({"group": group, "scope": scope.id()}))
+    });
+    worker.register_update(WAIT_GROUP, "stop", |ctx, _| async move {
+        let scope = ctx.cancellation_scope_id();
+        if let Some(scope) = scope.as_deref() {
+            ctx.request_scope_cancellation(scope, Some("group no longer needed"))?;
+        }
+        Ok(json!(scope))
+    });
     worker.register_workflow(REFUSED, |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(false).await?;
         let scoped = scope.context();
-        let signal = scoped.wait_signal("go").await.map(|_| Value::Null);
         let abandon = scoped
             .activity_with_options(
                 STALLED,
@@ -186,7 +338,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
                 json!([]),
             )
             .await;
-        Ok(json!({"signal": outcome(signal), "abandon": outcome(abandon)}))
+        Ok(json!({"abandon": outcome(abandon)}))
     });
     worker
 }

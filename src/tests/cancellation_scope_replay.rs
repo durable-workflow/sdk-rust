@@ -177,7 +177,8 @@ fn cancellation_scope_replay_unqualified_groups_stop_before_factory() {
         "flat-local",
         "flat-other-scope",
         "flat-selection",
-        "flat-signal",
+        // "flat-signal" holds a scoped signal wait, which Native 3.63.0 admits
+        // in a scoped group (Server #1808).
         "flat-incomplete",
     ] {
         let invoked = Arc::new(AtomicUsize::new(0));
@@ -198,6 +199,19 @@ fn cancellation_scope_replay_unqualified_groups_stop_before_factory() {
         );
         assert_eq!(invoked.load(Ordering::SeqCst), 0, "{name}");
     }
+    // A scoped group with a signal wait reaches the workflow factory.
+    let invoked = Arc::new(AtomicUsize::new(0));
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
+        .cooperative_cancellation(true)
+        .candidate_cancellation_scope_authoring(true)
+        .candidate_cancellation_scope_delivery(true);
+    let calls = Arc::clone(&invoked);
+    worker.register_workflow("scope-replay", move |_, _| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(null)) }
+    });
+    let _ = worker.execute_workflow_task_decision(task(&group_fixture("flat-signal")));
+    assert_eq!(invoked.load(Ordering::SeqCst), 1);
 }
 
 #[test]

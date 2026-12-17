@@ -313,8 +313,9 @@ impl WorkflowContext {
 
     /// Open a cancellation scope, then run `body` with a context in it.
     ///
-    /// Activities, timers and child workflows started from the body's context
-    /// belong to the scope, also when they are awaited later. Inside the body,
+    /// Activities, timers, child workflows and (on Native 3.63.0 and later)
+    /// signal and condition waits started from the body's context belong to
+    /// the scope, also when they are awaited later. Inside the body,
     /// [`WorkflowContext::current_cancellation_scope`] returns a handle that can
     /// [`CancellationScope::cancel`] it. With `shield_parent` the scope is
     /// outside the propagation of its parent's cancellation, for cleanup.
@@ -409,15 +410,16 @@ fn admit_member(
                 "a local activity can't run in a cancellation scope; call it outside the scope or use a remote activity",
             );
         }
+        // Native 3.63.0 lists both waits as members (Server #1808).
         ScopeMember::SignalWait => {
-            return refused(
-                "a signal wait can't join a cancellation scope; wait for the signal outside the scope",
-            );
+            if !capability.is_some_and(|capability| capability.admits_member("signal_wait")) {
+                return Err(wait_refusal(member));
+            }
         }
         ScopeMember::ConditionWait => {
-            return refused(
-                "a condition wait can't join a cancellation scope; wait for the condition outside the scope",
-            );
+            if !capability.is_some_and(|capability| capability.admits_member("condition_wait")) {
+                return Err(wait_refusal(member));
+            }
         }
         ScopeMember::Activity => {
             let policy = command
@@ -465,6 +467,20 @@ fn admit_member(
     Ok(())
 }
 
+/// The refusal of a signal or condition wait in a scope, on a Server whose
+/// `cancellation_scopes` does not list it as a member. Replay returns it too
+/// where history records no wait, because the wait was refused when the run
+/// executed.
+pub(super) fn wait_refusal(member: ScopeMember) -> Error {
+    let (wait, kind, outside) = match member {
+        ScopeMember::SignalWait => ("signal wait", "signal_wait", "signal"),
+        _ => ("condition wait", "condition_wait", "condition"),
+    };
+    Error::CancellationScopeMemberRefused(format!(
+        "a {wait} joins a cancellation scope only when the Server lists {kind} in cancellation_scopes.member_kinds (Native 3.63.0 and later); wait for the {outside} outside the scope"
+    ))
+}
+
 /// The scope kinds a command can join, for Native's member refusals.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum ScopeMember {
@@ -479,11 +495,12 @@ pub(super) enum ScopeMember {
 /// A durable cancellation scope (Server #1800, `cancellation_scopes` version 1).
 ///
 /// Work started from [`CancellationScope::context`] joins the scope:
-/// activities, timers and child workflows. [`CancellationScope::cancel`]
-/// requests the scope's cancellation. The request is recorded when the
-/// workflow task completes. The Server then fences the scope's activities and
-/// timers and asks its child workflows to cancel under their
-/// `cancellation_policy`. On a later workflow task the call the workflow is
+/// activities, timers, child workflows and, when the Server lists them as
+/// members (Native 3.63.0 and later), signal and condition waits.
+/// [`CancellationScope::cancel`] requests the scope's cancellation. The
+/// request is recorded when the workflow task completes. The Server then
+/// fences the scope's activities, timers and open waits, and asks its child
+/// workflows to cancel under their `cancellation_policy`. On a later workflow task the call the workflow is
 /// awaiting in the scope returns [`Error::CancellationScopeRequested`]. The
 /// rest of the workflow keeps running.
 #[derive(Clone)]
@@ -510,8 +527,8 @@ impl CancellationScope {
         &self.ctx.cancellation_scope_id
     }
 
-    /// A workflow context whose activities, timers and child workflows join
-    /// this scope.
+    /// A workflow context whose activities, timers, child workflows and waits
+    /// join this scope.
     pub fn context(&self) -> &WorkflowContext {
         &self.ctx
     }
@@ -1027,6 +1044,9 @@ mod tests {
                 Some("wait_cancellation_completed"),
             ),
             (ScopeMember::ChildWorkflow, Some("abandon")),
+            // Native 3.63.0 lists both waits (Server #1808).
+            (ScopeMember::SignalWait, None),
+            (ScopeMember::ConditionWait, None),
         ] {
             admit_member(member, &command(policy), Some(&native))
                 .unwrap_or_else(|error| panic!("{member:?} {policy:?}: {error}"));
@@ -1035,8 +1055,17 @@ mod tests {
 
     #[test]
     fn waits_local_activities_and_abandoned_activities_are_refused() {
-        assert!(refusal(ScopeMember::SignalWait, None).contains("signal wait"));
-        assert!(refusal(ScopeMember::ConditionWait, None).contains("condition wait"));
+        // A Server before Native 3.63.0 lists no wait member.
+        let earlier = ScopeCapability::native_v1().without_wait_members();
+        for (member, kind) in [
+            (ScopeMember::SignalWait, "signal_wait"),
+            (ScopeMember::ConditionWait, "condition_wait"),
+        ] {
+            assert!(matches!(
+                admit_member(member, &command(None), Some(&earlier)),
+                Err(Error::CancellationScopeMemberRefused(detail)) if detail.contains(kind)
+            ));
+        }
         assert!(refusal(ScopeMember::LocalActivity, None).contains("local activity"));
         assert!(refusal(ScopeMember::Activity, Some("abandon")).contains("Abandon"));
         // Without the capability the same members are still refused.

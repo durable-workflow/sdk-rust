@@ -36,6 +36,7 @@ fn scope_response(path: &str, body: &str, number: usize) -> Option<(&'static str
         "group-nested" => fixture("groups", "nested"),
         _ => scalar_fixture(),
     };
+    add_wait_fences(&mut source);
     if case.starts_with("worker") {
         // Synthetic transport time is safely ahead of the actual request budget.
         // The fixture has no admitted members whose descriptor contains dates.
@@ -83,6 +84,9 @@ fn scope_response(path: &str, body: &str, number: usize) -> Option<(&'static str
         } else {
             prepared["id"].clone()
         };
+        if delivering {
+            result["wait_cancellations"] = wait_receipts(&source);
+        }
         result["history_refresh_page_token"] = json!(if delivering {
             "deliver-start"
         } else {
@@ -431,9 +435,12 @@ async fn scope_history_prepare_and_delivery_prove_original_claim_and_all_pages_a
         );
         assert_eq!(delivered.context(), &context);
         assert_eq!(delivered.boundary(), &boundary);
+        // The delivered history holds the fences of the frozen waits.
+        let mut fenced = value.clone();
+        add_wait_fences(&mut fenced);
         assert_eq!(
             delivered.history().len(),
-            value["history"].as_array().unwrap().len()
+            fenced["history"].as_array().unwrap().len()
         );
         let requests = server.requests.lock().unwrap();
         let preparations: Vec<_> = requests
@@ -626,6 +633,82 @@ fn read(value: &Value) -> Result<CommittedCancellationScopeHistory> {
         value["task"]["run_id"].as_str().unwrap(),
         value["task"]["workflow_id"].as_str().unwrap(),
     )
+}
+
+/// Native fences each frozen wait before it records the delivery (Server
+/// #1808): a `ConditionWaitCancelled` with the preparation's scope block.
+fn add_wait_fences(source: &mut Value) {
+    let events = source["history"].as_array().unwrap().clone();
+    let Some(prepared) = events
+        .iter()
+        .find(|event| event["event_type"] == "CancellationScopeDeliveryPrepared")
+    else {
+        return;
+    };
+    let Some(at) = events
+        .iter()
+        .position(|event| event["event_type"] == "CancellationScopeDelivered")
+    else {
+        return;
+    };
+    let mut fences = Vec::new();
+    for member in prepared["payload"]["wait_members"].as_array().unwrap() {
+        let opened = events
+            .iter()
+            .find(|event| {
+                event["event_type"] == "ConditionWaitOpened"
+                    && event["payload"]["condition_wait_id"] == member["wait_id"]
+            })
+            .unwrap();
+        let mut payload = json!({"sequence": member["sequence"], "condition_wait_id": member["wait_id"],
+            "timer_id": member["timer_id"], "cancelled_at": "2026-10-04T00:00:02.223456Z",
+            "cancellation_scope": {"schema": "durable-workflow.scoped-wait-cancellation/v1",
+                "workflow_run_id": prepared["payload"]["workflow_run_id"],
+                "scope_id": prepared["payload"]["scope_id"],
+                "request_id": prepared["payload"]["request_id"],
+                "preparation_history_event_id": prepared["id"]}});
+        for field in [
+            "condition_wait_occurrence_id",
+            "condition_key",
+            "condition_definition_fingerprint",
+            "timeout_seconds",
+        ] {
+            payload[field] = opened["payload"][field].clone();
+        }
+        fences.push(
+            json!({"id": format!("fence-{}", member["wait_id"].as_str().unwrap()),
+            "namespace": prepared["namespace"], "event_type": "ConditionWaitCancelled",
+            "timestamp": events[at]["timestamp"], "payload": payload}),
+        );
+    }
+    let history = source["history"].as_array_mut().unwrap();
+    for (offset, fence) in fences.into_iter().enumerate() {
+        history.insert(at + offset, fence);
+    }
+    let mut sequence = history[at - 1]["sequence"].as_u64().unwrap();
+    for event in &mut history[at..] {
+        sequence += 1;
+        event["sequence"] = json!(sequence);
+    }
+}
+
+/// The `wait_cancellations` Native answers for [`add_wait_fences`].
+fn wait_receipts(source: &Value) -> Value {
+    let events = source["history"].as_array().unwrap();
+    let prepared = events
+        .iter()
+        .find(|event| event["event_type"] == "CancellationScopeDeliveryPrepared")
+        .unwrap();
+    json!(prepared["payload"]["wait_members"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(
+            |member| json!({"kind": member["kind"], "wait_id": member["wait_id"],
+            "sequence": member["sequence"], "cancelled": true,
+            "history_event_id": format!("fence-{}", member["wait_id"].as_str().unwrap())})
+        )
+        .collect::<Vec<_>>())
 }
 
 fn event_mut<'a>(value: &'a mut Value, kind: &str) -> &'a mut Value {

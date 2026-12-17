@@ -2,6 +2,47 @@
 
 ## Unreleased
 
+Signal and condition waits can join a cancellation scope on Native Server
+3.63.0 and later (sdk-rust#572). Histories that 6.3.0 wrote replay unchanged.
+
+### Added
+
+- `wait_signal`, `wait_condition` and `next_signal` called from a scope's
+  context join the scope when the Server's `cancellation_scopes.member_kinds`
+  lists `signal_wait` and `condition_wait` (Native 3.63.0, Server #1808). The
+  opening command carries `cancellation_scope_id`, and a condition wait's
+  timeout timer joins the scope too. On an earlier Server the waits are still
+  refused with `cancellation_scope_member_not_supported`.
+- The scope's cancellation closes each open wait with `SignalWaitCancelled` or
+  `ConditionWaitCancelled` and cancels its timeout in the same step. The wait
+  the workflow awaits returns `Error::CancellationScopeRequested`, and so does
+  any other cancelled wait of the scope that is awaited later. A wait that
+  already had its result keeps it.
+- A signal received for a scoped wait just before the cancellation stays that
+  wait's outcome. The Server applies it to the wait on a later workflow task
+  (Server #1882), and the worker does not hand it to another wait. A signal
+  that arrives after the cancellation stays buffered for the run, so
+  `next_signal` returns it.
+- Scope delivery at a selection handle: when a scoped selection has resolved
+  and workflow code awaits another member's handle after the scope is
+  cancelled, the worker delivers there (`call_kind: selection_handle`) when the
+  Server's `delivery_call_kinds` lists it. A block without the field delivers
+  at every call kind but a selection handle.
+- Scoped `parallel` groups can hold signal waits.
+- The worker checks each delivery's `wait_cancellations` receipts against the
+  refreshed history. Replay recomputes each preparation's `wait_members` and
+  their descriptor hashes, and refuses a wait whose scope, timeout or
+  cancellation changed.
+- Replay of a history that records no scoped wait where workflow code opens
+  one returns the refusal that run got, so runs that started on an earlier
+  Server keep replaying after the Server is upgraded.
+
+### Fixed
+
+- A scope's frozen descriptor hashes keep a group frame's
+  `parallel_group_policy`, as Native's do. A scoped member of a group with an
+  explicit failure policy no longer fails replay of its preparation.
+
 ## [6.3.0] - 2026-12-16
 
 Update handlers can cancel a cancellation scope (sdk-rust#551). This works on

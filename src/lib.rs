@@ -15471,6 +15471,7 @@ impl WorkflowContext {
             runtime_reserved_allowed: false,
             opened_wait: false,
             matched_pending: false,
+            pending_sequence: None,
             parallel_group_path: Vec::new(),
         }
     }
@@ -15482,6 +15483,7 @@ impl WorkflowContext {
             runtime_reserved_allowed: true,
             opened_wait: false,
             matched_pending: false,
+            pending_sequence: None,
             parallel_group_path: Vec::new(),
         }
     }
@@ -15743,6 +15745,7 @@ impl WorkflowContext {
             predicate: Box::new(predicate),
             occurrence_id: None,
             opened_wait: false,
+            started_sequence: None,
             parallel_group_path: Vec::new(),
         }
     }
@@ -17021,6 +17024,17 @@ impl WorkflowState {
         } else {
             None
         };
+        // A signal received for a scoped wait before its scope's fence is
+        // that wait's outcome, and Native applies it to that wait on its own
+        // task (Server #1882). The wait already returned the scope's
+        // cancellation, so the signal is not handed to a later wait.
+        let resume_signal = resume_signal.filter(|signal| {
+            !signal.wait_id.as_deref().is_some_and(|wait_id| {
+                scope_delivery
+                    .as_ref()
+                    .is_some_and(|replay| replay.keeps_signal_wait(wait_id))
+            })
+        });
         let mut recorded_commands = cancellation_history.bind_commands(recorded_commands(
             &history,
             &payload_codec,
@@ -18204,6 +18218,8 @@ fn ensure_version_supported(
 struct ResumeSignal {
     signal_name: String,
     arguments: SignalArguments,
+    /// The wait its `SignalReceived` named, when history records one.
+    wait_id: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -18663,6 +18679,7 @@ fn parallel_leaf_call(
             runtime_reserved_allowed: false,
             opened_wait: false,
             matched_pending: false,
+            pending_sequence: None,
             parallel_group_path,
         }),
         ParallelOperation::Condition { options, predicate } => {
@@ -18672,6 +18689,7 @@ fn parallel_leaf_call(
                 predicate,
                 occurrence_id: None,
                 opened_wait: false,
+                started_sequence: None,
                 parallel_group_path,
             })
         }
@@ -20269,10 +20287,16 @@ impl Future for DurableOperationAwaitCall {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
-        if let Err(error) = state.replay_selection_handle_cancellation(&self.handle) {
-            return Poll::Ready(Err(error));
-        }
-        match state.prepare_selection_handle_cancellation(&self.handle) {
+        // A scoped selection's handle takes only its scope's cancellation
+        // (Server #1808); the run's reaches it as a scope request.
+        let delivery = if self.handle.ctx.cancellation_scope_id != "root" {
+            state.scope_selection_handle(&self.handle)
+        } else {
+            state
+                .replay_selection_handle_cancellation(&self.handle)
+                .and_then(|()| state.prepare_selection_handle_cancellation(&self.handle))
+        };
+        match delivery {
             Ok(true) => return Poll::Pending,
             Ok(false) => {}
             Err(error) => return Poll::Ready(Err(error)),
@@ -21137,6 +21161,9 @@ pub struct ConditionWaitCall {
     predicate: Box<dyn Fn() -> Result<bool> + Send + 'static>,
     occurrence_id: Option<String>,
     opened_wait: bool,
+    /// A scoped wait's recorded open sequence, while it stays open in this
+    /// replay. Awaiting it again is a scope delivery boundary (Server #1808).
+    started_sequence: Option<u64>,
     parallel_group_path: Vec<ParallelGroupMetadata>,
 }
 
@@ -21145,6 +21172,11 @@ impl Future for ConditionWaitCall {
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         if self.opened_wait {
+            if self.started_sequence.is_some() {
+                return self
+                    .ctx
+                    .poll_started_call(self.started_sequence, CancellationCallKind::Condition);
+            }
             return Poll::Pending;
         }
 
@@ -21323,6 +21355,35 @@ impl Future for ConditionWaitCall {
                 }
                 previous_sequence = Some(sequence);
                 cursor += 1;
+            }
+            // A scope's delivery cancelled the latest physical wait (Server
+            // #1808). It is never reopened or evaluated again: awaiting it
+            // returns the scope's cancellation once replay has consumed that
+            // delivery, and it stays open until then.
+            if let (None, Some(sequence)) = (result, previous_sequence) {
+                let cancelled = ctx.scope_cancelled_wait(&state, sequence);
+                // While its scope holds an undelivered request, an open
+                // scoped wait is neither evaluated nor reopened: the request
+                // is delivered where the workflow awaits it.
+                let requested = cancelled.is_none()
+                    && !pending_delivery
+                    && state.cancellation_shield_depth == 0
+                    && self.parallel_group_path.is_empty()
+                    && match state.scope_request_pending(&ctx.cancellation_scope_id) {
+                        Ok(requested) => requested,
+                        Err(error) => return Poll::Ready(Err(error)),
+                    };
+                if cancelled.is_some() || requested {
+                    state.command_cursor = cursor;
+                    if let Some(Err(error)) = cancelled {
+                        return Poll::Ready(Err(error));
+                    }
+                    state.matched_recorded_pending = true;
+                    state.observation_pending = true;
+                    self.opened_wait = true;
+                    self.started_sequence = self.parallel_group_path.is_empty().then_some(sequence);
+                    return Poll::Pending;
+                }
             }
             // Only the logical wait's final physical result moves the replay
             // clock; an orphaned earlier timeout in a reopen chain does not.
@@ -21793,6 +21854,11 @@ impl ConditionWaitCall {
             Ok(false) if options.timeout_seconds == Some(0) => {
                 Poll::Ready(Ok(ConditionWaitResult::TimedOut))
             }
+            // A scoped wait that history doesn't record was refused when the
+            // run executed, on a Server that listed no condition_wait member.
+            Ok(false) if self.ctx.cancellation_scope_id != "root" => Poll::Ready(Err(
+                cancellation_scope::wait_refusal(cancellation_scope::ScopeMember::ConditionWait),
+            )),
             Ok(false) => Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
                 "condition_wait_unrecorded_but_unsatisfied",
                 None,
@@ -22317,6 +22383,9 @@ pub struct SignalCall {
     runtime_reserved_allowed: bool,
     opened_wait: bool,
     matched_pending: bool,
+    /// A scoped wait's recorded open sequence, while it stays open in this
+    /// replay. Awaiting it again is a scope delivery boundary (Server #1808).
+    pending_sequence: Option<u64>,
     parallel_group_path: Vec<ParallelGroupMetadata>,
 }
 
@@ -22333,6 +22402,11 @@ impl SignalCall {
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<SignalArguments>> {
         if self.matched_pending {
+            if self.pending_sequence.is_some() {
+                return self
+                    .ctx
+                    .poll_started_call(self.pending_sequence, CancellationCallKind::Signal);
+            }
             return Poll::Pending;
         }
         if !self.runtime_reserved_allowed {
@@ -22388,18 +22462,34 @@ impl SignalCall {
                     {
                         return Poll::Ready(Err(error));
                     }
-                    match state.prepare_scalar_cancellation(
-                        cursor,
-                        CancellationCallKind::Signal,
-                        &self.parallel_group_path,
-                    ) {
-                        Ok(true) => {
-                            self.opened_wait = true;
-                            self.matched_pending = true;
-                            return Poll::Pending;
+                    // A wait its scope's delivery cancelled (Server #1808)
+                    // returns the scope's cancellation once replay consumed
+                    // that delivery, and stays open until then.
+                    let scope_cancelled = match value
+                        .as_ref()
+                        .map_or_else(|| ctx.scope_cancelled_wait(&state, sequence), |_| None)
+                    {
+                        Some(Err(error)) => {
+                            state.command_cursor += 1;
+                            return Poll::Ready(Err(error));
                         }
-                        Ok(false) => {}
-                        Err(error) => return Poll::Ready(Err(error)),
+                        Some(Ok(())) => true,
+                        None => false,
+                    };
+                    if !scope_cancelled {
+                        match state.prepare_scalar_cancellation(
+                            cursor,
+                            CancellationCallKind::Signal,
+                            &self.parallel_group_path,
+                        ) {
+                            Ok(true) => {
+                                self.opened_wait = true;
+                                self.matched_pending = true;
+                                return Poll::Pending;
+                            }
+                            Ok(false) => {}
+                            Err(error) => return Poll::Ready(Err(error)),
+                        }
                     }
                     state.command_cursor += 1;
                     if let Some(value) = value {
@@ -22411,10 +22501,11 @@ impl SignalCall {
                         state.consume_signal_delivery(Some(sequence), &self.parallel_group_path);
                         return Poll::Ready(Ok(value));
                     }
-                    if state
-                        .resume_signal
-                        .as_ref()
-                        .is_some_and(|signal| signal.signal_name == self.signal_name)
+                    if !scope_cancelled
+                        && state
+                            .resume_signal
+                            .as_ref()
+                            .is_some_and(|signal| signal.signal_name == self.signal_name)
                     {
                         let signal = state
                             .resume_signal
@@ -22434,7 +22525,17 @@ impl SignalCall {
                     state.observation_pending = true;
                     self.opened_wait = true;
                     self.matched_pending = true;
+                    self.pending_sequence = (ctx.cancellation_scope_id != "root"
+                        && self.parallel_group_path.is_empty())
+                    .then_some(sequence);
                     return Poll::Pending;
+                }
+                // History records no wait here: the Server refused the
+                // scoped wait when the run executed (before Native 3.63.0).
+                _ if ctx.cancellation_scope_id != "root" => {
+                    return Poll::Ready(Err(cancellation_scope::wait_refusal(
+                        cancellation_scope::ScopeMember::SignalWait,
+                    )));
                 }
                 other => {
                     return Poll::Ready(Err(command_mismatch(
@@ -22669,18 +22770,21 @@ fn decode_resume_signal(task: &WorkflowTask) -> Result<Option<ResumeSignal>> {
         unreachable!("normalize_avro_arguments always returns an array");
     };
 
-    let history_sequence = task.workflow_signal_id.as_deref().and_then(|signal_id| {
+    let received = task.workflow_signal_id.as_deref().and_then(|signal_id| {
         task.history_events
             .iter()
             .find(|event| received_signal_id(event) == Some(signal_id))
-            .and_then(recorded_history_sequence)
     });
     Ok(Some(ResumeSignal {
         signal_name: signal_name.to_string(),
         arguments: SignalArguments {
             values: arguments,
-            history_sequence,
+            history_sequence: received.and_then(recorded_history_sequence),
         },
+        wait_id: received
+            .and_then(|event| event.payload.get("signal_wait_id"))
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }))
 }
 
