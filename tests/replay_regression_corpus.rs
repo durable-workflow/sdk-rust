@@ -250,7 +250,12 @@ fn handle_request(
                     "policies": ["propagate", "cancel_remaining", "settle"]},
             }}}).to_string()
         }
-        "/api/cluster/info" => json!({"limits": {"max_payload_bytes": 2097152}}).to_string(),
+        // A current Server: it applies workflow stream directives (sdk-rust#570).
+        "/api/cluster/info" => json!({
+            "limits": {"max_payload_bytes": 2097152},
+            "capabilities": {"workflow_stream_directives": true},
+        })
+        .to_string(),
         _ if storage_refused => json!({
             "reason": "storage_pressure",
             "storage_state": "fenced",
