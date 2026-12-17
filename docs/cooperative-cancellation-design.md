@@ -226,9 +226,32 @@ started with `WorkflowContext::start` is that boundary when it is awaited.
 Scoped children carry `cancellation_scope_id`. A delivery that Native holds with
 `cancellation_scope_child_completion_not_established` completes the turn
 without commands, and the child's close wakes the run for the next delivery.
-Signal and condition waits, local activities and `Abandon` activities are
-refused in a scope before anything is sent. Without the capability, scopes keep
-returning `cancellation_scope_execution_not_supported`.
+Local activities and `Abandon` activities are refused in a scope before
+anything is sent. Without the capability, scopes keep returning
+`cancellation_scope_execution_not_supported`.
+
+Signal and condition waits join a scope when `member_kinds` lists
+`signal_wait` and `condition_wait` (Native 3.63.0, durable-workflow/server#1808,
+sdk-rust#572); otherwise they are refused as above. `open_signal_wait` and
+`open_condition_wait` carry `cancellation_scope_id`, and a condition wait's
+timeout timer joins the scope with it. A wait can be the delivery boundary
+(`call_kind` `signal` or `condition`), and the `deliver` response's
+`wait_cancellations` are checked against the refreshed history: one receipt per
+frozen wait, naming this preparation's `SignalWaitCancelled` or
+`ConditionWaitCancelled`, or the outcome the wait kept. Replay recomputes each
+preparation's `wait_members` and their descriptor hashes (SHA-256 over PHP's
+`json_encode` of the facts, group frames in Native's key order with their
+failure policy), and refuses a wait cancellation that names another
+preparation, request, schema, timeout or opening, or that joins another outcome
+of the same wait. A cancelled wait is never reopened or evaluated: awaiting it
+after its scope's delivery returns `CancellationScopeRequested`. A signal kept
+on the wait at the fence (Server #1882) is applied to that wait on its own task
+and not handed to another wait. When `delivery_call_kinds` lists
+`selection_handle`, awaiting a resolved scoped selection's other member after
+the scope is cancelled delivers at that handle, with the member's operation
+range. Where history records no scoped wait at a position where workflow code
+now opens one, replay returns the refusal the run got on a Server that did not
+list waits.
 
 An update handler can request a scope's cancellation through its
 `QueryContext` (sdk-rust#551). The worker puts the handler's

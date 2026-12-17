@@ -11,10 +11,11 @@ const FIELDS: [&str; 4] = [
     "wait_members",
     "child_members",
 ];
-const GROUP_KEYS: [&str; 11] = [
+const GROUP_KEYS: [&str; 12] = [
     "parallel_group_id",
     "parallel_group_kind",
     "parallel_group_mode",
+    "parallel_group_policy",
     "parallel_group_base_sequence",
     "parallel_group_size",
     "parallel_group_index",
@@ -325,6 +326,188 @@ mod descriptor_interop {
             "c31d38786755cb4d32824eb8b765e305757bb627eaa7433eb6f82926928a970a"
         );
     }
+
+    fn row(id: &str, sequence: u64, kind: &str, payload: Value) -> HistoryEvent {
+        serde_json::from_value(
+            json!({"id": id, "sequence": sequence, "event_type": kind, "payload": payload}),
+        )
+        .unwrap()
+    }
+
+    /// Native's `wait_members` (Server #1808), with hashes from PHP 8.4's
+    /// `hash('sha256', json_encode($facts))` over the same facts.
+    #[test]
+    fn scope_wait_members_match_php_descriptor_hashes() {
+        // Native's untimed signal wait (server tests/execution/scope_waits.rs).
+        let signal = row(
+            "01OPENING",
+            3,
+            "SignalWaitOpened",
+            json!({"sequence": 2, "signal_wait_id": "01WAIT", "signal_name": "approve",
+                "cancellation_scope_id": "01SCOPE"}),
+        );
+        assert_eq!(
+            members_from_prefix("wait_members", &[signal], "01SCOPE", "run").unwrap(),
+            json!([{"kind": "signal", "sequence": 2, "wait_id": "01WAIT", "timer_id": null,
+                "descriptor_hash": "d77261fac6c217f3d94d0665f396ca5cade10552123d9e8edde534ed9504317b"}])
+        );
+        // A timed condition wait: its timeout is part of the descriptor.
+        let condition = [
+            row(
+                "01OPENING",
+                3,
+                "ConditionWaitOpened",
+                json!({"sequence": 3, "condition_wait_id": "01WAIT", "timeout_seconds": 3600,
+                    "condition_wait_occurrence_id": "rust:condition-wait:0", "condition_key": "ready",
+                    "condition_definition_fingerprint": "sha256:never-ready",
+                    "cancellation_scope_id": "01SCOPE/a"}),
+            ),
+            row(
+                "01TIMEREVENT",
+                4,
+                "TimerScheduled",
+                json!({"sequence": 3, "timer_kind": "condition_timeout", "condition_wait_id": "01WAIT",
+                    "timer_id": "01TIMER", "cancellation_scope_id": "01SCOPE/a"}),
+            ),
+        ];
+        assert_eq!(
+            members_from_prefix("wait_members", &condition, "01SCOPE/a", "run").unwrap(),
+            json!([{"kind": "condition", "sequence": 3, "wait_id": "01WAIT", "timer_id": "01TIMER",
+                "descriptor_hash": "ba1e89f5b961698e5782f3782c11d402aaab4c5d46762d5213239ca2fa8471af"}])
+        );
+        // A grouped wait: the group frame keeps its failure policy, in
+        // Native's key order.
+        let group = json!({"parallel_group_id": "parallel-calls:4:2", "parallel_group_kind": "mixed",
+            "parallel_group_base_sequence": 4, "parallel_group_size": 2, "parallel_group_index": 0,
+            "parallel_group_policy": "propagate"});
+        let grouped = row(
+            "01OPENING",
+            5,
+            "ConditionWaitOpened",
+            json!({"sequence": 4, "condition_wait_id": "01WAIT",
+                "condition_wait_occurrence_id": "rust:condition-wait:1", "condition_key": "go",
+                "condition_definition_fingerprint": "sha256:go", "cancellation_scope_id": "01SCOPE",
+                "parallel_group_path": [group]}),
+        );
+        assert_eq!(
+            members_from_prefix("wait_members", &[grouped], "01SCOPE", "run").unwrap()[0]
+                ["descriptor_hash"],
+            "242df8c9ea2a345857e7561f09b08f39ec596edd36dc00e9e98bdd0013883cb6"
+        );
+        // A timeout in another scope than its wait is refused.
+        let mut moved = condition.to_vec();
+        moved[1].payload["cancellation_scope_id"] = json!("01OTHER");
+        assert!(members_from_prefix("wait_members", &moved, "01SCOPE/a", "run").is_err());
+    }
+}
+
+#[cfg(test)]
+mod wait_receipts {
+    use super::*;
+
+    fn fixture(name: &str) -> Vec<HistoryEvent> {
+        let path = format!(
+            "{}/tests/fixtures/replay-regressions/cancellation-scope-wait-{name}-native-v1.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        serde_json::from_value(fixture["history"].clone()).unwrap()
+    }
+
+    fn preparation(history: &[HistoryEvent]) -> ScopeBoundary {
+        let started = history
+            .iter()
+            .find(|event| event.event_type == "WorkflowStarted")
+            .unwrap();
+        let committed = CommittedCancellationScopeHistory::read_from(
+            history,
+            started.payload["workflow_run_id"].as_str().unwrap(),
+            started.payload["workflow_instance_id"].as_str().unwrap(),
+            cancellation_scope::HistorySource::PortableExport,
+        )
+        .unwrap();
+        committed.preparations.values().next().unwrap().clone()
+    }
+
+    /// The receipts Native's `deliver` answers: each frozen wait's outcome.
+    fn receipts(history: &[HistoryEvent], prepared: &ScopeBoundary) -> Value {
+        json!({"wait_cancellations": frozen_waits(prepared).iter().map(|member| {
+            let outcome = history.iter().find(|event| {
+                natural_wait_outcome(event, member)
+                    || (scoped_wait_cancellation(event)
+                        && event.payload["sequence"] == member["sequence"])
+            }).unwrap();
+            json!({"kind": member["kind"], "wait_id": member["wait_id"], "sequence": member["sequence"],
+                "cancelled": scoped_wait_cancellation(outcome), "history_event_id": outcome.raw["id"]})
+        }).collect::<Vec<_>>()})
+    }
+
+    #[test]
+    fn a_delivery_proves_each_frozen_waits_outcome() {
+        for (name, cancelled) in [
+            ("signal", vec![true]),
+            ("condition", vec![true]),
+            ("resolved", vec![false, false]),
+            ("kept", vec![false]),
+            ("selected", vec![false, true]),
+        ] {
+            let history = fixture(name);
+            let prepared = preparation(&history);
+            let receipt = receipts(&history, &prepared);
+            assert_eq!(
+                receipt["wait_cancellations"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|receipt| receipt["cancelled"].as_bool().unwrap())
+                    .collect::<Vec<_>>(),
+                cancelled,
+                "{name}"
+            );
+            assert_wait_receipts(&receipt, &prepared, &history)
+                .unwrap_or_else(|error| panic!("{name}: {error}"));
+        }
+    }
+
+    #[test]
+    fn a_delivery_refuses_wait_receipts_its_history_does_not_prove() {
+        let history = fixture("resolved");
+        let prepared = preparation(&history);
+        let receipt = receipts(&history, &prepared);
+        let refused = |edit: &dyn Fn(&mut Value)| {
+            let mut receipt = receipt.clone();
+            edit(&mut receipt);
+            assert_wait_receipts(&receipt, &prepared, &history).is_err()
+        };
+        // A missing, extra or reordered receipt.
+        assert!(refused(&|receipt| {
+            receipt["wait_cancellations"].as_array_mut().unwrap().pop();
+        }));
+        assert!(refused(&|receipt| receipt["wait_cancellations"]
+            .as_array_mut()
+            .unwrap()
+            .reverse()));
+        assert!(refused(
+            &|receipt| receipt["wait_cancellations"] = Value::Null
+        ));
+        // A kept outcome claimed as a cancellation, or one naming another event.
+        assert!(refused(
+            &|receipt| receipt["wait_cancellations"][0]["cancelled"] = json!(true)
+        ));
+        assert!(refused(&|receipt| {
+            receipt["wait_cancellations"][0]["history_event_id"] = json!("01OTHER")
+        }));
+        assert!(refused(&|receipt| {
+            receipt["wait_cancellations"][0]["history_event_id"] =
+                receipt["wait_cancellations"][1]["history_event_id"].clone()
+        }));
+        // A cancelled wait's receipt must name its scope cancellation.
+        let history = fixture("condition");
+        let prepared = preparation(&history);
+        let mut receipt = receipts(&history, &prepared);
+        receipt["wait_cancellations"][0]["cancelled"] = json!(false);
+        assert!(assert_wait_receipts(&receipt, &prepared, &history).is_err());
+    }
 }
 
 pub(super) fn normalize_members(field: &str, value: &Value) -> Result<Value> {
@@ -449,6 +632,13 @@ fn group_entry(payload: &Value) -> Option<Value> {
     if select {
         result["parallel_group_mode"] = json!("select");
         result["selection_member_key"] = payload["selection_member_key"].clone();
+    } else if let Some(policy) = payload[crate::parallel_policy::FIELD]
+        .as_str()
+        .filter(|policy| matches!(*policy, "propagate" | "cancel_remaining" | "settle"))
+    {
+        // Native keeps an ordinary group frame's failure policy in its
+        // descriptor (`ParallelChildGroup::singleMetadataFromPayload`).
+        result[crate::parallel_policy::FIELD] = json!(policy);
     }
     for key in [
         "selection_member_index",
@@ -813,6 +1003,218 @@ fn admission(kind: &str) -> Option<(&str, CancellationCallKind)> {
     }
 }
 
+const WAIT_SCOPE_SCHEMA: &str = "durable-workflow.scoped-wait-cancellation/v1";
+
+/// The wait key, opening event and cancellation event of a wait kind.
+fn wait_events(kind: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    match kind {
+        "signal" => Some(("signal_wait_id", "SignalWaitOpened", "SignalWaitCancelled")),
+        "condition" => Some((
+            "condition_wait_id",
+            "ConditionWaitOpened",
+            "ConditionWaitCancelled",
+        )),
+        _ => None,
+    }
+}
+
+/// Whether `event` is a scope's cancellation of a wait (Server #1808). A
+/// condition wait cancelled by a failed group carries the group's cause and
+/// no scope block.
+fn scoped_wait_cancellation(event: &HistoryEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "SignalWaitCancelled" | "ConditionWaitCancelled"
+    ) && event.payload.get("cancellation_scope").is_some()
+}
+
+/// Whether `event` is a natural outcome of the frozen wait `member`, as in
+/// Native's `ScopedWaitCancellation::terminal`: a received or applied
+/// signal, a satisfied or timed-out condition, its timeout's fire (or, for a
+/// signal wait, its cancellation), or a cancelled selection that covers it.
+fn natural_wait_outcome(event: &HistoryEvent, member: &Value) -> bool {
+    let signal = member["kind"] == "signal";
+    let Some((key, ..)) = wait_events(member["kind"].as_str().unwrap_or_default()) else {
+        return false;
+    };
+    let p = &event.payload;
+    let names = p[key] == member["wait_id"];
+    let times = !member["timer_id"].is_null() && p["timer_id"] == member["timer_id"];
+    let sequence = member["sequence"].as_u64().unwrap_or_default();
+    match event.event_type.as_str() {
+        "SignalReceived" | "SignalApplied" => signal && names,
+        "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => !signal && names,
+        "TimerFired" => times,
+        "TimerCancelled" => signal && times,
+        "SelectionOperationCancelled" => p["member_base_sequence"]
+            .as_u64()
+            .zip(p["member_size"].as_u64())
+            .is_some_and(|(base, size)| sequence >= base && sequence - base < size),
+        _ => false,
+    }
+}
+
+/// The frozen projection of `scope` in a preparation: the prepared scope's
+/// own, or an unshielded descendant's entry.
+fn frozen_projection<'a>(preparation: &'a ScopeBoundary, scope: &str) -> Option<&'a Value> {
+    let payload = &preparation.event.payload;
+    if preparation.context.scope_id() == scope {
+        return Some(payload);
+    }
+    payload["descendant_members"]
+        .as_array()?
+        .iter()
+        .find(|member| member["scope_id"] == scope)
+}
+
+/// Every wait member a preparation froze, its own scope's first.
+fn frozen_waits(preparation: &ScopeBoundary) -> Vec<&Value> {
+    let payload = &preparation.event.payload;
+    std::iter::once(payload)
+        .chain(
+            payload["descendant_members"]
+                .as_array()
+                .into_iter()
+                .flatten(),
+        )
+        .filter_map(|projection| projection["wait_members"].as_array())
+        .flatten()
+        .collect()
+}
+
+/// A scope's cancellation of an open signal or condition wait
+/// (`SignalWaitCancelled` or `ConditionWaitCancelled`, Server #1808) names
+/// an earlier preparation that froze the wait, the request of the wait's
+/// scope, and the opening's identity. The wait has no other outcome.
+fn assert_scoped_wait_cancellation(
+    event: &HistoryEvent,
+    history: &[HistoryEvent],
+    committed: &CommittedCancellationScopeHistory,
+    run: &str,
+) -> Result<()> {
+    let refused = || invalid("scoped wait cancellation changes its original wait or preparation");
+    let p = &event.payload;
+    let block = &p["cancellation_scope"];
+    let kind = if event.event_type == "SignalWaitCancelled" {
+        "signal"
+    } else {
+        "condition"
+    };
+    let (key, opening, _) = wait_events(kind).ok_or_else(refused)?;
+    let scope = text(block, "scope_id")?;
+    let preparation = committed
+        .preparations
+        .values()
+        .find(|prepared| {
+            event_id(&prepared.event).ok() == block["preparation_history_event_id"].as_str()
+        })
+        .ok_or_else(|| invalid("scoped wait cancellation lacks its earlier preparation"))?;
+    let projection = frozen_projection(preparation, scope).ok_or_else(refused)?;
+    let request = if preparation.context.scope_id() == scope {
+        preparation.context.request_id()
+    } else {
+        projection["request_id"].as_str().unwrap_or_default()
+    };
+    let member = projection["wait_members"]
+        .as_array()
+        .and_then(|members| members.iter().find(|member| member["wait_id"] == p[key]))
+        .ok_or_else(refused)?;
+    let opened = history
+        .iter()
+        .take_while(|row| !std::ptr::eq(*row, event))
+        .find(|row| row.event_type == opening && row.payload[key] == p[key])
+        .ok_or_else(refused)?;
+    let field = |payload: &Value, name: &str| payload.get(name).cloned().unwrap_or(Value::Null);
+    if block["schema"] != WAIT_SCOPE_SCHEMA
+        || block["workflow_run_id"] != run
+        || block["request_id"] != request
+        || member["kind"] != kind
+        || member["sequence"] != p["sequence"]
+        || member["timer_id"] != field(p, "timer_id")
+        || opened.payload["cancellation_scope_id"] != scope
+        || [
+            "signal_name",
+            "condition_wait_occurrence_id",
+            "condition_key",
+            "condition_definition_fingerprint",
+            "timeout_seconds",
+        ]
+        .iter()
+        .any(|name| field(p, name) != field(&opened.payload, name))
+    {
+        return Err(refused());
+    }
+    // A scope cancellation together with another outcome of the same wait,
+    // or a second cancellation, is invalid history.
+    if history.iter().any(|row| {
+        !std::ptr::eq(row, event)
+            && (natural_wait_outcome(row, member)
+                || (scoped_wait_cancellation(row) && row.payload[key] == p[key]))
+    }) {
+        return Err(invalid(
+            "scoped wait cancellation contradicts another outcome of its wait",
+        ));
+    }
+    Ok(())
+}
+
+/// A committed delivery's `wait_cancellations` (Server #1808): one receipt
+/// per frozen wait, in the preparation's order, naming the wait's outcome in
+/// the refreshed history. A cancelled wait's outcome is this preparation's
+/// scope cancellation; a wait that kept its own outcome names that outcome.
+fn assert_wait_receipts(
+    receipt: &Value,
+    preparation: &ScopeBoundary,
+    history: &[HistoryEvent],
+) -> Result<()> {
+    let frozen = frozen_waits(preparation);
+    let receipts = match receipt.get("wait_cancellations") {
+        None | Some(Value::Null) if frozen.is_empty() => return Ok(()),
+        Some(Value::Array(receipts)) => receipts,
+        _ => return Err(invalid("scope delivery omits its wait receipts")),
+    };
+    if receipts.len() != frozen.len() {
+        return Err(invalid(
+            "scope delivery's wait receipts differ from its frozen waits",
+        ));
+    }
+    let preparation_id = event_id(&preparation.event)?;
+    for (receipt, member) in receipts.iter().zip(frozen) {
+        let cancelled = receipt["cancelled"].as_bool();
+        let outcome = receipt["history_event_id"].as_str().and_then(|id| {
+            history
+                .iter()
+                .find(|event| event.raw.get("id").and_then(Value::as_str) == Some(id))
+        });
+        let Some((key, _, cancellation)) = wait_events(member["kind"].as_str().unwrap_or_default())
+        else {
+            return Err(invalid("scope delivery's wait receipt has an unknown kind"));
+        };
+        let proved = match (cancelled, outcome) {
+            (Some(true), Some(outcome)) => {
+                outcome.event_type == cancellation
+                    && outcome.payload[key] == member["wait_id"]
+                    && outcome.payload["cancellation_scope"]["preparation_history_event_id"]
+                        == preparation_id
+            }
+            (Some(false), Some(outcome)) => {
+                !scoped_wait_cancellation(outcome) && natural_wait_outcome(outcome, member)
+            }
+            _ => false,
+        };
+        if receipt["kind"] != member["kind"]
+            || receipt["wait_id"] != member["wait_id"]
+            || receipt["sequence"] != member["sequence"]
+            || !proved
+        {
+            return Err(invalid(
+                "scope delivery's wait receipt doesn't name its frozen wait's outcome",
+            ));
+        }
+    }
+    Ok(())
+}
+
 fn assert_complete_group(
     boundary: &CancellationDelivery,
     scope: &str,
@@ -934,6 +1336,12 @@ impl CommittedCancellationScopeHistory {
                         .map(String::as_str)
                         .unwrap_or("root"),
                 );
+            }
+            if matches!(kind, "SignalWaitCancelled" | "ConditionWaitCancelled")
+                && p.get("cancellation_scope").is_some()
+            {
+                assert_scoped_wait_cancellation(event, history, &committed, run)?;
+                continue;
             }
             if !matches!(
                 kind,
@@ -1076,7 +1484,7 @@ impl CommittedCancellationScopeHistory {
                 }
                 let operation_scope = scopes
                     .memberships
-                    .get(&boundary.sequence)
+                    .get(&boundary.operation_sequence.unwrap_or(boundary.sequence))
                     .map(String::as_str)
                     .unwrap_or(id);
                 if !by_scope.contains_key(operation_scope) {
@@ -1086,12 +1494,27 @@ impl CommittedCancellationScopeHistory {
                 }
                 if boundary.call_kind == CancellationCallKind::Parallel {
                     assert_complete_group(&boundary, operation_scope, prefix, &scopes)?;
+                } else if boundary.call_kind == CancellationCallKind::SelectionHandle {
+                    // A selection handle (Server #1808) awaits a member range
+                    // already authored, inside the frozen subtree.
+                    let base = boundary.operation_sequence.unwrap_or_default();
+                    if (base..base + boundary.operation_sequence_span).any(|sequence| {
+                        !scopes
+                            .memberships
+                            .get(&sequence)
+                            .is_some_and(|scope| by_scope.contains_key(scope.as_str()))
+                    }) {
+                        return Err(invalid(
+                            "scope selection handle awaits an operation outside its frozen subtree",
+                        ));
+                    }
                 } else if !matches!(
                     boundary.call_kind,
                     CancellationCallKind::Activity
                         | CancellationCallKind::LocalActivity
                         | CancellationCallKind::Timer
                         | CancellationCallKind::Condition
+                        | CancellationCallKind::Signal
                         | CancellationCallKind::Child
                 ) {
                     return Err(invalid("scope boundary uses an unsupported operation kind"));
@@ -1425,6 +1848,7 @@ impl CancellationScopeDeliveryReceipt {
                     "scope receipt changes its original committed delivery",
                 ));
             }
+            assert_wait_receipts(receipt, &preparation, &history)?;
             Some(delivery)
         } else {
             None
@@ -1492,7 +1916,7 @@ impl Client {
         let scopes = cancellation_scope::CancellationScopeHistory::read(&task.history_events, run)?;
         let operation_scope = scopes
             .memberships
-            .get(&boundary.sequence)
+            .get(&boundary.operation_sequence.unwrap_or(boundary.sequence))
             .map(String::as_str)
             .unwrap_or(context.scope_id());
         if committed
@@ -1571,16 +1995,20 @@ impl Client {
             || context.workflow_instance_id() != workflow
             || boundary.request_id != context.request_id()
             || (boundary.call_kind != CancellationCallKind::Parallel && boundary.sequence_span != 1)
-            || boundary.operation_sequence.is_some()
-            || boundary.operation_sequence_span != 1
+            || (boundary.call_kind == CancellationCallKind::SelectionHandle)
+                != boundary.operation_sequence.is_some()
+            || (boundary.call_kind != CancellationCallKind::SelectionHandle
+                && boundary.operation_sequence_span != 1)
             || !matches!(
                 boundary.call_kind,
                 CancellationCallKind::Activity
                     | CancellationCallKind::LocalActivity
                     | CancellationCallKind::Timer
                     | CancellationCallKind::Condition
+                    | CancellationCallKind::Signal
                     | CancellationCallKind::Child
                     | CancellationCallKind::Parallel
+                    | CancellationCallKind::SelectionHandle
             )
         {
             return Err(invalid(

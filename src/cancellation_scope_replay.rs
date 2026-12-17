@@ -41,6 +41,10 @@ pub(super) struct ScopeReplay {
     /// `request_outcome: accepted`), by request id, at their step sequence.
     /// Replay delivers such a request only after it has replayed the step.
     pub authored: BTreeMap<String, u64>,
+    /// Signal and condition waits a scope's delivery cancelled
+    /// (`SignalWaitCancelled` or `ConditionWaitCancelled` with a scope
+    /// block, Server #1808), by the wait's sequence, with the wait's scope.
+    pub cancelled_waits: BTreeMap<u64, String>,
 }
 
 fn invalid(sequence: u64, detail: &str) -> Error {
@@ -59,8 +63,27 @@ fn scalar(kind: CancellationCallKind) -> bool {
         CancellationCallKind::Activity
             | CancellationCallKind::Timer
             | CancellationCallKind::Condition
+            | CancellationCallKind::Signal
             | CancellationCallKind::Child
     )
+}
+
+/// Refuse a scope boundary whose kind the Server's `delivery_call_kinds`
+/// does not list (Server #1808). Without the field, every kind but a
+/// selection handle is listed.
+fn assert_delivery_kind(state: &WorkflowState, kind: CancellationCallKind) -> Result<()> {
+    let Some(capability) = state.cancellation_scopes.as_ref() else {
+        return Ok(());
+    };
+    let name = serde_json::to_value(kind)?;
+    if name
+        .as_str()
+        .is_some_and(|name| capability.delivers_at(name))
+    {
+        Ok(())
+    } else {
+        Err(Error::CancellationScopeExecutionUnavailable)
+    }
 }
 
 fn scope_operation_terminal(kind: &str) -> bool {
@@ -74,6 +97,7 @@ fn scope_operation_terminal(kind: &str) -> bool {
             | "TimerCancelled"
             | "ConditionWaitSatisfied"
             | "ConditionWaitTimedOut"
+            | "SignalApplied"
             | "ChildRunCompleted"
             | "ChildRunFailed"
             | "ChildRunCancelled"
@@ -204,6 +228,22 @@ fn validate_scoped_group_definition(
             // Delivery interrupts the original occurrence without evaluating the predicate.
             parallel_group_path
         }
+        (
+            ParallelOperation::Signal(signal_name),
+            RecordedCommand::SignalWait {
+                signal_name: original,
+                parallel_group_path,
+                ..
+            },
+        ) => {
+            if original != signal_name {
+                return Err(invalid(
+                    sequence,
+                    "scoped signal wait changed its original signal name",
+                ));
+            }
+            parallel_group_path
+        }
         _ => {
             return Err(invalid(
                 sequence,
@@ -235,7 +275,6 @@ impl ScopeReplay {
                             .is_some_and(|sequence| boundary.interrupts(sequence))
                     })
                     .all(|event| match event.event_type.as_str() {
-                        "SignalWaitOpened" => false,
                         "ActivityScheduled" => {
                             event.payload["local_activity"] != true
                                 && event.payload["execution_mode"] != "local"
@@ -244,10 +283,16 @@ impl ScopeReplay {
                         }
                         _ => true,
                     })
+            } else if boundary.call_kind == CancellationCallKind::SelectionHandle {
+                // A selection handle awaited after its selection resolved
+                // (Server #1808) names the member's operation range.
+                boundary.operation_sequence.is_some()
             } else {
-                scalar(boundary.call_kind) && boundary.sequence_span == 1
+                scalar(boundary.call_kind)
+                    && boundary.sequence_span == 1
+                    && boundary.operation_sequence.is_none()
             };
-            if !supported || preparation.boundary.operation_sequence.is_some() {
+            if !supported {
                 return Err(Error::CancellationScopeExecutionUnavailable);
             }
             let states = boundary_scope_states(&preparation.context, &preparation.event.payload)?;
@@ -306,6 +351,46 @@ impl ScopeReplay {
                     ))
                 })
                 .collect(),
+            cancelled_waits: history
+                .iter()
+                .filter(|row| {
+                    matches!(
+                        row.event_type.as_str(),
+                        "SignalWaitCancelled" | "ConditionWaitCancelled"
+                    ) && row.payload.get("cancellation_scope").is_some()
+                })
+                .filter_map(|row| {
+                    Some((
+                        row.payload["sequence"].as_u64()?,
+                        row.payload["cancellation_scope"]["scope_id"]
+                            .as_str()?
+                            .to_owned(),
+                    ))
+                })
+                .collect(),
+        })
+    }
+
+    /// Whether a committed scope delivery froze this signal wait (Server
+    /// #1808). A signal applied to it afterwards is the one the fence kept as
+    /// the wait's outcome; the wait itself returned the scope's cancellation.
+    pub(super) fn keeps_signal_wait(&self, wait_id: &str) -> bool {
+        self.canonical.deliveries.values().any(|delivery| {
+            let Some(prepared) = self.canonical.preparations.get(delivery.context.scope_id())
+            else {
+                return false;
+            };
+            let payload = &prepared.event.payload;
+            std::iter::once(payload)
+                .chain(
+                    payload["descendant_members"]
+                        .as_array()
+                        .into_iter()
+                        .flatten(),
+                )
+                .filter_map(|projection| projection["wait_members"].as_array())
+                .flatten()
+                .any(|member| member["kind"] == "signal" && member["wait_id"] == wait_id)
         })
     }
 
@@ -446,12 +531,7 @@ impl WorkflowState {
         {
             return Ok(false);
         }
-        if descriptors
-            .iter()
-            .any(|descriptor| matches!(descriptor.operation, ParallelOperation::Signal(_)))
-        {
-            return Err(Error::CancellationScopeExecutionUnavailable);
-        }
+        assert_delivery_kind(self, CancellationCallKind::Parallel)?;
         let span = descriptors.len() as u64;
         let resolved = |sequence| {
             self.history_events
@@ -634,6 +714,7 @@ impl WorkflowState {
                             | "TimerCancelled"
                             | "ConditionWaitSatisfied"
                             | "ConditionWaitTimedOut"
+                            | "SignalApplied"
                             | "ChildRunCompleted"
                             | "ChildRunFailed"
                             | "ChildRunCancelled"
@@ -646,6 +727,7 @@ impl WorkflowState {
         if !scalar(kind) || !path.is_empty() {
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
+        assert_delivery_kind(self, kind)?;
         let boundary = CancellationDelivery {
             request_id: request.context.request_id().into(),
             sequence,
@@ -676,6 +758,156 @@ impl WorkflowState {
             self.command_cursor = index + 1;
         }
         Ok(true)
+    }
+
+    /// A selection handle awaited in a scope (Server #1808): the selection
+    /// resolved earlier, and its member is still open. Replays a scope
+    /// delivery recorded at this await, and raises the scope's cancellation
+    /// for a member whose scope was delivered elsewhere. Otherwise prepares a
+    /// delivery here when the handle's scope holds an undelivered request
+    /// and the Server's `delivery_call_kinds` lists `selection_handle`.
+    /// `Ok(true)` means that delivery is pending at this handle.
+    pub(super) fn scope_selection_handle(
+        &mut self,
+        handle: &DurableOperationHandle,
+    ) -> Result<bool> {
+        let scope = handle.ctx.cancellation_scope_id.clone();
+        let Some(replay) = self.scope_delivery.as_mut() else {
+            return Ok(false);
+        };
+        replay.active_scope = scope.clone();
+        let cursor = self.command_cursor;
+        if let Some(RecordedCommand::CancellationBoundary {
+            sequence,
+            call_kind: CancellationCallKind::SelectionHandle,
+            original: None,
+        }) = self.recorded_commands.get(cursor).cloned()
+        {
+            if let Some(delivered) = replay.canonical.deliveries.get(&sequence) {
+                if delivered.boundary.operation_sequence != Some(handle.base_sequence)
+                    || delivered.boundary.operation_sequence_span != handle.size as u64
+                {
+                    return Err(invalid(
+                        sequence,
+                        "scope delivery targets another selection member",
+                    ));
+                }
+                validate_selection_delivery_handle(self, handle)?;
+                return self
+                    .replay_scope_cancellation_at(cursor, CancellationCallKind::SelectionHandle)
+                    .map(|()| false);
+            }
+        }
+        if self.cancellation_shield_depth > 0 {
+            return Ok(false);
+        }
+        // The member's scope was delivered at another call: an open member
+        // was fenced with it.
+        if replay.contexts.contains_key(&scope) {
+            let range = handle.base_sequence..handle.base_sequence + handle.size as u64;
+            let fenced = self.history_events.iter().any(|event| {
+                event.payload.get("cancellation_scope").is_some()
+                    && durable_event_sequence(event)
+                        .is_some_and(|sequence| range.contains(&sequence))
+            });
+            match recorded_selection_member_outcome(self, handle) {
+                Ok(Some(_)) => return Ok(false),
+                Err(error) if workflow_task_integrity_error(&error) => return Err(error),
+                Err(_) if !fenced => return Ok(false),
+                _ => {}
+            }
+            let replay = self.scope_delivery.as_ref().unwrap();
+            let delivered = replay.consumed_delivery_for_scope(&scope).ok_or_else(|| {
+                Error::InvalidCooperativeCancellation(
+                    "scoped request lacks its consumed original delivery".into(),
+                )
+            })?;
+            return Err(Error::CancellationScopeRequested(Box::new(
+                CancellationScopeRequested {
+                    context: replay.contexts[&scope]
+                        .0
+                        .clone()
+                        .with_replay(Some(Arc::downgrade(&handle.ctx.state))),
+                    delivery: delivered.boundary.clone(),
+                },
+            )));
+        }
+        if replay.intent.is_some() {
+            self.matched_recorded_pending = true;
+            return Ok(true);
+        }
+        let Some(request) = replay
+            .canonical
+            .pending_request_for_scope(&scope, &replay.tree)?
+            .cloned()
+        else {
+            return Ok(false);
+        };
+        if replay.contexts.contains_key(request.context.scope_id())
+            || !self.scope_request_authored(request.context.request_id())
+        {
+            return Ok(false);
+        }
+        let range = handle.base_sequence..handle.base_sequence + handle.size as u64;
+        if self
+            .history_events
+            .iter()
+            .take(request.history_index)
+            .any(|event| {
+                durable_event_sequence(event).is_some_and(|sequence| range.contains(&sequence))
+                    && scope_operation_terminal(&event.event_type)
+            })
+        {
+            return Ok(false);
+        }
+        validate_selection_delivery_handle(self, handle)?;
+        assert_delivery_kind(self, CancellationCallKind::SelectionHandle)?;
+        let sequence = self.recorded_commands.get(cursor).map_or_else(
+            || self.next_scope_cancellation_sequence(),
+            |command| Ok(command.sequence()),
+        )?;
+        let boundary = CancellationDelivery {
+            request_id: request.context.request_id().into(),
+            sequence,
+            call_kind: CancellationCallKind::SelectionHandle,
+            sequence_span: 1,
+            operation_sequence: Some(handle.base_sequence),
+            operation_sequence_span: handle.size as u64,
+        };
+        let replay = self.scope_delivery.as_mut().unwrap();
+        if replay
+            .canonical
+            .preparations
+            .get(request.context.scope_id())
+            .is_some_and(|prepared| prepared.boundary != boundary)
+        {
+            return Err(invalid(
+                sequence,
+                "prepared scope changed its original selection handle",
+            ));
+        }
+        replay.intent = Some(ScopeDeliveryIntent {
+            context: request.context,
+            boundary,
+            command_count: self.commands.len(),
+        });
+        self.matched_recorded_pending = true;
+        Ok(true)
+    }
+
+    /// Whether `scope` (or an ancestor it isn't shielded from) holds a
+    /// request that replay has not delivered yet.
+    pub(super) fn scope_request_pending(&self, scope: &str) -> Result<bool> {
+        if scope == "root" {
+            return Ok(false);
+        }
+        let Some(replay) = &self.scope_delivery else {
+            return Ok(false);
+        };
+        Ok(replay
+            .canonical
+            .pending_request_for_scope(scope, &replay.tree)?
+            .is_some_and(|request| !replay.contexts.contains_key(request.context.scope_id())))
     }
 
     /// Whether replay has reached the step where workflow code requested
@@ -736,6 +968,7 @@ impl WorkflowState {
                     if !scalar(kind) {
                         return Err(Error::CancellationScopeExecutionUnavailable);
                     }
+                    assert_delivery_kind(self, kind)?;
                     let boundary = CancellationDelivery {
                         request_id: request.context.request_id().into(),
                         sequence,
@@ -843,6 +1076,43 @@ impl WorkflowState {
 }
 
 impl WorkflowContext {
+    /// A recorded signal or condition wait that its scope's delivery
+    /// cancelled (Server #1808). Once replay has consumed that delivery,
+    /// awaiting the wait returns the scope's cancellation (`Some(Err(..))`).
+    /// Before then (a wait started earlier, cancelled by a delivery at a later
+    /// call) the wait is still open here (`Some(Ok(()))`). `None` for a wait
+    /// that no scope cancelled.
+    pub(super) fn scope_cancelled_wait(
+        &self,
+        state: &WorkflowState,
+        sequence: u64,
+    ) -> Option<Result<()>> {
+        let replay = state.scope_delivery.as_ref()?;
+        let scope = replay.cancelled_waits.get(&sequence)?;
+        if scope != &self.cancellation_scope_id {
+            return Some(Err(invalid(
+                sequence,
+                "scoped wait cancellation names another scope than the wait",
+            )));
+        }
+        let Some((context, _)) = replay.contexts.get(scope) else {
+            return Some(Ok(()));
+        };
+        Some(Err(match replay.consumed_delivery_for_scope(scope) {
+            Some(delivered) => {
+                Error::CancellationScopeRequested(Box::new(CancellationScopeRequested {
+                    context: context
+                        .clone()
+                        .with_replay(Some(Arc::downgrade(&self.state))),
+                    delivery: delivered.boundary.clone(),
+                }))
+            }
+            None => Error::InvalidCooperativeCancellation(
+                "scoped request lacks its consumed original delivery".into(),
+            ),
+        }))
+    }
+
     /// Poll a call that matched an open recorded command earlier in this
     /// replay. Its result can't arrive in this replay, but awaiting it can be
     /// a cancellation boundary.

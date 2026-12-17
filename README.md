@@ -2196,9 +2196,9 @@ behavior when Nexus cooperation is disabled.
 
 ### Cancellation scopes
 
-A cancellation scope groups activities, timers and child workflows so that
-workflow code can cancel them together while the rest of the workflow keeps
-running. Scopes need a cooperative worker
+A cancellation scope groups activities, timers, child workflows and, on Native
+Server 3.63.0 and later, signal and condition waits so that workflow code can
+cancel them together while the rest of the workflow keeps running. Scopes need a cooperative worker
 (`Worker::cooperative_cancellation(true)`) and a Server that advertises
 `server_capabilities.cancellation_scopes` version 1: Native Server after
 3.57.0. The worker reads the capability when it registers.
@@ -2245,8 +2245,8 @@ worker.register_workflow("order", |ctx, _input| async move {
   `ctx.current_cancellation_scope()` returns its handle there. Scopes nest. A
   scope opened with `shield_parent: true` is not reached by its parent's
   cancellation, which suits cleanup.
-- `ctx.start(call)` authors an activity, timer or child workflow call without
-  waiting for its result. Await the returned `StartedCall` later.
+- `ctx.start(call)` authors an activity, timer, child workflow or wait call
+  without waiting for its result. Await the returned `StartedCall` later.
 - `scope.cancel(reason)` and `scope.cancel_with_cleanup_timeout(reason,
   timeout)` author `request_scope_cancellation`. The request is recorded when
   the workflow task completes. The Server then fences the scope's activities
@@ -2257,15 +2257,76 @@ worker.register_workflow("order", |ctx, _input| async move {
   at the same call. Nothing is raised when the request is made.
 - A run cancellation still reaches every unshielded scope. A scope belongs to
   one run: a continued run starts with none.
-- Signal and condition waits, local activities and activities with
-  `CancellationPolicy::Abandon` can't join a scope. Workflow code gets
-  `Error::CancellationScopeMemberRefused`
+- Local activities and activities with `CancellationPolicy::Abandon` can't
+  join a scope. Workflow code gets `Error::CancellationScopeMemberRefused`
   (`cancellation_scope_member_not_supported: …`) before anything is sent.
+- Signal and condition waits join a scope when the Server's
+  `cancellation_scopes.member_kinds` lists `signal_wait` and `condition_wait`
+  (Native 3.63.0 and later). On an earlier Server they are refused as above.
+  See [Signal and condition waits in a scope](#signal-and-condition-waits-in-a-scope).
 - Without the capability, or on a worker without cooperative cancellation,
   opening a scope returns `Error::CancellationScopeExecutionUnavailable`
   (`cancellation_scope_execution_not_supported: …`). Native Server 3.57.0 and
   earlier don't advertise it.
 - An update handler can cancel a scope; a query handler can't. See below.
+
+#### Signal and condition waits in a scope
+
+On Native Server 3.63.0 and later, `wait_signal`, `wait_condition` and
+`next_signal` called from a scope's context join the scope. The opening
+command carries `cancellation_scope_id`, and a condition wait's timeout timer
+joins the scope too.
+
+```rust,no_run
+use durable_workflow::{json, ConditionWaitOptions, Error, Worker};
+use std::time::Duration;
+# fn configure(worker: &mut Worker) {
+
+worker.register_workflow("approval", |ctx, _input| async move {
+    let scope = ctx.open_cancellation_scope(false).await?;
+    let approval = ctx.start(scope.context().wait_signal("approve"));
+    let ready = ctx.start(scope.context().wait_condition(
+        ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(3600)),
+        || Ok(false),
+    ));
+    scope.cancel(Some("no longer needed"))?;
+    match approval.await {
+        Err(Error::CancellationScopeRequested(_)) => {}
+        other => {
+            other?;
+        }
+    }
+    let _ = ready.await;
+    Ok(json!("done"))
+});
+# }
+```
+
+- The scope's cancellation closes each open wait with `SignalWaitCancelled` or
+  `ConditionWaitCancelled` and cancels its timeout timer in the same step. The
+  wait the workflow awaits returns `Error::CancellationScopeRequested`, and
+  awaiting another cancelled wait of the scope returns it too.
+- A wait that already had its result keeps it: a received signal, a satisfied
+  or timed-out condition.
+- A signal received for the wait just before the cancellation stays that
+  wait's outcome, and the Server applies it to that wait on a later workflow
+  task. The wait still returns the scope's cancellation, and the signal is not
+  handed to another wait. `ctx.signals(name)` and `next_signal` still see it.
+- A signal that arrives after the cancellation is never applied to the
+  cancelled wait. It stays buffered for the run, as a signal that arrives with
+  no open wait does, so `next_signal` returns it. `wait_signal` keeps its rule:
+  it waits only for a signal delivered after its wait opens.
+- Waits can sit in a scoped `parallel` group or a scoped `select`. When a scoped
+  selection has resolved and workflow code awaits another member's handle after
+  the scope is cancelled, the cancellation is delivered at that handle
+  (`selection_handle`) when the Server's `delivery_call_kinds` lists it. A
+  scoped `select` that is still waiting when its scope is cancelled returns
+  `Error::CancellationScopeExecutionUnavailable`, as before.
+- The worker checks each delivery's `wait_cancellations` receipts against
+  history. Replay recomputes each preparation's `wait_members` and their
+  descriptor hashes from history, and refuses a wait whose scope, timeout or
+  cancellation changed.
+- A scoped condition wait doesn't use the condition resolution clock.
 
 #### Cancel a scope from an update
 

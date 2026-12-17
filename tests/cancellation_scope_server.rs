@@ -20,7 +20,8 @@ mod support;
 
 use support::{
     scope_worker, CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT,
-    SIGNALLED, UPDATED,
+    SIGNALLED, UPDATED, WAIT_CONDITION, WAIT_GROUP, WAIT_KEPT, WAIT_RESOLVED, WAIT_SELECTED,
+    WAIT_SIGNAL,
 };
 
 const UNSUPPORTED: &str = "tests.rust-scope-unsupported";
@@ -173,7 +174,7 @@ async fn server_scope_cancellation_reaches_nested_scopes_and_spares_shielded_one
 
 #[tokio::test]
 #[ignore = "requires a Native Server that advertises cancellation_scopes"]
-async fn server_scope_refuses_signal_waits_and_abandoned_activities() {
+async fn server_scope_refuses_abandoned_activities() {
     let client = client();
     let queue = queue();
     let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
@@ -184,11 +185,6 @@ async fn server_scope_refuses_signal_waits_and_abandoned_activities() {
         .unwrap();
     let result = tick_until_closed(&worker, &handle).await;
     println!("refused result: {result}");
-    let signal = result["signal"]["error"].as_str().unwrap();
-    assert!(
-        signal.starts_with("cancellation_scope_member_not_supported: a signal wait"),
-        "{signal}"
-    );
     let abandon = result["abandon"]["error"].as_str().unwrap();
     assert!(
         abandon.starts_with("cancellation_scope_member_not_supported: a scoped activity"),
@@ -506,5 +502,392 @@ async fn server_without_scopes_refuses_a_scope_clearly() {
         refused.starts_with("cancellation_scope_execution_not_supported:")
             && refused.contains("server_capabilities.cancellation_scopes version 1"),
         "{refused}"
+    );
+}
+
+/// Tick the Worker in the background until the returned flag is set.
+fn ticking(
+    worker: &Worker,
+) -> (
+    std::sync::Arc<std::sync::atomic::AtomicBool>,
+    tokio::task::JoinHandle<()>,
+) {
+    let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let task = {
+        let worker = worker.clone();
+        let stop = stop.clone();
+        tokio::spawn(async move {
+            while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                tick(&worker).await;
+            }
+        })
+    };
+    (stop, task)
+}
+
+/// Wait until the run's history records `kind`.
+async fn recorded(client: &Client, handle: &WorkflowHandle, kind: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let history = client
+                .export_workflow_history(&handle.workflow_id, handle.run_id.as_deref().unwrap())
+                .await
+                .expect("history export");
+            if !events(&history, kind).is_empty() {
+                return history;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{kind} within 30s"))
+}
+
+/// The wait a wait event names.
+fn wait_id(event: &Value) -> Value {
+    let payload = &event["payload"];
+    payload
+        .get("signal_wait_id")
+        .or_else(|| payload.get("condition_wait_id"))
+        .cloned()
+        .unwrap_or(Value::Null)
+}
+
+#[tokio::test]
+#[ignore = "requires Native Server 3.63.0 or later (scoped waits)"]
+async fn server_scope_cancels_a_signal_wait_and_a_late_signal_stays_buffered() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(WAIT_SIGNAL, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let (stop, task) = ticking(&worker);
+    // The late signal arrives after the fence, while no wait is open.
+    recorded(&client, &handle, "CancellationScopeDelivered").await;
+    client
+        .signal_workflow(&handle.workflow_id, "approve", json!(["late"]))
+        .await
+        .unwrap();
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    task.await.unwrap();
+    println!("signal wait result: {result}");
+    assert_eq!(
+        result["wait"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    assert_eq!(result["wait"]["reason"], "approval withdrawn", "{result}");
+    assert_eq!(result["late"], json!(["late"]), "{result}");
+    let export = export(&client, &handle, "scope-wait-signal").await;
+    let opened = events(&export, "SignalWaitOpened");
+    assert_eq!(opened.len(), 1, "{export}");
+    assert_eq!(
+        opened[0]["payload"]["cancellation_scope_id"],
+        result["scope"]
+    );
+    let cancelled = events(&export, "SignalWaitCancelled");
+    assert_eq!(cancelled.len(), 1, "{export}");
+    assert_eq!(wait_id(cancelled[0]), wait_id(opened[0]));
+    // The late signal is buffered for the run, never applied to the
+    // cancelled wait.
+    for kind in ["SignalReceived", "SignalApplied"] {
+        let signal = events(&export, kind);
+        assert_eq!(signal.len(), 1, "{export}");
+        assert_ne!(wait_id(signal[0]), wait_id(opened[0]), "{export}");
+    }
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Native Server 3.63.0 or later (scoped waits)"]
+async fn server_scope_cancels_a_timed_condition_wait_and_fences_its_timeout() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(WAIT_CONDITION, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("condition wait result: {result}");
+    assert_eq!(
+        result["wait"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    assert_eq!(result["after"], 11, "{result}");
+    let export = export(&client, &handle, "scope-wait-condition").await;
+    let opened = events(&export, "ConditionWaitOpened");
+    assert_eq!(opened.len(), 1, "{export}");
+    assert_eq!(
+        opened[0]["payload"]["cancellation_scope_id"],
+        result["scope"]
+    );
+    let timeout = events(&export, "TimerScheduled");
+    assert_eq!(timeout.len(), 1, "{export}");
+    assert_eq!(
+        timeout[0]["payload"]["cancellation_scope_id"],
+        result["scope"]
+    );
+    let cancelled = events(&export, "ConditionWaitCancelled");
+    assert_eq!(cancelled.len(), 1, "{export}");
+    assert_eq!(
+        cancelled[0]["payload"]["timer_id"],
+        timeout[0]["payload"]["timer_id"]
+    );
+    let fenced = events(&export, "TimerCancelled");
+    assert_eq!(fenced.len(), 1, "{export}");
+    assert_eq!(
+        fenced[0]["payload"]["cancellation_scope"]["schema"],
+        "durable-workflow.scoped-timer-cancellation/v1"
+    );
+    assert!(events(&export, "TimerFired").is_empty(), "{export}");
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Native Server 3.63.0 or later (scoped waits)"]
+async fn server_scope_waits_resolved_before_the_cancellation_keep_their_results() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(WAIT_RESOLVED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let (stop, task) = ticking(&worker);
+    recorded(&client, &handle, "SignalWaitOpened").await;
+    client
+        .signal_workflow(&handle.workflow_id, "approve", json!(["yes"]))
+        .await
+        .unwrap();
+    recorded(&client, &handle, "ConditionWaitOpened").await;
+    client
+        .signal_workflow(&handle.workflow_id, "go", json!([]))
+        .await
+        .unwrap();
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    task.await.unwrap();
+    println!("resolved waits result: {result}");
+    assert_eq!(result["signal"], json!(["yes"]), "{result}");
+    assert_eq!(result["condition"], "Satisfied", "{result}");
+    assert_eq!(
+        result["timer"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    let export = export(&client, &handle, "scope-wait-resolved").await;
+    let prepared = events(&export, "CancellationScopeDeliveryPrepared");
+    assert_eq!(prepared.len(), 1, "{export}");
+    // Both waits are frozen members, and neither is cancelled.
+    assert_eq!(
+        prepared[0]["payload"]["wait_members"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2,
+        "{export}"
+    );
+    assert!(
+        events(&export, "SignalWaitCancelled").is_empty(),
+        "{export}"
+    );
+    assert!(
+        events(&export, "ConditionWaitCancelled").is_empty(),
+        "{export}"
+    );
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Native Server 3.63.1 or later (Server #1882)"]
+async fn server_scope_keeps_a_signal_received_before_the_fence_and_applies_it() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(WAIT_KEPT, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    // The first turn opens the scoped wait.
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            tick(&worker).await;
+            let history = client
+                .export_workflow_history(&handle.workflow_id, handle.run_id.as_deref().unwrap())
+                .await
+                .expect("history export");
+            if !events(&history, "SignalWaitOpened").is_empty() {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the scoped wait opened");
+    // With no Worker ticking, the update's task is open when the signal is
+    // received for the wait, so the signal waits for a task of its own.
+    let update = {
+        let client = client.clone();
+        let workflow = handle.workflow_id.clone();
+        tokio::spawn(async move {
+            client
+                .update_workflow(&workflow, "stop", json!([]), None)
+                .await
+        })
+    };
+    recorded(&client, &handle, "UpdateAccepted").await;
+    client
+        .signal_workflow(&handle.workflow_id, "approve", json!(["kept"]))
+        .await
+        .unwrap();
+    recorded(&client, &handle, "SignalReceived").await;
+    let (stop, task) = ticking(&worker);
+    let scope = update.await.unwrap().expect("the stop update");
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    task.await.unwrap();
+    println!("kept signal result: {result}");
+    assert_eq!(scope, result["scope"], "{result}");
+    assert_eq!(
+        result["wait"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    assert_eq!(result["received"], json!([["kept"]]), "{result}");
+    let export = export(&client, &handle, "scope-wait-kept").await;
+    let opened = events(&export, "SignalWaitOpened");
+    assert_eq!(opened.len(), 1, "{export}");
+    assert!(
+        events(&export, "SignalWaitCancelled").is_empty(),
+        "{export}"
+    );
+    // The fence kept the signal on its wait, and a later task applied it.
+    let applied = events(&export, "SignalApplied");
+    assert_eq!(applied.len(), 1, "{export}");
+    assert_eq!(wait_id(applied[0]), wait_id(opened[0]));
+    assert!(events(&export, "SignalRejected").is_empty(), "{export}");
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Native Server 3.63.0 or later (selection-handle scope delivery)"]
+async fn server_scope_delivers_at_a_selection_handle_and_fences_its_open_wait() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(WAIT_SELECTED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let (stop, task) = ticking(&worker);
+    recorded(&client, &handle, "SignalWaitOpened").await;
+    client
+        .signal_workflow(&handle.workflow_id, "approve", json!([]))
+        .await
+        .unwrap();
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    task.await.unwrap();
+    println!("selection result: {result}");
+    assert_eq!(
+        result["other"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    let export = export(&client, &handle, "scope-wait-selected").await;
+    let delivered = events(&export, "CancellationScopeDelivered");
+    assert_eq!(delivered.len(), 1, "{export}");
+    assert_eq!(delivered[0]["payload"]["call_kind"], "selection_handle");
+    let opened = events(&export, "SignalWaitOpened");
+    assert_eq!(opened.len(), 2, "{export}");
+    let cancelled = events(&export, "SignalWaitCancelled");
+    assert_eq!(cancelled.len(), 1, "{export}");
+    assert_eq!(
+        delivered[0]["payload"]["operation_sequence"],
+        cancelled[0]["payload"]["sequence"]
+    );
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+#[tokio::test]
+#[ignore = "requires Native Server 3.63.0 or later (scoped waits)"]
+async fn server_scope_cancels_a_group_with_a_timed_condition_wait() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(WAIT_GROUP, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let (stop, task) = ticking(&worker);
+    recorded(&client, &handle, "ConditionWaitOpened").await;
+    let scope = client
+        .update_workflow(&handle.workflow_id, "stop", json!([]), None)
+        .await
+        .expect("the stop update");
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    task.await.unwrap();
+    println!("group result: {result}");
+    assert_eq!(scope, result["scope"], "{result}");
+    assert_eq!(
+        result["group"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    let export = export(&client, &handle, "scope-wait-group").await;
+    let delivered = events(&export, "CancellationScopeDelivered");
+    assert_eq!(delivered.len(), 1, "{export}");
+    assert_eq!(delivered[0]["payload"]["call_kind"], "parallel");
+    let opened = events(&export, "ConditionWaitOpened");
+    assert_eq!(opened.len(), 1, "{export}");
+    assert!(
+        opened[0]["payload"]["parallel_group_path"].is_array(),
+        "{export}"
+    );
+    assert_eq!(
+        events(&export, "ConditionWaitCancelled").len(),
+        1,
+        "{export}"
+    );
+    // The wait's timeout and the group's timer.
+    assert_eq!(events(&export, "TimerCancelled").len(), 2, "{export}");
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
     );
 }

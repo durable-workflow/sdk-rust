@@ -3,7 +3,10 @@
 //!
 //! Scope authoring, scope requests and scoped child workflows are enabled only
 //! when the Server advertises this block and the worker's cooperative
-//! registration was confirmed.
+//! registration was confirmed. Signal and condition waits join a scope only
+//! when `member_kinds` lists them (Native 3.63.0, Server #1808), and a scope's
+//! cancellation is delivered at a selection handle only when
+//! `delivery_call_kinds` lists `selection_handle`.
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -13,12 +16,25 @@ pub(crate) const VERSION: u64 = 1;
 /// The workflow-task command that requests a scope's cancellation.
 pub(crate) const REQUEST_COMMAND: &str = "request_scope_cancellation";
 
+/// The boundary kinds a block without `delivery_call_kinds` delivers at:
+/// every call kind except `selection_handle` (Server #1808).
+const EARLIER_DELIVERY_CALL_KINDS: [&str; 7] = [
+    "activity",
+    "local_activity",
+    "timer",
+    "condition",
+    "signal",
+    "child",
+    "parallel",
+];
+
 /// What the Server's version 1 block allows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ScopeCapability {
     member_kinds: BTreeSet<String>,
     activity_policies: BTreeSet<String>,
     child_policies: BTreeSet<String>,
+    delivery_call_kinds: BTreeSet<String>,
 }
 
 fn names(value: &Value) -> Option<BTreeSet<String>> {
@@ -55,25 +71,61 @@ impl ScopeCapability {
                 return None;
             }
         }
+        let delivery_call_kinds = match block.get("delivery_call_kinds") {
+            None | Some(Value::Null) => EARLIER_DELIVERY_CALL_KINDS
+                .iter()
+                .map(|kind| (*kind).to_owned())
+                .collect(),
+            Some(kinds) => names(kinds)?,
+        };
         Some(Self {
             member_kinds: names(&block["member_kinds"])?,
             activity_policies: names(&block["activity_cancellation_policies"])?,
             child_policies: names(&block["child_cancellation_policies"])?,
+            delivery_call_kinds,
         })
     }
 
-    /// Native's version 1 block, for offline replay of a cooperative worker.
+    /// Native's current version 1 block (3.63.0 and later), for offline
+    /// replay of a cooperative worker: signal and condition waits are
+    /// members, and delivery takes a selection handle.
     pub(crate) fn native_v1() -> Self {
         let names = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
         Self {
-            member_kinds: names(&["activity", "timer", "child_workflow"]),
+            member_kinds: names(&[
+                "activity",
+                "timer",
+                "child_workflow",
+                "local_activity",
+                "signal_wait",
+                "condition_wait",
+            ]),
             activity_policies: names(&["try_cancel", "wait_cancellation_completed"]),
             child_policies: names(&["try_cancel", "wait_cancellation_completed", "abandon"]),
+            delivery_call_kinds: EARLIER_DELIVERY_CALL_KINDS
+                .iter()
+                .copied()
+                .chain(["selection_handle"])
+                .map(str::to_owned)
+                .collect(),
         }
+    }
+
+    /// The same block without signal and condition wait members, as Native
+    /// advertised it before 3.63.0.
+    pub(crate) fn without_wait_members(mut self) -> Self {
+        self.member_kinds.remove("signal_wait");
+        self.member_kinds.remove("condition_wait");
+        self
     }
 
     pub(crate) fn admits_member(&self, kind: &str) -> bool {
         self.member_kinds.contains(kind)
+    }
+
+    /// Whether scope delivery takes a boundary of this call kind.
+    pub(crate) fn delivers_at(&self, call_kind: &str) -> bool {
+        self.delivery_call_kinds.contains(call_kind)
     }
 
     pub(crate) fn admits_activity_policy(&self, policy: &str) -> bool {
@@ -108,18 +160,89 @@ mod tests {
         })
     }
 
+    /// Native 3.63.0's block (Server #1808).
+    fn native_3_63() -> Value {
+        let mut capabilities = native();
+        let block = &mut capabilities["cancellation_scopes"];
+        block["member_kinds"] = json!([
+            "activity",
+            "timer",
+            "child_workflow",
+            "local_activity",
+            "signal_wait",
+            "condition_wait"
+        ]);
+        block["refused_member_kinds"] = json!([]);
+        block["delivery_call_kinds"] = json!([
+            "activity",
+            "local_activity",
+            "timer",
+            "condition",
+            "signal",
+            "child",
+            "parallel",
+            "selection_handle"
+        ]);
+        capabilities
+    }
+
+    impl ScopeCapability {
+        fn without_member(mut self, kind: &str) -> Self {
+            self.member_kinds.remove(kind);
+            self
+        }
+
+        fn without_delivery(mut self, kind: &str) -> Self {
+            self.delivery_call_kinds.remove(kind);
+            self
+        }
+    }
+
     #[test]
     fn reads_the_native_version_1_block() {
         let capability = ScopeCapability::advertised(&native()).expect("version 1");
-        assert_eq!(capability, ScopeCapability::native_v1());
+        assert_eq!(
+            capability,
+            ScopeCapability::native_v1()
+                .without_wait_members()
+                .without_member("local_activity")
+                .without_delivery("selection_handle")
+        );
         assert!(capability.admits_member("activity"));
         assert!(capability.admits_member("timer"));
         assert!(capability.admits_member("child_workflow"));
         assert!(!capability.admits_member("signal_wait"));
+        assert!(!capability.admits_member("condition_wait"));
         assert!(!capability.admits_member("local_activity"));
         assert!(capability.admits_activity_policy("try_cancel"));
         assert!(!capability.admits_activity_policy("abandon"));
         assert!(capability.admits_child_policy("abandon"));
+        // A block without delivery_call_kinds delivers at every call kind
+        // except a selection handle.
+        for kind in EARLIER_DELIVERY_CALL_KINDS {
+            assert!(capability.delivers_at(kind), "{kind}");
+        }
+        assert!(!capability.delivers_at("selection_handle"));
+    }
+
+    #[test]
+    fn reads_signal_and_condition_wait_members_from_native_3_63() {
+        let capability = ScopeCapability::advertised(&native_3_63()).expect("version 1");
+        assert_eq!(capability, ScopeCapability::native_v1());
+        assert!(capability.admits_member("signal_wait"));
+        assert!(capability.admits_member("condition_wait"));
+        assert!(capability.delivers_at("signal"));
+        assert!(capability.delivers_at("selection_handle"));
+        // Each list is read on its own.
+        let mut capabilities = native_3_63();
+        capabilities["cancellation_scopes"]["delivery_call_kinds"] = json!(["activity", "timer"]);
+        let capability = ScopeCapability::advertised(&capabilities).unwrap();
+        assert!(capability.admits_member("signal_wait"));
+        assert!(!capability.delivers_at("signal"));
+        assert!(!capability.delivers_at("selection_handle"));
+        let mut capabilities = native_3_63();
+        capabilities["cancellation_scopes"]["delivery_call_kinds"] = json!("selection_handle");
+        assert_eq!(ScopeCapability::advertised(&capabilities), None);
     }
 
     #[test]
