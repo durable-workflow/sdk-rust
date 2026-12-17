@@ -13,8 +13,8 @@ counterfactual_native=ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69
 # The newest published crate runs the provisional matrix beside the source
 # candidate. Move it after each release, with the replay corpus pin;
 # test_release_pin.py refuses a release prep that leaves it behind.
-release_version=6.3.0
-release_checksum=da251a6db17006d299ee805c85bb012370f6fc6d78c3261ab083f9b9dba82b38
+release_version=6.4.0
+release_checksum=8020f5e820ea2b929b492955765691eacad6882d1b9a9e8762cf5689b2121cf4
 mkdir -p -- "$work_dir"
 for consumer in published candidate release; do
   cp -R -- "$here/fixture" "$work_dir/$consumer"
