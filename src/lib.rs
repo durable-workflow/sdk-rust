@@ -740,6 +740,14 @@ pub enum Error {
     /// The current worker registration did not negotiate explicit build targets.
     #[error("unsupported_target_build: the current worker registration does not support explicit continue-as-new targets")]
     ContinueAsNewTargetUnsupported,
+    /// A workflow task's commands append to, close or error a workflow
+    /// stream, and the Server's cluster info does not advertise
+    /// `workflow_stream_directives`. Native before 3.62.0 records the side
+    /// effect and drops the directive (server#1870), so nothing was sent. A
+    /// managed worker fails the task with this message; the retried task
+    /// completes once the Server is upgraded.
+    #[error("{WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE}")]
+    WorkflowStreamDirectivesUnavailable,
     #[doc(hidden)]
     #[error("workflow requested continue as new")]
     ContinueAsNew(ContinueAsNewRequest),
@@ -4085,6 +4093,9 @@ pub struct Client {
     avro_json: Option<Arc<avro_json::State>>,
     /// The Server's newest `Retry-After` advice, shared by this Client's clones.
     retry_after: Arc<server_retry_after::Advice>,
+    /// Whether the newest cluster info answer advertised
+    /// `workflow_stream_directives` (sdk-rust#570), shared by this Client's clones.
+    workflow_stream_directives: Arc<AtomicBool>,
     #[cfg(feature = "telemetry")]
     execution_telemetry: Option<telemetry::ExecutionTelemetry>,
     #[cfg(feature = "telemetry")]
@@ -4262,6 +4273,48 @@ impl Client {
                 _ = server_retry_after::sleep(delay) => {}
                 _ = wait_for_worker_stop(&admission.stop) => return Err(error),
             }
+        }
+    }
+
+    /// Every cluster info answer, whichever plane or caller read it, records
+    /// whether the Server applies workflow stream directives (sdk-rust#570).
+    fn observe_workflow_stream_directives(
+        &self,
+        method: &reqwest::Method,
+        path: &str,
+        bytes: &[u8],
+    ) {
+        if *method == reqwest::Method::GET && path == "/cluster/info" {
+            let advertised = serde_json::from_slice::<Value>(bytes)
+                .is_ok_and(|info| info["capabilities"]["workflow_stream_directives"] == true);
+            self.workflow_stream_directives
+                .store(advertised, Ordering::SeqCst);
+        }
+    }
+
+    /// Refuses commands carrying a `workflow_stream` directive unless the
+    /// Server advertises `workflow_stream_directives`. While it is not known
+    /// to, cluster info is read again, so an upgraded Server is discovered.
+    async fn require_workflow_stream_directives(&self, commands: &[Value]) -> Result<()> {
+        if !commands
+            .iter()
+            .any(|command| command.get("workflow_stream").is_some())
+        {
+            return Ok(());
+        }
+        if !self.workflow_stream_directives.load(Ordering::SeqCst) {
+            self.request_json::<Value, Value>(
+                reqwest::Method::GET,
+                "/cluster/info",
+                RequestProtocol::DefaultWorker,
+                None,
+            )
+            .await?;
+        }
+        if self.workflow_stream_directives.load(Ordering::SeqCst) {
+            Ok(())
+        } else {
+            Err(Error::WorkflowStreamDirectivesUnavailable)
         }
     }
 
@@ -6151,6 +6204,7 @@ impl Client {
             continuation |= is_continuation;
         }
         validate_workflow_task_commands(&commands)?;
+        self.require_workflow_stream_directives(&commands).await?;
         let has_message_stream_metadata =
             !message_stream_cursors.is_empty() || !message_stream_waits.is_empty();
         if has_message_stream_metadata {
@@ -7121,6 +7175,7 @@ impl Client {
             // server#1598: every Avro JSON payload becomes canonical binary
             // before any other reader sees the answer.
             let bytes = self.read_avro_json_answer(&method, path, bytes)?;
+            self.observe_workflow_stream_directives(&method, path, &bytes);
 
             #[cfg(feature = "telemetry")]
             return self.decode_observability_response(
@@ -8538,6 +8593,7 @@ impl ClientBuilder {
             capabilities_digest: server_capabilities_digest::Digest::default(),
             avro_json: avro_json.then(Arc::default),
             retry_after: Arc::default(),
+            workflow_stream_directives: Arc::default(),
             activity_lease_authority: None,
             #[cfg(feature = "telemetry")]
             execution_telemetry: None,
@@ -12309,6 +12365,22 @@ impl Worker {
                             error,
                         )
                         .await
+                    }
+                    Err(Error::WorkflowStreamDirectivesUnavailable) => {
+                        // Nothing was sent; the Server would have dropped the directive.
+                        self.discard_sticky_snapshot(snapshot.as_ref())?;
+                        self.client
+                            .fail_workflow_task_with_failure(
+                                task_id,
+                                lease_owner,
+                                attempt,
+                                json!({
+                                    "message": WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE,
+                                    "type": "RuntimeCapabilityUnsupported",
+                                    "reason": "workflow_stream_directives_unavailable",
+                                }),
+                            )
+                            .await
                     }
                     reported => reported,
                 }
@@ -25131,6 +25203,10 @@ fn workflow_error_non_retryable(error: &Error) -> bool {
         _ => false,
     }
 }
+
+/// sdk-rust#570: the failure message of a workflow task whose stream
+/// directives the Server would drop (server#1870).
+pub(crate) const WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE: &str = "workflow_stream_directives_unavailable: the Server does not apply workflow stream directives; upgrade it to a release that advertises workflow_stream_directives (Native 3.62.0 or later)";
 
 fn workflow_task_integrity_error(error: &Error) -> bool {
     matches!(
@@ -38737,6 +38813,134 @@ mod tests {
                 .await
                 .expect("replacement worker continues polling"),
             0
+        );
+    }
+
+    fn stream_directive_commands() -> Vec<Value> {
+        vec![json!({
+            "type": "record_side_effect",
+            "result": fixture_envelope(Value::Null),
+            "workflow_stream": {
+                "operation": "close",
+                "stream_name": "output",
+                "command_identity": "command-1",
+                "command_ordinal": 0
+            }
+        })]
+    }
+
+    fn stream_directive_paths(server: &MockWorkerServer) -> Vec<String> {
+        server
+            .requests
+            .lock()
+            .expect("captured requests")
+            .iter()
+            .map(|request| request.path.clone())
+            .collect()
+    }
+
+    // sdk-rust#570: Native before 3.62.0 drops record_side_effect's
+    // workflow_stream directive (server#1870), so nothing is sent to it.
+    #[tokio::test]
+    async fn stream_directives_are_never_sent_to_a_server_that_drops_them() {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            response_override: Some(|path| {
+                if path == "/api/cluster/info" {
+                    Some(("200 OK", r#"{"capabilities":{"workflow_streams":true,"workflow_stream_directives":false}}"#.to_string()))
+                } else if path.ends_with("/complete") {
+                    Some((
+                        "200 OK",
+                        r#"{"outcome":"completed","recorded":true}"#.to_string(),
+                    ))
+                } else {
+                    None
+                }
+            }),
+            ..MockWorkerBehavior::default()
+        });
+        let client = Client::builder(server.base_url())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        let error = client
+            .complete_workflow_task(
+                "stream-task",
+                "stream-worker",
+                1,
+                stream_directive_commands(),
+            )
+            .await
+            .expect_err("the directive is refused before it is sent");
+        assert!(matches!(error, Error::WorkflowStreamDirectivesUnavailable));
+        assert!(error
+            .to_string()
+            .starts_with("workflow_stream_directives_unavailable:"));
+        assert_eq!(stream_directive_paths(&server), ["/api/cluster/info"]);
+
+        // Commands without a directive add no discovery of their own; the
+        // second read is the Client's discovery before its first worker request.
+        client
+            .complete_workflow_task(
+                "plain-task",
+                "stream-worker",
+                1,
+                vec![json!({"type": "complete_workflow", "result": fixture_envelope(Value::Null)})],
+            )
+            .await
+            .expect("an ordinary completion is sent");
+        assert_eq!(
+            stream_directive_paths(&server),
+            [
+                "/api/cluster/info",
+                "/api/cluster/info",
+                "/api/worker/workflow-tasks/plain-task/complete"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_directives_reach_a_server_that_advertises_them_after_one_discovery() {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            response_override: Some(|path| {
+                if path == "/api/cluster/info" {
+                    Some((
+                        "200 OK",
+                        r#"{"capabilities":{"workflow_stream_directives":true}}"#.to_string(),
+                    ))
+                } else if path.ends_with("/complete") {
+                    Some((
+                        "200 OK",
+                        r#"{"outcome":"completed","recorded":true}"#.to_string(),
+                    ))
+                } else {
+                    None
+                }
+            }),
+            ..MockWorkerBehavior::default()
+        });
+        let client = Client::builder(server.base_url())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+        assert!(!client.workflow_stream_directives.load(Ordering::SeqCst));
+        client.cluster_info().await.expect("discovery");
+        assert!(client.workflow_stream_directives.load(Ordering::SeqCst));
+        for task in ["stream-1", "stream-2"] {
+            client
+                .complete_workflow_task(task, "stream-worker", 1, stream_directive_commands())
+                .await
+                .expect("the directive is sent");
+        }
+        // The second read is the Client's discovery before its first worker
+        // request; the gate itself reads nothing once the flag is known.
+        assert_eq!(
+            stream_directive_paths(&server),
+            [
+                "/api/cluster/info",
+                "/api/cluster/info",
+                "/api/worker/workflow-tasks/stream-1/complete",
+                "/api/worker/workflow-tasks/stream-2/complete"
+            ]
         );
     }
 
