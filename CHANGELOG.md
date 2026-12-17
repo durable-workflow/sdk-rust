@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+## [6.4.0] - 2026-12-17
+
 Signal and condition waits can join a cancellation scope on Native Server
-3.63.0 and later (sdk-rust#572). Histories that 6.3.0 wrote replay unchanged.
+3.63.0 and later (sdk-rust#572), and workflow stream emits refuse cleanly on a
+Server that would drop them (sdk-rust#570). Histories that 6.3.0 wrote replay
+unchanged.
 
 ### Added
 
@@ -39,6 +43,14 @@ Signal and condition waits can join a cancellation scope on Native Server
 
 ### Fixed
 
+- A workflow task whose commands append to, close or error a workflow stream
+  fails with `workflow_stream_directives_unavailable` (type
+  `RuntimeCapabilityUnsupported`) when the Server's cluster info doesn't
+  advertise `workflow_stream_directives`. Native before 3.62.0 recorded the
+  `record_side_effect` and dropped its `workflow_stream` directive, so those
+  items, closes and errors were lost (durable-workflow/server#1870). The
+  client returns `Error::WorkflowStreamDirectivesUnavailable` and sends
+  nothing, and the retried task completes after an upgrade (sdk-rust#571).
 - A scope's frozen descriptor hashes keep a group frame's
   `parallel_group_policy`, as Native's do. A scoped member of a group with an
   explicit failure policy no longer fails replay of its preparation.
