@@ -13,6 +13,23 @@
   every other member is unchanged and the value matches the `SignalApplied` or
   `ConditionWaitSatisfied` that applied the signal. Any other change to a
   retained event is still refused.
+- A sticky worker now reports the same `QuerySignal::workflow_sequence` to an
+  update handler as a cold replay of the same history (sdk-rust#589). The
+  Server adds `workflow_sequence` to a worker's `SignalReceived` once the
+  signal is applied (Server #1878), but a sticky history suffix, and the
+  tracked pages after a cached prefix, start after the events the worker
+  caches, so a cached receipt kept its earlier form. An update that read
+  `ctx.signal_events()` after a signal was applied could then return `None`
+  where a cold worker returned the wait's sequence. The worker now fills in
+  the cached receipt's `workflow_sequence` from the event that applies it: the
+  `SignalApplied` naming the signal, or else the `ConditionWaitSatisfied`
+  whose `workflow_signal_id` is the signal. A present `workflow_sequence` never
+  changes, and full histories replay exactly as the Server sends them.
+- When the run's message cursor advanced after a signal task but no event
+  names the delivered signal (a condition wait that keeps its input order, or
+  one awaiting its resolution clock's confirmation), a sticky worker now reads
+  authoritative history instead of replaying a cached receipt that may be out
+  of date.
 
 ## [6.5.1] - 2026-12-18
 

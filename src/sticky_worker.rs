@@ -8,6 +8,8 @@ pub(super) struct StickySnapshot {
     key: CacheKey,
     history: Vec<Value>,
     resume: Option<ResumeCursor>,
+    /// The signal this claim delivers (sdk-rust#589).
+    delivered: Vec<String>,
 }
 
 pub(super) struct ClearCacheOnDrop(pub Option<Arc<Mutex<StickyWorkflowCache>>>);
@@ -220,6 +222,7 @@ impl Worker {
         ) {
             return Ok(None);
         }
+        cache.deliver(&snapshot.key, snapshot.delivered.clone());
         let metrics = cache.metrics(Instant::now());
         let mut claim = json!({"worker_id":self.worker_id,"workflow_id":snapshot.key.workflow_id,
             "run_id":snapshot.key.run_id,"build_id":snapshot.key.build_id,"ttl_seconds":cache.ttl_seconds(),
@@ -274,31 +277,47 @@ impl Client {
             .as_ref()
             .map(|_| self.sticky_key(task))
             .transpose()?;
-        let prefix: Vec<HistoryEvent> = match (&self.sticky_cache, key.as_ref(), after) {
-            (Some(cache), Some(key), after) if after > 0 => {
-                let prefix = cache
-                    .lock()
-                    .map_err(|_| Error::WorkflowStatePoisoned)?
-                    .lookup(key, Instant::now())
-                    .map(|(history, _)| history);
-                match prefix {
-                    Some(history) if history.len() as u64 == after => {
-                        serde_json::from_value(Value::Array(history))?
+        let (prefix, delivered): (Vec<HistoryEvent>, _) =
+            match (&self.sticky_cache, key.as_ref(), after) {
+                (Some(cache), Some(key), after) if after > 0 => {
+                    let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+                    let prefix = cache
+                        .lookup(key, Instant::now())
+                        .map(|(history, _)| history);
+                    match prefix {
+                        Some(history) if history.len() as u64 == after => (
+                            serde_json::from_value(Value::Array(history))?,
+                            cache.delivered(key),
+                        ),
+                        _ => (Vec::new(), Vec::new()),
                     }
-                    _ => Vec::new(),
                 }
-            }
-            _ => Vec::new(),
-        };
-        let refresh = (after > 0 && prefix.is_empty()).then(|| {
-            wire["history_refresh_page_token"]
-                .as_str()
-                .filter(|token| !token.is_empty())
-                .unwrap_or("MA==")
-        });
-        let history = self
+                _ => (Vec::new(), Vec::new()),
+            };
+        let refresh_token = wire["history_refresh_page_token"]
+            .as_str()
+            .filter(|token| !token.is_empty())
+            .unwrap_or("MA==");
+        let mut refresh = (after > 0 && prefix.is_empty()).then_some(refresh_token);
+        let mut history = self
             .tracked_workflow_task_history(wire, &prefix, refresh)
             .await?;
+        if !prefix.is_empty() {
+            // The pages after the cached prefix never resend its receipts (Server #1878).
+            let (cached, events) = history.events.split_at_mut(prefix.len());
+            if !sticky_signal_sequence::fill_current(cached, events, &delivered) {
+                if let (Some(cache), Some(key)) = (self.sticky_cache.as_ref(), key.as_ref()) {
+                    cache
+                        .lock()
+                        .map_err(|_| Error::WorkflowStatePoisoned)?
+                        .discard(key);
+                }
+                refresh = Some(refresh_token);
+                history = self
+                    .tracked_workflow_task_history(wire, &[], refresh)
+                    .await?;
+            }
+        }
         if let Some(cache) = self.sticky_cache.as_ref() {
             cache
                 .lock()
@@ -313,6 +332,7 @@ impl Client {
                         key,
                         history: events,
                         resume: None,
+                        delivered: sticky_signal_sequence::delivered(wire),
                     })
             })
             .transpose()?;
@@ -422,6 +442,7 @@ impl Client {
         let inline: Vec<Value> =
             serde_json::from_value(serde_json::to_value(&task.history_events)?)?;
         let mode = wire["sticky_replay_mode"].as_str();
+        let delivered = sticky_signal_sequence::delivered(wire);
         if let Some(after) = wire["history_after_sequence"]
             .as_u64()
             .filter(|after| *after > 0)
@@ -435,10 +456,10 @@ impl Client {
             .as_ref()
             .ok_or_else(|| invalid("cache profile is disabled"))?;
         let cached = if mode == Some("sticky_hit_expected") {
+            let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
             cache
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
                 .lookup(&key, Instant::now())
+                .map(|(prefix, resume)| (prefix, resume, cache.delivered(&key)))
         } else {
             None
         };
@@ -446,7 +467,7 @@ impl Client {
             .get("last_history_sequence")
             .or_else(|| wire.get("total_history_events"))
             .and_then(Value::as_u64);
-        if let Some((prefix, resume)) = cached {
+        if let Some((prefix, resume, cached_delivery)) = cached {
             let overlap = inline.len().min(prefix.len());
             if complete_history(&inline)
                 && inline[..overlap] == prefix[..overlap]
@@ -477,6 +498,14 @@ impl Client {
                             return None;
                         }
                         let mut history = prefix[..cursor.offset].to_vec();
+                        // The tail never resends a cached receipt (Server #1878).
+                        if !sticky_signal_sequence::fill_current(
+                            &mut history,
+                            &tail,
+                            &cached_delivery,
+                        ) {
+                            return None;
+                        }
                         history.extend(tail);
                         Some((history, resume))
                     })
@@ -502,6 +531,7 @@ impl Client {
                         key,
                         history,
                         resume,
+                        delivered,
                     });
                 }
             }
@@ -536,6 +566,7 @@ impl Client {
             key,
             history,
             resume,
+            delivered,
         })
     }
 
@@ -558,6 +589,7 @@ impl Client {
             .as_ref()
             .ok_or_else(|| invalid("cache profile is disabled"))?;
         let last = wire["history_last_sequence"].as_u64();
+        let delivered = sticky_signal_sequence::delivered(wire);
         let usable = self.sticky_history_suffix_supported.load(Ordering::Acquire)
             && mode == Some("sticky_hit_expected");
         if usable && suffix_continues(&suffix, after, None) {
@@ -571,16 +603,18 @@ impl Client {
             }
         }
         let cached = if usable {
+            let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
             cache
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
                 .lookup(&key, Instant::now())
+                .map(|(history, _)| (history, cache.delivered(&key)))
         } else {
             None
         };
-        if let Some((mut history, _)) = cached {
+        if let Some((mut history, cached_delivery)) = cached {
             if history.last().and_then(|event| event["sequence"].as_u64()) == Some(after)
                 && last.is_some_and(|last| suffix_continues(&suffix, after, Some(last)))
+                // The suffix never resends a cached receipt (Server #1878).
+                && sticky_signal_sequence::fill_current(&mut history, &suffix, &cached_delivery)
             {
                 history.extend(suffix);
                 if complete_history(&history) {
@@ -594,6 +628,7 @@ impl Client {
                         key,
                         history,
                         resume: None,
+                        delivered,
                     });
                 }
             }
@@ -615,6 +650,7 @@ impl Client {
             key,
             history,
             resume,
+            delivered,
         })
     }
 
@@ -1691,6 +1727,7 @@ mod tests {
             key: key(),
             history: history(2),
             resume: None,
+            delivered: Vec::new(),
         };
         let entries = encode_typed_envelope(
             &AvroValue::from_serialize(&json!({"status":"waiting"})).unwrap(),
@@ -1774,6 +1811,7 @@ mod tests {
             key: key(),
             history: history(2),
             resume: None,
+            delivered: Vec::new(),
         };
         let claim = worker
             .sticky_claim(Some(&snapshot), &[json!({"type":"start_timer"})])
@@ -1981,6 +2019,7 @@ mod tests {
             key: key(),
             history: history(5),
             resume: None,
+            delivered: Vec::new(),
         };
         let claim = worker
             .sticky_claim(Some(&snapshot), &[json!({"type":"start_timer"})])
@@ -1998,3 +2037,7 @@ mod tests {
         assert_eq!(claim["history_last_sequence"], 5);
     }
 }
+
+#[cfg(test)]
+#[path = "tests/sticky_late_signal_sequence.rs"]
+mod late_signal_sequence_tests;

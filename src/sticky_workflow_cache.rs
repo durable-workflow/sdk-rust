@@ -37,6 +37,8 @@ struct Entry {
     encoded: Box<[u8]>,
     expires_at: Instant,
     resume: Option<ResumeCursor>,
+    /// The signal the cached history's task delivered (sdk-rust#589).
+    delivered: Vec<String>,
 }
 
 #[derive(Debug)]
@@ -189,8 +191,26 @@ impl StickyWorkflowCache {
             encoded: encoded.into_boxed_slice(),
             expires_at: now + self.ttl,
             resume,
+            delivered: Vec::new(),
         });
         true
+    }
+
+    /// Record the signal the remembered history's task delivered: that task's
+    /// completion applies it, which the next history after the entry shows.
+    pub fn deliver(&mut self, key: &CacheKey, signal: Vec<String>) {
+        if let Some(entry) = self.entries.iter_mut().find(|entry| &entry.key == key) {
+            entry.delivered = signal;
+        }
+    }
+
+    /// The signal the entry's task delivered, if any.
+    pub fn delivered(&self, key: &CacheKey) -> Vec<String> {
+        self.entries
+            .iter()
+            .find(|entry| &entry.key == key)
+            .map(|entry| entry.delivered.clone())
+            .unwrap_or_default()
     }
 
     pub fn record_replay(&mut self, hit: bool, forced: bool) {
