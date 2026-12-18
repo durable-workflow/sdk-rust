@@ -6,6 +6,7 @@ mod activity_error;
 mod activity_hydration;
 mod activity_lease;
 mod activity_retry;
+mod avro_decode;
 mod avro_json;
 mod avro_json_numbers;
 mod avro_value_de;
@@ -92,6 +93,7 @@ pub use workflow_logging::{WorkflowLogger, WorkflowReplayState};
 pub use activity_checkpoint::{ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable};
 pub use activity_error::{ActivityError, ActivityErrorWithContext};
 pub use activity_retry::{ActivityAttemptLimit, ActivityRetryInfo};
+pub use avro_decode::{avro_decode_limits, set_avro_decode_limits, AvroDecodeLimits};
 pub use cancellation_context::{
     CancellationCause, CancellationContext, CancellationLineage, ScopedCancellationContext,
     ScopedCancellationLineage,
@@ -3383,11 +3385,25 @@ pub fn encode_avro_value(value: &AvroValue) -> Result<PayloadEnvelope> {
     })
 }
 
+/// Decode a binary Avro payload within the process's
+/// [`avro_decode_limits`].
 pub fn decode_avro_value(envelope: &PayloadEnvelope) -> Result<AvroValue> {
+    decode_avro_value_with_limits(envelope, avro_decode_limits())
+}
+
+/// Decode a binary Avro payload within `limits` instead of the process's
+/// [`avro_decode_limits`]. A payload over a limit is refused with
+/// [`Error::Codec`]: `avro_value_limit_exceeded`,
+/// `avro_block_count_exceeds_input`, or `invalid_payload_framing` when it is
+/// nested too deeply.
+pub fn decode_avro_value_with_limits(
+    envelope: &PayloadEnvelope,
+    limits: AvroDecodeLimits,
+) -> Result<AvroValue> {
     if envelope.codec != DEFAULT_CODEC {
         return Err(unsupported_payload_codec(&envelope.codec));
     }
-    decode_avro_value_blob(&envelope.blob)
+    decode_avro_value_blob_within(&envelope.blob, limits)
 }
 
 pub fn encode_payload<T: Serialize>(value: &T, codec: &str) -> Result<PayloadEnvelope> {
@@ -3403,8 +3419,17 @@ pub fn encode_payload<T: Serialize>(value: &T, codec: &str) -> Result<PayloadEnv
 }
 
 pub fn decode_payload<T: DeserializeOwned>(envelope: &PayloadEnvelope) -> Result<T> {
+    decode_payload_with_limits(envelope, avro_decode_limits())
+}
+
+/// Decode a payload into `T` as [`decode_payload`] does, within `limits`
+/// instead of the process's [`avro_decode_limits`].
+pub fn decode_payload_with_limits<T: DeserializeOwned>(
+    envelope: &PayloadEnvelope,
+    limits: AvroDecodeLimits,
+) -> Result<T> {
     match envelope.codec.as_str() {
-        DEFAULT_CODEC => decode_avro_value(envelope)?.deserialize(),
+        DEFAULT_CODEC => decode_avro_value_with_limits(envelope, limits)?.deserialize(),
         other => Err(unsupported_payload_codec(other)),
     }
 }
@@ -3772,6 +3797,10 @@ fn untagged_payload_value() -> Error {
 }
 
 fn decode_avro_value_blob(blob: &str) -> Result<AvroValue> {
+    decode_avro_value_blob_within(blob, avro_decode_limits())
+}
+
+fn decode_avro_value_blob_within(blob: &str, limits: AvroDecodeLimits) -> Result<AvroValue> {
     let bytes = BASE64.decode(blob).map_err(|err| {
         Error::Codec(format!(
             "invalid_payload_framing: expected strict base64 Avro single-object bytes: {err}"
@@ -3805,7 +3834,18 @@ fn decode_avro_value_blob(blob: &str) -> Result<AvroValue> {
         )));
     }
 
-    let mut datum_reader = StrictAvroDatumReader::new(&bytes[10..]);
+    // Apache Avro has no value-count or nesting limit, reserves room for a
+    // block's declared item count, and recurses once per level. The scan
+    // refuses a malformed datum, or one over the limits, before Apache Avro
+    // allocates anything for it (sdk-rust#573).
+    let datum = &bytes[10..];
+    let depth = avro_decode::scan_datum(datum, limits)?;
+    avro_decode::on_stack_for_depth(depth, || decode_scanned_avro_value_datum(datum))
+}
+
+/// Decode a datum that [`avro_decode::scan_datum`] accepted.
+fn decode_scanned_avro_value_datum(datum: &[u8]) -> Result<AvroValue> {
+    let mut datum_reader = StrictAvroDatumReader::new(datum);
     // The current fingerprint selects the current immutable schema, so reader
     // resolution would only re-walk the same recursive union. Future retained
     // writer fingerprints supply a distinct reader schema in this branch.
@@ -25744,6 +25784,7 @@ mod tests {
     mod activity_cancellation_policies;
     mod activity_lease_worker;
     mod activity_result_binding;
+    mod avro_decode_limits;
     mod avro_json;
     mod caller_argument_errors;
     mod cancellation_scope_admission;
