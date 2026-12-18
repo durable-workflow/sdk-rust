@@ -1,5 +1,8 @@
+avro-value-v1-block-count-exceeds-input.json
+avro-value-v1-block-size-mismatch-rejected.json
 avro-value-v1-empty-collections.json
 avro-value-v1-long-zero.json
+avro-value-v1-nesting-deeper-than-1024.json
 condition-update-arguments-avro.json
 malformed-task-payload-codecs-rejected.json
 message-stream-typed-delivery.json

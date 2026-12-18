@@ -221,6 +221,43 @@ keyring never sends or asks for it. Strict JSON-only workers
 (`avro_json_strict_v1`) are not exposed: an SDK worker always keeps its
 binary codec and the binary fallback.
 
+### Avro decode limits
+
+Every binary Avro payload the SDK decodes, whether workflow input, a history
+value during replay, a task argument or an external payload, is checked
+within two limits that every Durable Workflow SDK shares:
+
+| Limit | Default | Refusal |
+| --- | --- | --- |
+| Values in one payload | 1,048,576 | `avro_value_limit_exceeded` |
+| Array and map nesting | 1,024, the most | `invalid_payload_framing` |
+
+The top-level value, every array item and every map value count once, and so
+does every map key, so a top-level array can hold 1,048,575 items. An array or
+map block that declares more items than there are bytes left in the payload is
+refused at once with `avro_block_count_exceeds_input`, before anything is
+allocated for it. The refusals are `Error::Codec`, like every other decode
+error.
+
+Set different limits for the whole process, before any client or worker runs.
+The value limit can be raised or lowered. The depth limit can only be lowered,
+for example to the Server's Avro JSON limit of 64; lower it only if no
+recorded history holds deeper values, or that history stops replaying.
+
+```rust
+use durable_workflow::{set_avro_decode_limits, AvroDecodeLimits};
+
+set_avro_decode_limits(
+    AvroDecodeLimits::new()
+        .with_max_values(4_000_000)
+        .with_max_depth(64),
+);
+# set_avro_decode_limits(AvroDecodeLimits::default());
+```
+
+`decode_avro_value_with_limits` and `decode_payload_with_limits` take limits
+for one call.
+
 ### Signal and update request IDs
 
 Every signal and update sends a `request_id` body field: the key you pass to a

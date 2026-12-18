@@ -2,6 +2,33 @@
 
 ## Unreleased
 
+### Security
+
+- Binary Avro payloads are decoded within a value-count and a nesting limit,
+  the same in every Durable Workflow SDK (sdk-rust#573). Before, a small
+  payload could declare an array or map block large enough to make Apache
+  Avro reserve gigabytes, and a deeply nested one could overflow a worker
+  thread's stack and abort the process. Before Apache Avro reads a payload,
+  the SDK now walks it without building anything and refuses:
+  - more than 1,048,576 values, counting the top-level value, every array
+    item, every map value and every map key, with `avro_value_limit_exceeded`;
+  - an array or map block that declares more items than there are bytes left,
+    with `avro_block_count_exceeds_input`, before anything is allocated;
+  - arrays and maps nested more than 1,024 deep, with
+    `invalid_payload_framing`.
+
+  Payloads nested more than a few levels deep are decoded on a thread with a
+  stack sized for them, so the deepest allowed payload decodes on a 2 MiB
+  Tokio worker thread. `set_avro_decode_limits` sets other limits for the
+  process: the value limit either way, and the depth limit only lower, for
+  example to 64. `decode_avro_value_with_limits` and
+  `decode_payload_with_limits` take limits for one call. See the README
+  section *Avro decode limits*.
+- The decoder now also refuses, as `invalid_payload_framing`, malformed input
+  that Apache Avro read loosely and no SDK encoder writes: an array or map
+  block whose declared byte size doesn't match its items, and a varint wider
+  than 64 bits. The Go and Python SDKs refuse the same frames.
+
 ## [6.4.0] - 2026-12-17
 
 Signal and condition waits can join a cancellation scope on Native Server
