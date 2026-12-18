@@ -258,6 +258,10 @@ set_avro_decode_limits(
 `decode_avro_value_with_limits` and `decode_payload_with_limits` take limits
 for one call.
 
+Encoding keeps to the same nesting: the SDK encodes values nested up to 1,024
+levels, on a 2 MiB Tokio worker thread too, and refuses a deeper one with
+`invalid_payload_framing` rather than write a payload no SDK decodes.
+
 ### Signal and update request IDs
 
 Every signal and update sends a `request_id` body field: the key you pass to a

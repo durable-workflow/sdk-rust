@@ -102,11 +102,11 @@ pub(crate) fn blob_to_datum(blob: &str) -> Result<Value, CodecError> {
     if !same {
         return Err(CodecError::NotConvertible);
     }
-    let mut budget = MAX_VALUES;
+    let mut budget = Budget::default();
     datum(&value, 0, &mut budget)
 }
 
-fn datum(value: &AvroValue, depth: usize, budget: &mut usize) -> Result<Value, CodecError> {
+fn datum(value: &AvroValue, depth: usize, budget: &mut Budget) -> Result<Value, CodecError> {
     spend(depth, budget)?;
     let (branch, inner) = match value {
         AvroValue::Null => return Ok(json!({"value": null})),
@@ -153,11 +153,28 @@ fn datum(value: &AvroValue, depth: usize, budget: &mut usize) -> Result<Value, C
     Ok(json!({"value": Value::Object(union)}))
 }
 
-fn spend(depth: usize, budget: &mut usize) -> Result<(), CodecError> {
+/// The values one payload may still hold, and the deepest level a value was
+/// found at.
+struct Budget {
+    values: usize,
+    deepest: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Self {
+        Self {
+            values: MAX_VALUES,
+            deepest: 0,
+        }
+    }
+}
+
+fn spend(depth: usize, budget: &mut Budget) -> Result<(), CodecError> {
     if depth > MAX_DEPTH {
         return Err(CodecError::DepthLimit);
     }
-    *budget = budget.checked_sub(1).ok_or(CodecError::ValueLimit)?;
+    budget.values = budget.values.checked_sub(1).ok_or(CodecError::ValueLimit)?;
+    budget.deepest = budget.deepest.max(depth);
     Ok(())
 }
 
@@ -188,13 +205,24 @@ pub(crate) fn datum_text_to_blob(text: &str) -> Result<String, CodecError> {
 
 fn node_to_blob(node: &Node<'_>) -> Result<String, CodecError> {
     use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let mut budget = MAX_VALUES;
+    let mut budget = Budget::default();
     let datum = read_value(node, 0, &mut budget)?;
     // The SDK encoder's ordered-map schema writes each map as its entries in
     // the datum's order, which here is JSON member order.
     let schema =
         crate::avro_value_ordered_map_encoding_schema().map_err(|_| CodecError::InvalidDatum)?;
-    let body = apache_avro::to_avro_datum(schema, datum).map_err(|_| CodecError::InvalidDatum)?;
+    // Apache Avro recurses once per level to write and drop the datum, so a
+    // deep one is written on a stack sized for it, as the binary encoder does
+    // (sdk-rust#579). A value at level `deepest` sits inside that many arrays
+    // or maps, and may be an empty one itself.
+    let body = crate::avro_decode::on_stack_for_depth(
+        budget.deepest + 1,
+        crate::avro_decode::Direction::Encode,
+        || Ok(apache_avro::to_avro_datum(schema, datum).ok()),
+    )
+    .ok()
+    .flatten()
+    .ok_or(CodecError::InvalidDatum)?;
     let mut frame = Vec::with_capacity(body.len() + 10);
     frame.extend_from_slice(&crate::AVRO_SINGLE_OBJECT_MAGIC);
     frame.extend_from_slice(&crate::AVRO_VALUE_SCHEMA_FINGERPRINT);
@@ -205,7 +233,7 @@ fn node_to_blob(node: &Node<'_>) -> Result<String, CodecError> {
 /// One Value datum in the encoder's ordered-map form, so each map keeps the
 /// order of its JSON members instead of being re-sorted through
 /// [`AvroValue::Map`].
-fn read_value(node: &Node<'_>, depth: usize, budget: &mut usize) -> Result<AvroDatum, CodecError> {
+fn read_value(node: &Node<'_>, depth: usize, budget: &mut Budget) -> Result<AvroDatum, CodecError> {
     spend(depth, budget)?;
     let union = single_member(node, "value")?;
     let (branch, record) = match &union.json {
@@ -381,43 +409,45 @@ pub(crate) fn normalize_answer(bytes: &[u8]) -> crate::Result<Option<Vec<u8>>> {
     Ok(Some(normalized))
 }
 
+/// Finds every Avro JSON envelope in document order. A document nests up to
+/// `MAX_JSON_NESTING` levels, so the walk keeps its own stack rather than
+/// recursing per level.
 fn collect_envelopes(
-    node: &Node<'_>,
+    root: &Node<'_>,
     replacements: &mut Vec<(usize, usize, String)>,
 ) -> crate::Result<()> {
-    match &node.json {
-        Json::Object(members) => {
-            let envelope = members.iter().any(|(key, value)| {
-                key == "codec" && matches!(&value.json, Json::String(codec) if codec == CODEC)
-            });
-            if !envelope {
-                for (_, value) in members {
-                    collect_envelopes(value, replacements)?;
+    let mut pending = vec![root];
+    while let Some(node) = pending.pop() {
+        match &node.json {
+            Json::Object(members) => {
+                let envelope = members.iter().any(|(key, value)| {
+                    key == "codec" && matches!(&value.json, Json::String(codec) if codec == CODEC)
+                });
+                if !envelope {
+                    pending.extend(members.iter().rev().map(|(_, value)| value));
+                    continue;
                 }
-                return Ok(());
-            }
-            let datum = match members.as_slice() {
-                [(first, a), (second, b)] => match (first.as_str(), second.as_str()) {
-                    ("codec", "value") => Some(b),
-                    ("value", "codec") => Some(a),
+                let datum = match members.as_slice() {
+                    [(first, a), (second, b)] => match (first.as_str(), second.as_str()) {
+                        ("codec", "value") => Some(b),
+                        ("value", "codec") => Some(a),
+                        _ => None,
+                    },
                     _ => None,
-                },
-                _ => None,
+                }
+                .ok_or_else(|| invalid_answer("the envelope must have exactly codec and value"))?;
+                let blob = node_to_blob(datum).map_err(|error| invalid_answer(error.code()))?;
+                replacements.push((
+                    node.start,
+                    node.end,
+                    json!({"codec": BINARY_CODEC, "blob": blob}).to_string(),
+                ));
             }
-            .ok_or_else(|| invalid_answer("the envelope must have exactly codec and value"))?;
-            let blob = node_to_blob(datum).map_err(|error| invalid_answer(error.code()))?;
-            replacements.push((
-                node.start,
-                node.end,
-                json!({"codec": BINARY_CODEC, "blob": blob}).to_string(),
-            ));
-            Ok(())
+            Json::Array(items) => pending.extend(items.iter().rev()),
+            _ => {}
         }
-        Json::Array(items) => items
-            .iter()
-            .try_for_each(|item| collect_envelopes(item, replacements)),
-        _ => Ok(()),
     }
+    Ok(())
 }
 
 fn invalid_answer(reason: &str) -> Error {

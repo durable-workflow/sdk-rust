@@ -2,6 +2,11 @@
 //!
 //! That feature sends numbers through Serde as a named struct. Intercept the
 //! name before `serde_value` lowers structs and ordinary maps to the same shape.
+//!
+//! The same wrappers count the arrays and maps open around each value, so a
+//! value nested deeper than any SDK decodes is refused before serializing it
+//! could overflow the stack (sdk-rust#579).
+use crate::avro_decode::{AvroDecodeLimits, NESTING_EXCEEDED};
 use crate::AvroValue;
 use serde::ser::{self, Error as _, Serialize, Serializer};
 
@@ -9,20 +14,42 @@ const NUMBER: &str = "$serde_json::private::Number";
 pub(super) const INTEGER_OVERFLOW: &str =
     "integer_overflow: Avro Value long must be within signed 64-bit range";
 
-pub(super) struct Preserve<'a, T: ?Sized>(pub(super) &'a T);
+/// A value to serialize, with the number of arrays and maps around it.
+pub(super) struct Preserve<'a, T: ?Sized>(&'a T, usize);
 
-impl<T: Serialize + ?Sized> Serialize for Preserve<'_, T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(Numbers(serializer))
+impl<'a, T: ?Sized> Preserve<'a, T> {
+    /// The top-level value of a payload.
+    pub(super) fn new(value: &'a T) -> Self {
+        Self(value, 0)
     }
 }
 
-struct Numbers<S>(S);
-struct Nested<C>(C);
+impl<T: Serialize + ?Sized> Serialize for Preserve<'_, T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.0.serialize(Numbers(serializer, self.1))
+    }
+}
+
+struct Numbers<S>(S, usize);
+/// A container being serialized, with the number of arrays and maps around
+/// its items, itself included.
+struct Nested<C>(C, usize);
 
 enum Struct<S: Serializer> {
-    Ordinary(S::SerializeStruct),
+    Ordinary(S::SerializeStruct, usize),
     Number(S, Option<String>),
+}
+
+/// The depth of the items of a container that adds `levels` arrays or maps
+/// at `depth`. `serde_value` writes an enum variant that holds data as a map
+/// from the variant's name to that data, so the variant adds a level of its
+/// own. A value nested deeper than any SDK decodes is refused.
+fn open<E: ser::Error>(depth: usize, levels: usize) -> Result<usize, E> {
+    let depth = depth + levels;
+    if depth > AvroDecodeLimits::MAX_DEPTH {
+        return Err(E::custom(NESTING_EXCEEDED));
+    }
+    Ok(depth)
 }
 
 macro_rules! delegate_values {
@@ -68,7 +95,7 @@ impl<S: Serializer> Serializer for Numbers<S> {
     }
 
     fn serialize_some<T: Serialize + ?Sized>(self, value: &T) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_some(&Preserve(value))
+        self.0.serialize_some(&Preserve(value, self.1))
     }
 
     fn serialize_newtype_struct<T: Serialize + ?Sized>(
@@ -76,7 +103,8 @@ impl<S: Serializer> Serializer for Numbers<S> {
         name: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
-        self.0.serialize_newtype_struct(name, &Preserve(value))
+        self.0
+            .serialize_newtype_struct(name, &Preserve(value, self.1))
     }
 
     fn serialize_newtype_variant<T: Serialize + ?Sized>(
@@ -86,16 +114,21 @@ impl<S: Serializer> Serializer for Numbers<S> {
         variant: &'static str,
         value: &T,
     ) -> Result<Self::Ok, Self::Error> {
+        let depth = open(self.1, 1)?;
         self.0
-            .serialize_newtype_variant(name, index, variant, &Preserve(value))
+            .serialize_newtype_variant(name, index, variant, &Preserve(value, depth))
     }
 
     fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
-        self.0.serialize_seq(len).map(Nested)
+        let depth = open(self.1, 1)?;
+        self.0.serialize_seq(len).map(|inner| Nested(inner, depth))
     }
 
     fn serialize_tuple(self, len: usize) -> Result<Self::SerializeTuple, Self::Error> {
-        self.0.serialize_tuple(len).map(Nested)
+        let depth = open(self.1, 1)?;
+        self.0
+            .serialize_tuple(len)
+            .map(|inner| Nested(inner, depth))
     }
 
     fn serialize_tuple_struct(
@@ -103,7 +136,10 @@ impl<S: Serializer> Serializer for Numbers<S> {
         name: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleStruct, Self::Error> {
-        self.0.serialize_tuple_struct(name, len).map(Nested)
+        let depth = open(self.1, 1)?;
+        self.0
+            .serialize_tuple_struct(name, len)
+            .map(|inner| Nested(inner, depth))
     }
 
     fn serialize_tuple_variant(
@@ -113,13 +149,15 @@ impl<S: Serializer> Serializer for Numbers<S> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+        let depth = open(self.1, 2)?;
         self.0
             .serialize_tuple_variant(name, index, variant, len)
-            .map(Nested)
+            .map(|inner| Nested(inner, depth))
     }
 
     fn serialize_map(self, len: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
-        self.0.serialize_map(len).map(Nested)
+        let depth = open(self.1, 1)?;
+        self.0.serialize_map(len).map(|inner| Nested(inner, depth))
     }
 
     fn serialize_struct(
@@ -130,7 +168,10 @@ impl<S: Serializer> Serializer for Numbers<S> {
         if name == NUMBER && len == 1 {
             Ok(Struct::Number(self.0, None))
         } else {
-            self.0.serialize_struct(name, len).map(Struct::Ordinary)
+            let depth = open(self.1, 1)?;
+            self.0
+                .serialize_struct(name, len)
+                .map(|inner| Struct::Ordinary(inner, depth))
         }
     }
 
@@ -141,9 +182,10 @@ impl<S: Serializer> Serializer for Numbers<S> {
         variant: &'static str,
         len: usize,
     ) -> Result<Self::SerializeStructVariant, Self::Error> {
+        let depth = open(self.1, 2)?;
         self.0
             .serialize_struct_variant(name, index, variant, len)
-            .map(Nested)
+            .map(|inner| Nested(inner, depth))
     }
 
     fn is_human_readable(&self) -> bool {
@@ -158,7 +200,7 @@ macro_rules! delegate_sequence {
             type Error = C::Error;
 
             fn $field<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-                self.0.$field(&Preserve(value))
+                self.0.$field(&Preserve(value, self.1))
             }
 
             fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -178,11 +220,11 @@ impl<C: ser::SerializeMap> ser::SerializeMap for Nested<C> {
     type Error = C::Error;
 
     fn serialize_key<T: Serialize + ?Sized>(&mut self, key: &T) -> Result<(), Self::Error> {
-        self.0.serialize_key(&Preserve(key))
+        self.0.serialize_key(&Preserve(key, self.1))
     }
 
     fn serialize_value<T: Serialize + ?Sized>(&mut self, value: &T) -> Result<(), Self::Error> {
-        self.0.serialize_value(&Preserve(value))
+        self.0.serialize_value(&Preserve(value, self.1))
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {
@@ -200,8 +242,8 @@ impl<S: Serializer> ser::SerializeStruct for Struct<S> {
         value: &T,
     ) -> Result<(), S::Error> {
         match self {
-            Self::Ordinary(fields) => {
-                ser::SerializeStruct::serialize_field(fields, key, &Preserve(value))
+            Self::Ordinary(fields, depth) => {
+                ser::SerializeStruct::serialize_field(fields, key, &Preserve(value, *depth))
             }
             Self::Number(_, text) => {
                 if key != NUMBER || text.is_some() {
@@ -218,7 +260,7 @@ impl<S: Serializer> ser::SerializeStruct for Struct<S> {
 
     fn end(self) -> Result<S::Ok, S::Error> {
         match self {
-            Self::Ordinary(fields) => ser::SerializeStruct::end(fields),
+            Self::Ordinary(fields, _) => ser::SerializeStruct::end(fields),
             Self::Number(serializer, Some(text)) => serialize_number(serializer, &text),
             Self::Number(_, None) => Err(S::Error::custom("missing serde_json number value")),
         }
@@ -234,7 +276,7 @@ impl<C: ser::SerializeStructVariant> ser::SerializeStructVariant for Nested<C> {
         key: &'static str,
         value: &T,
     ) -> Result<(), Self::Error> {
-        self.0.serialize_field(key, &Preserve(value))
+        self.0.serialize_field(key, &Preserve(value, self.1))
     }
 
     fn end(self) -> Result<Self::Ok, Self::Error> {

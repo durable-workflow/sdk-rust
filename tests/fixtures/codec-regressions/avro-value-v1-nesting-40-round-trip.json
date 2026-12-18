@@ -1,0 +1,23 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.codec-regression/v1",
+  "id": "avro-value-v1-nesting-40-round-trip",
+  "protocol": {
+    "codec": "avro",
+    "schema": "durable_workflow.protocol.Value",
+    "version": "1",
+    "fingerprint": "e2a33dff55802237"
+  },
+  "bindings": [
+    "rust"
+  ],
+  "value": {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "38"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "36"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "34"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "32"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "30"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "28"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "26"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "24"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "22"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "20"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "18"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "16"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "14"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "12"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "10"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "8"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "6"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "4"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "2"}, {"type": "map", "entries": [{"key": "a", "value": {"type": "array", "items": [{"type": "long", "value": "0"}, {"type": "string", "value": "leaf"}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]}]}}, {"key": "b", "value": {"type": "boolean", "value": true}}]},
+  "framing": {
+    "encoding": "avro-single-object",
+    "wire_base64": "wwHioz3/VYAiNw4EAmEMBARMDgQCYQwEBEgOBAJhDAQERA4EAmEMBARADgQCYQwEBDwOBAJhDAQEOA4EAmEMBAQ0DgQCYQwEBDAOBAJhDAQELA4EAmEMBAQoDgQCYQwEBCQOBAJhDAQEIA4EAmEMBAQcDgQCYQwEBBgOBAJhDAQEFA4EAmEMBAQQDgQCYQwEBAwOBAJhDAQECA4EAmEMBAQEDgQCYQwEBAAKCGxlYWYAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQAAAmICAQA="
+  },
+  "failure_policy": {
+    "operation": "round_trip",
+    "error": null
+  }
+}

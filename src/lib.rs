@@ -3223,9 +3223,11 @@ impl PartialEq for AvroValue {
 impl AvroValue {
     fn from_serialize<T: Serialize>(value: &T) -> Result<Self> {
         Self::from_serde_value(
-            serde_value::to_value(avro_json_numbers::Preserve(value)).map_err(|error| {
+            serde_value::to_value(avro_json_numbers::Preserve::new(value)).map_err(|error| {
                 let cause = error.to_string();
-                if cause == avro_json_numbers::INTEGER_OVERFLOW {
+                if cause == avro_json_numbers::INTEGER_OVERFLOW
+                    || cause == avro_decode::NESTING_EXCEEDED
+                {
                     Error::Codec(cause)
                 } else {
                     Error::Codec(format!("could not adapt value for Avro: {error}"))
@@ -3234,49 +3236,105 @@ impl AvroValue {
         )
     }
 
+    /// Converts a `serde_value` tree without recursing, so a value nested up
+    /// to the 1,024 level limit converts on any thread (sdk-rust#579). Values
+    /// convert in serialization order, so the first unconvertible value
+    /// decides the error.
     fn from_serde_value(value: serde_value::Value) -> Result<Self> {
         use serde_value::Value as SerdeValue;
 
-        match value {
-            SerdeValue::Unit => Ok(Self::Null),
-            SerdeValue::Bool(value) => Ok(Self::Boolean(value)),
-            SerdeValue::I8(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::I16(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::I32(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::I64(value) => Ok(Self::Long(value)),
-            SerdeValue::U8(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::U16(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::U32(value) => Ok(Self::Long(i64::from(value))),
-            SerdeValue::U64(value) => i64::try_from(value)
-                .map(Self::Long)
-                .map_err(|_| Error::Codec(avro_json_numbers::INTEGER_OVERFLOW.to_string())),
-            SerdeValue::F32(value) => Self::finite_double(f64::from(value)),
-            SerdeValue::F64(value) => Self::finite_double(value),
-            SerdeValue::Char(value) => Ok(Self::String(value.to_string())),
-            SerdeValue::String(value) => Ok(Self::String(value)),
-            SerdeValue::Bytes(value) => Ok(Self::Bytes(value)),
-            SerdeValue::Option(None) => Ok(Self::Null),
-            SerdeValue::Option(Some(value)) | SerdeValue::Newtype(value) => {
-                Self::from_serde_value(*value)
-            }
-            SerdeValue::Seq(values) => values
-                .into_iter()
-                .map(Self::from_serde_value)
-                .collect::<Result<Vec<_>>>()
-                .map(Self::Array),
-            SerdeValue::Map(values) => values
-                .into_iter()
-                .map(|(key, value)| {
-                    let SerdeValue::String(key) = key else {
-                        return Err(Error::Codec(
-                            "invalid_map_key: Avro Value map keys must be strings".to_string(),
-                        ));
-                    };
+        /// An array or map whose items are being converted.
+        enum Open {
+            Array(std::vec::IntoIter<SerdeValue>, Vec<AvroValue>),
+            Map(
+                std::collections::btree_map::IntoIter<SerdeValue, SerdeValue>,
+                BTreeMap<String, AvroValue>,
+                String,
+            ),
+        }
 
-                    Ok((key, Self::from_serde_value(value)?))
-                })
-                .collect::<Result<BTreeMap<_, _>>>()
-                .map(Self::Map),
+        let mut open: Vec<Open> = Vec::new();
+        let mut next = value;
+        loop {
+            let mut converted = loop {
+                let scalar = match next {
+                    SerdeValue::Option(Some(value)) | SerdeValue::Newtype(value) => {
+                        next = *value;
+                        continue;
+                    }
+                    SerdeValue::Seq(values) => {
+                        let items = Vec::with_capacity(values.len());
+                        open.push(Open::Array(values.into_iter(), items));
+                        break None;
+                    }
+                    SerdeValue::Map(values) => {
+                        open.push(Open::Map(
+                            values.into_iter(),
+                            BTreeMap::new(),
+                            String::new(),
+                        ));
+                        break None;
+                    }
+                    SerdeValue::Unit | SerdeValue::Option(None) => Self::Null,
+                    SerdeValue::Bool(value) => Self::Boolean(value),
+                    SerdeValue::I8(value) => Self::Long(i64::from(value)),
+                    SerdeValue::I16(value) => Self::Long(i64::from(value)),
+                    SerdeValue::I32(value) => Self::Long(i64::from(value)),
+                    SerdeValue::I64(value) => Self::Long(value),
+                    SerdeValue::U8(value) => Self::Long(i64::from(value)),
+                    SerdeValue::U16(value) => Self::Long(i64::from(value)),
+                    SerdeValue::U32(value) => Self::Long(i64::from(value)),
+                    SerdeValue::U64(value) => {
+                        i64::try_from(value).map(Self::Long).map_err(|_| {
+                            Error::Codec(avro_json_numbers::INTEGER_OVERFLOW.to_string())
+                        })?
+                    }
+                    SerdeValue::F32(value) => Self::finite_double(f64::from(value))?,
+                    SerdeValue::F64(value) => Self::finite_double(value)?,
+                    SerdeValue::Char(value) => Self::String(value.to_string()),
+                    SerdeValue::String(value) => Self::String(value),
+                    SerdeValue::Bytes(value) => Self::Bytes(value),
+                };
+                break Some(scalar);
+            };
+
+            // Add the converted value to the innermost open array or map,
+            // then find the next value to convert, closing every array or
+            // map that has ended.
+            next = loop {
+                let Some(container) = open.last_mut() else {
+                    return Ok(converted.expect("a converted top-level value"));
+                };
+                match container {
+                    Open::Array(values, items) => {
+                        if let Some(item) = converted.take() {
+                            items.push(item);
+                        }
+                        if let Some(value) = values.next() {
+                            break value;
+                        }
+                    }
+                    Open::Map(values, entries, key) => {
+                        if let Some(item) = converted.take() {
+                            entries.insert(std::mem::take(key), item);
+                        }
+                        if let Some((name, value)) = values.next() {
+                            let SerdeValue::String(name) = name else {
+                                return Err(Error::Codec(
+                                    "invalid_map_key: Avro Value map keys must be strings"
+                                        .to_string(),
+                                ));
+                            };
+                            *key = name;
+                            break value;
+                        }
+                    }
+                }
+                converted = Some(match open.pop().expect("an open container") {
+                    Open::Array(_, items) => Self::Array(items),
+                    Open::Map(_, entries, _) => Self::Map(entries),
+                });
+            };
         }
     }
 
@@ -3372,9 +3430,16 @@ impl Serialize for AvroValue {
 }
 
 pub fn encode_avro_value(value: &AvroValue) -> Result<PayloadEnvelope> {
-    let datum = avro_value_to_datum(value)?;
-    let datum = to_avro_datum(avro_value_ordered_map_encoding_schema()?, datum)
-        .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))?;
+    // Building, writing and dropping the datum recurse once per level, so a
+    // deep value is encoded on a stack sized for it, as a deep payload is
+    // decoded, and one deeper than any SDK decodes is refused (sdk-rust#579).
+    let depth = avro_decode::value_depth(value)?;
+    let datum = avro_decode::on_stack_for_depth(depth, avro_decode::Direction::Encode, || {
+        let datum = avro_value_to_datum(value)?;
+        let datum = to_avro_datum(avro_value_ordered_map_encoding_schema()?, datum)
+            .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))?;
+        Ok(datum)
+    })?;
     let mut bytes = Vec::with_capacity(datum.len() + 10);
     bytes.extend_from_slice(&AVRO_SINGLE_OBJECT_MAGIC);
     bytes.extend_from_slice(&AVRO_VALUE_SCHEMA_FINGERPRINT);
@@ -3840,7 +3905,9 @@ fn decode_avro_value_blob_within(blob: &str, limits: AvroDecodeLimits) -> Result
     // allocates anything for it (sdk-rust#573).
     let datum = &bytes[10..];
     let depth = avro_decode::scan_datum(datum, limits)?;
-    avro_decode::on_stack_for_depth(depth, || decode_scanned_avro_value_datum(datum))
+    avro_decode::on_stack_for_depth(depth, avro_decode::Direction::Decode, || {
+        decode_scanned_avro_value_datum(datum)
+    })
 }
 
 /// Decode a datum that [`avro_decode::scan_datum`] accepted.
@@ -25785,6 +25852,7 @@ mod tests {
     mod activity_lease_worker;
     mod activity_result_binding;
     mod avro_decode_limits;
+    mod avro_encode_depth;
     mod avro_json;
     mod caller_argument_errors;
     mod cancellation_scope_admission;

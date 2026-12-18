@@ -240,11 +240,12 @@ fn nested_arrays(levels: usize) -> AvroValue {
     (0..levels).fold(AvroValue::Null, |value, _| AvroValue::Array(vec![value]))
 }
 
-/// The SDK's binary codec recurses per nesting level, which a debug build's
-/// default test-thread stack cannot hold at the Server's depth bound.
-fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
+/// Converting a value at the Server's depth bound either way fits Tokio's
+/// 2 MiB worker stack, since the binary codec writes deep values on a stack
+/// sized for them (sdk-rust#579).
+fn on_a_two_mebibyte_stack(test: impl FnOnce() + Send + 'static) {
     std::thread::Builder::new()
-        .stack_size(64 << 20)
+        .stack_size(2 << 20)
         .spawn(test)
         .unwrap()
         .join()
@@ -253,7 +254,7 @@ fn on_a_large_stack(test: impl FnOnce() + Send + 'static) {
 
 #[test]
 fn the_server_depth_and_count_bounds_apply_both_ways() {
-    on_a_large_stack(depth_and_count_bounds);
+    on_a_two_mebibyte_stack(depth_and_count_bounds);
 }
 
 fn depth_and_count_bounds() {
@@ -269,6 +270,13 @@ fn depth_and_count_bounds() {
         );
     }
     assert_eq!(datum_text_to_blob(&deep), Err(CodecError::DepthLimit));
+    // The deepest datum the reader takes is written as the binary encoder
+    // writes it.
+    let deepest = deep
+        .strip_prefix(r#"{"value":{"durable_workflow.protocol.ArrayValue":{"items":["#)
+        .and_then(|deep| deep.strip_suffix("]}}}"))
+        .unwrap();
+    assert_eq!(datum_text_to_blob(deepest), Ok(blob(&nested_arrays(64))));
 
     let wide = |count: usize| AvroValue::Array(vec![AvroValue::Null; count]);
     assert!(blob_to_datum(&blob(&wide(MAX_VALUES - 1))).is_ok());
@@ -402,7 +410,7 @@ fn an_unsorted_stored_map_is_read_back_to_its_stored_frame() {
 
 #[test]
 fn a_deep_avro_json_answer_normalizes_past_serde_json_nesting() {
-    on_a_large_stack(deep_answer);
+    on_a_two_mebibyte_stack(deep_answer);
 }
 
 fn deep_answer() {
@@ -415,6 +423,25 @@ fn deep_answer() {
     let normalized = normalize_answer(answer.as_bytes()).unwrap().unwrap();
     let value: Value = serde_json::from_slice(&normalized).unwrap();
     assert_eq!(value["task"]["arguments"], envelope(&deep));
+
+    // The deepest datum under as many JSON arrays as the reader takes: the
+    // datum opens four JSON objects or arrays for each of its 64 levels and
+    // one for its null, and the envelope one more.
+    let levels = MAX_JSON_NESTING - 4 * 64 - 2;
+    let answer = format!(
+        r#"{}{{"codec":"avro-json","value":{}}}{}"#,
+        "[".repeat(levels),
+        datum_text(&deep),
+        "]".repeat(levels)
+    );
+    let normalized = normalize_answer(answer.as_bytes()).unwrap().unwrap();
+    let expected = format!(
+        "{}{}{}",
+        "[".repeat(levels),
+        json!({"codec": "avro", "blob": blob(&deep)}),
+        "]".repeat(levels)
+    );
+    assert_eq!(String::from_utf8(normalized).unwrap(), expected);
 }
 
 #[test]
