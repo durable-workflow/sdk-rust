@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Fixed
+
+- A cooperative tracked turn no longer fails with `retained checkpoint changed
+  the verified workflow history` when a refresh after a checkpoint shows a
+  retained `SignalReceived` with `workflow_sequence` (sdk-rust#587). The
+  Server adds that member to a worker's copy of the event once the turn has
+  applied the signal, and never changes it after that (Server #1878). The
+  worker now accepts that one addition and keeps the refreshed copy, provided
+  every other member is unchanged and the value matches the `SignalApplied` or
+  `ConditionWaitSatisfied` that applied the signal. Any other change to a
+  retained event is still refused.
+
 ## [6.5.1] - 2026-12-18
 
 Encoding a deeply nested value no longer crashes the stack (sdk-rust#579), so

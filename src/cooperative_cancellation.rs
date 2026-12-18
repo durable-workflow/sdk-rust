@@ -419,8 +419,9 @@ impl CooperativeTrackedClaim {
                 .zip(&self.history.events)
                 .any(|(new, old)| {
                     new.event_type != old.event_type
-                        || new.payload != old.payload
                         || new.raw != old.raw
+                        || (new.payload != old.payload
+                            && !gained_late_signal_sequence(old, new, &refreshed.events))
                 })
             || refreshed.turns != self.history.turns
             || self.history.applications.iter().any(|input| {
@@ -447,6 +448,53 @@ impl CooperativeTrackedClaim {
         self.history = refreshed;
         Ok(replay)
     }
+}
+
+/// Whether a refreshed `SignalReceived` differs from the retained copy only
+/// by the `workflow_sequence` the Server adds once the claim's view holds the
+/// signal's application (Server #1878,
+/// `docs/contracts/signal-received-late-sequence.md`). The stored event never
+/// changes, so any other difference is still a changed history. Where the
+/// refreshed history holds the applying `SignalApplied` or
+/// `ConditionWaitSatisfied`, the added value must equal its `sequence`.
+fn gained_late_signal_sequence(
+    retained: &HistoryEvent,
+    refreshed: &HistoryEvent,
+    history: &[HistoryEvent],
+) -> bool {
+    let (Some(earlier), Some(later)) =
+        (retained.payload.as_object(), refreshed.payload.as_object())
+    else {
+        return false;
+    };
+    let Some(sequence) = later
+        .get("workflow_sequence")
+        .and_then(Value::as_u64)
+        .filter(|sequence| *sequence > 0)
+    else {
+        return false;
+    };
+    let Some(signal) = tracked_history::signal_id(refreshed) else {
+        return false;
+    };
+    retained.event_type == "SignalReceived"
+        && refreshed.event_type == "SignalReceived"
+        && !earlier.contains_key("workflow_sequence")
+        && later.len() == earlier.len() + 1
+        && earlier
+            .iter()
+            .all(|(name, value)| later.get(name) == Some(value))
+        && !history.iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "SignalApplied" | "ConditionWaitSatisfied"
+            ) && tracked_history::signal_id(event) == Some(signal)
+                && event
+                    .payload
+                    .get("sequence")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|applied| applied != sequence)
+        })
 }
 
 impl CooperativeWorkflowTask {
@@ -3322,3 +3370,7 @@ mod scope_prefix_tests {
         .is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/cooperative_late_signal_sequence.rs"]
+mod late_signal_sequence_tests;
