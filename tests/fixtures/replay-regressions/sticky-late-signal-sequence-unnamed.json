@@ -1,0 +1,92 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-sticky-late-signal-sequence-unnamed",
+  "description": "sdk-rust#589: the condition wait's application records no event naming the delivered signal, yet a full read shows its SignalReceived with workflow_sequence. The sticky worker cannot bring its cached receipt up to date from the suffix, so it reads authoritative history once and matches a cold replay.",
+  "protocol_version": "1.18",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.sticky-late-signal-sequence",
+    "variant": "unnamed",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": {
+        "nudges": [
+          [
+            "go"
+          ]
+        ]
+      }
+    }
+  ],
+  "expected": {
+    "sticky": {
+      "update": [
+        {
+          "type": "complete_update",
+          "update_id": "update-1",
+          "result": [
+            {
+              "name": "nudge",
+              "workflow_sequence": 1
+            }
+          ]
+        }
+      ],
+      "resume": [
+        {
+          "type": "complete_workflow",
+          "result": {
+            "nudges": [
+              [
+                "go"
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    "cold": {
+      "update": [
+        {
+          "type": "complete_update",
+          "update_id": "update-1",
+          "result": [
+            {
+              "name": "nudge",
+              "workflow_sequence": 1
+            }
+          ]
+        }
+      ],
+      "resume": [
+        {
+          "type": "complete_workflow",
+          "result": {
+            "nudges": [
+              [
+                "go"
+              ]
+            ]
+          }
+        }
+      ]
+    },
+    "cold_replay_matches": true,
+    "authoritative_fetches": 1,
+    "sticky_cache_metrics": {
+      "hit": 2,
+      "miss": 2,
+      "eviction": 0,
+      "forced_cold_replay": 1,
+      "entries": 0,
+      "history_bytes": 0
+    }
+  }
+}

@@ -59,6 +59,7 @@ mod sdk_behavior_flags;
 mod server_capabilities_digest;
 mod server_retry_after;
 mod signal_with_start;
+mod sticky_signal_sequence;
 mod sticky_worker;
 mod sticky_workflow_cache;
 #[cfg(feature = "telemetry")]
