@@ -144,6 +144,7 @@ pub(super) fn context(
         history_events: Arc::new(history.to_vec()),
         signal_events: Arc::new(signal_events),
         update_scopes: None,
+        scope_read_failure: Arc::default(),
     })
 }
 

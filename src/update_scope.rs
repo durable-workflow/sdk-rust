@@ -6,7 +6,8 @@
 
 use crate::{
     cancellation_scope::{self, CancellationScopeHistory},
-    cancellation_scope_capability, json, Error, HistoryEvent, QueryContext, Result, Value,
+    cancellation_scope_capability, json, Error, HistoryEvent, QueryContext,
+    QueryTaskExecutionFailure, Result, Value,
 };
 use std::{
     collections::BTreeSet,
@@ -38,6 +39,33 @@ impl UpdateScopeRequests {
     }
 }
 
+/// The first error `cancellation_scope_id` met reading the run's scope
+/// history, shared by the clones of one handler's context.
+pub(crate) type ScopeReadFailure = Arc<Mutex<Option<Error>>>;
+
+/// The scope history error a query or validator handler met, as the failure
+/// of its task: the history, not the handler, is at fault (sdk-rust#595).
+pub(crate) fn scope_read_failure(
+    failure: &ScopeReadFailure,
+) -> std::result::Result<(), QueryTaskExecutionFailure> {
+    match take_scope_read_failure(failure) {
+        None => Ok(()),
+        Some(error) => Err(QueryTaskExecutionFailure::new(
+            "query_workflow_state_unavailable",
+            format!("cannot read the run's cancellation scopes: {error}"),
+            "QueryWorkflowStateUnavailable",
+        )),
+    }
+}
+
+/// The scope history error an update handler met, if any.
+pub(crate) fn take_scope_read_failure(failure: &ScopeReadFailure) -> Option<Error> {
+    match failure.lock() {
+        Ok(mut failure) => failure.take(),
+        Err(_) => Some(Error::WorkflowStatePoisoned),
+    }
+}
+
 /// Events that close an operation a scope may hold.
 const CLOSED: [&str; 16] = [
     "ActivityCompleted",
@@ -63,9 +91,23 @@ impl QueryContext {
     /// latest activity, timer, child workflow or wait that has not closed.
     /// `None` when that operation runs outside every scope, nothing is
     /// open, or the history holds no scopes.
+    ///
+    /// A scope history the worker cannot read, such as one whose events do
+    /// not all name the run's namespace, is not `None`: this returns `None`
+    /// to the handler, and the worker then fails the query, update
+    /// validation or update's workflow task with the error, whatever the
+    /// handler returned. The task does not record a handler result.
     pub fn cancellation_scope_id(&self) -> Option<String> {
-        let scopes =
-            CancellationScopeHistory::read(self.history_events(), self.run_id.as_deref()?).ok()?;
+        let scopes = match CancellationScopeHistory::read(
+            self.history_events(),
+            self.run_id.as_deref().unwrap_or_default(),
+        ) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                self.record_scope_read_failure(error);
+                return None;
+            }
+        };
         let closed: BTreeSet<u64> = self
             .history_events()
             .iter()
@@ -79,6 +121,16 @@ impl QueryContext {
             .find(|(sequence, _)| !closed.contains(sequence))
             .map(|(_, scope)| scope.clone())
             .filter(|scope| scope != "root")
+    }
+
+    /// Keep the first scope history error for the worker, which fails the
+    /// handler's task with it. The handler gets the same reason.
+    fn record_scope_read_failure(&self, error: Error) -> Error {
+        let returned = Error::InvalidCooperativeCancellation(error.to_string());
+        if let Ok(mut failure) = self.scope_read_failure.lock() {
+            failure.get_or_insert(error);
+        }
+        returned
     }
 
     /// From an update handler, request the cancellation of `scope_id`, a
@@ -126,14 +178,14 @@ impl QueryContext {
         }
         let cleanup_timeout_seconds =
             cancellation_scope::request_arguments(reason, cleanup_timeout)?;
-        let opened = self.run_id.as_deref().is_some_and(|run_id| {
-            CancellationScopeHistory::read(self.history_events(), run_id).is_ok_and(|scopes| {
-                scopes
-                    .openings
-                    .values()
-                    .any(|opening| opening.scope_id == scope_id)
-            })
-        });
+        let opened = CancellationScopeHistory::read(
+            self.history_events(),
+            self.run_id.as_deref().unwrap_or_default(),
+        )
+        .map_err(|error| self.record_scope_read_failure(error))?
+        .openings
+        .values()
+        .any(|opening| opening.scope_id == scope_id);
         if !opened {
             return Err(Error::InvalidCooperativeCancellation(format!(
                 "invalid_scope_cancellation_request: scope {scope_id} is not one this run opened"
@@ -233,6 +285,7 @@ mod tests {
             signal_events: Arc::default(),
             replay_time: None,
             update_scopes: scopes,
+            scope_read_failure: Arc::default(),
         }
     }
 
@@ -323,6 +376,37 @@ mod tests {
             None,
             "a root wait is in no scope"
         );
+    }
+
+    #[test]
+    fn an_unreadable_scope_history_is_reported_not_none() {
+        // sdk-rust#595: an event without its namespace is not canonical.
+        let mut unreadable = scoped();
+        unreadable[2].raw.remove("namespace");
+        let ctx = context(unreadable, Some(UpdateScopeRequests::new(true)));
+        assert_eq!(ctx.cancellation_scope_id(), None);
+        let failure = take_scope_read_failure(&ctx.scope_read_failure)
+            .expect("the reader error is kept for the worker");
+        assert!(
+            failure
+                .to_string()
+                .contains("invalid_cancellation_scope_history"),
+            "{failure}"
+        );
+        // Clones share the slot, so the handler's copy reaches the worker.
+        let handler_copy = ctx.clone();
+        let error = handler_copy
+            .request_scope_cancellation("scope-a", None)
+            .unwrap_err();
+        assert!(
+            matches!(&error, Error::InvalidCooperativeCancellation(message)
+                if message.contains("invalid_cancellation_scope_history")),
+            "{error}"
+        );
+        assert!(take_scope_read_failure(&ctx.scope_read_failure).is_some());
+        let readable = context(scoped(), None);
+        assert_eq!(readable.cancellation_scope_id().as_deref(), Some("scope-a"));
+        assert!(scope_read_failure(&readable.scope_read_failure).is_ok());
     }
 
     #[test]

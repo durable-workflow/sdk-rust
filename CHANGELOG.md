@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+### Fixed
+
+- A replayed query (`register_replayed_query`) on a run with cancellation
+  scopes no longer fails with `cancellation_scope_execution_not_supported`
+  (sdk-rust#595). Query replay ran the workflow with scopes turned off, so any
+  run that had opened a scope failed, whatever the Server advertised. It now
+  uses the capability the worker negotiated at registration, as workflow tasks
+  do, and so do replayed update validators. A worker the Server did not
+  confirm with `cancellation_scopes` version 1 still refuses the scope.
+- `QueryContext::cancellation_scope_id()` no longer returns `None` for a scope
+  history it can't read (sdk-rust#595). The signature is unchanged: the
+  handler still gets `None`, but the worker then fails the task with the
+  reader's `invalid_cancellation_scope_history` error, whatever the handler
+  returned. A query or update validator fails with
+  `query_workflow_state_unavailable`. An update handler's workflow task fails
+  and is retried, so no `fail_update` is recorded.
+  `request_scope_cancellation` reports the same error instead of saying the
+  scope isn't one the run opened.
+- Native 3.65.0 and earlier leave each event's `namespace` out of query and
+  update-validation history (Server #1920), and scope history needs it. When
+  that history has a scope, the worker now gives each event that lacks a
+  namespace the namespace it claimed the task in, as sdk-python does.
+  Workflow-task history is unchanged.
+
 ## [6.5.2] - 2026-12-18
 
 A signal's late `workflow_sequence` no longer makes a worker refuse a history
