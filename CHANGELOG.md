@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [6.5.2] - 2026-12-18
+
+A signal's late `workflow_sequence` no longer makes a worker refuse a history
+refresh (sdk-rust#587), and a sticky worker no longer shows an update handler
+a stale value (sdk-rust#589). Histories that 6.5.1 wrote replay unchanged.
+
 ### Fixed
 
 - A cooperative tracked turn no longer fails with `retained checkpoint changed
