@@ -140,7 +140,7 @@ jobs:
         with:
           repository: durable-workflow/.github
           # Advance after the previous published crate's retained set merges.
-          ref: bb28976046d8782372eafad1d1d6a3dca30564b5
+          ref: f6df236f41eb994356d7515725c88da59aa3ab25
           path: replay-corpus
           sparse-checkout: conformance/cross-release-replay
           persist-credentials: false
