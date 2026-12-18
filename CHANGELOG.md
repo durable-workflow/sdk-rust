@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [6.5.0] - 2026-12-18
+
+Hardens binary Avro decoding against payloads that expand into millions of
+allocations or crash the stack (sdk-rust#573), with limits shared by every
+Durable Workflow SDK. Legitimate payloads and histories that 6.4.0 wrote
+decode unchanged.
+
 ### Security
 
 - Binary Avro payloads are decoded within a value-count and a nesting limit,
