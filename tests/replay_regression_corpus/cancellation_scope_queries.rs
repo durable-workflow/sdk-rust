@@ -1,0 +1,149 @@
+//! sdk-rust#595: a replayed query on a run with cancellation scopes.
+//!
+//! The fixture holds Native workflow-task history of a run waiting in a
+//! scope. The worker registers as a cooperative worker on a Server that
+//! advertises `cancellation_scopes` version 1 and claims one query task over
+//! that history. The replayed query rebuilds the run's state through its
+//! scope openings, as the workflow task did, and its `QueryContext` names the
+//! scope the run waits in.
+//!
+//! The query runs twice: once over the history as given, with each event's
+//! `namespace` (Native after Server #1920), and once without per-event
+//! namespaces, as Native 3.65.0 and earlier send query history.
+
+use super::*;
+
+pub(super) const WORKFLOW_TYPE: &str = "corpus.cancellation-scope-query";
+
+#[derive(Clone, Debug, Default)]
+struct Progress {
+    scopes: Vec<String>,
+    after_scopes: bool,
+}
+
+pub(super) fn query_task(task: &Value) -> bool {
+    task["workflow_type"] == WORKFLOW_TYPE
+}
+
+/// A cooperative registration, in the task's namespace, on a Server that
+/// advertises scopes.
+pub(super) fn registration(request: &Value, task: &Value) -> String {
+    json!({
+        "worker_id": request["worker_id"],
+        "namespace": task["namespace"],
+        "task_queue": request["task_queue"],
+        "registered": true,
+        "protocol_version": "1.20",
+        "heartbeat_interval_seconds": 3600,
+        "capabilities": request["capabilities"],
+        "server_capabilities": {
+            "cooperative_cancellation": true,
+            "cancellation_scopes": {
+                "supported": true,
+                "version": 1,
+                "minimum_protocol_version": "1.20",
+                "worker_capability": "cooperative_cancellation",
+                "request_command": "request_scope_cancellation",
+                "routes": ["open", "checkpoint", "prepare", "deliver"],
+                "member_kinds": ["activity", "timer", "child_workflow", "local_activity",
+                    "signal_wait", "condition_wait"],
+                "activity_cancellation_policies": ["try_cancel", "wait_cancellation_completed"],
+                "child_cancellation_policies": ["try_cancel", "wait_cancellation_completed",
+                    "abandon"],
+            },
+        },
+    })
+    .to_string()
+}
+
+fn envelope(value: &Value) -> Result<Value, String> {
+    serde_json::to_value(encode_payload(value, DEFAULT_CODEC).map_err(|error| error.to_string())?)
+        .map_err(|error| error.to_string())
+}
+
+async fn query(fixture: &Value, history: Value) -> Result<Value, String> {
+    let mut task = fixture["worker_task"].clone();
+    task["workflow_type"] = json!(WORKFLOW_TYPE);
+    task["workflow_arguments"] = envelope(&fixture["workflow"]["input"])?;
+    task["query_arguments"] = envelope(&json!([]))?;
+    task["history_events"] = history;
+    let task_id = task["query_task_id"]
+        .as_str()
+        .ok_or("the scope query fixture needs query_task_id")?
+        .to_string();
+    let server = FixtureServer::start(task, 0, None);
+    let client = Client::builder(server.base_url())
+        .namespace(
+            fixture["worker_task"]["namespace"]
+                .as_str()
+                .ok_or("the scope query fixture names no namespace")?,
+        )
+        .build()
+        .map_err(|error| error.to_string())?;
+    let mut worker = Worker::new(client, "regression-corpus-queue")
+        .worker_id("regression-corpus-worker")
+        .cooperative_cancellation(true);
+    worker.register_replayed_workflow(
+        WORKFLOW_TYPE,
+        Progress::default,
+        |ctx, _, state| async move {
+            let outer = ctx.open_cancellation_scope(false).await?;
+            let inner = outer.context().open_cancellation_scope(false).await?;
+            state.update(|progress| {
+                progress.scopes = vec![outer.id().to_string(), inner.id().to_string()];
+            })?;
+            inner.context().sleep(Duration::from_secs(300)).await?;
+            state.update(|progress| progress.after_scopes = true)?;
+            ctx.sleep(Duration::from_secs(2)).await?;
+            Ok(Value::Null)
+        },
+    );
+    worker.register_replayed_query::<Progress, _, _>(
+        WORKFLOW_TYPE,
+        "progress",
+        |ctx, state, _| async move {
+            Ok(json!({
+                "scopes": state.scopes,
+                "after_scopes": state.after_scopes,
+                "waiting_in": ctx.cancellation_scope_id(),
+            }))
+        },
+    );
+    worker.register().await.map_err(|error| error.to_string())?;
+    worker.run_once().await.map_err(|error| error.to_string())?;
+    let requests = server.requests.lock().expect("captured query requests");
+    let prefix = format!("/api/worker/query-tasks/{task_id}/");
+    let outcomes: Vec<Value> = requests
+        .iter()
+        .filter_map(|request| {
+            let outcome = request.path.strip_prefix(&prefix)?;
+            let body = serde_json::from_str::<Value>(&request.body).unwrap_or(Value::Null);
+            Some(match outcome {
+                "complete" => json!({"outcome": outcome, "result": body["result"]}),
+                _ => json!({"outcome": outcome, "reason": body["failure"]["reason"],
+                    "message": body["failure"]["message"]}),
+            })
+        })
+        .collect();
+    Ok(json!(outcomes))
+}
+
+pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
+    let history = fixture["history"].clone();
+    let mut without_namespaces = history.clone();
+    for event in without_namespaces
+        .as_array_mut()
+        .ok_or("the scope query fixture's history must be an array")?
+    {
+        event
+            .as_object_mut()
+            .ok_or("each history event must be an object")?
+            .remove("namespace");
+    }
+    let actual = json!({
+        "with_event_namespaces": query(fixture, history).await?,
+        "without_event_namespaces": query(fixture, without_namespaces).await?,
+    });
+    fixture_matches(&fixture["expected"], &actual, "replayed scope query")?;
+    Ok(actual)
+}

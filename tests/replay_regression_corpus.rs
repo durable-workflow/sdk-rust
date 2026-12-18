@@ -60,6 +60,9 @@ mod sdk_behavior_flags;
 #[path = "replay_regression_corpus/cancellation_scopes.rs"]
 mod cancellation_scopes;
 
+#[path = "replay_regression_corpus/cancellation_scope_queries.rs"]
+mod cancellation_scope_queries;
+
 #[path = "replay_regression_corpus/sticky_signal_sequence.rs"]
 mod sticky_signal_sequence;
 
@@ -309,6 +312,9 @@ fn handle_request(
             "capabilities": registration["capabilities"],
             "capability_manifest": registration["capability_manifest"],
         }).to_string(),
+        "/api/worker/register" if cancellation_scope_queries::query_task(task) => {
+            cancellation_scope_queries::registration(&registration, task)
+        }
         "/api/worker/register" if task.get("query_task_id").is_some() => json!({
             "worker_id":"regression-corpus-worker","registered":true,
             "server_capabilities":{"query_task_authority":true}
@@ -595,6 +601,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancellation_scopes::WORKFLOW_TYPE {
         return cancellation_scopes::execute(fixture);
+    }
+    if workflow_type == cancellation_scope_queries::WORKFLOW_TYPE {
+        return cancellation_scope_queries::execute(fixture).await;
     }
     if workflow_type == sticky_signal_sequence::WORKFLOW_TYPE {
         return sticky_signal_sequence::execute(fixture).await;

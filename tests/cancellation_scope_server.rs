@@ -891,3 +891,136 @@ async fn server_scope_cancels_a_group_with_a_timed_condition_wait() {
         export,
     );
 }
+
+const QUERIED: &str = "tests.rust-scope-queried";
+
+#[derive(Clone, Debug, Default)]
+struct ScopeProgress {
+    phase: String,
+    scope: Option<String>,
+    held: Value,
+}
+
+/// sdk-rust#595: a run that opens a scope, waits in it until an update
+/// cancels it, then waits outside it for a signal. Replayed queries rebuild
+/// its state at each step.
+fn queried_worker(client: &Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client.clone(), queue)
+        .cooperative_cancellation(true)
+        .poll_timeout(Duration::from_millis(200));
+    worker.register_replayed_workflow(
+        QUERIED,
+        ScopeProgress::default,
+        |ctx, _, state| async move {
+            let scope = ctx.open_cancellation_scope(false).await?;
+            let id = scope.id().to_string();
+            state.update(|progress| {
+                progress.phase = "in scope".into();
+                progress.scope = Some(id);
+            })?;
+            let held = support::outcome(
+                scope
+                    .context()
+                    .sleep(Duration::from_secs(3600))
+                    .await
+                    .map(|()| Value::Null),
+            );
+            state.update(|progress| {
+                progress.phase = "after scope".into();
+                progress.held = held;
+            })?;
+            ctx.wait_signal("finish").await?;
+            state.update(|progress| progress.phase = "done".into())?;
+            Ok(json!("done"))
+        },
+    );
+    worker.register_replayed_query::<ScopeProgress, _, _>(
+        QUERIED,
+        "progress",
+        |ctx, state, _| async move {
+            Ok(json!({
+                "phase": state.phase,
+                "scope": state.scope,
+                "held": state.held,
+                "waiting_in": ctx.cancellation_scope_id(),
+            }))
+        },
+    );
+    worker.register_query(QUERIED, "waiting_in", |ctx, _| async move {
+        Ok(json!(ctx.cancellation_scope_id()))
+    });
+    worker.register_update(QUERIED, "stop", |ctx, _| async move {
+        let scope = ctx.cancellation_scope_id();
+        if let Some(scope) = scope.as_deref() {
+            ctx.request_scope_cancellation(scope, Some("stopped"))?;
+        }
+        Ok(json!(scope))
+    });
+    worker
+        .declare_workflow_signals(QUERIED, &["finish"])
+        .expect("declared signal");
+    worker
+}
+
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_replayed_query_reads_a_run_with_open_and_closed_scopes() {
+    let client = client();
+    let queue = queue();
+    let worker = queried_worker(&client, &queue);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(QUERIED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let (stop, ticker) = ticking(&worker);
+    let history = recorded(&client, &handle, "TimerScheduled").await;
+    let scope = events(&history, "CancellationScopeOpened")[0]["payload"]["scope_id"].clone();
+
+    let open = client
+        .query_workflow(&handle.workflow_id, "progress", json!([]))
+        .await
+        .expect("a replayed query on a run waiting in a scope");
+    println!("open scope: {open}");
+    assert_eq!(open["phase"], "in scope", "{open}");
+    assert_eq!(open["scope"], scope, "{open}");
+    assert_eq!(open["waiting_in"], scope, "{open}");
+    let waiting_in = client
+        .query_workflow(&handle.workflow_id, "waiting_in", json!([]))
+        .await
+        .expect("a snapshot query on a run waiting in a scope");
+    assert_eq!(waiting_in, scope);
+
+    let stopped = client
+        .update_workflow(&handle.workflow_id, "stop", json!([]), None)
+        .await
+        .expect("the stop update");
+    assert_eq!(stopped, scope);
+    recorded(&client, &handle, "SignalWaitOpened").await;
+    let closed = client
+        .query_workflow(&handle.workflow_id, "progress", json!([]))
+        .await
+        .expect("a replayed query on a run whose scope closed");
+    println!("closed scope: {closed}");
+    assert_eq!(closed["phase"], "after scope", "{closed}");
+    assert_eq!(closed["held"]["scope_cancelled"], scope, "{closed}");
+    assert_eq!(closed["waiting_in"], Value::Null, "{closed}");
+
+    client
+        .signal_workflow(&handle.workflow_id, "finish", json!([]))
+        .await
+        .unwrap();
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    assert_eq!(result, json!("done"));
+    let done = client
+        .query_workflow(&handle.workflow_id, "progress", json!([]))
+        .await
+        .expect("a replayed query on the completed run");
+    println!("completed: {done}");
+    assert_eq!(done["phase"], "done", "{done}");
+    stop.store(true, std::sync::atomic::Ordering::SeqCst);
+    ticker.await.unwrap();
+}

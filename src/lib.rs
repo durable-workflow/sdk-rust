@@ -9852,6 +9852,9 @@ pub struct QueryContext {
     replay_time: Option<wire_time::Timestamp>,
     /// An update handler's scope requests; `None` for a query.
     update_scopes: Option<update_scope::UpdateScopeRequests>,
+    /// The first scope history `cancellation_scope_id` could not read. The
+    /// worker fails the handler's task with it (sdk-rust#595).
+    scope_read_failure: update_scope::ScopeReadFailure,
 }
 
 impl QueryContext {
@@ -13557,6 +13560,7 @@ impl Worker {
             task.history_events
                 .retain(|event| !replay.defers_observation(event));
         }
+        adopt_query_history_namespace(&mut task.history_events, &self.client.namespace);
         let signal_events = query_signal_events(&task).map_err(|error| {
             QueryTaskExecutionFailure::new(
                 "query_workflow_state_unavailable",
@@ -13576,7 +13580,9 @@ impl Worker {
             history_events: Arc::clone(&history_events),
             signal_events: Arc::new(signal_events),
             update_scopes: None,
+            scope_read_failure: Arc::default(),
         };
+        let scope_read_failure = Arc::clone(&context.scope_read_failure);
 
         let mut reconstructed: Option<(WorkflowContext, usize)> = None;
         let future = match query {
@@ -13617,14 +13623,29 @@ impl Worker {
                             "QueryWorkflowStateUnavailable",
                         )
                     })?;
-                let mut replayed_state = WorkflowState::new_with_identity(
-                    history_events.as_ref().clone(),
-                    context.workflow_id.clone(),
-                    context.run_id.clone(),
-                    self.task_queue.clone(),
-                    task.payload_codec,
-                    None,
-                )
+                // Replay the scopes the workflow task replayed, with the
+                // capability this worker negotiated (sdk-rust#595).
+                let scope_authoring = self.cancellation_scope_authoring();
+                let scope_delivery = self.cancellation_scope_delivery();
+                let mut replayed_state = if (scope_authoring || scope_delivery)
+                    && !self.cooperative_cancellation_enabled
+                {
+                    Err(Error::CancellationScopeExecutionUnavailable)
+                } else {
+                    WorkflowState::new_with_identity_and_scope_delivery(
+                        history_events.as_ref().clone(),
+                        context.workflow_id.clone(),
+                        context.run_id.clone(),
+                        self.task_queue.clone(),
+                        task.payload_codec,
+                        None,
+                        CancellationScopeAllowance {
+                            authoring: scope_authoring,
+                            delivery: scope_delivery,
+                            history: cancellation_scope::HistorySource::Worker,
+                        },
+                    )
+                }
                 .map_err(|error| {
                     QueryTaskExecutionFailure::new(
                         "query_workflow_state_unavailable",
@@ -13632,6 +13653,7 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
+                replayed_state.cancellation_scopes = self.confirmed_cancellation_scopes();
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
@@ -13840,7 +13862,9 @@ impl Worker {
         };
 
         if !read_only {
-            return Ok(future.await);
+            let outcome = future.await;
+            update_scope::scope_read_failure(&scope_read_failure)?;
+            return Ok(outcome);
         }
         let outcome = match std::panic::AssertUnwindSafe(future).catch_unwind().await {
             Ok(outcome) => outcome,
@@ -13852,6 +13876,7 @@ impl Worker {
                 ))
             }
         };
+        update_scope::scope_read_failure(&scope_read_failure)?;
         if let Some((workflow_context, before)) = reconstructed {
             let after = workflow_context
                 .state
@@ -14456,7 +14481,14 @@ impl Worker {
         let mut context = update_replay::context(task, &task.history_events, update_id)?;
         let scope_requests = update_scope::UpdateScopeRequests::new(scopes_advertised);
         context.update_scopes = Some(scope_requests.clone());
-        match update_replay::poll_handler(handler, context, arguments) {
+        let scope_read_failure = Arc::clone(&context.scope_read_failure);
+        let outcome = update_replay::poll_handler(handler, context, arguments);
+        // A scope history the handler could not read fails the workflow
+        // task, not the update (sdk-rust#595).
+        if let Some(error) = update_scope::take_scope_read_failure(&scope_read_failure) {
+            return Err(error);
+        }
+        match outcome {
             // Scope requests go ahead of the outcome (sdk-rust#551): the
             // Server records each at the next authored sequence.
             Poll::Ready(Ok(result)) => {
@@ -17035,6 +17067,7 @@ impl WorkflowState {
         )
     }
 
+    #[cfg(test)]
     fn new_with_identity(
         history: Vec<HistoryEvent>,
         workflow_id: Option<String>,
@@ -17054,6 +17087,7 @@ impl WorkflowState {
         )
     }
 
+    #[cfg(test)]
     fn new_with_identity_and_scopes(
         history: Vec<HistoryEvent>,
         workflow_id: Option<String>,
@@ -25475,6 +25509,26 @@ fn decode_update_event_arguments(
     Ok(arguments)
 }
 
+/// Native before Server #1920 leaves each event's `namespace` out of query
+/// and update-validation history, which scope replay requires. The task was
+/// claimed in the worker's namespace, so its events belong to it. Events
+/// that name a namespace keep it, and workflow-task history is not changed.
+fn adopt_query_history_namespace(events: &mut [HistoryEvent], namespace: &str) {
+    if namespace.is_empty()
+        || !events
+            .iter()
+            .any(|event| event.event_type == "CancellationScopeOpened")
+    {
+        return;
+    }
+    for event in events {
+        event
+            .raw
+            .entry("namespace".to_string())
+            .or_insert_with(|| Value::String(namespace.to_string()));
+    }
+}
+
 fn hydrate_query_history_from_export(task: &mut QueryTask) -> Result<()> {
     let Some(export_events) = task
         .history_export
@@ -25880,6 +25934,7 @@ mod tests {
     mod protected_client;
     #[cfg(feature = "payload-protection")]
     mod protected_diagnostics;
+    mod replayed_query_scopes;
     mod run_closed_settlement;
     mod runtime_payloads;
     mod runtime_uploads;

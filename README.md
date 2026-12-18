@@ -2404,6 +2404,11 @@ worker.register_update("orders.ship", "stop_shipping", |ctx, _| async move {
 - A query handler that calls it gets `Error::InvalidCooperativeCancellation`,
   because queries stay read-only. Without the capability the call returns
   `Error::CancellationScopeExecutionUnavailable`, and the update fails.
+- Query handlers and update validators can call `cancellation_scope_id()`
+  too. If the worker can't read the run's scope history, the call returns
+  `None` and the worker fails the task with `invalid_cancellation_scope_history`,
+  whatever the handler returns. For an update handler, the workflow task fails
+  and is retried, so the update isn't failed.
 
 `WorkflowEnvironment` replays a cooperative worker's scope histories as on a
 Server that advertises scopes. Use

@@ -1,0 +1,241 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "cancellation-scope-replayed-query-native-v1",
+  "description": "A replayed query on a run waiting in two nested cancellation scopes (sdk-rust#595). The history is Native's workflow-task history (commit bdb6e005) of a run that opened two scopes and waits on a 300 s timer in the inner one: the first five events of tests/fixtures/run-inherited-scope-timers.json. A cooperative worker that the Server confirmed with cancellation_scopes version 1 claims a query task over it. The replayed query rebuilds the run's state through both scope openings, as the workflow task does, and QueryContext::cancellation_scope_id() names the inner scope. The query runs over the history with each event's namespace (Native after Server #1920) and without it (Native 3.65.0 and earlier), when the worker uses the namespace it claimed the task in. Before the fix, query replay ran without the negotiated scope capability and failed with cancellation_scope_execution_not_supported.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.cancellation-scope-query",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "worker_task": {
+    "query_task_id": "scope-query",
+    "query_task_attempt": 1,
+    "workflow_id": "run-scope-timers",
+    "run_id": "01m47mzvj3fzggw9shywzxs59p",
+    "query_name": "progress",
+    "payload_codec": "avro",
+    "run_status": "running",
+    "namespace": "sdk-root-scopes"
+  },
+  "history": [
+    {
+      "id": "01m47mzvjaqqsx2wt3pbzvrbqp",
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "namespace": "sdk-root-scopes",
+      "payload": {
+        "workflow_command_id": "01m47mzvj722a7s0djfqp6xceb",
+        "workflow_instance_id": "run-scope-timers",
+        "workflow_run_id": "01m47mzvj3fzggw9shywzxs59p",
+        "workflow_class": "Tests\\Fixtures\\V2\\TestSignalWorkflow",
+        "workflow_type": "test-signal-workflow",
+        "business_key": null,
+        "visibility_labels": null,
+        "memo": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01m47mzvj722a7s0djfqp6xceb",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01m47mzvj3fzggw9shywzxs59p",
+          "payload_codec": "avro",
+          "payload": "wwHioz3/VYAiNwwA",
+          "source": "php",
+          "caller_label": "PHP API",
+          "auth_status": "not_applicable",
+          "auth_method": "none",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-10-04T00:00:00.123456Z",
+          "applied_at": "2026-10-04T00:00:00.123456Z"
+        }
+      },
+      "workflow_task_id": null,
+      "workflow_command_id": "01m47mzvj722a7s0djfqp6xceb",
+      "recorded_at": "2026-10-04T00:00:00.123456Z"
+    },
+    {
+      "id": "01m47mzvjd0b5ee9bdh2nj3ys2",
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "namespace": "sdk-root-scopes",
+      "payload": {
+        "workflow_class": "Tests\\Fixtures\\V2\\TestSignalWorkflow",
+        "workflow_type": "test-signal-workflow",
+        "workflow_instance_id": "run-scope-timers",
+        "workflow_run_id": "01m47mzvj3fzggw9shywzxs59p",
+        "workflow_command_id": "01m47mzvj722a7s0djfqp6xceb",
+        "business_key": null,
+        "visibility_labels": null,
+        "memo": null,
+        "search_attributes": null,
+        "execution_timeout_seconds": null,
+        "run_timeout_seconds": null,
+        "execution_deadline_at": null,
+        "run_deadline_at": null,
+        "workflow_definition_fingerprint": "sha256:5617b572b0eb270f91fe65ee11da3d428b3f6b570d381a87213671a587b20475",
+        "declared_queries": [],
+        "declared_query_contracts": [],
+        "declared_signals": [
+          "name-provided"
+        ],
+        "declared_signal_contracts": [],
+        "declared_updates": [],
+        "declared_update_contracts": [],
+        "declared_entry_method": "handle",
+        "declared_entry_mode": "canonical",
+        "declared_entry_declaring_class": "Tests\\Fixtures\\V2\\TestSignalWorkflow",
+        "command": {
+          "id": "01m47mzvj722a7s0djfqp6xceb",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "01m47mzvj3fzggw9shywzxs59p",
+          "payload_codec": "avro",
+          "payload": "wwHioz3/VYAiNwwA",
+          "source": "php",
+          "caller_label": "PHP API",
+          "auth_status": "not_applicable",
+          "auth_method": "none",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-10-04T00:00:00.123456Z",
+          "applied_at": "2026-10-04T00:00:00.123456Z"
+        }
+      },
+      "workflow_task_id": null,
+      "workflow_command_id": "01m47mzvj722a7s0djfqp6xceb",
+      "recorded_at": "2026-10-04T00:00:00.123456Z"
+    },
+    {
+      "id": "01m47mzvmaz45g5fg429em4pdf",
+      "sequence": 3,
+      "event_type": "CancellationScopeOpened",
+      "namespace": "sdk-root-scopes",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope/v1",
+        "workflow_run_id": "01m47mzvj3fzggw9shywzxs59p",
+        "sequence": 1,
+        "scope_id": "01M47MZVM91EK5APNK3F6MQFPR",
+        "parent_scope_id": "root",
+        "shield_parent": false,
+        "task": {
+          "id": "01m47mzvje3sws2b0q7c4c6rdb",
+          "type": "workflow",
+          "status": "leased",
+          "available_at": "2026-10-04T00:00:00.123456Z",
+          "leased_at": "2026-10-04T00:00:00.123456Z",
+          "lease_owner": "original",
+          "lease_expires_at": "2026-10-04T00:05:00.123456Z",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "connection": "testing",
+          "queue": "default",
+          "last_dispatch_attempt_at": "2026-10-04T00:00:00.123456Z",
+          "last_dispatched_at": "2026-10-04T00:00:00.123456Z"
+        }
+      },
+      "workflow_task_id": "01m47mzvje3sws2b0q7c4c6rdb",
+      "workflow_command_id": null,
+      "recorded_at": "2026-10-04T00:00:00.123456Z"
+    },
+    {
+      "id": "01m47mzvmeearb1rhh0sje8192",
+      "sequence": 4,
+      "event_type": "CancellationScopeOpened",
+      "namespace": "sdk-root-scopes",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope/v1",
+        "workflow_run_id": "01m47mzvj3fzggw9shywzxs59p",
+        "sequence": 2,
+        "scope_id": "01M47MZVMDP91A23HCY5YXK9V2",
+        "parent_scope_id": "01M47MZVM91EK5APNK3F6MQFPR",
+        "shield_parent": false,
+        "task": {
+          "id": "01m47mzvje3sws2b0q7c4c6rdb",
+          "type": "workflow",
+          "status": "leased",
+          "available_at": "2026-10-04T00:00:00.123456Z",
+          "leased_at": "2026-10-04T00:00:00.123456Z",
+          "lease_owner": "original",
+          "lease_expires_at": "2026-10-04T00:05:00.123456Z",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "connection": "testing",
+          "queue": "default",
+          "last_dispatch_attempt_at": "2026-10-04T00:00:00.123456Z",
+          "last_dispatched_at": "2026-10-04T00:00:00.123456Z"
+        }
+      },
+      "workflow_task_id": "01m47mzvje3sws2b0q7c4c6rdb",
+      "workflow_command_id": null,
+      "recorded_at": "2026-10-04T00:00:00.123456Z"
+    },
+    {
+      "id": "01m47mzvmnsm9zxfas2zn0sg85",
+      "sequence": 5,
+      "event_type": "TimerScheduled",
+      "namespace": "sdk-root-scopes",
+      "payload": {
+        "timer_id": "01m47mzvmmr7hq3m5kzqq9hdwb",
+        "sequence": 3,
+        "delay_seconds": 300,
+        "fire_at": "2026-10-04T00:05:00.123456Z",
+        "cancellation_scope_id": "01M47MZVMDP91A23HCY5YXK9V2",
+        "task": {
+          "id": "01m47mzvje3sws2b0q7c4c6rdb",
+          "type": "workflow",
+          "status": "leased",
+          "available_at": "2026-10-04T00:00:00.123456Z",
+          "leased_at": "2026-10-04T00:00:00.123456Z",
+          "lease_owner": "original",
+          "lease_expires_at": "2026-10-04T00:05:00.123456Z",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "connection": "testing",
+          "queue": "default",
+          "last_dispatch_attempt_at": "2026-10-04T00:00:00.123456Z",
+          "last_dispatched_at": "2026-10-04T00:00:00.123456Z"
+        }
+      },
+      "workflow_task_id": "01m47mzvje3sws2b0q7c4c6rdb",
+      "workflow_command_id": null,
+      "recorded_at": "2026-10-04T00:00:00.123456Z"
+    }
+  ],
+  "expected": {
+    "with_event_namespaces": [
+      {
+        "outcome": "complete",
+        "result": {
+          "scopes": [
+            "01M47MZVM91EK5APNK3F6MQFPR",
+            "01M47MZVMDP91A23HCY5YXK9V2"
+          ],
+          "after_scopes": false,
+          "waiting_in": "01M47MZVMDP91A23HCY5YXK9V2"
+        }
+      }
+    ],
+    "without_event_namespaces": [
+      {
+        "outcome": "complete",
+        "result": {
+          "scopes": [
+            "01M47MZVM91EK5APNK3F6MQFPR",
+            "01M47MZVMDP91A23HCY5YXK9V2"
+          ],
+          "after_scopes": false,
+          "waiting_in": "01M47MZVMDP91A23HCY5YXK9V2"
+        }
+      }
+    ]
+  }
+}
