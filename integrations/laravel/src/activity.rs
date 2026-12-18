@@ -86,7 +86,10 @@ async fn in_scope<O, E>(
 where
     E: Into<laravel::Error>,
 {
-    app.scope(handler).await.map_err(activity_failure)
+    // Settle the failure inside the scope. Laravel for Rust 0.4 holds the callback's output
+    // while it runs `context::on_finish` callbacks, and `E` need not be `Send`.
+    app.scope(async move || handler().await.map_err(activity_failure))
+        .await
 }
 
 fn activity_failure(error: impl Into<laravel::Error>) -> Error {
@@ -175,6 +178,49 @@ mod tests {
             failure,
             ActivityError::new("LaravelActivityError", "Laravel activity failed")
         );
+    }
+
+    #[tokio::test]
+    async fn finish_callbacks_run_before_the_attempt_settles() {
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let app = Application::configure().create();
+
+        let result = in_scope(app.clone(), {
+            let log = Arc::clone(&log);
+            async move || -> laravel::Result<&str> {
+                let flushed = Arc::clone(&log);
+                laravel::context::on_finish(move || async move {
+                    flushed.lock().unwrap().push("flushed");
+                    Ok(())
+                });
+                laravel::context::on_finish(|| async {
+                    Err(laravel::Error::msg("synthetic finish diagnostic"))
+                });
+                log.lock().unwrap().push("handled");
+                Ok("charged")
+            }
+        })
+        .await;
+        assert_eq!(result.unwrap(), "charged");
+        assert_eq!(*log.lock().unwrap(), ["handled", "flushed"]);
+
+        let error = in_scope(app, {
+            let log = Arc::clone(&log);
+            async move || -> laravel::Result<()> {
+                let flushed = Arc::clone(&log);
+                laravel::context::on_finish(move || async move {
+                    flushed.lock().unwrap().push("flushed after failure");
+                    Ok(())
+                });
+                Err(ActivityError::new("orders.closed", "Order is closed").into())
+            }
+        })
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(error, Error::ActivityError(failure) if failure.exception_type == "orders.closed")
+        );
+        assert_eq!(log.lock().unwrap().last(), Some(&"flushed after failure"));
     }
 
     #[test]

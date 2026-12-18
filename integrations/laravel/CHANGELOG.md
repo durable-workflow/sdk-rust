@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.9.0
+
+### Changed
+
+- Requires Laravel for Rust 0.4.0. Update the application's `laravel-rust`
+  requirement to `=0.4.0`, keep its framework features, and apply the changes
+  in Laravel for Rust's bundled `docs/upgrade.md`. 0.4.0 makes
+  `laravel::str::Ulid` lowercase and changes some validation attributes, for
+  example. (#569)
+- An activity registered with `register_laravel_activity` or
+  `register_typed_laravel_activity` now runs the `laravel::context::on_finish`
+  and `on_finish_for` callbacks it registers after the handler returns and
+  before the attempt reports its result, so their time counts toward the
+  attempt. Laravel reports a callback's error or panic without changing the
+  activity's result. An attempt that is cancelled before the handler returns
+  drops its pending callbacks.
+
 ## 0.8.0
 
 ### Added

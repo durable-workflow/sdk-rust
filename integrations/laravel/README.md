@@ -32,7 +32,7 @@ cd orders
 cargo add durable-workflow-laravel
 ```
 
-Laravel integration 0.8.0 re-exports Durable Workflow Rust SDK 6.0.0 or later in the 6.x
+Laravel integration 0.9.0 re-exports Durable Workflow Rust SDK 6.0.0 or later in the 6.x
 series as `durable_workflow_laravel::durable_workflow`. A new major release of the core SDK
 would be a breaking change for the integration. Import `durable_workflow_laravel::prelude::*`
 for the common workflow, activity and handler types.
@@ -41,10 +41,10 @@ The optional `payload-protection`, `telemetry` and `metrics-prometheus` features
 corresponding core SDK features. For example, run
 `cargo add durable-workflow-laravel --features payload-protection`.
 
-Integration 0.8.0 requires Laravel for Rust 0.3.0. Update the application's
-`laravel-rust` requirement to `=0.3.0` and keep its framework features, then apply
+Integration 0.9.0 requires Laravel for Rust 0.4.0. Update the application's
+`laravel-rust` requirement to `=0.4.0` and keep its framework features, then apply
 the application changes in the `docs/upgrade.md` guide bundled with Laravel for
-Rust. 0.3.0 replaces `sqlx` with direct database drivers, for example.
+Rust. 0.4.0 makes `laravel::str::Ulid` lowercase, for example.
 The integration needs the same Laravel for Rust version as the application so both
 can share provider and container types.
 
@@ -63,7 +63,7 @@ migration files.
 In a manually created app, add these dependencies if needed.
 
 ```sh
-cargo add laravel-rust@=0.3.0 --rename laravel
+cargo add laravel-rust@=0.4.0 --rename laravel
 cargo add serde --features derive
 ```
 
@@ -111,6 +111,8 @@ for a dynamic JSON handler. An ordinary `laravel::Error` becomes a retryable
 `LaravelActivityError` with the fixed message `Laravel activity failed`. Return an
 `ActivityError` directly or through `laravel::Result` to set the public type, message and retry
 marker yourself. An SDK error for a lost activity claim keeps the SDK's existing settlement.
+Callbacks registered with `laravel::context::on_finish` run after the handler returns and before
+the attempt reports its result. Their errors are reported and don't change that result.
 
 ## Local development
 
