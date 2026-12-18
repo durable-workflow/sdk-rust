@@ -226,9 +226,14 @@ started with `WorkflowContext::start` is that boundary when it is awaited.
 Scoped children carry `cancellation_scope_id`. A delivery that Native holds with
 `cancellation_scope_child_completion_not_established` completes the turn
 without commands, and the child's close wakes the run for the next delivery.
-Local activities and `Abandon` activities are refused in a scope before
-anything is sent. Without the capability, scopes keep returning
-`cancellation_scope_execution_not_supported`.
+Local activities are refused in a scope before anything is sent, and so are
+`Abandon` activities unless `activity_cancellation_policies` lists `abandon`
+(Native 3.67.0, durable-workflow/server#1808, sdk-rust#600). Native's delivery
+leaves an `Abandon` activity running with an `abandoned` receipt and writes
+nothing for it. Awaiting it returns its outcome when history records the
+outcome before `CancellationScopeDelivered`, and the scope's cancellation
+otherwise; replay refuses a scope fence on an `Abandon` activity. Without the
+capability, scopes keep returning `cancellation_scope_execution_not_supported`.
 
 Signal and condition waits join a scope when `member_kinds` lists
 `signal_wait` and `condition_wait` (Native 3.63.0, durable-workflow/server#1808,

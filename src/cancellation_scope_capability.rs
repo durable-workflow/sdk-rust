@@ -6,7 +6,9 @@
 //! registration was confirmed. Signal and condition waits join a scope only
 //! when `member_kinds` lists them (Native 3.63.0, Server #1808), and a scope's
 //! cancellation is delivered at a selection handle only when
-//! `delivery_call_kinds` lists `selection_handle`.
+//! `delivery_call_kinds` lists `selection_handle`. A scoped activity uses the
+//! `abandon` cancellation policy only when `activity_cancellation_policies`
+//! lists it (Native 3.67.0, Server #1808).
 
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -86,9 +88,10 @@ impl ScopeCapability {
         })
     }
 
-    /// Native's current version 1 block (3.63.0 and later), for offline
+    /// Native's current version 1 block (3.67.0 and later), for offline
     /// replay of a cooperative worker: signal and condition waits are
-    /// members, and delivery takes a selection handle.
+    /// members, delivery takes a selection handle, and a scoped activity may
+    /// use `abandon`.
     pub(crate) fn native_v1() -> Self {
         let names = |values: &[&str]| values.iter().map(|value| (*value).to_owned()).collect();
         Self {
@@ -100,7 +103,7 @@ impl ScopeCapability {
                 "signal_wait",
                 "condition_wait",
             ]),
-            activity_policies: names(&["try_cancel", "wait_cancellation_completed"]),
+            activity_policies: names(&["try_cancel", "wait_cancellation_completed", "abandon"]),
             child_policies: names(&["try_cancel", "wait_cancellation_completed", "abandon"]),
             delivery_call_kinds: EARLIER_DELIVERY_CALL_KINDS
                 .iter()
@@ -116,6 +119,13 @@ impl ScopeCapability {
     pub(crate) fn without_wait_members(mut self) -> Self {
         self.member_kinds.remove("signal_wait");
         self.member_kinds.remove("condition_wait");
+        self
+    }
+
+    /// The same block without `abandon` for scoped activities, as Native
+    /// advertised it before 3.67.0.
+    pub(crate) fn without_scoped_abandon(mut self) -> Self {
+        self.activity_policies.remove("abandon");
         self
     }
 
@@ -205,6 +215,7 @@ mod tests {
             capability,
             ScopeCapability::native_v1()
                 .without_wait_members()
+                .without_scoped_abandon()
                 .without_member("local_activity")
                 .without_delivery("selection_handle")
         );
@@ -228,7 +239,10 @@ mod tests {
     #[test]
     fn reads_signal_and_condition_wait_members_from_native_3_63() {
         let capability = ScopeCapability::advertised(&native_3_63()).expect("version 1");
-        assert_eq!(capability, ScopeCapability::native_v1());
+        assert_eq!(
+            capability,
+            ScopeCapability::native_v1().without_scoped_abandon()
+        );
         assert!(capability.admits_member("signal_wait"));
         assert!(capability.admits_member("condition_wait"));
         assert!(capability.delivers_at("signal"));
@@ -243,6 +257,24 @@ mod tests {
         let mut capabilities = native_3_63();
         capabilities["cancellation_scopes"]["delivery_call_kinds"] = json!("selection_handle");
         assert_eq!(ScopeCapability::advertised(&capabilities), None);
+    }
+
+    #[test]
+    fn reads_scoped_abandon_activities_from_native_3_67() {
+        // Server #1808: Native 3.67.0 lists abandon for scoped activities.
+        let mut capabilities = native_3_63();
+        capabilities["cancellation_scopes"]["activity_cancellation_policies"] =
+            json!(["try_cancel", "wait_cancellation_completed", "abandon"]);
+        let capability = ScopeCapability::advertised(&capabilities).expect("version 1");
+        assert_eq!(capability, ScopeCapability::native_v1());
+        assert!(capability.admits_activity_policy("abandon"));
+        assert!(!capability
+            .clone()
+            .without_scoped_abandon()
+            .admits_activity_policy("abandon"));
+        assert!(capability
+            .without_scoped_abandon()
+            .admits_activity_policy("try_cancel"));
     }
 
     #[test]

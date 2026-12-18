@@ -426,9 +426,13 @@ fn admit_member(
                 .get("cancellation_policy")
                 .and_then(Value::as_str)
                 .unwrap_or("try_cancel");
-            if policy == "abandon" {
+            // Native 3.67.0 lists abandon (Server #1808). Earlier Servers
+            // refuse a scoped abandon activity.
+            if policy == "abandon"
+                && !capability.is_some_and(|capability| capability.admits_activity_policy(policy))
+            {
                 return refused(
-                    "a scoped activity can't use CancellationPolicy::Abandon; use TryCancel or WaitCancellationCompleted, or start the activity outside the scope",
+                    "a scoped activity uses CancellationPolicy::Abandon only when the Server lists abandon in cancellation_scopes.activity_cancellation_policies (Native 3.67.0 and later); use TryCancel or WaitCancellationCompleted, or start the activity outside the scope",
                 );
             }
             if let Some(capability) = capability {
@@ -1036,6 +1040,8 @@ mod tests {
             (ScopeMember::Activity, None),
             (ScopeMember::Activity, Some("try_cancel")),
             (ScopeMember::Activity, Some("wait_cancellation_completed")),
+            // Native 3.67.0 lists abandon for scoped activities (Server #1808).
+            (ScopeMember::Activity, Some("abandon")),
             (ScopeMember::Timer, None),
             (ScopeMember::ChildWorkflow, None),
             (ScopeMember::ChildWorkflow, Some("try_cancel")),
@@ -1067,11 +1073,27 @@ mod tests {
             ));
         }
         assert!(refusal(ScopeMember::LocalActivity, None).contains("local activity"));
-        assert!(refusal(ScopeMember::Activity, Some("abandon")).contains("Abandon"));
+        // A Server before Native 3.67.0 does not list abandon.
+        let earlier = ScopeCapability::native_v1().without_scoped_abandon();
+        assert!(matches!(
+            admit_member(ScopeMember::Activity, &command(Some("abandon")), Some(&earlier)),
+            Err(Error::CancellationScopeMemberRefused(detail))
+                if detail.contains("Abandon") && detail.contains("activity_cancellation_policies")
+        ));
+        admit_member(
+            ScopeMember::Activity,
+            &command(Some("try_cancel")),
+            Some(&earlier),
+        )
+        .expect("try_cancel stays admitted");
         // Without the capability the same members are still refused.
         assert!(matches!(
             admit_member(ScopeMember::SignalWait, &command(None), None),
             Err(Error::CancellationScopeMemberRefused(_))
+        ));
+        assert!(matches!(
+            admit_member(ScopeMember::Activity, &command(Some("abandon")), None),
+            Err(Error::CancellationScopeMemberRefused(detail)) if detail.contains("Abandon")
         ));
         let error = Error::CancellationScopeMemberRefused("detail".into());
         assert!(error

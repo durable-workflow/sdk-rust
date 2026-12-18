@@ -1013,6 +1013,18 @@ Keep workflow command order deterministic:
 See the runnable [`workflow_testing`](examples/workflow_testing.rs) example and
 [`workflow_testing` tests](tests/workflow_testing.rs).
 
+`ctx.select(...)` and `ctx.select_keyed(...)` race two durable members, and the
+Server decides which pairs it admits. It lists them in
+`server_capabilities.selection_member_pairs` and refuses any other pair with
+`development_selection_shape_unqualified`. Native 3.67.0 adds a timer racing a
+child workflow, a group of children (`ParallelOperation::group`) or a condition
+wait to the earlier activity/timer, child/signal, child/condition,
+group/signal, group/condition and signal/signal pairs. The losing member keeps
+running: `cancel()` on its handle cancels a losing timer, and a losing child or
+condition wait stays open. A timer that fires while a receipt-ordered condition
+wait is open only makes the timer a candidate. The condition then decides
+first, over the input received before the fire.
+
 ### Choose how a parallel group handles failure
 
 `ctx.parallel(...)` and its `ctx.join(...)` alias return a typed
@@ -2298,9 +2310,13 @@ worker.register_workflow("order", |ctx, _input| async move {
   at the same call. Nothing is raised when the request is made.
 - A run cancellation still reaches every unshielded scope. A scope belongs to
   one run: a continued run starts with none.
-- Local activities and activities with `CancellationPolicy::Abandon` can't
-  join a scope. Workflow code gets `Error::CancellationScopeMemberRefused`
+- Local activities can't join a scope. Workflow code gets
+  `Error::CancellationScopeMemberRefused`
   (`cancellation_scope_member_not_supported: …`) before anything is sent.
+- An activity with `CancellationPolicy::Abandon` joins a scope when the
+  Server's `cancellation_scopes.activity_cancellation_policies` lists
+  `abandon` (Native 3.67.0 and later). On an earlier Server it is refused as
+  above. See [Abandon activities in a scope](#abandon-activities-in-a-scope).
 - Signal and condition waits join a scope when the Server's
   `cancellation_scopes.member_kinds` lists `signal_wait` and `condition_wait`
   (Native 3.63.0 and later). On an earlier Server they are refused as above.
@@ -2368,6 +2384,22 @@ worker.register_workflow("approval", |ctx, _input| async move {
   descriptor hashes from history, and refuses a wait whose scope, timeout or
   cancellation changed.
 - A scoped condition wait doesn't use the condition resolution clock.
+
+#### Abandon activities in a scope
+
+On Native Server 3.67.0 and later, an activity started from a scope's context
+with `CancellationPolicy::Abandon` joins the scope. It needs a finite
+`schedule_to_close_timeout`, as any abandoned activity does. The scope's
+cancellation doesn't stop it: the activity keeps running until its own
+schedule-to-close deadline, and its outcome is recorded as usual.
+
+- Awaiting the activity returns its outcome when history records that outcome
+  before the scope's delivery (`CancellationScopeDelivered`), and
+  `Error::CancellationScopeRequested` otherwise.
+- An outcome recorded after the delivery wakes the run but never changes what
+  the await returned. Replay returns the same result.
+- If the run closes while the activity still runs, Native settles it with the
+  run's close.
 
 #### Cancel a scope from an update
 

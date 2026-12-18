@@ -26,6 +26,34 @@ pub const WAIT_RESOLVED: &str = "tests.rust-scope-wait-resolved";
 pub const WAIT_KEPT: &str = "tests.rust-scope-wait-kept";
 pub const WAIT_SELECTED: &str = "tests.rust-scope-wait-selected";
 pub const WAIT_GROUP: &str = "tests.rust-scope-wait-group";
+pub const ABANDON: &str = "tests.rust-scope-abandon";
+pub const ABANDON_UPDATED: &str = "tests.rust-scope-abandon-update-cancelled";
+pub const ABANDON_ELSEWHERE: &str = "tests.rust-scope-abandon-delivered-elsewhere";
+pub const ABANDONED_ACTIVITY: &str = "tests.rust-scope-abandoned-activity";
+
+/// The task queue of the scoped abandon activities. Only the test's own
+/// activity worker polls it, so the test decides when each one runs.
+pub fn abandoned_queue(queue: &str) -> String {
+    format!("{queue}-abandoned")
+}
+
+fn abandoned_activity(queue: &str) -> ActivityOptions {
+    ActivityOptions::new()
+        .task_queue(abandoned_queue(queue))
+        .schedule_to_close_timeout(Duration::from_secs(60))
+        .cancellation_policy(CancellationPolicy::Abandon)
+}
+
+/// The worker that runs the scoped abandon activities.
+pub fn abandoned_activity_worker(client: &Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client.clone(), abandoned_queue(queue))
+        .worker_id(format!("{queue}-activities"))
+        .poll_timeout(Duration::from_millis(200));
+    worker.register_activity(ABANDONED_ACTIVITY, |_, _| async {
+        Ok(json!("abandoned work done"))
+    });
+    worker
+}
 
 /// The workflow's outcome for one awaited scope member, as a short label.
 pub fn outcome(result: durable_workflow::Result<Value>) -> Value {
@@ -323,6 +351,85 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         let scope = ctx.cancellation_scope_id();
         if let Some(scope) = scope.as_deref() {
             ctx.request_scope_cancellation(scope, Some("group no longer needed"))?;
+        }
+        Ok(json!(scope))
+    });
+    // Server #1808: a scoped activity under Abandon, started and then
+    // awaited after its scope's cancellation. Native's delivery leaves it
+    // running. The await returns its outcome when history records it before
+    // the delivery, and the scope's cancellation otherwise. With input
+    // ["finish"] the run then waits for a `finish` signal outside the scope.
+    let abandon_queue = queue.to_owned();
+    worker.register_workflow(ABANDON, move |ctx, input| {
+        let options = abandoned_activity(&abandon_queue);
+        async move {
+            let scope = ctx.open_cancellation_scope(false).await?;
+            let activity = ctx.start(scope.context().activity_with_options(
+                ABANDONED_ACTIVITY,
+                options,
+                json!([]),
+            ));
+            scope.cancel(Some("no longer needed"))?;
+            let activity = outcome(activity.await);
+            let finish = if input == json!(["finish"]) {
+                Some(ctx.wait_signal("finish").await?)
+            } else {
+                None
+            };
+            let after: u64 = ctx.side_effect(|| 13)?;
+            Ok(json!({"activity": activity, "finish": finish, "after": after, "scope": scope.id()}))
+        }
+    });
+    worker
+        .declare_workflow_signals(ABANDON, &["finish"])
+        .expect("declared signal");
+    // The scope's cancellation is delivered at its timer, the first call
+    // awaited, while the Abandon activity runs. Awaiting the activity then
+    // returns the scope's cancellation, and its result, recorded while the
+    // run waits for `finish`, never changes that.
+    let abandon_queue = queue.to_owned();
+    worker.register_workflow(ABANDON_ELSEWHERE, move |ctx, _| {
+        let options = abandoned_activity(&abandon_queue);
+        async move {
+            let scope = ctx.open_cancellation_scope(false).await?;
+            let activity = ctx.start(scope.context().activity_with_options(
+                ABANDONED_ACTIVITY,
+                options,
+                json!([]),
+            ));
+            let timer = ctx.start(scope.context().sleep(Duration::from_secs(3600)));
+            scope.cancel(Some("no longer needed"))?;
+            let timer = outcome(timer.await.map(|()| Value::Null));
+            let activity = outcome(activity.await);
+            let finish = ctx.wait_signal("finish").await?;
+            Ok(json!({"timer": timer, "activity": activity, "finish": finish, "scope": scope.id()}))
+        }
+    });
+    worker
+        .declare_workflow_signals(ABANDON_ELSEWHERE, &["finish"])
+        .expect("declared signal");
+    // An update cancels the scope while the run awaits a scoped Abandon
+    // activity (sdk-go#424's replay fix: the activity's outcome may land
+    // between the update's request and the delivery).
+    let abandon_queue = queue.to_owned();
+    worker.register_workflow(ABANDON_UPDATED, move |ctx, _| {
+        let options = abandoned_activity(&abandon_queue);
+        async move {
+            let scope = ctx.open_cancellation_scope(false).await?;
+            let activity = outcome(
+                scope
+                    .context()
+                    .activity_with_options(ABANDONED_ACTIVITY, options, json!([]))
+                    .await,
+            );
+            let after: u64 = ctx.side_effect(|| 17)?;
+            Ok(json!({"activity": activity, "after": after, "scope": scope.id()}))
+        }
+    });
+    worker.register_update(ABANDON_UPDATED, "stop", |ctx, _| async move {
+        let scope = ctx.cancellation_scope_id();
+        if let Some(scope) = scope.as_deref() {
+            ctx.request_scope_cancellation(scope, Some("stopped while abandoned work ran"))?;
         }
         Ok(json!(scope))
     });

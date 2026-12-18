@@ -189,6 +189,29 @@ impl WorkflowEnvironment {
                     crate::cancellation_scope_capability::ScopeCapability::without_wait_members,
                 )));
         }
+        // Likewise, a history that records no scoped abandon activity may
+        // come from a Server that refused one (before Native 3.67.0, Server
+        // #1808).
+        let scoped_abandon = history.events().iter().any(|event| {
+            event.event_type == "ActivityScheduled"
+                && event.payload["activity"]["cancellation_policy"] == "abandon"
+                && [
+                    &event.payload["cancellation_scope_id"],
+                    &event.payload["activity"]["cancellation_scope_id"],
+                ]
+                .iter()
+                .any(|scope| scope.as_str().is_some_and(|scope| scope != "root"))
+        });
+        if !scoped_abandon {
+            let scopes = worker
+                .cancellation_scopes
+                .lock()
+                .ok()
+                .and_then(|scopes| scopes.clone());
+            worker.cancellation_scopes = std::sync::Arc::new(std::sync::Mutex::new(scopes.map(
+                crate::cancellation_scope_capability::ScopeCapability::without_scoped_abandon,
+            )));
+        }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();
         let scope_history = if worker.tracked_replay.is_some() || history.export_bundle {

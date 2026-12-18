@@ -63,6 +63,9 @@ mod cancellation_scopes;
 #[path = "replay_regression_corpus/cancellation_scope_queries.rs"]
 mod cancellation_scope_queries;
 
+#[path = "replay_regression_corpus/selection_pairs.rs"]
+mod selection_pairs;
+
 #[path = "replay_regression_corpus/sticky_signal_sequence.rs"]
 mod sticky_signal_sequence;
 
@@ -604,6 +607,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancellation_scope_queries::WORKFLOW_TYPE {
         return cancellation_scope_queries::execute(fixture).await;
+    }
+    if workflow_type == selection_pairs::WORKFLOW_TYPE {
+        return selection_pairs::execute(fixture);
     }
     if workflow_type == sticky_signal_sequence::WORKFLOW_TYPE {
         return sticky_signal_sequence::execute(fixture).await;

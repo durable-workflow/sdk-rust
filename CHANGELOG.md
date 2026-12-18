@@ -2,6 +2,40 @@
 
 ## Unreleased
 
+### Added
+
+- An activity started from a cancellation scope's context can use
+  `CancellationPolicy::Abandon` when the Server lists `abandon` in
+  `cancellation_scopes.activity_cancellation_policies` (Native 3.67.0,
+  Server #1808) ([#600](https://github.com/durable-workflow/sdk-rust/issues/600)).
+  The scope's delivery leaves the activity running until its schedule-to-close
+  timeout. Awaiting it returns its outcome when history records the outcome
+  before the scope's `CancellationScopeDelivered`, and
+  `Error::CancellationScopeRequested` otherwise, whether the delivery landed at
+  the activity or at another call in the scope; an outcome recorded later
+  doesn't change that. On an earlier Server the activity is still refused with
+  `cancellation_scope_member_not_supported`, and offline replay admits it only
+  when history records a scoped `Abandon` activity. Replay refuses a history
+  in which a scope fenced an `Abandon` activity.
+- Native 3.67.0 exports of the selection pairs Server #1808 added (a timer
+  racing a child, a group of children or a condition wait, including a
+  receipt-ordered condition with `SelectionCandidateReady`) and of scoped
+  `Abandon` activities that finish before or after the delivery, or are still
+  running when the run closes, with live tests and replay tests that refuse
+  changed workflows and histories. Rust leaves the pair check to the Server,
+  so the new pairs need no worker change. Replay now checks every
+  `SelectionCandidateReady` against the terminal event it names, including
+  when the condition won.
+
+### Fixed
+
+- A condition wait that lost a selection is no longer evaluated or reopened
+  once the selection has its winner
+  ([#600](https://github.com/durable-workflow/sdk-rust/issues/600)). The worker
+  sent a repeated open for it, which Native accepts and doesn't record, so
+  offline replay of a run whose timer beat a condition failed with
+  `unrecorded_command`.
+
 ## [6.5.3] - 2026-12-18
 
 Replayed queries and update validators work on runs with cancellation scopes
