@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+## [6.5.3] - 2026-12-18
+
+Replayed queries and update validators work on runs with cancellation scopes
+(sdk-rust#595). Histories that 6.5.2 wrote replay unchanged.
+
 ### Fixed
 
 - A replayed query (`register_replayed_query`) on a run with cancellation
