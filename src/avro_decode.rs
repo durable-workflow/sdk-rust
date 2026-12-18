@@ -8,10 +8,14 @@
 //! an explicit stack, and hands Apache Avro only a datum that is well formed
 //! and within the limits. A datum nested deeper than the caller's stack is
 //! known to allow is decoded on a thread with a stack sized for it.
+//!
+//! Encoding recurses through Apache Avro the same way, so the encoder measures
+//! a value's nesting with [`value_depth`], which doesn't recurse either, and
+//! encodes a deep value on such a thread too (sdk-rust#579).
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use crate::{Error, Result};
+use crate::{AvroValue, Error, Result};
 
 /// Limits on the work of decoding one binary Avro Value payload.
 ///
@@ -394,14 +398,16 @@ pub(crate) fn scan_datum(datum: &[u8], limits: AvroDecodeLimits) -> Result<usize
     Ok(deepest)
 }
 
-/// Nesting that Apache Avro may decode on the caller's thread. Each level
-/// costs a few kilobytes of stack in an optimized build and tens of
-/// kilobytes in a debug build, so this stays well within the 2 MiB stack of
-/// a Tokio worker or a test thread.
+/// Nesting that Apache Avro may decode or encode on the caller's thread.
+/// Each level costs a few kilobytes of stack in an optimized build and tens
+/// of kilobytes in a debug build, so this stays well within the 2 MiB stack
+/// of a Tokio worker or a test thread.
 const INLINE_DEPTH: usize = if cfg!(debug_assertions) { 8 } else { 32 };
 
-/// Stack for each level of nesting decoded on a dedicated thread, with
-/// room to spare over what each level was measured to need.
+/// Stack for each level of nesting decoded or encoded on a dedicated thread,
+/// with room to spare over what each level was measured to need. Encoding a
+/// 1,024-level value measured about 5 KiB a level in an optimized build and
+/// 60 KiB in a debug build (sdk-rust#579).
 const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     192 * 1024
 } else {
@@ -410,26 +416,46 @@ const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
 
 const STACK_BASE: usize = 2 * 1024 * 1024;
 
-/// Runs `decode` for a datum with `depth` levels of nesting. Apache Avro
-/// recurses once per level, so a deep datum is decoded on a scoped thread
-/// whose stack is sized for it rather than on the caller's stack, which a
-/// datum within the 1,024 level limit could otherwise overflow.
+/// Which way a value crosses the binary codec. It names the thread a deep
+/// value is handled on and the refusal when that thread can't start.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum Direction {
+    Decode,
+    Encode,
+}
+
+impl Direction {
+    fn verb(self) -> &'static str {
+        match self {
+            Self::Decode => "decode",
+            Self::Encode => "encode",
+        }
+    }
+}
+
+/// Runs `work`, which decodes or encodes a value with `depth` levels of
+/// nesting. Apache Avro recurses once per level to read, write and drop a
+/// datum, so a deep value is handled on a scoped thread whose stack is sized
+/// for it rather than on the caller's stack, which a value within the 1,024
+/// level limit could otherwise overflow.
 pub(crate) fn on_stack_for_depth<T: Send>(
     depth: usize,
-    decode: impl FnOnce() -> Result<T> + Send,
+    direction: Direction,
+    work: impl FnOnce() -> Result<T> + Send,
 ) -> Result<T> {
     if depth <= INLINE_DEPTH {
-        return decode();
+        return work();
     }
     let stack = STACK_BASE + depth * STACK_PER_LEVEL;
+    let verb = direction.verb();
     std::thread::scope(|scope| {
         let worker = std::thread::Builder::new()
-            .name("durable-workflow-avro-decode".to_string())
+            .name(format!("durable-workflow-avro-{verb}"))
             .stack_size(stack)
-            .spawn_scoped(scope, decode)
+            .spawn_scoped(scope, work)
             .map_err(|error| {
                 Error::Codec(format!(
-                    "avro_decode_unavailable: could not start a {stack} byte decode stack for an Avro Value nested {depth} levels deep: {error}"
+                    "avro_{verb}_unavailable: could not start a {stack} byte {verb} stack for an Avro Value nested {depth} levels deep: {error}"
                 ))
             })?;
         match worker.join() {
@@ -437,4 +463,66 @@ pub(crate) fn on_stack_for_depth<T: Send>(
             Err(panic) => std::panic::resume_unwind(panic),
         }
     })
+}
+
+/// Why a value nested deeper than [`AvroDecodeLimits::MAX_DEPTH`] is
+/// refused: the decoder's own refusal at its default limit.
+pub(crate) const NESTING_EXCEEDED: &str =
+    "invalid_payload_framing: Avro Value nesting exceeds 1024 levels";
+
+/// The items still to walk in an open array or map.
+enum Items<'a> {
+    Array(std::slice::Iter<'a, AvroValue>),
+    Map(std::collections::btree_map::Values<'a, String, AvroValue>),
+}
+
+impl<'a> Iterator for Items<'a> {
+    type Item = &'a AvroValue;
+
+    fn next(&mut self) -> Option<&'a AvroValue> {
+        match self {
+            Self::Array(items) => items.next(),
+            Self::Map(values) => values.next(),
+        }
+    }
+}
+
+/// Returns the deepest nesting of arrays and maps in `value`, counted as the
+/// decoder counts it, before the value is encoded (sdk-rust#579).
+///
+/// A value nested more than [`AvroDecodeLimits::MAX_DEPTH`] levels is refused
+/// with the decoder's `invalid_payload_framing` error, since no SDK would
+/// read it back. The walk keeps its own stack of open arrays and maps, which
+/// that limit bounds, so measuring a value never recurses however deep it is.
+pub(crate) fn value_depth(value: &AvroValue) -> Result<usize> {
+    let mut open: Vec<Items<'_>> = Vec::new();
+    let mut deepest = 0;
+    let mut value = value;
+    loop {
+        let items = match value {
+            AvroValue::Array(items) => Some(Items::Array(items.iter())),
+            AvroValue::Map(entries) => Some(Items::Map(entries.values())),
+            _ => None,
+        };
+        if let Some(items) = items {
+            if open.len() >= AvroDecodeLimits::MAX_DEPTH {
+                return Err(Error::Codec(NESTING_EXCEEDED.to_string()));
+            }
+            open.push(items);
+            deepest = deepest.max(open.len());
+        }
+        // The next value is the next item of the innermost open array or
+        // map, after closing every one that has ended.
+        value = loop {
+            let Some(items) = open.last_mut() else {
+                return Ok(deepest);
+            };
+            match items.next() {
+                Some(item) => break item,
+                None => {
+                    open.pop();
+                }
+            }
+        };
+    }
 }

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Fixed
+
+- Encoding a deeply nested value no longer overflows the thread's stack
+  (sdk-rust#579). Since 6.5.0 the SDK decodes payloads nested up to 1,024
+  levels on a 2 MiB Tokio worker thread, but encoding one, for example when a
+  worker returned a value it had received, recursed through Apache Avro once
+  per level and could abort the process. The encoder now measures a value's
+  nesting without recursing and encodes a value nested more than a few levels
+  deep on a thread with a stack sized for it, as the decoder does. Typed
+  values convert to an Avro Value without recursing, and the Avro JSON reader
+  walks a Server answer without recursing. A value nested up to 1,024 levels
+  now encodes on a 2 MiB thread, and a deeper one, which no SDK decodes, is
+  refused with `invalid_payload_framing`, the decoder's error, instead of
+  crashing. Every other value encodes to the same bytes as before.
+
 ## [6.5.0] - 2026-12-18
 
 Hardens binary Avro decoding against payloads that expand into millions of
