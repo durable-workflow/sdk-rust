@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [6.5.1] - 2026-12-18
+
+Encoding a deeply nested value no longer crashes the stack (sdk-rust#579), so
+values the 6.5.0 decoder accepts can also be sent back. Histories that 6.5.0
+wrote replay unchanged.
+
 ### Fixed
 
 - Encoding a deeply nested value no longer overflows the thread's stack
