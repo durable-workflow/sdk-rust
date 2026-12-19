@@ -13,15 +13,17 @@ use durable_workflow::{
     json, CancellationPolicy, Client, CooperativeCancellationOptions, Value, Worker,
     WorkflowHandle, WorkflowResultOptions,
 };
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 use std::time::Duration;
 
 #[path = "cancellation_scope_support/mod.rs"]
 mod support;
 
 use support::{
-    scope_worker, CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT,
-    SIGNALLED, UPDATED, WAIT_CONDITION, WAIT_GROUP, WAIT_KEPT, WAIT_RESOLVED, WAIT_SELECTED,
-    WAIT_SIGNAL,
+    abandoned_activity_worker, scope_worker, ABANDON, ABANDON_ELSEWHERE, ABANDON_UPDATED,
+    CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT, SIGNALLED,
+    UPDATED, WAIT_CONDITION, WAIT_GROUP, WAIT_KEPT, WAIT_RESOLVED, WAIT_SELECTED, WAIT_SIGNAL,
 };
 
 const UNSUPPORTED: &str = "tests.rust-scope-unsupported";
@@ -173,7 +175,7 @@ async fn server_scope_cancellation_reaches_nested_scopes_and_spares_shielded_one
 }
 
 #[tokio::test]
-#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+#[ignore = "requires a Native Server before 3.67.0 that advertises cancellation_scopes"]
 async fn server_scope_refuses_abandoned_activities() {
     let client = client();
     let queue = queue();
@@ -187,7 +189,8 @@ async fn server_scope_refuses_abandoned_activities() {
     println!("refused result: {result}");
     let abandon = result["abandon"]["error"].as_str().unwrap();
     assert!(
-        abandon.starts_with("cancellation_scope_member_not_supported: a scoped activity"),
+        abandon.starts_with("cancellation_scope_member_not_supported: a scoped activity")
+            && abandon.contains("activity_cancellation_policies"),
         "{abandon}"
     );
 }
@@ -1023,4 +1026,429 @@ async fn server_replayed_query_reads_a_run_with_open_and_closed_scopes() {
     assert_eq!(done["phase"], "done", "{done}");
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     ticker.await.unwrap();
+}
+
+/// Tick the Worker until a tick handles no task.
+async fn drain(worker: &Worker) {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            match worker.run_once().await {
+                Ok(0) => break,
+                Ok(_) => {}
+                Err(error) if error.to_string().contains("stale_worker_registration") => {
+                    worker.register().await.expect("re-registration");
+                }
+                Err(error) => panic!("actual Worker tick: {error:?}"),
+            }
+        }
+    })
+    .await
+    .expect("the Worker drained its tasks within 30s");
+}
+
+/// Tick `worker` until the run's history records `kind`.
+async fn tick_until_recorded(
+    worker: &Worker,
+    client: &Client,
+    handle: &WorkflowHandle,
+    kind: &str,
+) -> Value {
+    tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            tick(worker).await;
+            let history = client
+                .export_workflow_history(&handle.workflow_id, handle.run_id.as_deref().unwrap())
+                .await
+                .expect("history export");
+            if !events(&history, kind).is_empty() {
+                return history;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("{kind} within 30s"))
+}
+
+/// The position of the first `kind` event in an export.
+fn position(export: &Value, kind: &str) -> usize {
+    export["history_events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .position(|event| event["type"] == kind || event["event_type"] == kind)
+        .unwrap_or_else(|| panic!("{kind} in {export}"))
+}
+
+/// What every scoped abandon export records: the activity joined the scope
+/// under `abandon` with a schedule-to-close deadline, and Native's delivery
+/// wrote no scope fence for it.
+fn assert_abandoned_delivery(export: &Value, result: &Value) {
+    let scheduled = events(export, "ActivityScheduled");
+    assert_eq!(scheduled.len(), 1, "{export}");
+    let activity = &scheduled[0]["payload"]["activity"];
+    assert_eq!(activity["cancellation_policy"], "abandon", "{export}");
+    assert_eq!(
+        activity["cancellation_scope_id"], result["scope"],
+        "{export}"
+    );
+    assert!(
+        activity["schedule_to_close_deadline_at"].is_string(),
+        "{export}"
+    );
+    assert_eq!(events(export, "CancellationScopeDelivered").len(), 1);
+    assert!(
+        events(export, "ActivityCancelled")
+            .iter()
+            .all(|event| event["payload"].get("cancellation_scope").is_none()),
+        "{export}"
+    );
+}
+
+/// A proxy that holds each scope delivery until the test releases it, so
+/// the abandoned activity can finish between the preparation and the
+/// delivery. Everything else is forwarded unchanged except for connection
+/// close.
+struct DeliveryHold {
+    url: String,
+    held: Arc<AtomicBool>,
+    release: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl DeliveryHold {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        let target = std::env::var("DURABLE_WORKFLOW_SERVER_URL")
+            .unwrap()
+            .strip_prefix("http://")
+            .expect("isolated HTTP Server")
+            .trim_end_matches('/')
+            .to_owned();
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let held = Arc::new(AtomicBool::new(false));
+        let release = Arc::new(AtomicBool::new(false));
+        let stop = Arc::new(AtomicBool::new(false));
+        let (seen, released, stopped) = (held.clone(), release.clone(), stop.clone());
+        let thread = std::thread::spawn(move || {
+            while !stopped.load(Ordering::SeqCst) {
+                let (mut incoming, _) = match listener.accept() {
+                    Ok(pair) => pair,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(2));
+                        continue;
+                    }
+                    Err(error) => panic!("proxy accept: {error}"),
+                };
+                incoming.set_nonblocking(false).unwrap();
+                incoming
+                    .set_read_timeout(Some(Duration::from_secs(10)))
+                    .unwrap();
+                let mut bytes = Vec::new();
+                let end = loop {
+                    let mut buffer = [0; 8192];
+                    let read = incoming.read(&mut buffer).unwrap_or(0);
+                    if read == 0 {
+                        break None;
+                    }
+                    bytes.extend_from_slice(&buffer[..read]);
+                    if let Some(end) = bytes.windows(4).position(|part| part == b"\r\n\r\n") {
+                        let header = String::from_utf8_lossy(&bytes[..end]);
+                        let length = header
+                            .lines()
+                            .find_map(|line| {
+                                let (key, value) = line.split_once(':')?;
+                                key.eq_ignore_ascii_case("content-length")
+                                    .then(|| value.trim().parse::<usize>().unwrap())
+                            })
+                            .unwrap_or(0);
+                        if bytes.len() >= end + 4 + length {
+                            break Some(end);
+                        }
+                    }
+                };
+                let Some(end) = end else {
+                    continue;
+                };
+                let header = String::from_utf8_lossy(&bytes[..end]).into_owned();
+                let path = header.split_whitespace().nth(1).unwrap_or_default();
+                if path.ends_with("/cancellation-scopes/deliver") {
+                    seen.store(true, Ordering::SeqCst);
+                    while !released.load(Ordering::SeqCst) && !stopped.load(Ordering::SeqCst) {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+                let headers = header
+                    .lines()
+                    .filter(|line| !line.to_ascii_lowercase().starts_with("connection:"))
+                    .collect::<Vec<_>>()
+                    .join("\r\n");
+                let mut outgoing = std::net::TcpStream::connect(&target).unwrap();
+                outgoing
+                    .set_read_timeout(Some(Duration::from_secs(30)))
+                    .unwrap();
+                write!(outgoing, "{headers}\r\nConnection: close\r\n\r\n").unwrap();
+                outgoing.write_all(&bytes[end + 4..]).unwrap();
+                let mut response = Vec::new();
+                let _ = outgoing.read_to_end(&mut response);
+                let _ = incoming.write_all(&response);
+            }
+        });
+        Self {
+            url,
+            held,
+            release,
+            stop,
+            thread: Some(thread),
+        }
+    }
+
+    fn client(&self) -> Client {
+        Client::builder(self.url.clone())
+            .token(Some(
+                std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").expect("isolated Server token"),
+            ))
+            .namespace("default")
+            .build()
+            .unwrap()
+    }
+}
+
+impl Drop for DeliveryHold {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(self.url.trim_start_matches("http://"));
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
+/// Server #1808: the abandoned activity completes after the scope's
+/// preparation and before its delivery (the proxy holds the delivery), so
+/// awaiting it returns its result.
+#[tokio::test]
+#[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
+async fn server_scope_abandon_returns_an_outcome_recorded_before_the_delivery() {
+    let client = client();
+    let queue = queue();
+    let hold = DeliveryHold::start();
+    let worker = scope_worker(&hold.client(), &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let activities = abandoned_activity_worker(&client, &queue);
+    activities.register().await.unwrap();
+    let handle = client
+        .start_workflow(ABANDON, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let (stop, task) = ticking(&worker);
+    tokio::time::timeout(Duration::from_secs(30), async {
+        while !hold.held.load(Ordering::SeqCst) {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the Worker delivers the scope's cancellation");
+    tick_until_recorded(&activities, &client, &handle, "ActivityCompleted").await;
+    hold.release.store(true, Ordering::SeqCst);
+    let result = handle
+        .result_selected_run(WorkflowResultOptions::new().timeout(Duration::from_secs(60)))
+        .await
+        .unwrap();
+    stop.store(true, Ordering::SeqCst);
+    task.await.unwrap();
+    println!("abandon held result: {result}");
+    assert_eq!(
+        result["activity"],
+        json!({"ok": "abandoned work done"}),
+        "{result}"
+    );
+    assert_eq!(result["after"], 13, "{result}");
+    let export = export(&client, &handle, "scope-abandon-held").await;
+    assert_abandoned_delivery(&export, &result);
+    assert!(
+        position(&export, "CancellationScopeDeliveryPrepared")
+            < position(&export, "ActivityCompleted")
+    );
+    assert!(
+        position(&export, "ActivityCompleted") < position(&export, "CancellationScopeDelivered")
+    );
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+/// An update cancels the scope while the run awaits the abandoned activity,
+/// and the activity completes before the next workflow task delivers it:
+/// its outcome lies between the update's request and the delivery
+/// (sdk-go#424's replay fix), and awaiting it returns that outcome.
+#[tokio::test]
+#[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
+async fn server_scope_abandon_reads_an_outcome_between_an_update_request_and_the_delivery() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let activities = abandoned_activity_worker(&client, &queue);
+    activities.register().await.unwrap();
+    let handle = client
+        .start_workflow(ABANDON_UPDATED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    tick_until_recorded(&worker, &client, &handle, "ActivityScheduled").await;
+    let update = {
+        let client = client.clone();
+        let workflow = handle.workflow_id.clone();
+        tokio::spawn(async move {
+            client
+                .update_workflow(&workflow, "stop", json!([]), None)
+                .await
+        })
+    };
+    recorded(&client, &handle, "UpdateAccepted").await;
+    tick_until_recorded(&worker, &client, &handle, "UpdateCompleted").await;
+    let scope = update.await.unwrap().expect("the stop update");
+    tick_until_recorded(&activities, &client, &handle, "ActivityCompleted").await;
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("abandon update result: {result}");
+    assert_eq!(scope, result["scope"], "{result}");
+    assert_eq!(
+        result["activity"],
+        json!({"ok": "abandoned work done"}),
+        "{result}"
+    );
+    let export = export(&client, &handle, "scope-abandon-update").await;
+    assert_abandoned_delivery(&export, &result);
+    assert!(
+        position(&export, "ScopeCancellationRequested") < position(&export, "ActivityCompleted")
+    );
+    assert!(
+        position(&export, "ActivityCompleted")
+            < position(&export, "CancellationScopeDeliveryPrepared")
+    );
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+/// The scope's delivery leaves the abandoned activity running, so awaiting
+/// it returns the scope's cancellation. The activity completes later, while
+/// the run waits for a signal outside the scope: its result wakes the run,
+/// which authors nothing new.
+#[tokio::test]
+#[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
+async fn server_scope_abandon_raises_the_cancellation_and_reads_a_later_outcome() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let activities = abandoned_activity_worker(&client, &queue);
+    activities.register().await.unwrap();
+    let handle = client
+        .start_workflow(ABANDON, &queue, &queue, json!(["finish"]))
+        .await
+        .unwrap();
+    tick_until_recorded(&worker, &client, &handle, "SignalWaitOpened").await;
+    tick_until_recorded(&activities, &client, &handle, "ActivityCompleted").await;
+    // The result wakes the run, which authors nothing.
+    drain(&worker).await;
+    client
+        .signal_workflow(&handle.workflow_id, "finish", json!(["done"]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("abandon after result: {result}");
+    assert_eq!(
+        result["activity"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    assert_eq!(result["activity"]["reason"], "no longer needed", "{result}");
+    assert_eq!(result["finish"], json!(["done"]), "{result}");
+    let export = export(&client, &handle, "scope-abandon-after").await;
+    assert_abandoned_delivery(&export, &result);
+    assert!(
+        position(&export, "CancellationScopeDelivered") < position(&export, "ActivityCompleted")
+    );
+    assert!(position(&export, "SignalWaitOpened") < position(&export, "ActivityCompleted"));
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+/// The run closes while the abandoned activity still runs. Native settles
+/// it with the run's close.
+#[tokio::test]
+#[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
+async fn server_scope_abandon_leaves_the_activity_running_when_the_run_closes() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow(ABANDON, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("abandon open result: {result}");
+    assert_eq!(
+        result["activity"]["scope_cancelled"], result["scope"],
+        "{result}"
+    );
+    let export = export(&client, &handle, "scope-abandon-open").await;
+    assert_abandoned_delivery(&export, &result);
+    assert!(events(&export, "ActivityCompleted").is_empty(), "{export}");
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
+}
+
+/// The scope's cancellation is delivered at its timer while the abandoned
+/// activity runs, and the workflow then awaits the activity: it returns the
+/// scope's cancellation. The activity completes later, and replay of the
+/// whole run still returns the cancellation there.
+#[tokio::test]
+#[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
+async fn server_scope_abandon_delivered_at_another_call_raises_the_cancellation() {
+    let client = client();
+    let queue = queue();
+    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
+    worker.register().await.unwrap();
+    let activities = abandoned_activity_worker(&client, &queue);
+    activities.register().await.unwrap();
+    let handle = client
+        .start_workflow(ABANDON_ELSEWHERE, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    tick_until_recorded(&worker, &client, &handle, "SignalWaitOpened").await;
+    tick_until_recorded(&activities, &client, &handle, "ActivityCompleted").await;
+    drain(&worker).await;
+    client
+        .signal_workflow(&handle.workflow_id, "finish", json!(["done"]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    println!("abandon elsewhere result: {result}");
+    for member in ["timer", "activity"] {
+        assert_eq!(
+            result[member]["scope_cancelled"], result["scope"],
+            "{member}: {result}"
+        );
+    }
+    let export = export(&client, &handle, "scope-abandon-elsewhere").await;
+    assert_abandoned_delivery(&export, &result);
+    let delivered = events(&export, "CancellationScopeDelivered");
+    assert_eq!(delivered[0]["payload"]["call_kind"], "timer", "{export}");
+    assert!(
+        position(&export, "CancellationScopeDelivered") < position(&export, "ActivityCompleted")
+    );
+    replays(
+        scope_worker(&client, &queue, CancellationPolicy::TryCancel),
+        export,
+    );
 }

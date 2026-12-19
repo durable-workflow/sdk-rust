@@ -264,6 +264,24 @@ impl ScopeReplay {
     ) -> Result<Self> {
         let canonical =
             CommittedCancellationScopeHistory::read_from(history, run, workflow, source)?;
+        // Server #1808: a scope's delivery never fences an `abandon`
+        // activity, as Native refuses such a history.
+        for scheduled in history.iter().filter(|event| {
+            event.event_type == "ActivityScheduled"
+                && event.payload["activity"]["cancellation_policy"] == "abandon"
+        }) {
+            let sequence = durable_event_sequence(scheduled);
+            if history.iter().any(|event| {
+                event.event_type == "ActivityCancelled"
+                    && event.payload.get("cancellation_scope").is_some()
+                    && durable_event_sequence(event) == sequence
+            }) {
+                return Err(invalid(
+                    sequence.unwrap_or_default(),
+                    "a scope fenced an abandon activity",
+                ));
+            }
+        }
         let mut boundary_states = BTreeMap::new();
         for preparation in canonical.preparations.values() {
             let boundary = &preparation.boundary;
@@ -1029,18 +1047,133 @@ impl WorkflowState {
         index: usize,
         kind: CancellationCallKind,
     ) -> Result<()> {
+        match self.consume_scope_delivery_at(index, kind)? {
+            Some(cancelled) => Err(cancelled),
+            None => Ok(()),
+        }
+    }
+
+    /// Server #1808: a scoped `abandon` activity whose outcome history
+    /// records before the scope's `CancellationScopeDelivered` at it.
+    /// Replay consumes that delivery here, as it would raise it, and the
+    /// await returns the activity's outcome instead of the scope's
+    /// cancellation. An outcome recorded after the delivery never changes
+    /// what the await returned. `Ok(true)` means the delivery was consumed
+    /// and the command cursor moved past the activity.
+    pub(super) fn replay_abandoned_outcome_at(
+        &mut self,
+        index: usize,
+        kind: CancellationCallKind,
+        cancellation_policy: &str,
+    ) -> Result<bool> {
+        if kind != CancellationCallKind::Activity || cancellation_policy != "abandon" {
+            return Ok(false);
+        }
+        let Some(RecordedCommand::CancellationBoundary {
+            sequence,
+            call_kind: CancellationCallKind::Activity,
+            original: Some(_),
+        }) = self.recorded_commands.get(index)
+        else {
+            return Ok(false);
+        };
+        let sequence = *sequence;
+        let Some(delivered) = self
+            .scope_delivery
+            .as_ref()
+            .and_then(|replay| replay.canonical.deliveries.get(&sequence))
+        else {
+            return Ok(false);
+        };
+        let Some(delivered_at) = self
+            .history_events
+            .iter()
+            .position(|event| event.raw["id"] == delivered.event.raw["id"])
+        else {
+            return Ok(false);
+        };
+        let outcome_first = self.history_events[..delivered_at].iter().any(|event| {
+            durable_event_sequence(event) == Some(sequence)
+                && matches!(
+                    event.event_type.as_str(),
+                    "ActivityCompleted"
+                        | "ActivityFailed"
+                        | "ActivityTimedOut"
+                        | "ActivityCancelled"
+                )
+        });
+        if !outcome_first {
+            return Ok(false);
+        }
+        match self.consume_scope_delivery_at(index, kind)? {
+            Some(_) => Ok(true),
+            None => Err(invalid(
+                sequence,
+                "abandoned scoped activity lacks its original delivery",
+            )),
+        }
+    }
+
+    /// Server #1808: whether history records this scoped `abandon`
+    /// activity's outcome after a delivery that reached its scope while the
+    /// activity ran. That outcome never changes what awaiting the activity
+    /// returns: the scope's cancellation.
+    pub(super) fn abandoned_outcome_follows_delivery(&self, sequence: u64) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        let Some(scope) = replay.tree.memberships.get(&sequence) else {
+            return false;
+        };
+        let at = |kinds: &[&str]| {
+            self.history_events.iter().position(|event| {
+                durable_event_sequence(event) == Some(sequence)
+                    && kinds.contains(&event.event_type.as_str())
+            })
+        };
+        let (Some(scheduled), Some(outcome)) = (
+            at(&["ActivityScheduled"]),
+            at(&[
+                "ActivityCompleted",
+                "ActivityFailed",
+                "ActivityTimedOut",
+                "ActivityCancelled",
+            ]),
+        ) else {
+            return false;
+        };
+        replay.canonical.deliveries.values().any(|delivered| {
+            replay
+                .boundary_states
+                .get(delivered.context.scope_id())
+                .is_some_and(|states| states.contains_key(scope))
+                && self
+                    .history_events
+                    .iter()
+                    .position(|event| event.raw["id"] == delivered.event.raw["id"])
+                    .is_some_and(|delivered| scheduled < delivered && delivered < outcome)
+        })
+    }
+
+    /// Consume the committed scope delivery recorded at `index`, if any, and
+    /// return the scope's cancellation that awaiting the call raises.
+    fn consume_scope_delivery_at(
+        &mut self,
+        index: usize,
+        kind: CancellationCallKind,
+    ) -> Result<Option<Error>> {
         let Some(sequence) = self
             .recorded_commands
             .get(index)
             .map(RecordedCommand::sequence)
         else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(replay) = &self.scope_delivery else {
-            return Ok(());
+            return Ok(None);
         };
         let Some(delivered) = replay.canonical.deliveries.get(&sequence).cloned() else {
-            return Ok(());
+            return Ok(None);
         };
         if replay.consumed.contains(&sequence)
             || delivered.boundary.call_kind != kind
@@ -1066,12 +1199,12 @@ impl WorkflowState {
             } else {
                 1
             };
-        Err(Error::CancellationScopeRequested(Box::new(
+        Ok(Some(Error::CancellationScopeRequested(Box::new(
             CancellationScopeRequested {
                 context: active_context.with_replay(cancellation_replay_clock::active_binding()),
                 delivery: delivered.boundary,
             },
-        )))
+        ))))
     }
 }
 

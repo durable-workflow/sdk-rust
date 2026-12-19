@@ -17230,6 +17230,17 @@ impl WorkflowState {
         }
         let recorded_commands = group_condition_reopens_by_member(recorded_commands);
         let selection_markers = recorded_selection_markers(&history)?;
+        // A selection candidate (a child's close or, since Native 3.67.0, a
+        // timer's fire racing a receipt-ordered condition) must name its
+        // exact terminal event, whichever member then won.
+        for group in history
+            .iter()
+            .filter(|event| event.event_type == "SelectionCandidateReady")
+            .filter_map(|event| event.payload["selection_group_id"].as_str())
+            .collect::<BTreeSet<_>>()
+        {
+            condition_input_order::competing_selection(&history, group)?;
+        }
         let recorded_parallel_policies = parallel_policy::Recorded::read(&history)?;
         let cancelled_selection_members = recorded_selection_cancellations(&history)?;
         let recorded_continue_as_new = history
@@ -20972,24 +20983,49 @@ impl ActivityCall {
                             )));
                         }
                     }
-                    if let Err(error) = state.replay_cancellation_at(cursor, call_kind) {
-                        return Poll::Ready(Err(error));
-                    }
-                    match state.prepare_scalar_cancellation(
+                    // Server #1808: a scoped abandon activity that finished
+                    // before its scope's delivery returns its outcome.
+                    let abandoned_outcome = match state.replay_abandoned_outcome_at(
                         cursor,
                         call_kind,
-                        &self.parallel_group_path,
+                        &cancellation_policy,
                     ) {
-                        Ok(true) => {
-                            self.scheduled = true;
-                            self.pending_sequence = (self.parallel_group_path.is_empty()
-                                && !self.local)
-                                .then_some(sequence);
-                            return Poll::Pending;
-                        }
-                        Ok(false) => {}
+                        Ok(consumed) => consumed,
                         Err(error) => return Poll::Ready(Err(error)),
+                    };
+                    if !abandoned_outcome {
+                        if let Err(error) = state.replay_cancellation_at(cursor, call_kind) {
+                            return Poll::Ready(Err(error));
+                        }
+                        match state.prepare_scalar_cancellation(
+                            cursor,
+                            call_kind,
+                            &self.parallel_group_path,
+                        ) {
+                            Ok(true) => {
+                                self.scheduled = true;
+                                self.pending_sequence = (self.parallel_group_path.is_empty()
+                                    && !self.local)
+                                    .then_some(sequence);
+                                return Poll::Pending;
+                            }
+                            Ok(false) => {}
+                            Err(error) => return Poll::Ready(Err(error)),
+                        }
                     }
+                    // A scoped abandon activity that a delivery at another
+                    // call left running is still open here when history
+                    // records its outcome after that delivery: awaiting it
+                    // returns the scope's cancellation, as it did live.
+                    let outcome = if !abandoned_outcome
+                        && cancellation_policy == "abandon"
+                        && self.parallel_group_path.is_empty()
+                        && state.abandoned_outcome_follows_delivery(sequence)
+                    {
+                        None
+                    } else {
+                        outcome
+                    };
                     if outcome.is_some()
                         && !self.local
                         && self.parallel_group_path.is_empty()
@@ -21001,7 +21037,9 @@ impl ActivityCall {
                             }
                         }
                     }
-                    state.command_cursor += 1;
+                    if !abandoned_outcome {
+                        state.command_cursor += 1;
+                    }
                     if let Some(outcome) = outcome {
                         state.consume_replay_sequence(sequence, &self.parallel_group_path);
                         if self.local {
@@ -21587,7 +21625,47 @@ impl Future for ConditionWaitCall {
             return self.poll_ordered_condition(wait, recorded_sequence);
         }
 
+        if recorded_sequence.is_some() && self.selection_resolved()? {
+            // The selection already has its winner, so this open condition
+            // lost (a timer beats a condition since Native 3.67.0, Server
+            // #1808). It stays open: Native records nothing for a repeated
+            // open of a live grouped wait, so replay neither evaluates nor
+            // reopens it.
+            let mut state = self
+                .ctx
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            state.matched_recorded_pending = true;
+            drop(state);
+            self.opened_wait = true;
+            return Poll::Pending;
+        }
+
         self.poll_open_condition(options, recorded_sequence)
+    }
+}
+
+impl ConditionWaitCall {
+    /// Whether this wait is a selection member whose selection has a
+    /// recorded winner.
+    fn selection_resolved(&self) -> Result<bool> {
+        let Some(entry) = self
+            .parallel_group_path
+            .first()
+            .filter(|entry| entry.parallel_group_mode.as_deref() == Some("select"))
+        else {
+            return Ok(false);
+        };
+        let state = self
+            .ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(state
+            .selection_markers
+            .iter()
+            .any(|marker| marker.selection_group_id == entry.parallel_group_id))
     }
 }
 
