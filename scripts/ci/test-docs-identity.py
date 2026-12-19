@@ -51,6 +51,24 @@ class DocumentationIdentity(unittest.TestCase):
                     chrome = rendered.split(f'<!-- dw:{region}:start -->')[1]
                     self.assertIn(link, chrome.split(f'<!-- dw:{region}:end -->')[0])
 
+    def test_sdk_links_in_shared_order(self):
+        identity.prepare(self.root)
+        sdk_links = [
+            'href="https://go.durable-workflow.com/">Go<',
+            'href="https://php.durable-workflow.com/">PHP<',
+            'href="https://python.durable-workflow.com/">Python<',
+            'href="/" aria-current="page">Rust',
+            'href="https://typescript.durable-workflow.com/">TypeScript<',
+        ]
+        for page in (self.root / 'index.html', self.api):
+            rendered = page.read_text()
+            for region in ('header', 'footer'):
+                with self.subTest(page=page.name, region=region):
+                    chrome = rendered.split(f'<!-- dw:{region}:start -->')[1].split(f'<!-- dw:{region}:end -->')[0]
+                    positions = [chrome.find(link) for link in sdk_links]
+                    self.assertNotIn(-1, positions)
+                    self.assertEqual(positions, sorted(positions))
+
     def test_redirects_remain_untouched(self):
         redirect = self.root / 'redirect.html'
         original = '<meta http-equiv="refresh" content="0;URL=api.html">'
