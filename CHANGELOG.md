@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [6.6.0] - 2026-12-19
+
+Activities in a cancellation scope can use `abandon` on Native 3.67.0 and
+later, and selections can race a child, a group of children or a condition
+against a timer (sdk-rust#600). Histories that 6.5.3 wrote replay unchanged.
+
 ### Added
 
 - An activity started from a cancellation scope's context can use
