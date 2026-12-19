@@ -61,5 +61,5 @@ jobs:
           path: |
             ${{ runner.temp }}/worker-lifecycle/5.5.0.log
             ${{ runner.temp }}/worker-lifecycle/candidate.json
-            ${{ runner.temp }}/worker-lifecycle/6.5.3.json
+            ${{ runner.temp }}/worker-lifecycle/6.6.0.json
           if-no-files-found: error
