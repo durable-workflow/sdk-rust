@@ -89,6 +89,75 @@ async fn a_generated_key_is_sent_and_returned() {
     assert_eq!(body["closed_run_policy"], "reject");
     assert_eq!(body.get("execution_timeout_seconds"), None);
     assert_eq!(body.get("run_timeout_seconds"), None);
+    assert_eq!(body.get("memo"), None);
+    assert_eq!(body.get("search_attributes"), None);
+}
+
+#[tokio::test]
+async fn the_start_half_carries_the_memo_and_search_attributes() {
+    let (client, requests) = server(vec![
+        cluster(),
+        (201, json!({"start_outcome": "started_new"})),
+    ])
+    .await;
+
+    client
+        .signal_with_start(
+            "orders.entity",
+            "orders",
+            "order-1",
+            "changed",
+            Vec::<i64>::new(),
+            vec![3],
+            SignalWithStartOptions::new().start(
+                WorkflowStartOptions::new()
+                    .memo("channel", "web")
+                    .search_attributes(
+                        crate::SearchAttributeUpdate::new()
+                            .keyword("Region", "eu-west")
+                            .unwrap(),
+                    ),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let requests = requests.await.unwrap();
+    let body: Value = serde_json::from_str(&requests[1].body).unwrap();
+    assert_eq!(body["memo"], json!({"channel": "web"}));
+    assert_eq!(body["search_attributes"], json!({"Region": "eu-west"}));
+}
+
+#[tokio::test]
+async fn a_search_attribute_delete_is_refused_before_sending() {
+    let (client, requests) = server(vec![]).await;
+    let error = client
+        .signal_with_start(
+            "orders.entity",
+            "orders",
+            "order-1",
+            "changed",
+            Vec::<i64>::new(),
+            vec![3],
+            SignalWithStartOptions::new().start(
+                WorkflowStartOptions::new().search_attributes(
+                    crate::SearchAttributeUpdate::new()
+                        .delete("Region")
+                        .unwrap(),
+                ),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(
+            &error,
+            Error::InvalidSearchAttributeUpdate(crate::SearchAttributeUpdateError::DeleteAtStart(key))
+                if key == "Region"
+        ),
+        "{error:?}"
+    );
+    assert!(requests.await.unwrap().is_empty());
 }
 
 #[tokio::test]

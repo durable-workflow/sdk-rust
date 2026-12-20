@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+### Added
+
+- `WorkflowStartOptions` sets the memo and search attributes of the run a
+  start creates ([#608](https://github.com/durable-workflow/sdk-rust/issues/608)).
+  `memo(key, value)` adds a memo entry and `search_attributes(update)` adds the
+  values of a typed `SearchAttributeUpdate`; both are also public fields.
+  `start_workflow_with_options`, `start_workflow_with_duplicate_policy` and
+  `signal_with_start` send them as the Server's `memo` and `search_attributes`
+  start fields, each only when it has an entry, so a describe or a visibility
+  query sees them before the run's first workflow task. The Go, PHP, Python
+  and TypeScript SDKs set the same fields. A search-attribute delete has no
+  meaning at start and is refused with the new
+  `SearchAttributeUpdateError::DeleteAtStart` before anything is sent. A start
+  that returns an open run keeps that run's memo and search attributes.
+
 ## [6.6.0] - 2026-12-19
 
 Activities in a cancellation scope can use `abandon` on Native 3.67.0 and
