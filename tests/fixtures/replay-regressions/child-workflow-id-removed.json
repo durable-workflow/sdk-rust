@@ -1,0 +1,15 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-child-workflow-id-removed",
+  "description": "Native records the explicit child workflow ID a parent requested as ChildWorkflowScheduled.requested_child_id (server child-start-turn contract). The current parent code starts the same child with a Server-assigned ID, so replay must refuse the history with child_workflow_id_changed instead of treating the call as unchanged. (sdk-rust#610)",
+  "protocol_version": "1.20",
+  "bindings": ["rust"],
+  "workflow": {"type": "corpus.child-policy-author", "input": [], "payload_codec": "avro"},
+  "history": [
+    {"event_type": "ChildWorkflowScheduled", "payload": {"sequence": 1, "child_workflow_type": "child", "child_workflow_instance_id": "order-42-shipment", "requested_child_id": "order-42-shipment", "parent_close_policy": "abandon", "cancellation_policy": "abandon"}}
+  ],
+  "command_sequence": [{"type": "complete_workflow", "result": "unreachable"}],
+  "expected": {"type": "complete_workflow", "result": "unreachable"},
+  "expected_failure": "child_workflow_id_changed"
+}

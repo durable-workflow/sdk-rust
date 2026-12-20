@@ -28,6 +28,22 @@
   `instance_not_found`, each as `Error::WorkflowCommandRejected`.
   `WorkflowCommandKind` gains `Repair`. The PHP and Python clients have the
   same call.
+- `ChildWorkflowOptions::workflow_id` gives a child workflow an explicit ID
+  instead of one the Server assigns
+  ([#610](https://github.com/durable-workflow/sdk-rust/issues/610)), for single
+  children and parallel group members. The SDK sends it as the
+  `start_child_workflow` command's `workflow_id`, checked first against the
+  Server's rule (1 to 128 ASCII letters, digits or `._:-`, and not `.` or `..`)
+  with `Error::InvalidChildWorkflowOptions`. When the Server that delivered the
+  task doesn't advertise `child_workflow_explicit_id`, the call returns the new
+  `Error::ChildWorkflowExplicitIdUnavailable`, nothing is sent, and the worker
+  fails the workflow task. An ID that already names a workflow is refused by
+  the Server with `409 child_workflow_id_unavailable`, which rolls back the
+  completion; the worker then fails that workflow task with the same reason
+  and keeps running instead of stopping. Replay compares the ID with the recorded
+  `ChildWorkflowScheduled.requested_child_id` and refuses a change with
+  `child_workflow_id_changed`; histories without an explicit ID replay as
+  before. The PHP, Python and TypeScript SDKs set the same field.
 
 ## [6.6.0] - 2026-12-19
 
