@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## [6.7.0] - 2026-12-20
+
+Starts can set the memo and search attributes, a parent can give a child
+workflow an explicit workflow ID, and the client can repair a run
+(sdk-rust#608, #610, #611). Histories that 6.6.0 wrote replay unchanged.
+
 ### Added
 
 - `WorkflowStartOptions` sets the memo and search attributes of the run a
