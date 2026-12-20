@@ -78,6 +78,7 @@ mod update_outcome;
 mod update_replay;
 mod update_scope;
 mod update_validation;
+mod version_usage;
 mod wire_time;
 mod worker_capacity;
 mod worker_payload;
@@ -88,6 +89,10 @@ mod workflow_turn_replay;
 pub use update_validation::{
     UpdateRejection, UpdateValidatorRejected, UPDATE_VALIDATION_WORKER_FAILED,
     UPDATE_VALIDATOR_REJECTED,
+};
+pub use version_usage::{
+    VersionUsageCounts, VersionUsageOptions, VersionUsagePage, VersionUsageRun, VersionUsageState,
+    VersionUsageUnknownReason, WORKFLOW_VERSION_USAGE_CAPABILITY,
 };
 pub use workflow_logging::{WorkflowLogger, WorkflowReplayState};
 
@@ -654,6 +659,20 @@ pub enum Error {
     /// was started. See [`TimeoutCleanupNotSupported`].
     #[error("{0}")]
     TimeoutCleanupNotSupported(Box<TimeoutCleanupNotSupported>),
+    /// [`VersionUsageOptions`] broke the Server's limits. Nothing was sent.
+    #[error("invalid version usage options: {0}")]
+    InvalidVersionUsageOptions(String),
+    /// The connected Server does not advertise `workflow_version_usage`, so
+    /// [`Client::workflow_version_usage`] can't read open-run version usage.
+    /// Only the discovery request was sent.
+    #[error(
+        "workflow_version_usage_unavailable: the connected Server does not advertise workflow_version_usage; open-run version usage can't be read"
+    )]
+    WorkflowVersionUsageUnavailable,
+    /// A version-usage answer didn't match the query, or its counts, order or
+    /// continuation didn't hold together. No page is returned for it.
+    #[error("invalid_version_usage: {0}")]
+    InvalidVersionUsageResponse(String),
     #[error("invalid workflow memo update: {0}")]
     InvalidMemoUpdate(String),
     #[error(
@@ -26564,6 +26583,7 @@ mod tests {
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;
+    mod version_usage;
     mod worker_capacity;
     mod worker_session;
     mod worker_transient_outage;

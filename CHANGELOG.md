@@ -22,6 +22,20 @@
   allowance, sent as the `start_child_workflow` command's
   `timeout_cleanup_seconds` and checked against the child's own timeouts with
   `Error::InvalidChildWorkflowOptions`.
+- `Client::workflow_version_usage` reads Native's open-run version usage
+  (`GET /api/workflow-version-usage`)
+  ([#609](https://github.com/durable-workflow/sdk-rust/issues/609)): for one
+  workflow type and change ID, the counts of open runs that recorded a version
+  below a proposed minimum (`Legacy`), at or above it (`Current`) or no usable
+  decision (`Unknown`, with `marker_absent`, `history_unavailable` or
+  `history_invalid`), and one page of those runs in run-ID order.
+  `VersionUsageOptions` takes the state filter, a page size of 1 to 200 and
+  the page token. The client checks the options first
+  (`Error::InvalidVersionUsageOptions`) and the `workflow_version_usage`
+  capability next (`Error::WorkflowVersionUsageUnavailable`). It refuses an
+  answer that doesn't match the query or whose counts, order or token don't
+  hold together (`Error::InvalidVersionUsageResponse`). The Go and PHP clients
+  have the same read.
 
 ## [6.7.0] - 2026-12-20
 
