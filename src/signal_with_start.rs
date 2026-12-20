@@ -6,6 +6,7 @@
 //! cannot close in between. Every refusal is atomic: nothing is started,
 //! signalled or reserved.
 
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,8 @@ impl ClosedRunPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SignalWithStartOptions {
-    /// Deadlines for a run the intake starts. A reused open run keeps its own.
+    /// Deadlines, memo and search attributes for a run the intake starts. A
+    /// reused open run keeps its own.
     pub start: WorkflowStartOptions,
     pub open_run_policy: OpenRunPolicy,
     pub closed_run_policy: ClosedRunPolicy,
@@ -122,6 +124,11 @@ pub(super) struct AtomicStart {
     execution_timeout_seconds: u64,
     #[serde(default, skip_serializing_if = "is_zero")]
     run_timeout_seconds: u64,
+    // Prepared commands written before 6.7.0 have neither field.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    memo: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    search_attributes: BTreeMap<String, Value>,
     duplicate_policy: OpenRunPolicy,
     closed_run_policy: ClosedRunPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -144,6 +151,8 @@ impl AtomicStart {
             task_queue: task_queue.into(),
             execution_timeout_seconds: options.start.execution_timeout_seconds,
             run_timeout_seconds: options.start.run_timeout_seconds,
+            memo: options.start.memo.clone(),
+            search_attributes: options.start.search_attributes.clone(),
             duplicate_policy: options.open_run_policy,
             closed_run_policy: options.closed_run_policy,
             business_key: options.business_key.clone(),
@@ -155,6 +164,8 @@ impl AtomicStart {
         WorkflowStartOptions {
             execution_timeout_seconds: self.execution_timeout_seconds,
             run_timeout_seconds: self.run_timeout_seconds,
+            memo: self.memo.clone(),
+            search_attributes: self.search_attributes.clone(),
         }
         .validate()
     }

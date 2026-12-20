@@ -1221,6 +1221,10 @@ pub enum SearchAttributeUpdateError {
     InvalidDateTime(String),
     #[error("search-attribute update exceeds the 65536-byte protocol limit")]
     PayloadTooLarge,
+    /// A workflow start named an attribute to delete. A new run has no
+    /// search attributes to remove.
+    #[error("search attribute {0:?} can't be deleted when a workflow starts; set a value or leave it out")]
+    DeleteAtStart(String),
 }
 
 /// One public typed search-attribute value.
@@ -1529,7 +1533,7 @@ pub struct WorkflowCommandOptions {
     pub request_id: Option<String>,
 }
 
-/// Server-enforced timeout policy for a workflow start.
+/// Server-enforced timeouts, memo and search attributes for a workflow start.
 ///
 /// Each timeout defaults to zero, which omits it from the request. Server may
 /// apply a namespace limit. Without a limit, an omitted timeout is unbounded.
@@ -1538,6 +1542,26 @@ pub struct WorkflowCommandOptions {
 /// only bounds how long the caller waits. A server deadline produces a terminal
 /// [`Error::WorkflowTimedOut`] outcome whose reason is `execution_timeout` or
 /// `run_timeout`.
+///
+/// The memo and search attributes are recorded with the run the request
+/// starts, so a describe or a visibility query sees them from the start. Each
+/// is sent only when it has an entry. A start that returns an open run under
+/// [`OpenRunPolicy::UseExisting`] leaves that run's memo and search attributes
+/// unchanged.
+///
+/// ```
+/// use durable_workflow::{json, SearchAttributeUpdate, WorkflowStartOptions};
+///
+/// let options = WorkflowStartOptions::new()
+///     .memo("customer", json!({"name": "Grace", "tier": "gold"}))
+///     .search_attributes(
+///         SearchAttributeUpdate::new()
+///             .keyword("Region", "eu-west")?
+///             .int("Priority", 2)?,
+///     );
+/// assert_eq!(options.search_attributes["Region"], "eu-west");
+/// # Ok::<(), durable_workflow::SearchAttributeUpdateError>(())
+/// ```
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkflowStartOptions {
@@ -1545,6 +1569,21 @@ pub struct WorkflowStartOptions {
     pub execution_timeout_seconds: u64,
     /// Time allowed for each run, or zero to omit.
     pub run_timeout_seconds: u64,
+    /// Memo entries for the new run, sent as the start's `memo` object.
+    ///
+    /// A memo is returned by describe and list calls but is not indexed. The
+    /// Server takes at most 100 entries whose keys are 1 to 64 ASCII letters,
+    /// digits or `._:-` and not integers, and refuses others with
+    /// `workflow_memo_validation_failed`. A `null` value is dropped.
+    pub memo: BTreeMap<String, Value>,
+    /// Search attributes for the new run, sent as the start's
+    /// `search_attributes` object, as JSON values.
+    ///
+    /// They are indexed so visibility queries find the run. The Server
+    /// checks each value against the attribute's registered type and refuses
+    /// a mismatch, or a key that doesn't start with a letter and contain only
+    /// letters, digits and underscores, with `validation_failed`.
+    pub search_attributes: BTreeMap<String, Value>,
 }
 
 impl WorkflowStartOptions {
@@ -1564,6 +1603,29 @@ impl WorkflowStartOptions {
         self
     }
 
+    /// Add one memo entry for the new run, replacing an earlier value for
+    /// the same key.
+    pub fn memo(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
+        self.memo.insert(key.into(), value.into());
+        self
+    }
+
+    /// Add the attributes of a typed [`SearchAttributeUpdate`] to the new
+    /// run's search attributes, replacing earlier values for the same keys.
+    ///
+    /// The update has already checked each key and value. A start sends only
+    /// the values; the Server types each one by the attribute's registration.
+    /// A run has no attributes to remove when it starts, so an attribute set
+    /// with [`SearchAttributeUpdate::delete`] is refused with
+    /// [`SearchAttributeUpdateError::DeleteAtStart`] before the request is
+    /// sent.
+    pub fn search_attributes(mut self, attributes: SearchAttributeUpdate) -> Self {
+        for (key, value) in attributes.attributes {
+            self.search_attributes.insert(key, value.into_json());
+        }
+        self
+    }
+
     fn validate(&self) -> Result<()> {
         if self.execution_timeout_seconds != 0
             && self.run_timeout_seconds > self.execution_timeout_seconds
@@ -1572,8 +1634,26 @@ impl WorkflowStartOptions {
                 "run_timeout_seconds cannot exceed execution_timeout_seconds".to_string(),
             ));
         }
+        if let Some((key, _)) = self
+            .search_attributes
+            .iter()
+            .find(|(_, value)| value.is_null())
+        {
+            return Err(SearchAttributeUpdateError::DeleteAtStart(key.clone()).into());
+        }
 
         Ok(())
+    }
+
+    /// Add the memo and search attributes to a start request body, each only
+    /// when it has an entry.
+    fn write_metadata(&self, body: &mut Value) {
+        if !self.memo.is_empty() {
+            body["memo"] = json!(self.memo);
+        }
+        if !self.search_attributes.is_empty() {
+            body["search_attributes"] = json!(self.search_attributes);
+        }
     }
 }
 
@@ -4497,7 +4577,8 @@ impl Client {
         .await
     }
 
-    /// Start a workflow with optional Server-enforced execution and run deadlines.
+    /// Start a workflow with Server-enforced execution and run deadlines, a
+    /// memo and search attributes, each sent only when set in `options`.
     pub async fn start_workflow_with_options<T: Serialize>(
         &self,
         workflow_type: &str,
@@ -4583,6 +4664,7 @@ impl Client {
         if options.run_timeout_seconds != 0 {
             body["run_timeout_seconds"] = json!(options.run_timeout_seconds);
         }
+        options.write_metadata(&mut body);
         let body = self.with_observability_context(body);
 
         let data: Value = self
@@ -38681,6 +38763,129 @@ mod tests {
             .to_string()
             .contains("run_timeout_seconds cannot exceed execution_timeout_seconds"));
         assert_eq!(server.request_count("/api/workflows"), 5);
+    }
+
+    #[tokio::test]
+    async fn workflow_start_options_send_the_memo_and_search_attributes_only_when_set() {
+        let server = MockWorkerServer::start();
+        let client = Client::builder(server.base_url())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+
+        client
+            .start_workflow_with_options(
+                "rust.metadata",
+                "rust-metadata",
+                "wf-no-metadata",
+                WorkflowStartOptions::new(),
+                (),
+            )
+            .await
+            .expect("start without metadata");
+        let options = WorkflowStartOptions::new()
+            .memo("customer", json!({"name": "Grace", "tier": "gold"}))
+            .memo("channel", "web")
+            .memo("channel", "mobile")
+            .search_attributes(
+                SearchAttributeUpdate::new()
+                    .keyword("Region", " eu-west ")
+                    .unwrap()
+                    .int("Priority", 2)
+                    .unwrap()
+                    .bool("Expedited", true)
+                    .unwrap()
+                    .float("Total", 12.5)
+                    .unwrap()
+                    .keyword_list("Tags", ["new", "gift"])
+                    .unwrap()
+                    .datetime("PromisedAt", "2026-12-24T09:00:00Z")
+                    .unwrap(),
+            )
+            .search_attributes(SearchAttributeUpdate::new().int("Priority", 1).unwrap());
+        client
+            .start_workflow_with_options(
+                "rust.metadata",
+                "rust-metadata",
+                "wf-metadata",
+                options.clone(),
+                (),
+            )
+            .await
+            .expect("start with metadata");
+        client
+            .start_workflow_with_duplicate_policy(
+                "rust.metadata",
+                "rust-metadata",
+                "wf-metadata-policy",
+                options,
+                OpenRunPolicy::UseExisting,
+                (),
+            )
+            .await
+            .ok();
+
+        let bodies = server.request_bodies("/api/workflows");
+        assert_eq!(bodies.len(), 3);
+        assert_eq!(bodies[0].get("memo"), None);
+        assert_eq!(bodies[0].get("search_attributes"), None);
+        for body in &bodies[1..] {
+            assert_eq!(
+                body["memo"],
+                json!({"customer": {"name": "Grace", "tier": "gold"}, "channel": "mobile"})
+            );
+            assert_eq!(
+                body["search_attributes"],
+                json!({
+                    "Region": "eu-west",
+                    "Priority": 1,
+                    "Expedited": true,
+                    "Total": 12.5,
+                    "Tags": ["new", "gift"],
+                    "PromisedAt": "2026-12-24T09:00:00Z",
+                })
+            );
+        }
+        assert_eq!(bodies[2]["duplicate_policy"], "use-existing");
+
+        let deleted = client
+            .start_workflow_with_options(
+                "rust.metadata",
+                "rust-metadata",
+                "wf-delete",
+                WorkflowStartOptions::new()
+                    .search_attributes(SearchAttributeUpdate::new().delete("Region").unwrap()),
+                (),
+            )
+            .await
+            .expect_err("a delete at start is refused");
+        assert!(
+            matches!(
+                &deleted,
+                Error::InvalidSearchAttributeUpdate(SearchAttributeUpdateError::DeleteAtStart(key))
+                    if key == "Region"
+            ),
+            "{deleted:?}"
+        );
+        let mut direct = WorkflowStartOptions::new();
+        direct
+            .search_attributes
+            .insert("Region".into(), Value::Null);
+        assert!(matches!(
+            client
+                .start_workflow_with_options(
+                    "rust.metadata",
+                    "rust-metadata",
+                    "wf-null",
+                    direct,
+                    ()
+                )
+                .await,
+            Err(Error::InvalidSearchAttributeUpdate(
+                SearchAttributeUpdateError::DeleteAtStart(_)
+            ))
+        ));
+        assert_eq!(server.request_count("/api/workflows"), 3);
     }
 
     async fn terminal_error(client: &Client, workflow_id: &str, run_id: Option<&str>) -> Error {

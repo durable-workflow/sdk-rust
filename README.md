@@ -113,6 +113,45 @@ ordinary worker registration does not enable it.
 - Activity options cover retries, start-to-close, schedule-to-start,
   schedule-to-close, heartbeat timeouts, cancellation, and heartbeats.
 
+### Start options
+
+`WorkflowStartOptions` sets the Server-enforced execution and run timeouts,
+the memo and the search attributes of the run a start creates. Pass it to
+`start_workflow_with_options`, `start_workflow_with_duplicate_policy` or,
+through `SignalWithStartOptions::start`, to `signal_with_start`. Each field is
+sent only when set. Because the Server records the memo and search attributes
+with the start, a describe or a visibility query sees them before the run's
+first workflow task.
+
+```rust,no_run
+# async fn start(client: &durable_workflow::Client) -> Result<(), Box<dyn std::error::Error>> {
+use durable_workflow::{json, SearchAttributeUpdate, WorkflowStartOptions};
+
+let options = WorkflowStartOptions::new()
+    .execution_timeout_seconds(3600)
+    .memo("customer", json!({"name": "Grace", "tier": "gold"}))
+    .search_attributes(
+        SearchAttributeUpdate::new()
+            .keyword("Region", "eu-west")?
+            .int("Priority", 2)?,
+    );
+let handle = client
+    .start_workflow_with_options("orders.checkout", "orders", "order-42", options, json!([]))
+    .await?;
+# let _ = handle;
+# Ok(())
+# }
+```
+
+A memo is returned by describe and list calls but is not indexed. Search
+attributes are indexed: the Server checks each value against the attribute's
+registered type and refuses a mismatch with HTTP 422. A start sends only the
+values, so `SearchAttributeUpdate::delete` is refused with
+`SearchAttributeUpdateError::DeleteAtStart` before anything is sent. A start
+that returns an open run under `OpenRunPolicy::UseExisting` leaves that run's
+memo and search attributes as they were. Workflow code changes both later with
+`WorkflowContext::upsert_memo` and `upsert_search_attributes`.
+
 ### Protected client and worker payloads
 
 Enable the Rust `payload-protection` feature and set an application-held
