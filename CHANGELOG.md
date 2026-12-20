@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+## [6.8.0] - 2026-12-20
+
+A start or child can reserve time for cleanup before its timeout, the client
+can check which open runs still use a version branch, and a schedule client
+creates and manages schedules
+([#609](https://github.com/durable-workflow/sdk-rust/issues/609)). Histories
+that 6.7.0 wrote replay unchanged.
+
 ### Added
 
 - `WorkflowStartOptions::timeout_cleanup_seconds` reserves the last part of a
