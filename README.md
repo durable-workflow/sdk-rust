@@ -1315,6 +1315,51 @@ worker.register_workflow("reports.daily", |ctx, _input| async move {
 A continue-as-new successor keeps its predecessor's origin when the Server
 copies `ScheduleTriggered` into it (native Server 3.5.0 and later).
 
+## Name a child workflow
+
+By default the Server assigns a child workflow's ID. Give the child a
+business-derived ID with `ChildWorkflowOptions::workflow_id`, so other code
+can signal, query or describe it without reading the ID from the parent:
+
+```rust,no_run
+# use durable_workflow::{json, ChildWorkflowOptions, Worker};
+# fn configure(worker: &mut Worker) {
+worker.register_workflow("orders.parent", |ctx, input| async move {
+    let order = input[0].as_str().unwrap_or_default().to_string();
+    let shipment = ctx
+        .start_child_workflow(
+            "orders.ship",
+            ChildWorkflowOptions::new("shipping").workflow_id(format!("{order}-shipment")),
+            json!([order]),
+        )
+        .await?;
+    Ok(json!({"shipment": shipment.child.workflow_id, "result": shipment.result}))
+});
+# }
+```
+
+The ID follows the client start rule: 1 to 128 ASCII letters, digits or
+`._:-`, and not `.` or `..`. Any other ID is refused with
+`Error::InvalidChildWorkflowOptions` before anything is sent. The child runs in
+the parent's namespace and keeps the ID across retries and continue-as-new;
+the Server still generates each run ID. Parallel group members take the same
+option.
+
+The Server must advertise `child_workflow_explicit_id`, as Native does.
+Otherwise the call returns `Error::ChildWorkflowExplicitIdUnavailable`,
+nothing is sent, and the worker fails the workflow task rather than the run.
+An ID that already names a workflow in the namespace, open or closed, is
+refused with HTTP 409 `child_workflow_id_unavailable`: the Server rolls back
+the whole workflow task completion, so nothing is recorded. The worker fails
+that workflow task with reason `child_workflow_id_unavailable` and keeps
+running, and the run stays open while its retried task meets the same
+conflict. Use IDs that are unique to the call.
+
+The Server records the requested ID as `requested_child_id` on
+`ChildWorkflowScheduled`. Replay compares it with the code's ID, so adding,
+removing or changing the ID of a child that history already records fails
+with `child_workflow_id_changed`. Guard such a change with a patch.
+
 ## Signal another workflow
 
 `ctx.signal_external_workflow(workflow_id, signal_name, args)` signals another

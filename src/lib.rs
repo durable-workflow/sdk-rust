@@ -301,6 +301,7 @@ const MISSING_TASK_PAYLOAD_CODEC: &str = "\0missing-task-payload-codec";
 const NULL_TASK_PAYLOAD_CODEC: &str = "\0null-task-payload-codec";
 const NON_STRING_TASK_PAYLOAD_CODEC: &str = "\0non-string-task-payload-codec";
 const MAX_MEMO_ENTRIES: usize = 100;
+const CHILD_WORKFLOW_ID_UNAVAILABLE: &str = "child_workflow_id_unavailable";
 const MAX_MEMO_VALUE_SIZE_BYTES: usize = 10_240;
 const MAX_MEMO_TOTAL_SIZE_BYTES: usize = 65_536;
 
@@ -657,6 +658,17 @@ pub enum Error {
         "signal_external_workflow_unavailable: the connected Server does not advertise the signal_external_workflow workflow command; nothing was submitted"
     )]
     SignalExternalWorkflowUnavailable,
+    /// A child workflow set [`ChildWorkflowOptions::workflow_id`], but the
+    /// Server that delivered the task does not advertise
+    /// `child_workflow_explicit_id`. Nothing was
+    /// submitted. Returned to workflow code from
+    /// [`WorkflowContext::start_child_workflow`] and parallel child members;
+    /// if the workflow returns it, the worker fails the workflow task (not the
+    /// run), so a worker connected to a capable Server can retry it.
+    #[error(
+        "child_workflow_explicit_id_unavailable: the connected Server does not advertise child_workflow_explicit_id, so a child workflow cannot be given a workflow ID; nothing was submitted"
+    )]
+    ChildWorkflowExplicitIdUnavailable,
     /// The connected Server does not list `start_service_operation` in its
     /// worker `supported_workflow_task_commands`, so it cannot run a Nexus
     /// call from workflow code. Native Server does not yet (through 3.56.0)
@@ -2392,6 +2404,9 @@ pub struct ChildWorkflowOptions {
     pub retry_policy: Option<ChildWorkflowRetryPolicy>,
     pub execution_timeout_seconds: Option<u64>,
     pub run_timeout_seconds: Option<u64>,
+    /// The child's workflow ID, or `None` for an ID the Server assigns. See
+    /// [`ChildWorkflowOptions::workflow_id`].
+    pub workflow_id: Option<String>,
 }
 
 impl ChildWorkflowOptions {
@@ -2403,7 +2418,37 @@ impl ChildWorkflowOptions {
             retry_policy: None,
             execution_timeout_seconds: None,
             run_timeout_seconds: None,
+            workflow_id: None,
         }
+    }
+
+    /// Give the child this workflow ID instead of one the Server assigns.
+    ///
+    /// Use a business-derived ID, such as `order-42-shipment`, so other code
+    /// can address the child without reading it from the parent. The ID is
+    /// 1 to 128 ASCII letters, digits or `._:-`, and not `.` or `..`, as for a
+    /// client start. Any other ID is refused with
+    /// [`Error::InvalidChildWorkflowOptions`] before anything is sent. The
+    /// child runs in the parent's namespace and keeps the ID across retries
+    /// and continue-as-new.
+    ///
+    /// The Server must advertise `child_workflow_explicit_id`, as Native
+    /// does; otherwise the call returns
+    /// [`Error::ChildWorkflowExplicitIdUnavailable`] and nothing is sent. An
+    /// ID that already names a workflow in the namespace, open or closed, is
+    /// refused with HTTP 409 `child_workflow_id_unavailable`: the Server
+    /// rolls back the whole workflow task completion, so nothing is recorded;
+    /// the worker fails that workflow task with reason
+    /// `child_workflow_id_unavailable` and keeps running, and the retried
+    /// task meets the same conflict. Choose IDs that are unique to the call.
+    ///
+    /// Replay compares the ID with the `requested_child_id` recorded on
+    /// `ChildWorkflowScheduled`, so adding, removing or changing it in a
+    /// deployed workflow is a non-determinism error
+    /// (`child_workflow_id_changed`). Guard such a change with a patch.
+    pub fn workflow_id(mut self, workflow_id: impl Into<String>) -> Self {
+        self.workflow_id = Some(workflow_id.into());
+        self
     }
 
     pub fn parent_close_policy(mut self, policy: ParentClosePolicy) -> Self {
@@ -8422,6 +8467,18 @@ fn is_promoted_build_refusal(error: &Error) -> bool {
         })
 }
 
+/// The Server refused a completion because a child's explicit workflow ID
+/// already names a workflow (sdk-rust#610). It rolled the whole completion
+/// back and kept the lease, so nothing was recorded.
+fn is_child_workflow_id_conflict(error: &Error) -> bool {
+    let Error::Http { status, body } = error else {
+        return false;
+    };
+    *status == reqwest::StatusCode::CONFLICT
+        && serde_json::from_str::<Value>(body)
+            .is_ok_and(|body| body["reason"] == CHILD_WORKFLOW_ID_UNAVAILABLE)
+}
+
 fn worker_operation_is_explicitly_non_retryable(error: &Error) -> bool {
     let Error::Http { body, .. } = error else {
         return false;
@@ -10344,6 +10401,9 @@ pub struct Worker {
     /// Whether the latest workflow poll's `server_capabilities` advertised
     /// the `signal_external_workflow` command.
     signal_external_workflow_supported: Arc<AtomicBool>,
+    /// Whether the latest workflow poll's `server_capabilities` advertised
+    /// `child_workflow_explicit_id` (sdk-rust#610).
+    child_workflow_explicit_id_supported: Arc<AtomicBool>,
     /// Whether the latest workflow poll's `server_capabilities` listed the
     /// `start_service_operation` command (sdk-rust#522).
     service_operations_supported: Arc<AtomicBool>,
@@ -10409,6 +10469,7 @@ impl Worker {
             resource_capabilities: Vec::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             signal_external_workflow_supported: Arc::new(AtomicBool::new(false)),
+            child_workflow_explicit_id_supported: Arc::new(AtomicBool::new(false)),
             service_operations_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
@@ -10424,6 +10485,10 @@ impl Worker {
     fn observe_workflow_poll_capabilities(&self, capabilities: Option<&Value>) {
         self.signal_external_workflow_supported.store(
             external_signal::runtime_supports(capabilities),
+            Ordering::SeqCst,
+        );
+        self.child_workflow_explicit_id_supported.store(
+            capabilities.is_some_and(child_workflow_explicit_id_advertised),
             Ordering::SeqCst,
         );
         self.service_operations_supported
@@ -12604,6 +12669,24 @@ impl Worker {
                         self.discard_sticky_snapshot(snapshot.as_ref())?;
                         return Ok(ManagedPollOutcome::Handled);
                     }
+                    Err(error) if is_child_workflow_id_conflict(&error) => {
+                        // Fail the task rather than the worker: the run stays
+                        // open and its retried task meets the same conflict
+                        // until the other workflow is gone or the code changes.
+                        self.discard_sticky_snapshot(snapshot.as_ref())?;
+                        self.client
+                            .fail_workflow_task_with_failure(
+                                task_id,
+                                lease_owner,
+                                attempt,
+                                json!({
+                                    "message": "A child workflow's explicit workflow_id already names a workflow in this namespace",
+                                    "type": "ChildWorkflowIdUnavailable",
+                                    "reason": CHILD_WORKFLOW_ID_UNAVAILABLE,
+                                }),
+                            )
+                            .await
+                    }
                     Err(error) if promoting && is_promoted_build_refusal(&error) => {
                         self.discard_sticky_snapshot(snapshot.as_ref())?;
                         self.client
@@ -13814,6 +13897,7 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
+                replayed_state.child_workflow_explicit_id_supported = true;
                 // A Nexus call refused live must be refused here too, or the
                 // query would observe the run before its fallback path.
                 replayed_state.service_operations_supported =
@@ -14247,6 +14331,9 @@ impl Worker {
             );
         workflow_state.signal_external_workflow_supported = self
             .signal_external_workflow_supported
+            .load(Ordering::SeqCst);
+        workflow_state.child_workflow_explicit_id_supported = self
+            .child_workflow_explicit_id_supported
             .load(Ordering::SeqCst);
         workflow_state.service_operations_supported =
             self.service_operations_supported.load(Ordering::SeqCst);
@@ -17040,6 +17127,9 @@ struct WorkflowState {
     /// Whether the Server that delivered this task advertises the
     /// `signal_external_workflow` command.
     signal_external_workflow_supported: bool,
+    /// Whether the Server that delivered this task advertises
+    /// `child_workflow_explicit_id`.
+    child_workflow_explicit_id_supported: bool,
     /// Whether the Server that delivered this task lists the
     /// `start_service_operation` command.
     service_operations_supported: bool,
@@ -17539,6 +17629,7 @@ impl WorkflowState {
             message_stream_cursors,
             message_stream_waits: HashMap::new(),
             signal_external_workflow_supported: false,
+            child_workflow_explicit_id_supported: false,
             service_operations_supported: false,
             condition_input_order_supported: false,
             condition_wait_input_order_authoring: false,
@@ -18022,6 +18113,9 @@ struct RecordedActivityOptions {
 struct RecordedChildPolicies {
     parent_close_policy: String,
     cancellation_policy: String,
+    /// `ChildWorkflowScheduled.requested_child_id`, which the Server records
+    /// only for a child started with an explicit workflow ID.
+    requested_child_id: Option<String>,
 }
 
 fn recorded_activity_cancellation_policy(
@@ -18137,9 +18231,23 @@ fn recorded_child_policies(
             }
         }
     }
+    let requested_child_id = match scheduled.payload.get("requested_child_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
+        Some(other) => {
+            return Err(invalid_recorded_history(
+                "invalid_child_workflow_id_history",
+                sequence,
+                "a non-empty requested_child_id string",
+                &other.to_string(),
+                "child workflow history records an invalid requested child ID",
+            ))
+        }
+    };
     Ok(RecordedChildPolicies {
         parent_close_policy,
         cancellation_policy,
+        requested_child_id,
     })
 }
 
@@ -18169,6 +18277,19 @@ fn ensure_child_policies_match(
                 format!("child workflow {field} changed during replay"),
             )));
         }
+    }
+    if recorded.requested_child_id != current.workflow_id {
+        let shown = |id: &Option<String>| {
+            id.as_deref()
+                .map_or_else(|| "a Server-assigned ID".to_string(), str::to_string)
+        };
+        return Err(Error::NonDeterministicReplay(ReplayFailure::new(
+            "child_workflow_id_changed",
+            Some(sequence),
+            Some(shown(&recorded.requested_child_id)),
+            Some(shown(&current.workflow_id)),
+            "child workflow ID differs from the recorded requested_child_id",
+        )));
     }
     Ok(())
 }
@@ -18840,7 +18961,40 @@ fn validate_parallel_operations(
     Ok(())
 }
 
+/// Whether worker `server_capabilities` advertise explicit child workflow IDs
+/// (`child_workflow_explicit_id: true`, or an object with `supported: true`).
+fn child_workflow_explicit_id_advertised(capabilities: &Value) -> bool {
+    match capabilities.get("child_workflow_explicit_id") {
+        Some(Value::Bool(supported)) => *supported,
+        Some(Value::Object(capability)) => capability.get("supported") == Some(&Value::Bool(true)),
+        _ => false,
+    }
+}
+
+/// The Server's explicit workflow ID rule: 1 to 128 ASCII letters, digits or
+/// `._:-`, and not `.` or `..`, so the ID survives as one HTTP path segment.
+fn validate_child_workflow_id(workflow_id: Option<&str>) -> Result<()> {
+    let Some(workflow_id) = workflow_id else {
+        return Ok(());
+    };
+    let valid = !workflow_id.is_empty()
+        && workflow_id.len() <= 128
+        && workflow_id != "."
+        && workflow_id != ".."
+        && workflow_id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-'));
+    if valid {
+        Ok(())
+    } else {
+        Err(Error::InvalidChildWorkflowOptions(format!(
+            "workflow_id {workflow_id:?} must be 1 to 128 ASCII letters, digits or ._:- and not . or .."
+        )))
+    }
+}
+
 fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()> {
+    validate_child_workflow_id(options.workflow_id.as_deref())?;
     if options.task_queue.trim().is_empty() {
         return Err(Error::InvalidChildWorkflowOptions(
             "task_queue must not be empty".to_string(),
@@ -22608,6 +22762,12 @@ impl ChildWorkflowCall {
                     "task_queue must not be empty".to_string(),
                 )));
             }
+            if let Err(error) = validate_child_workflow_id(self.options.workflow_id.as_deref()) {
+                return Poll::Ready(Err(error));
+            }
+            if self.options.workflow_id.is_some() && !state.child_workflow_explicit_id_supported {
+                return Poll::Ready(Err(Error::ChildWorkflowExplicitIdUnavailable));
+            }
             for (name, value) in [
                 (
                     "execution_timeout_seconds",
@@ -22681,6 +22841,9 @@ impl ChildWorkflowCall {
             }
             if let Some(seconds) = self.options.run_timeout_seconds {
                 object.insert("run_timeout_seconds".to_string(), json!(seconds));
+            }
+            if let Some(workflow_id) = &self.options.workflow_id {
+                object.insert("workflow_id".to_string(), json!(workflow_id));
             }
             state.apply_parallel_group_path(object, &self.parallel_group_path);
             if let Err(error) = ctx.apply_scope_membership(
@@ -25702,6 +25865,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::ContinueAsNewTargetUnsupported
             | Error::ParallelGroupPolicyUnavailable(_)
             | Error::SignalExternalWorkflowUnavailable
+            | Error::ChildWorkflowExplicitIdUnavailable
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
     )
@@ -26150,6 +26314,7 @@ mod tests {
     mod cancellation_scope_history;
     mod cancellation_scope_opening;
     mod cancellation_scope_replay;
+    mod child_workflow_id_conflict;
     mod child_workflow_policies;
     mod completion_limits;
     mod condition_fingerprint;
@@ -36138,6 +36303,255 @@ mod tests {
             decode_wire_value(&command["arguments"], DEFAULT_CODEC).expect("child args"),
             json!([{"order_id": "order-42"}])
         );
+    }
+
+    fn explicit_child_context(supported: bool) -> WorkflowContext {
+        let mut state = WorkflowState::new_with_identity(
+            Vec::new(),
+            Some("wf-parent".to_string()),
+            Some("run-parent".to_string()),
+            "parent-workers".to_string(),
+            DEFAULT_CODEC.to_string(),
+            None,
+        )
+        .expect("workflow state");
+        state.child_workflow_explicit_id_supported = supported;
+        WorkflowContext {
+            cancellation_scope_id: "root".into(),
+            state: Arc::new(Mutex::new(state)),
+        }
+    }
+
+    #[test]
+    fn child_workflow_id_is_sent_only_when_set_and_advertised() {
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
+        let ctx = explicit_child_context(true);
+        let mut call = Box::pin(ctx.start_child_workflow(
+            "orders.ship",
+            ChildWorkflowOptions::new("orders").workflow_id("order-42:shipment_1.a-b"),
+            json!([]),
+        ));
+        assert!(call.as_mut().poll(&mut task_context).is_pending());
+        let commands = ctx.take_commands().expect("commands");
+        assert_eq!(commands.len(), 1);
+        assert_eq!(commands[0]["workflow_id"], "order-42:shipment_1.a-b");
+
+        let ctx = explicit_child_context(true);
+        let mut call = Box::pin(ctx.start_child_workflow(
+            "orders.ship",
+            ChildWorkflowOptions::new("orders"),
+            json!([]),
+        ));
+        assert!(call.as_mut().poll(&mut task_context).is_pending());
+        let commands = ctx.take_commands().expect("commands");
+        assert_eq!(commands[0].get("workflow_id"), None);
+
+        // Without the capability nothing is submitted, and the error fails
+        // the workflow task rather than the run.
+        let ctx = explicit_child_context(false);
+        let mut call = Box::pin(ctx.start_child_workflow(
+            "orders.ship",
+            ChildWorkflowOptions::new("orders").workflow_id("order-42"),
+            json!([]),
+        ));
+        let Poll::Ready(Err(error)) = call.as_mut().poll(&mut task_context) else {
+            panic!("an unadvertised explicit child ID must be refused");
+        };
+        assert!(matches!(error, Error::ChildWorkflowExplicitIdUnavailable));
+        assert!(workflow_task_integrity_error(&error));
+        assert!(ctx.take_commands().expect("commands").is_empty());
+        let ctx = explicit_child_context(false);
+        let mut call = Box::pin(ctx.start_child_workflow(
+            "orders.ship",
+            ChildWorkflowOptions::new("orders"),
+            json!([]),
+        ));
+        assert!(call.as_mut().poll(&mut task_context).is_pending());
+        assert_eq!(ctx.take_commands().expect("commands").len(), 1);
+
+        let too_long = "x".repeat(129);
+        let longest = "x".repeat(128);
+        for invalid in ["", "an/id", "an id", "é", ".", "..", too_long.as_str()] {
+            let ctx = explicit_child_context(true);
+            let mut call = Box::pin(ctx.start_child_workflow(
+                "orders.ship",
+                ChildWorkflowOptions::new("orders").workflow_id(invalid),
+                json!([]),
+            ));
+            let Poll::Ready(Err(Error::InvalidChildWorkflowOptions(message))) =
+                call.as_mut().poll(&mut task_context)
+            else {
+                panic!("{invalid:?} must be refused before submission");
+            };
+            assert!(message.contains("workflow_id"), "{message}");
+            assert!(ctx.take_commands().expect("commands").is_empty());
+            assert!(matches!(
+                validate_parallel_child_options(
+                    &ChildWorkflowOptions::new("orders").workflow_id(invalid)
+                ),
+                Err(Error::InvalidChildWorkflowOptions(_))
+            ));
+        }
+        for valid in ["a", "...", longest.as_str()] {
+            assert!(validate_child_workflow_id(Some(valid)).is_ok(), "{valid}");
+        }
+    }
+
+    fn explicit_child_worker(workflow_id: Option<&'static str>) -> Worker {
+        let client = Client::new("http://127.0.0.1:8080").expect("client");
+        let mut worker = Worker::new(client, "rust-parent-workers");
+        worker.register_workflow("rust.explicit-parent", move |ctx, _input| async move {
+            let mut options = ChildWorkflowOptions::new("orders");
+            if let Some(workflow_id) = workflow_id {
+                options = options.workflow_id(workflow_id);
+            }
+            let child = ctx
+                .start_child_workflow("orders.ship", options, json!([]))
+                .await?;
+            Ok(json!(child.child.workflow_id))
+        });
+        worker
+    }
+
+    fn explicit_child_history(requested: Option<&str>) -> Vec<HistoryEvent> {
+        let mut scheduled = json!({
+            "sequence": 1,
+            "child_call_id": "call-child",
+            "child_workflow_instance_id": requested.unwrap_or("generated-child"),
+            "child_workflow_run_id": "run-child",
+            "child_workflow_type": "orders.ship",
+            "parent_close_policy": "abandon",
+        });
+        if let Some(requested) = requested {
+            scheduled["requested_child_id"] = json!(requested);
+        }
+        vec![
+            history_event("ChildWorkflowScheduled", scheduled),
+            history_event(
+                "ChildRunCompleted",
+                json!({
+                    "sequence": 1,
+                    "child_call_id": "call-child",
+                    "child_workflow_instance_id": requested.unwrap_or("generated-child"),
+                    "child_workflow_run_id": "run-child",
+                    "child_workflow_type": "orders.ship",
+                    "payload_codec": DEFAULT_CODEC,
+                    "result": fixture_envelope(json!("shipped")),
+                }),
+            ),
+        ]
+    }
+
+    #[test]
+    fn replay_checks_the_recorded_requested_child_id() {
+        let worker = explicit_child_worker(Some("order-42-shipment"));
+        let new = worker
+            .execute_workflow_task(workflow_task(
+                "rust.explicit-parent",
+                Vec::new(),
+                DEFAULT_CODEC,
+            ))
+            .expect_err("a worker that saw no capability refuses the explicit ID");
+        assert!(
+            matches!(new, Error::ChildWorkflowExplicitIdUnavailable),
+            "{new}"
+        );
+        worker
+            .observe_workflow_poll_capabilities(Some(&json!({"child_workflow_explicit_id": true})));
+        let commands = worker
+            .execute_workflow_task(workflow_task(
+                "rust.explicit-parent",
+                Vec::new(),
+                DEFAULT_CODEC,
+            ))
+            .expect("explicit child start");
+        assert_eq!(commands[0]["type"], "start_child_workflow");
+        assert_eq!(commands[0]["workflow_id"], "order-42-shipment");
+        // A later poll from a Server without the capability withdraws it.
+        worker.observe_workflow_poll_capabilities(Some(
+            &json!({"child_workflow_explicit_id": false}),
+        ));
+        assert!(matches!(
+            worker.execute_workflow_task(workflow_task(
+                "rust.explicit-parent",
+                Vec::new(),
+                DEFAULT_CODEC
+            )),
+            Err(Error::ChildWorkflowExplicitIdUnavailable)
+        ));
+
+        // Recorded history replays without the capability, because nothing
+        // new is submitted.
+        let commands = worker
+            .execute_workflow_task(workflow_task(
+                "rust.explicit-parent",
+                explicit_child_history(Some("order-42-shipment")),
+                DEFAULT_CODEC,
+            ))
+            .expect("the recorded ID replays");
+        assert_eq!(commands[0]["type"], "complete_workflow");
+        assert_eq!(
+            decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).expect("result"),
+            json!("order-42-shipment")
+        );
+        let generated = explicit_child_worker(None)
+            .execute_workflow_task(workflow_task(
+                "rust.explicit-parent",
+                explicit_child_history(None),
+                DEFAULT_CODEC,
+            ))
+            .expect("a Server-assigned ID replays without one");
+        assert_eq!(generated[0]["type"], "complete_workflow");
+
+        for (current, recorded, expected, actual) in [
+            (
+                Some("order-42-other"),
+                Some("order-42-shipment"),
+                "order-42-shipment",
+                "order-42-other",
+            ),
+            (
+                None,
+                Some("order-42-shipment"),
+                "order-42-shipment",
+                "a Server-assigned ID",
+            ),
+            (
+                Some("order-42-shipment"),
+                None,
+                "a Server-assigned ID",
+                "order-42-shipment",
+            ),
+        ] {
+            let error = explicit_child_worker(current)
+                .execute_workflow_task(workflow_task(
+                    "rust.explicit-parent",
+                    explicit_child_history(recorded),
+                    DEFAULT_CODEC,
+                ))
+                .expect_err("a changed child ID is non-deterministic");
+            let Error::NonDeterministicReplay(failure) = error else {
+                panic!("expected a typed replay failure, got {error}");
+            };
+            assert_eq!(failure.reason, "child_workflow_id_changed");
+            assert_eq!(failure.sequence, Some(1));
+            assert_eq!(failure.expected.as_deref(), Some(expected));
+            assert_eq!(failure.actual.as_deref(), Some(actual));
+        }
+
+        let mut history = explicit_child_history(Some("order-42-shipment"));
+        history[0].payload["requested_child_id"] = json!(42);
+        let error = explicit_child_worker(Some("order-42-shipment"))
+            .execute_workflow_task(workflow_task(
+                "rust.explicit-parent",
+                history,
+                DEFAULT_CODEC,
+            ))
+            .expect_err("an invalid recorded ID is refused");
+        let Error::NonDeterministicReplay(failure) = error else {
+            panic!("expected a typed replay failure, got {error}");
+        };
+        assert_eq!(failure.reason, "invalid_child_workflow_id_history");
     }
 
     fn child_parent_worker() -> Worker {
