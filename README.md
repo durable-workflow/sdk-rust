@@ -2066,6 +2066,36 @@ server that does not acknowledge the capability, the worker uses its existing
 protocol and keeps declared, unmarked changes on the legacy branch. See the
 [staged patch control-plane and replay contract](https://github.com/durable-workflow/workflow/blob/main/docs/architecture/staged-workflow-patches.md).
 
+#### Check open runs before removing a version branch
+
+`Client::workflow_version_usage` reports which open runs of a workflow type
+recorded a version of one change ID below a proposed minimum. Each run is
+`Legacy` (it still needs an older branch), `Current`, or `Unknown`, with an
+`unknown_reason` such as `MarkerAbsent`. Keep a branch while any run is
+legacy or unknown. Each call reads one page; follow `next_page_token` with
+the same filters.
+
+```rust,no_run
+# async fn check(client: &durable_workflow::Client) -> durable_workflow::Result<()> {
+use durable_workflow::VersionUsageOptions;
+
+let page = client
+    .workflow_version_usage(VersionUsageOptions::new("orders.checkout", "pricing-v2", 2))
+    .await?;
+println!(
+    "{} legacy, {} unknown of {} open runs",
+    page.counts.legacy, page.counts.unknown, page.counts.total
+);
+# Ok(())
+# }
+```
+
+It needs a Server that advertises `workflow_version_usage`, such as Native
+3.12.0 or later, and an operator or admin token; otherwise it returns
+`Error::WorkflowVersionUsageUnavailable`. The read is live, not a
+deployment fence: runs that start, close or record a decision between pages
+change the counts.
+
 #### SDK behavior flags
 
 An SDK behavior flag lets a later SDK release change how the SDK itself replays
