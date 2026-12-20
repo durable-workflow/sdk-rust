@@ -55,6 +55,7 @@ mod replay_clock;
 mod run_activities;
 mod runtime_payloads;
 mod runtime_uploads;
+mod schedules;
 mod sdk_behavior_flags;
 mod server_capabilities_digest;
 mod server_retry_after;
@@ -86,6 +87,12 @@ mod worker_session;
 mod workflow_hydration;
 mod workflow_logging;
 mod workflow_turn_replay;
+pub use schedules::{
+    ScheduleAction, ScheduleBackfillResult, ScheduleDescription, ScheduleHandle,
+    ScheduleHistoryEvent, ScheduleHistoryOptions, ScheduleHistoryPage, ScheduleInterval,
+    ScheduleIntervalDescription, ScheduleListOptions, ScheduleOptions, ScheduleOverlapPolicy,
+    SchedulePage, ScheduleSpec, ScheduleTriggerResult, ScheduleUpdate,
+};
 pub use update_validation::{
     UpdateRejection, UpdateValidatorRejected, UPDATE_VALIDATION_WORKER_FAILED,
     UPDATE_VALIDATOR_REJECTED,
@@ -673,6 +680,13 @@ pub enum Error {
     /// continuation didn't hold together. No page is returned for it.
     #[error("invalid_version_usage: {0}")]
     InvalidVersionUsageResponse(String),
+    /// Schedule options broke the Server's limits. Nothing was sent.
+    #[error("invalid schedule options: {0}")]
+    InvalidScheduleOptions(String),
+    /// A schedule answer didn't carry what the request needs, such as a
+    /// create answer that names another schedule.
+    #[error("invalid schedule response: {0}")]
+    InvalidScheduleResponse(String),
     #[error("invalid workflow memo update: {0}")]
     InvalidMemoUpdate(String),
     #[error(
@@ -26575,6 +26589,7 @@ mod tests {
     mod run_closed_settlement;
     mod runtime_payloads;
     mod runtime_uploads;
+    mod schedules;
     mod sdk_behavior_flags;
     mod static_credentials;
     mod timeout_cleanup_start;
@@ -44201,6 +44216,17 @@ mod tests {
                         )
                     })
                 })
+                .collect()
+        }
+
+        /// Each request to `path`, in order, as its method and body text.
+        fn requests_to(&self, path: &str) -> Vec<(String, String)> {
+            self.requests
+                .lock()
+                .expect("captured requests")
+                .iter()
+                .filter(|request| request.path == path)
+                .map(|request| (request.method.clone(), request.body.clone()))
                 .collect()
         }
 
