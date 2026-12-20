@@ -38,7 +38,7 @@ workflow and activity example. It starts a workflow, runs two activities,
 demonstrates retry and failure handling, waits for completion, and prints the
 result.
 
-Start a bootstrapped [self-hosted Server](https://durable-workflow.com/docs/2.0/polyglot/server/),
+Start a bootstrapped [self-hosted Server](https://durable-workflow.com/docs/polyglot/server/),
 then run the example from this repository:
 
 ```sh
@@ -2307,8 +2307,8 @@ Abrupt process death may lose spans; telemetry is not exactly-once delivery.
 
 - [Rust SDK landing page](https://rust.durable-workflow.com/)
 - [Generated API reference](https://rust.durable-workflow.com/durable_workflow/)
-- [Rust SDK guide](https://durable-workflow.com/docs/2.0/polyglot/rust/)
-- [Self-hosted Server guide](https://durable-workflow.com/docs/2.0/polyglot/server/)
+- [Rust SDK guide](https://durable-workflow.com/docs/polyglot/rust/)
+- [Self-hosted Server guide](https://durable-workflow.com/docs/polyglot/server/)
 - [Laravel for Rust integration](https://github.com/durable-workflow/sdk-rust/tree/main/integrations/laravel)
   and [Coming from Laravel workflows](https://github.com/durable-workflow/sdk-rust/blob/main/docs/coming-from-laravel-workflows.md)
 
