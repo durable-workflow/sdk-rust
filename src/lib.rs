@@ -1512,6 +1512,9 @@ impl std::fmt::Display for HandlerValueKind {
 pub enum WorkflowCommandKind {
     Cancel,
     Terminate,
+    /// Ask the Server to recover a run whose next workflow task is missing,
+    /// overdue or blocked ([`Client::repair_workflow`]).
+    Repair,
 }
 
 impl WorkflowCommandKind {
@@ -1519,6 +1522,7 @@ impl WorkflowCommandKind {
         match self {
             Self::Cancel => "cancel",
             Self::Terminate => "terminate",
+            Self::Repair => "repair",
         }
     }
 }
@@ -4901,6 +4905,61 @@ impl Client {
             Some(run_id),
             WorkflowCommandKind::Terminate,
             options,
+        )
+        .await
+    }
+
+    /// Ask the Server to repair the current run of a workflow.
+    ///
+    /// Repair recovers an open run whose progress depends on a workflow task
+    /// that is missing, overdue, or blocked on replay: the Server creates or
+    /// redispatches that task and records `RepairRequested` in the run's
+    /// history. It never changes recorded history or reruns completed work.
+    /// The receipt's `outcome` is `repair_dispatched` when a task was
+    /// dispatched and `repair_not_needed` when the run was already able to
+    /// make progress; both are accepted commands.
+    ///
+    /// A closed run is refused with [`Error::WorkflowCommandRejected`],
+    /// HTTP 409 and reason `run_not_active`, and an unknown workflow with
+    /// HTTP 404 and `instance_not_found`. The Server records the refused
+    /// command, so the rejection's `body` carries its `command_id`.
+    ///
+    /// ```no_run
+    /// # async fn recover(client: &durable_workflow::Client) -> durable_workflow::Result<()> {
+    /// let receipt = client.repair_workflow("order-42").await?;
+    /// if receipt.outcome.as_deref() == Some("repair_dispatched") {
+    ///     println!("redispatched a task for run {:?}", receipt.run_id);
+    /// }
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub async fn repair_workflow(&self, workflow_id: &str) -> Result<WorkflowCommandResult> {
+        self.workflow_command(
+            workflow_id,
+            None,
+            WorkflowCommandKind::Repair,
+            WorkflowCommandOptions::default(),
+        )
+        .await
+    }
+
+    /// Repair the selected run, only if `run_id` is still the current run.
+    ///
+    /// The same as [`Client::repair_workflow`], except that a run that is no
+    /// longer current, for example after continue-as-new, is refused with
+    /// HTTP 409 and reason `historical_run_command_rejected` and nothing is
+    /// recorded. The selected-run route can also recover a released
+    /// cancellation turn of that run before the ordinary repair check.
+    pub async fn repair_workflow_run(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+    ) -> Result<WorkflowCommandResult> {
+        self.workflow_command(
+            workflow_id,
+            Some(run_id),
+            WorkflowCommandKind::Repair,
+            WorkflowCommandOptions::default(),
         )
         .await
     }
@@ -8924,6 +8983,22 @@ impl WorkflowHandle {
         })?;
         self.client
             .terminate_workflow_run(&self.workflow_id, run_id, options)
+            .await
+    }
+
+    /// Repair the workflow's current run. See [`Client::repair_workflow`].
+    pub async fn repair(&self) -> Result<WorkflowCommandResult> {
+        self.client.repair_workflow(&self.workflow_id).await
+    }
+
+    /// Repair only if this handle's selected run is still current. See
+    /// [`Client::repair_workflow_run`].
+    pub async fn repair_selected_run(&self) -> Result<WorkflowCommandResult> {
+        let run_id = self.run_id.as_deref().ok_or_else(|| {
+            Error::Codec("run_id is required for selected-run repair".to_string())
+        })?;
+        self.client
+            .repair_workflow_run(&self.workflow_id, run_id)
             .await
     }
 
@@ -38531,6 +38606,84 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn repair_targets_the_current_or_selected_run_and_types_refusals() {
+        let server = MockWorkerServer::start();
+        let client = Client::builder(server.base_url())
+            .timeout(Duration::from_secs(2))
+            .build()
+            .expect("client");
+
+        let repaired = client
+            .repair_workflow("wf-lifecycle")
+            .await
+            .expect("instance repair");
+        assert_eq!(repaired.command, WorkflowCommandKind::Repair);
+        assert_eq!(repaired.workflow_id, "wf-lifecycle");
+        assert_eq!(repaired.run_id.as_deref(), Some("run-current"));
+        assert_eq!(repaired.outcome.as_deref(), Some("repair_dispatched"));
+        assert_eq!(repaired.command_status.as_deref(), Some("accepted"));
+        assert_eq!(repaired.reason, None);
+        assert_eq!(repaired.raw["command_id"], "cmd-repair");
+        assert_eq!(
+            server.request_body("/api/workflows/wf-lifecycle/repair"),
+            json!({})
+        );
+
+        let selected = client
+            .workflow_handle("wf-lifecycle", Some("run-current".to_string()))
+            .repair_selected_run()
+            .await
+            .expect("selected run repair");
+        assert_eq!(selected.outcome.as_deref(), Some("repair_not_needed"));
+        assert_eq!(
+            server.request_body("/api/workflows/wf-lifecycle/runs/run-current/repair"),
+            json!({})
+        );
+        let current = client
+            .workflow_handle("wf-lifecycle", Some("run-stale".to_string()))
+            .repair()
+            .await
+            .expect("a handle's repair targets the current run");
+        assert_eq!(current.run_id.as_deref(), Some("run-current"));
+
+        let Error::WorkflowCommandRejected(stale) = client
+            .repair_workflow_run("wf-lifecycle", "run-stale")
+            .await
+            .expect_err("a historical run is refused")
+        else {
+            panic!("expected typed command rejection");
+        };
+        assert_eq!(stale.command, WorkflowCommandKind::Repair);
+        assert_eq!(stale.status, 409);
+        assert_eq!(stale.reason, "historical_run_command_rejected");
+        assert_eq!(stale.target_scope.as_deref(), Some("run"));
+
+        let Error::WorkflowCommandRejected(closed) = client
+            .repair_workflow("wf-closed")
+            .await
+            .expect_err("a closed run is refused")
+        else {
+            panic!("expected typed command rejection");
+        };
+        assert_eq!(closed.status, 409);
+        assert_eq!(closed.reason, "run_not_active");
+        assert_eq!(closed.run_id.as_deref(), Some("run-closed"));
+        assert_eq!(closed.body["command_id"], "cmd-rejected");
+
+        assert!(matches!(
+            client
+                .workflow_handle("wf-lifecycle", None)
+                .repair_selected_run()
+                .await,
+            Err(Error::Codec(_))
+        ));
+        assert!(matches!(
+            client.repair_workflow_run("wf-lifecycle", "..").await,
+            Err(Error::InvalidPathSegment { field: "run_id" })
+        ));
+    }
+
+    #[tokio::test]
     async fn redrive_targets_a_failed_run_and_returns_successor_identity() {
         let server = MockWorkerServer::start();
         let client = Client::builder(server.base_url())
@@ -44099,8 +44252,21 @@ mod tests {
                 "409 Conflict",
                 r#"{"workflow_id":"wf-lifecycle","run_id":"run-completed","reason":"run_not_failed","message":"Run is not failed."}"#,
             ),
+            "/api/workflows/wf-lifecycle/repair" => (
+                "200 OK",
+                r#"{"workflow_id":"wf-lifecycle","run_id":"run-current","workflow_type":"lifecycle","command_id":"cmd-repair","command_sequence":3,"command_status":"accepted","command_source":"control_plane","outcome":"repair_dispatched","requested_run_id":null,"resolved_run_id":"run-current","target_scope":"instance","reason":null,"rejection_reason":null,"validation_errors":[]}"#,
+            ),
+            "/api/workflows/wf-lifecycle/runs/run-current/repair" => (
+                "200 OK",
+                r#"{"workflow_id":"wf-lifecycle","run_id":"run-current","command_status":"accepted","outcome":"repair_not_needed","target_scope":"instance","reason":null}"#,
+            ),
+            "/api/workflows/wf-closed/repair" => (
+                "409 Conflict",
+                r#"{"accepted":false,"workflow_id":"wf-closed","run_id":"run-closed","command_id":"cmd-rejected","command_status":"rejected","outcome":"rejected_not_active","target_scope":"instance","reason":"run_not_active","rejection_reason":"run_not_active","validation_errors":[]}"#,
+            ),
             "/api/workflows/wf-lifecycle/runs/run-stale/cancel"
-            | "/api/workflows/wf-lifecycle/runs/run-stale/terminate" => (
+            | "/api/workflows/wf-lifecycle/runs/run-stale/terminate"
+            | "/api/workflows/wf-lifecycle/runs/run-stale/repair" => (
                 "409 Conflict",
                 r#"{"workflow_id":"wf-lifecycle","run_id":"run-stale","reason":"historical_run_command_rejected","target_scope":"run","message":"Commands cannot target historical runs."}"#,
             ),
