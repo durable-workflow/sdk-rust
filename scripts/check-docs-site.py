@@ -99,7 +99,7 @@ def main() -> None:
         '<meta property="og:image" content="https://rust.durable-workflow.com/assets/social-card.png">',
         '<meta name="twitter:card" content="summary_large_image">',
         'href="durable_workflow/"',
-        'href="https://durable-workflow.com/docs/2.0/polyglot/rust/"',
+        'href="https://durable-workflow.com/docs/polyglot/rust/"',
         'href="https://github.com/durable-workflow/sdk-rust"',
     ):
         require(marker in html, f"documentation landing is missing: {marker}")
