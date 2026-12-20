@@ -16,6 +16,18 @@
   meaning at start and is refused with the new
   `SearchAttributeUpdateError::DeleteAtStart` before anything is sent. A start
   that returns an open run keeps that run's memo and search attributes.
+- `Client::repair_workflow` and `Client::repair_workflow_run`, with
+  `WorkflowHandle::repair` and `repair_selected_run`, call the Server's repair
+  routes (`POST /api/workflows/{id}/repair` and
+  `/runs/{run}/repair`) ([#611](https://github.com/durable-workflow/sdk-rust/issues/611)).
+  Repair recovers a run whose next workflow task is missing, overdue or
+  blocked, and returns a `WorkflowCommandResult` whose `outcome` is
+  `repair_dispatched` or `repair_not_needed`. A closed run is refused with
+  `run_not_active`, a selected run that is no longer current with
+  `historical_run_command_rejected`, and an unknown workflow with
+  `instance_not_found`, each as `Error::WorkflowCommandRejected`.
+  `WorkflowCommandKind` gains `Repair`. The PHP and Python clients have the
+  same call.
 
 ## [6.6.0] - 2026-12-19
 

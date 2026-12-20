@@ -101,8 +101,8 @@ ordinary worker registration does not enable it.
 
 ## Core API
 
-- `Client` starts, signals, queries, updates, cancels, terminates, describes,
-  and awaits workflow executions.
+- `Client` starts, signals, queries, updates, cancels, terminates, repairs,
+  redrives, describes, and awaits workflow executions.
 - `Worker` registers workflow, activity, query and update handlers and update
   validators, declares workflow signals, and long-polls task queues.
 - `WorkflowContext` provides durable activities, timers, conditions, child
@@ -1362,6 +1362,34 @@ each workflow poll's `server_capabilities`. Without it the call returns
 workflow returns that error, the Worker fails the workflow task, not the run.
 Native Server 3.15.0 and later advertise the command (Server #1134); published
 PHP Server 2.x does not.
+
+## Repair a stuck run
+
+`Client::repair_workflow` asks the Server to recover the current run of a
+workflow whose next workflow task is missing, overdue or blocked, for example
+after a worker leased a task and disappeared. The Server creates or
+redispatches that task and records `RepairRequested` in the run's history; it
+never changes recorded history or reruns completed work.
+
+```rust,no_run
+# async fn recover(client: &durable_workflow::Client) -> durable_workflow::Result<()> {
+let receipt = client.repair_workflow("order-42").await?;
+match receipt.outcome.as_deref() {
+    Some("repair_dispatched") => println!("a task was dispatched again"),
+    Some("repair_not_needed") => println!("the run could already make progress"),
+    other => println!("repair answered {other:?}"),
+}
+# Ok(())
+# }
+```
+
+`repair_workflow_run(workflow_id, run_id)` repairs only that run, and refuses
+with `historical_run_command_rejected` once it is no longer current, for
+example after continue-as-new. `WorkflowHandle::repair` and
+`repair_selected_run` do the same from a handle. A closed run is refused with
+`run_not_active` and an unknown workflow with `instance_not_found`. Refusals
+are `Error::WorkflowCommandRejected` with `WorkflowCommandKind::Repair`, the
+HTTP status, the reason and the Server's body.
 
 ## Inspect a run's activities
 
