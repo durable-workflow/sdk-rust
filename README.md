@@ -152,6 +152,40 @@ that returns an open run under `OpenRunPolicy::UseExisting` leaves that run's
 memo and search attributes as they were. Workflow code changes both later with
 `WorkflowContext::upsert_memo` and `upsert_search_attributes`.
 
+### Reserve cleanup time before a timeout
+
+`WorkflowStartOptions::timeout_cleanup_seconds` reserves the last part of the
+execution or run timeout for cleanup written in the workflow. It is 1 to
+86,400 seconds, needs a timeout, and must be shorter than each timeout that is
+set; the SDK checks this before sending and returns
+`Error::InvalidTimeoutCleanup`. At the work deadline the run receives
+`Error::CooperativeCancellationRequested` with cause `Timeout` at its next
+durable wait. Compensate under `WorkflowContext::cancellation_shield`, then
+let the error escape. The run still closes timed out, and describe reports
+the cleanup outcome `completed`.
+
+```rust,no_run
+# async fn start(client: &durable_workflow::Client) -> durable_workflow::Result<()> {
+use durable_workflow::{json, WorkflowStartOptions};
+
+let options = WorkflowStartOptions::new()
+    .execution_timeout_seconds(3_600)
+    .timeout_cleanup_seconds(300);
+client
+    .start_workflow_with_options("orders.checkout", "orders", "order-42", options, json!([]))
+    .await?;
+# Ok(())
+# }
+```
+
+The Server admits the start only while a live worker on the task queue
+advertises timeout cleanup, which a `Worker` does with
+`cooperative_cancellation(true)`. Otherwise nothing starts and the call
+returns `Error::TimeoutCleanupNotSupported`, which names the task queue.
+`SignalWithStartOptions::start` carries the same allowance, and
+`ChildWorkflowOptions::timeout_cleanup_seconds` gives a child its own, checked
+against the child's own timeouts.
+
 ### Protected client and worker payloads
 
 Enable the Rust `payload-protection` feature and set an application-held
