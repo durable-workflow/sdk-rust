@@ -1317,6 +1317,45 @@ The offline `WorkflowEnvironment` runs activity interceptors registered on the
 worker it wraps. It has no workflow or query tasks, so those hooks do not run
 there.
 
+## Schedules
+
+`Client::create_schedule` creates a schedule that starts a workflow from cron
+expressions or intervals, and returns a `ScheduleHandle`. The handle
+describes, updates, pauses, resumes, triggers, backfills, reads the history of
+and deletes it. `Client::schedule_handle` addresses an existing schedule and
+`Client::list_schedules` pages through them. The Go, PHP, Python and
+TypeScript SDKs have the same client.
+
+```rust,no_run
+use durable_workflow::{
+    Client, ScheduleAction, ScheduleOptions, ScheduleOverlapPolicy, ScheduleSpec,
+    SearchAttributeUpdate,
+};
+# async fn create(client: &Client) -> durable_workflow::Result<()> {
+let schedule = client
+    .create_schedule(
+        ScheduleOptions::new(
+            ScheduleSpec::new().cron("0 2 * * *").timezone("Europe/Berlin"),
+            ScheduleAction::new("reports.nightly", serde_json::json!({"region": "eu"}))?
+                .task_queue("reports"),
+        )
+        .schedule_id("nightly-eu")
+        .overlap_policy(ScheduleOverlapPolicy::Skip)
+        .search_attributes(SearchAttributeUpdate::new().keyword("Region", "eu")?)?,
+    )
+    .await?;
+schedule.pause(Some("maintenance window")).await?;
+schedule.resume(None).await?;
+# Ok(())
+# }
+```
+
+The action's input is encoded like a start's input. Search attributes need
+Native Server 3.71.0 or later and must be registered first; list them with
+`ScheduleListOptions::query`, for example `Region = 'eu'`. A schedule ID that
+already exists returns an error for which `is_schedule_already_exists()` is
+true, and a missing one an error for which `is_schedule_not_found()` is true.
+
 ## Schedule origin
 
 A run started by a schedule can read the fire that started it with

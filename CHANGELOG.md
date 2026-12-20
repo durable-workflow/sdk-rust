@@ -36,6 +36,22 @@
   answer that doesn't match the query or whose counts, order or token don't
   hold together (`Error::InvalidVersionUsageResponse`). The Go and PHP clients
   have the same read.
+- A schedule client
+  ([#609](https://github.com/durable-workflow/sdk-rust/issues/609)), like the
+  Go, PHP, Python and TypeScript SDKs'. `Client::create_schedule` takes
+  `ScheduleOptions` (a `ScheduleSpec` of cron expressions, intervals and a
+  timezone; a `ScheduleAction` with the workflow type, encoded input, task
+  queue and timeouts; and the schedule ID, overlap policy, jitter, run limit,
+  memo, search attributes, paused state and note) and returns a
+  `ScheduleHandle`. The handle's `describe`, `update` (`ScheduleUpdate`),
+  `pause`, `resume`, `trigger`, `backfill`, `history` and `delete` call
+  Native's `/api/schedules` routes. `Client::schedule_handle` addresses an
+  existing schedule and `Client::list_schedules` pages through them, with
+  Native's status, workflow type and visibility-query filters. Schedules
+  accept search attributes from Native 3.71.0. The client checks the options
+  locally (`Error::InvalidScheduleOptions`) and refuses an answer it can't
+  read (`Error::InvalidScheduleResponse`); `Error::is_schedule_already_exists`
+  and `Error::is_schedule_not_found` recognise Native's 409 and 404.
 
 ## [6.7.0] - 2026-12-20
 
