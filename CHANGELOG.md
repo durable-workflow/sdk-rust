@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+### Added
+
+- `WorkflowStartOptions::timeout_cleanup_seconds` reserves the last part of a
+  start's execution or run timeout for cleanup written in the workflow
+  ([#609](https://github.com/durable-workflow/sdk-rust/issues/609)).
+  `start_workflow_with_options`, `start_workflow_with_duplicate_policy` and
+  `signal_with_start` send it as the Server's `timeout_cleanup_seconds` start
+  field only when it is set, and prepared signal-with-start commands carry it.
+  The SDK checks Native's rules first (1 to `MAX_TIMEOUT_CLEANUP_SECONDS`, an
+  execution or run timeout, and shorter than each one) and returns the new
+  `Error::InvalidTimeoutCleanup` before sending. Native's
+  `422 timeout_cleanup_not_supported`, sent when no live worker on the task
+  queue advertises timeout cleanup, becomes the new
+  `Error::TimeoutCleanupNotSupported` carrying a `TimeoutCleanupNotSupported`
+  with the task queue; other 422 answers stay `Error::Http`. The PHP SDK has
+  the same option and error.
+- `ChildWorkflowOptions::timeout_cleanup_seconds` gives a child its own
+  allowance, sent as the `start_child_workflow` command's
+  `timeout_cleanup_seconds` and checked against the child's own timeouts with
+  `Error::InvalidChildWorkflowOptions`.
+
 ## [6.7.0] - 2026-12-20
 
 Starts can set the memo and search attributes, a parent can give a child

@@ -297,7 +297,11 @@ impl Client {
                 &command.request_id,
                 JsonPayloads::PREPARED,
             )
-            .await?;
+            .await
+            .map_err(|error| match &command.operation {
+                Operation::SignalWithStart { start, .. } => start.refusal(error),
+                _ => error,
+            })?;
         self.assert_protected_response_namespace(receipt.get("namespace"))?;
         if matches!(command.operation, Operation::Update { .. }) {
             self.assert_protected_result_receipt(

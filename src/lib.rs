@@ -644,6 +644,16 @@ pub enum Error {
     },
     #[error("invalid child workflow options: {0}")]
     InvalidChildWorkflowOptions(String),
+    /// [`WorkflowStartOptions::timeout_cleanup_seconds`] broke the Server's
+    /// rules: 1 to [`MAX_TIMEOUT_CLEANUP_SECONDS`], with an execution or run
+    /// timeout, and shorter than each one. Nothing was sent.
+    #[error("invalid timeout cleanup: {0}")]
+    InvalidTimeoutCleanup(String),
+    /// The Server refused a start that reserved timeout-cleanup time because
+    /// no live worker on the task queue advertises timeout cleanup. Nothing
+    /// was started. See [`TimeoutCleanupNotSupported`].
+    #[error("{0}")]
+    TimeoutCleanupNotSupported(Box<TimeoutCleanupNotSupported>),
     #[error("invalid workflow memo update: {0}")]
     InvalidMemoUpdate(String),
     #[error(
@@ -1565,6 +1575,9 @@ pub struct WorkflowCommandOptions {
 /// [`OpenRunPolicy::UseExisting`] leaves that run's memo and search attributes
 /// unchanged.
 ///
+/// [`WorkflowStartOptions::timeout_cleanup_seconds`] reserves time at the end
+/// of a timeout for workflow-authored cleanup.
+///
 /// ```
 /// use durable_workflow::{json, SearchAttributeUpdate, WorkflowStartOptions};
 ///
@@ -1600,11 +1613,53 @@ pub struct WorkflowStartOptions {
     /// a mismatch, or a key that doesn't start with a letter and contain only
     /// letters, digits and underscores, with `validation_failed`.
     pub search_attributes: BTreeMap<String, Value>,
+    /// Seconds reserved for cleanup before the execution or run timeout, or
+    /// zero to omit. See [`WorkflowStartOptions::timeout_cleanup_seconds`].
+    pub timeout_cleanup_seconds: u64,
 }
+
+/// The longest timeout-cleanup allowance the Server accepts (one day).
+pub const MAX_TIMEOUT_CLEANUP_SECONDS: u64 = 86_400;
 
 impl WorkflowStartOptions {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Reserve `seconds` at the end of the run's execution or run timeout for
+    /// cleanup written in the workflow, or pass zero to omit it.
+    ///
+    /// The Server sends the run a cooperative cancellation request whose
+    /// context cause is `timeout` that many seconds before the earlier
+    /// timeout. Workflow code receives it as
+    /// [`Error::CooperativeCancellationRequested`], can run cleanup, such as
+    /// a compensating activity, and then lets the error escape. The run closes
+    /// timed out either way, and the timeout itself never moves.
+    ///
+    /// The allowance is sent as the start's `timeout_cleanup_seconds` only
+    /// when it is set. It must be from 1 to [`MAX_TIMEOUT_CLEANUP_SECONDS`],
+    /// needs an execution or run timeout, and must be shorter than each
+    /// timeout that is set; otherwise the start returns
+    /// [`Error::InvalidTimeoutCleanup`] before anything is sent. A namespace
+    /// limit can still shorten a timeout, and the Server then checks the
+    /// allowance against the timeout it applies.
+    ///
+    /// The Server admits the start only while a live worker on the task
+    /// queue advertises timeout cleanup. A Rust [`Worker`] does whenever it
+    /// delivers cooperative cancellation. Otherwise nothing starts and the
+    /// call returns [`Error::TimeoutCleanupNotSupported`].
+    ///
+    /// ```
+    /// use durable_workflow::WorkflowStartOptions;
+    ///
+    /// let options = WorkflowStartOptions::new()
+    ///     .execution_timeout_seconds(3_600)
+    ///     .timeout_cleanup_seconds(300);
+    /// assert_eq!(options.timeout_cleanup_seconds, 300);
+    /// ```
+    pub fn timeout_cleanup_seconds(mut self, seconds: u64) -> Self {
+        self.timeout_cleanup_seconds = seconds;
+        self
     }
 
     /// Set the execution timeout, or pass zero to omit it.
@@ -1657,8 +1712,24 @@ impl WorkflowStartOptions {
         {
             return Err(SearchAttributeUpdateError::DeleteAtStart(key.clone()).into());
         }
+        if self.timeout_cleanup_seconds != 0 {
+            let timeout = |seconds: u64| (seconds != 0).then_some(seconds);
+            timeout_cleanup_admission(
+                self.timeout_cleanup_seconds,
+                timeout(self.execution_timeout_seconds),
+                timeout(self.run_timeout_seconds),
+            )
+            .map_err(Error::InvalidTimeoutCleanup)?;
+        }
 
         Ok(())
+    }
+
+    /// Add the timeout-cleanup allowance to a start request body when set.
+    fn write_timeout_cleanup(&self, body: &mut Value) {
+        if self.timeout_cleanup_seconds != 0 {
+            body["timeout_cleanup_seconds"] = json!(self.timeout_cleanup_seconds);
+        }
     }
 
     /// Add the memo and search attributes to a start request body, each only
@@ -1670,6 +1741,100 @@ impl WorkflowStartOptions {
         if !self.search_attributes.is_empty() {
             body["search_attributes"] = json!(self.search_attributes);
         }
+    }
+}
+
+/// The Server's `timeout_cleanup_seconds` rules (Native `timeout_cleanup.rs`
+/// `admission_error`): 1 to [`MAX_TIMEOUT_CLEANUP_SECONDS`], with an execution
+/// or run timeout, and shorter than each timeout that is set.
+fn timeout_cleanup_admission(
+    allowance: u64,
+    execution_timeout: Option<u64>,
+    run_timeout: Option<u64>,
+) -> std::result::Result<(), String> {
+    if !(1..=MAX_TIMEOUT_CLEANUP_SECONDS).contains(&allowance) {
+        return Err(format!(
+            "timeout_cleanup_seconds must be from 1 to {MAX_TIMEOUT_CLEANUP_SECONDS}, got {allowance}"
+        ));
+    }
+    if execution_timeout.is_none() && run_timeout.is_none() {
+        return Err(
+            "timeout_cleanup_seconds needs an execution or run timeout to reserve time from"
+                .to_string(),
+        );
+    }
+    for (kind, timeout) in [("execution", execution_timeout), ("run", run_timeout)] {
+        if let Some(timeout) = timeout.filter(|timeout| allowance >= *timeout) {
+            return Err(format!(
+                "timeout cleanup ({allowance} s) must be shorter than the {kind} timeout ({timeout} s)"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A start that reserved timeout-cleanup time was refused because no live
+/// worker on its task queue advertises timeout cleanup (Native HTTP 422
+/// `timeout_cleanup_not_supported`).
+///
+/// Nothing was started. Start without
+/// [`WorkflowStartOptions::timeout_cleanup_seconds`], or run a worker that
+/// delivers cooperative cancellation on `task_queue` and retry. A Rust
+/// [`Worker`] advertises timeout cleanup whenever it delivers cooperative
+/// cancellation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct TimeoutCleanupNotSupported {
+    /// The task queue the Server checked: the refusal's `task_queue`, or the
+    /// requested queue when the refusal names none.
+    pub task_queue: String,
+    /// The Server's message.
+    pub message: String,
+    /// The HTTP status, 422.
+    pub status: reqwest::StatusCode,
+    /// The Server's whole answer.
+    pub body: String,
+}
+
+impl std::fmt::Display for TimeoutCleanupNotSupported {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            formatter,
+            "timeout_cleanup_not_supported: no live worker on task queue {:?} advertises timeout cleanup; nothing was started",
+            self.task_queue
+        )
+    }
+}
+
+impl Error {
+    /// Turn Native's 422 `timeout_cleanup_not_supported` into
+    /// [`Error::TimeoutCleanupNotSupported`]. Every other error, including
+    /// other 422 answers, is returned unchanged.
+    pub(crate) fn into_timeout_cleanup_refusal(self, requested_task_queue: &str) -> Self {
+        let Self::Http { status, body } = &self else {
+            return self;
+        };
+        if status.as_u16() != 422 {
+            return self;
+        }
+        let Ok(answer) = serde_json::from_str::<Value>(body) else {
+            return self;
+        };
+        if answer["reason"] != "timeout_cleanup_not_supported" {
+            return self;
+        }
+        let text = |key: &str| {
+            answer[key]
+                .as_str()
+                .filter(|text| !text.is_empty())
+                .map(str::to_string)
+        };
+        Self::TimeoutCleanupNotSupported(Box::new(TimeoutCleanupNotSupported {
+            task_queue: text("task_queue").unwrap_or_else(|| requested_task_queue.to_string()),
+            message: text("message").unwrap_or_default(),
+            status: *status,
+            body: body.clone(),
+        }))
     }
 }
 
@@ -2407,6 +2572,9 @@ pub struct ChildWorkflowOptions {
     /// The child's workflow ID, or `None` for an ID the Server assigns. See
     /// [`ChildWorkflowOptions::workflow_id`].
     pub workflow_id: Option<String>,
+    /// Seconds reserved for the child's cleanup before its own timeout, or
+    /// `None`. See [`ChildWorkflowOptions::timeout_cleanup_seconds`].
+    pub timeout_cleanup_seconds: Option<u64>,
 }
 
 impl ChildWorkflowOptions {
@@ -2419,7 +2587,30 @@ impl ChildWorkflowOptions {
             execution_timeout_seconds: None,
             run_timeout_seconds: None,
             workflow_id: None,
+            timeout_cleanup_seconds: None,
         }
+    }
+
+    /// Reserve `seconds` at the end of the child's own execution or run
+    /// timeout for cleanup written in the child workflow.
+    ///
+    /// This is the child's own allowance, sent as the `start_child_workflow`
+    /// command's `timeout_cleanup_seconds`; the parent's never carries over.
+    /// It follows the rules of
+    /// [`WorkflowStartOptions::timeout_cleanup_seconds`]: 1 to
+    /// [`MAX_TIMEOUT_CLEANUP_SECONDS`], with an execution or run timeout set on
+    /// these options, and shorter than each one. Any other value returns
+    /// [`Error::InvalidChildWorkflowOptions`] to workflow code before anything
+    /// is sent.
+    ///
+    /// The Server admits the child only while a live worker on the child's
+    /// task queue advertises timeout cleanup. Otherwise it refuses the
+    /// workflow task completion with 422 `timeout_cleanup_not_supported`, and
+    /// the worker fails that workflow task, so the retried task succeeds once
+    /// such a worker polls the queue.
+    pub fn timeout_cleanup_seconds(mut self, seconds: u64) -> Self {
+        self.timeout_cleanup_seconds = Some(seconds);
+        self
     }
 
     /// Give the child this workflow ID instead of one the Server assigns.
@@ -4714,6 +4905,7 @@ impl Client {
             body["run_timeout_seconds"] = json!(options.run_timeout_seconds);
         }
         options.write_metadata(&mut body);
+        options.write_timeout_cleanup(&mut body);
         let body = self.with_observability_context(body);
 
         let data: Value = self
@@ -4723,7 +4915,14 @@ impl Client {
                 RequestProtocol::ControlPlane,
                 Some(&body),
             )
-            .await?;
+            .await
+            .map_err(|error| {
+                if options.timeout_cleanup_seconds != 0 {
+                    error.into_timeout_cleanup_refusal(task_queue)
+                } else {
+                    error
+                }
+            })?;
 
         let workflow = WorkflowHandle {
             client: self.clone(),
@@ -18993,6 +19192,19 @@ fn validate_child_workflow_id(workflow_id: Option<&str>) -> Result<()> {
     }
 }
 
+/// A child's timeout-cleanup allowance must fit the child's own timeouts.
+fn validate_child_timeout_cleanup(options: &ChildWorkflowOptions) -> Result<()> {
+    let Some(allowance) = options.timeout_cleanup_seconds else {
+        return Ok(());
+    };
+    timeout_cleanup_admission(
+        allowance,
+        options.execution_timeout_seconds,
+        options.run_timeout_seconds,
+    )
+    .map_err(Error::InvalidChildWorkflowOptions)
+}
+
 fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()> {
     validate_child_workflow_id(options.workflow_id.as_deref())?;
     if options.task_queue.trim().is_empty() {
@@ -19022,7 +19234,7 @@ fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()>
             "retry_policy.max_attempts must be at least 1".to_string(),
         ));
     }
-    Ok(())
+    validate_child_timeout_cleanup(options)
 }
 
 fn parallel_shape(operations: &[ParallelOperation]) -> ParallelShape {
@@ -22781,6 +22993,9 @@ impl ChildWorkflowCall {
                     ))));
                 }
             }
+            if let Err(error) = validate_child_timeout_cleanup(&self.options) {
+                return Poll::Ready(Err(error));
+            }
 
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
@@ -22844,6 +23059,9 @@ impl ChildWorkflowCall {
             }
             if let Some(workflow_id) = &self.options.workflow_id {
                 object.insert("workflow_id".to_string(), json!(workflow_id));
+            }
+            if let Some(seconds) = self.options.timeout_cleanup_seconds {
+                object.insert("timeout_cleanup_seconds".to_string(), json!(seconds));
             }
             state.apply_parallel_group_path(object, &self.parallel_group_path);
             if let Err(error) = ctx.apply_scope_membership(
@@ -26340,6 +26558,7 @@ mod tests {
     mod runtime_uploads;
     mod sdk_behavior_flags;
     mod static_credentials;
+    mod timeout_cleanup_start;
     mod typed_activity_arguments;
     mod typed_signal_readers;
     mod update_replay_faults;

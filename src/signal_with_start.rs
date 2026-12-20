@@ -73,8 +73,11 @@ impl ClosedRunPolicy {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct SignalWithStartOptions {
-    /// Deadlines, memo and search attributes for a run the intake starts. A
-    /// reused open run keeps its own.
+    /// Deadlines, timeout-cleanup allowance, memo and search attributes for a
+    /// run the intake starts. A reused open run keeps its own. A start that
+    /// reserves cleanup time is refused with
+    /// [`Error::TimeoutCleanupNotSupported`] when no live worker on the task
+    /// queue advertises timeout cleanup.
     pub start: WorkflowStartOptions,
     pub open_run_policy: OpenRunPolicy,
     pub closed_run_policy: ClosedRunPolicy,
@@ -129,6 +132,9 @@ pub(super) struct AtomicStart {
     memo: BTreeMap<String, Value>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     search_attributes: BTreeMap<String, Value>,
+    // Prepared commands written before 6.8.0 have no allowance.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    timeout_cleanup_seconds: u64,
     duplicate_policy: OpenRunPolicy,
     closed_run_policy: ClosedRunPolicy,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -153,6 +159,7 @@ impl AtomicStart {
             run_timeout_seconds: options.start.run_timeout_seconds,
             memo: options.start.memo.clone(),
             search_attributes: options.start.search_attributes.clone(),
+            timeout_cleanup_seconds: options.start.timeout_cleanup_seconds,
             duplicate_policy: options.open_run_policy,
             closed_run_policy: options.closed_run_policy,
             business_key: options.business_key.clone(),
@@ -166,8 +173,18 @@ impl AtomicStart {
             run_timeout_seconds: self.run_timeout_seconds,
             memo: self.memo.clone(),
             search_attributes: self.search_attributes.clone(),
+            timeout_cleanup_seconds: self.timeout_cleanup_seconds,
         }
         .validate()
+    }
+
+    /// Turn a `timeout_cleanup_not_supported` refusal of this start into
+    /// [`Error::TimeoutCleanupNotSupported`] when it reserved cleanup time.
+    pub(super) fn refusal(&self, error: Error) -> Error {
+        if self.timeout_cleanup_seconds == 0 {
+            return error;
+        }
+        error.into_timeout_cleanup_refusal(&self.task_queue)
     }
 
     pub(super) fn body(&self, input: &Value, signal_input: &Value, request_id: &str) -> Value {
@@ -275,7 +292,7 @@ impl Client {
                 Some(&body),
             )
             .await
-            .map_err(|error| error.with_sent_request_id(&request_id))?;
+            .map_err(|error| start.refusal(error).with_sent_request_id(&request_id))?;
         Ok(with_request_id(receipt, &request_id))
     }
 
