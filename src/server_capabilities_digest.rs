@@ -51,6 +51,17 @@ impl Digest {
         self.0.lock().ok().and_then(|pair| pair.clone())
     }
 
+    /// Hold a pair read separately (for example from cluster info) for later
+    /// requests.
+    pub(crate) fn hold(&self, digest: String, capabilities: Map<String, Value>) {
+        if let Ok(mut current) = self.0.lock() {
+            *current = Some(Pair {
+                digest,
+                capabilities: Arc::new(capabilities),
+            });
+        }
+    }
+
     /// Forget the held pair, so the next request asks for full capabilities.
     pub(crate) fn forget(&self) {
         if let Ok(mut pair) = self.0.lock() {
@@ -68,6 +79,7 @@ impl Digest {
     /// sent. Returns the rewritten body, or `None` when it needs no change:
     /// no digest string or tagged copy, or not a JSON object (left to its
     /// reader).
+    #[cfg(test)]
     pub(crate) fn restore(
         &self,
         status: u16,
@@ -77,9 +89,20 @@ impl Digest {
         self.restore_with(status, bytes, captured, None)
     }
 
+    /// Like [`Digest::restore`], also returning the unknown digest string when
+    /// restoration fails because the answer named an unheld digest.
+    pub(crate) fn restore_checked(
+        &self,
+        status: u16,
+        bytes: &[u8],
+        captured: &Captured,
+    ) -> Result<Option<Vec<u8>>, Box<(String, Error)>> {
+        self.restore_inner(status, bytes, captured, None)
+    }
+
     /// Like [`Digest::restore`], but a digest string that matches nothing is
-    /// replaced by `fallback`: full capabilities read separately (from
-    /// cluster info) for an answer that must not be requested again.
+    /// replaced by `fallback`: capabilities read separately (from cluster
+    /// info) for an answer that must not be requested again.
     pub(crate) fn restore_with(
         &self,
         status: u16,
@@ -87,6 +110,17 @@ impl Digest {
         captured: &Captured,
         fallback: Option<Fallback<'_>>,
     ) -> Result<Option<Vec<u8>>, Error> {
+        self.restore_inner(status, bytes, captured, fallback)
+            .map_err(|boxed| boxed.1)
+    }
+
+    fn restore_inner(
+        &self,
+        status: u16,
+        bytes: &[u8],
+        captured: &Captured,
+        fallback: Option<Fallback<'_>>,
+    ) -> Result<Option<Vec<u8>>, Box<(String, Error)>> {
         if !contains(bytes, FIELD.as_bytes()) {
             return Ok(None);
         }
@@ -98,7 +132,7 @@ impl Digest {
         collect_tagged(&mut answer, 1, &mut learned);
         let mut changed = learned.is_some();
         if let Err(digest) = replace(&mut answer, 1, captured, &learned, fallback, &mut changed) {
-            return Err(Error::Protocol(Box::new(ProtocolFailure {
+            let error = Error::Protocol(Box::new(ProtocolFailure {
                 status,
                 reason: "server_capabilities_digest_unknown".to_owned(),
                 message: format!(
@@ -108,7 +142,8 @@ impl Digest {
                 supported_version: None,
                 requested_version: None,
                 body: Value::Object(answer),
-            })));
+            }));
+            return Err(Box::new((digest, error)));
         }
         if let Some(pair) = learned {
             // Later requests send the newest digest this Client has seen.
@@ -119,8 +154,48 @@ impl Digest {
         if !changed {
             return Ok(None);
         }
-        Ok(Some(serde_json::to_vec(&Value::Object(answer))?))
+        serde_json::to_vec(&Value::Object(answer))
+            .map(Some)
+            .map_err(|error| Box::new((String::new(), error.into())))
     }
+}
+
+/// Whether `digest` is `sha256:` followed by 64 lowercase hex digits.
+pub(crate) fn is_well_formed_digest(digest: &str) -> bool {
+    digest.strip_prefix(PREFIX).is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    })
+}
+
+/// Read the capabilities object a digest string names from `GET /api/cluster/info`.
+///
+/// Prefers `worker_protocol.answer_capabilities` with its well-formed
+/// `answer_capabilities_digest` (Native 3.72.0 and later). Falls back to
+/// `worker_protocol.server_capabilities` with no digest on older Servers.
+pub(crate) fn extract_named_capabilities(
+    info: &Value,
+) -> Option<(Option<String>, Map<String, Value>)> {
+    let protocol = info.get("worker_protocol")?;
+    if let Some(answer) = protocol
+        .get("answer_capabilities")
+        .and_then(Value::as_object)
+        .filter(|capabilities| !capabilities.contains_key("digest"))
+    {
+        let digest = protocol
+            .get("answer_capabilities_digest")
+            .and_then(Value::as_str)
+            .filter(|digest| is_well_formed_digest(digest))
+            .map(str::to_owned);
+        return Some((digest, answer.clone()));
+    }
+    let full = protocol
+        .get("server_capabilities")
+        .and_then(Value::as_object)
+        .filter(|capabilities| !capabilities.contains_key("digest"))?;
+    Some((None, full.clone()))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {

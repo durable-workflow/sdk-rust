@@ -7523,10 +7523,11 @@ impl Client {
             // Restore elided capabilities before any reader, success or error.
             let bytes = match &capabilities {
                 Some(captured) => {
-                    match self
-                        .capabilities_digest
-                        .restore(status.as_u16(), &bytes, captured)
-                    {
+                    match self.capabilities_digest.restore_checked(
+                        status.as_u16(),
+                        &bytes,
+                        captured,
+                    ) {
                         Ok(Some(restored)) => restored,
                         Ok(None) => bytes,
                         // An answer naming a digest this request did not send
@@ -7536,7 +7537,8 @@ impl Client {
                         // committed (a completion's answer can carry the next
                         // leased task), so its answer is kept as received and
                         // the capabilities are read from cluster info.
-                        Err(error) if !digest_resent && is_task_poll(path) => {
+                        Err(boxed) if !digest_resent && is_task_poll(path) => {
+                            let (_, error) = *boxed;
                             tracing::warn!(
                                 target: "durable_workflow::worker",
                                 path,
@@ -7552,7 +7554,8 @@ impl Client {
                             digest_resent = true;
                             continue;
                         }
-                        Err(error) if !is_task_poll(path) && path != "/cluster/info" => {
+                        Err(boxed) if !is_task_poll(path) && path != "/cluster/info" => {
+                            let (unknown_digest, error) = *boxed;
                             tracing::warn!(
                                 target: "durable_workflow::worker",
                                 path,
@@ -7572,11 +7575,17 @@ impl Client {
                                 ),
                             )
                             .await;
-                            let mut full = info.as_ref().ok().and_then(|info| {
-                                info["worker_protocol"]["server_capabilities"]
-                                    .as_object()
-                                    .filter(|full| !full.contains_key("digest"))
-                                    .cloned()
+                            let named = info
+                                .as_ref()
+                                .ok()
+                                .and_then(server_capabilities_digest::extract_named_capabilities);
+                            let mut held_pair = None;
+                            let mut full = named.map(|(digest, capabilities)| {
+                                if digest.as_deref() == Some(unknown_digest.as_str()) {
+                                    held_pair =
+                                        Some((unknown_digest.clone(), capabilities.clone()));
+                                }
+                                capabilities
                             });
                             if path == "/worker/register" {
                                 if let Some(full) = &mut full {
@@ -7604,11 +7613,17 @@ impl Client {
                                 captured,
                                 Some(fallback),
                             )?;
-                            // Later requests start again from `none`.
-                            self.capabilities_digest.forget();
+                            if let Some((digest, capabilities)) = held_pair {
+                                // Cluster info named this digest for the object
+                                // it read: later requests can send it instead of `none`.
+                                self.capabilities_digest.hold(digest, capabilities);
+                            } else {
+                                // Later requests start again from `none`.
+                                self.capabilities_digest.forget();
+                            }
                             restored.unwrap_or(bytes)
                         }
-                        Err(error) => return Err(error),
+                        Err(boxed) => return Err(boxed.1),
                     }
                 }
                 None => bytes,
