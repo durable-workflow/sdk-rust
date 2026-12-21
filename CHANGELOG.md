@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [6.9.0] - 2026-12-21
+
 The client administers namespaces, matching the Go, PHP and Python clients
 ([.github#836](https://github.com/durable-workflow/.github/issues/836)).
 Histories that 6.8.1 wrote replay unchanged.
