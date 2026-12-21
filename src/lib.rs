@@ -25,6 +25,7 @@ pub mod interceptors;
 mod lease_credential;
 mod local_activity;
 pub mod metrics;
+mod namespaces;
 mod nexus;
 pub mod pagination;
 mod parallel_policy;
@@ -87,6 +88,11 @@ mod worker_session;
 mod workflow_hydration;
 mod workflow_logging;
 mod workflow_turn_replay;
+pub use namespaces::{
+    CreateNamespaceOptions, NamespaceDeletion, NamespaceDescription, NamespaceExternalStorage,
+    NamespaceExternalStorageOptions, NamespacePayloadCleanup, NamespaceRetentionMode,
+    NamespaceUpdate,
+};
 pub use schedules::{
     ScheduleAction, ScheduleBackfillResult, ScheduleDescription, ScheduleHandle,
     ScheduleHistoryEvent, ScheduleHistoryOptions, ScheduleHistoryPage, ScheduleInterval,
@@ -687,6 +693,14 @@ pub enum Error {
     /// create answer that names another schedule.
     #[error("invalid schedule response: {0}")]
     InvalidScheduleResponse(String),
+    /// A namespace name or setting broke the Server's limits. Nothing was
+    /// sent.
+    #[error("invalid namespace options: {0}")]
+    InvalidNamespaceOptions(String),
+    /// A namespace answer didn't hold together, such as a describe answer
+    /// that names another namespace.
+    #[error("invalid namespace response: {0}")]
+    InvalidNamespaceResponse(String),
     #[error("invalid workflow memo update: {0}")]
     InvalidMemoUpdate(String),
     #[error(
@@ -26592,6 +26606,7 @@ mod tests {
     mod history_transaction_limit;
     mod interceptors;
     mod local_activity;
+    mod namespaces;
     mod nexus;
     mod observation_side_effect;
     mod path_segments;

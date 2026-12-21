@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+The client administers namespaces, matching the Go, PHP and Python clients
+([.github#836](https://github.com/durable-workflow/.github/issues/836)).
+Histories that 6.8.1 wrote replay unchanged.
+
+### Added
+
+- `Client::list_namespaces` and `Client::describe_namespace` read a
+  namespace's retention, default activity start-to-close timeout, maximum
+  workflow timeouts and external payload storage policy as a
+  `NamespaceDescription`.
+- `Client::create_namespace` takes `CreateNamespaceOptions`, which keep closed
+  runs' history for 30 days unless set. `Client::update_namespace` takes a
+  `NamespaceUpdate` and changes only the settings it names.
+  `Client::set_namespace_external_storage` replaces the storage policy.
+- `Client::delete_namespace` deletes a namespace with everything in it and
+  returns a `NamespaceDeletion`: the deleted counts, and the stored payloads
+  still to delete.
+- `Error::is_namespace_already_exists` and `Error::is_namespace_not_found`
+  name the Server's refusals. The new `Error::InvalidNamespaceOptions` means
+  that a name or setting broke a limit and nothing was sent, and
+  `Error::InvalidNamespaceResponse` that an answer didn't hold together.
+
 ## [6.8.1] - 2026-12-21
 
 A Rust worker that receives a capabilities digest it cannot resolve now reads
