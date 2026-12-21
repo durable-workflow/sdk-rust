@@ -1124,7 +1124,7 @@ impl Error {
         self.http_refusal(404, "schedule_not_found")
     }
 
-    fn http_refusal(&self, expected: u16, reason: &str) -> bool {
+    pub(crate) fn http_refusal(&self, expected: u16, reason: &str) -> bool {
         let Self::Http { status, body } = self else {
             return false;
         };

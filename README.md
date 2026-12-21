@@ -1356,6 +1356,49 @@ Native Server 3.71.0 or later and must be registered first; list them with
 already exists returns an error for which `is_schedule_already_exists()` is
 true, and a missing one an error for which `is_schedule_not_found()` is true.
 
+## Namespaces
+
+`Client::create_namespace` creates a namespace, and `describe_namespace`,
+`list_namespaces`, `update_namespace`, `set_namespace_external_storage` and
+`delete_namespace` administer it. Each takes the namespace by name, whichever
+namespace the client itself uses. Listing and describing work with any client
+credential, and the others need an admin one. The Go, PHP and Python SDKs have
+the same methods.
+
+```rust,no_run
+use durable_workflow::{Client, CreateNamespaceOptions, NamespaceUpdate};
+# async fn administer(client: &Client) -> durable_workflow::Result<()> {
+let billing = client
+    .create_namespace(
+        "billing",
+        CreateNamespaceOptions::new()
+            .description("Billing workflows")
+            .retention_days(90)
+            .max_workflow_run_timeout_seconds(86_400),
+    )
+    .await?;
+println!("{} keeps history {:?} days", billing.name, billing.retention_days);
+
+client
+    .update_namespace(
+        "billing",
+        NamespaceUpdate::new()
+            .retention_days(30)
+            .clear_max_workflow_run_timeout(),
+    )
+    .await?;
+# Ok(())
+# }
+```
+
+`NamespaceUpdate` changes only the settings you set. A name in use returns an
+error for which `is_namespace_already_exists()` is true, and an unknown one an
+error for which `is_namespace_not_found()` is true.
+
+`delete_namespace` deletes everything in the namespace, including open
+workflows, and can't be undone. Its `NamespaceDeletion` counts the deleted
+records, and the stored payloads the Server has yet to delete.
+
 ## Schedule origin
 
 A run started by a schedule can read the fire that started it with
