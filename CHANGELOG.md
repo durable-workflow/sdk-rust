@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## [6.8.1] - 2026-12-21
+
+A Rust worker that receives a capabilities digest it cannot resolve now reads
+the object that digest names from cluster info, instead of the Server's full
+capabilities set
+([#621](https://github.com/durable-workflow/sdk-rust/issues/621)).
+
 ### Fixed
 
 - When a worker answer names a capabilities digest the client cannot resolve,
