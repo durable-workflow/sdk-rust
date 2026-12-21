@@ -376,3 +376,145 @@ async fn a_garbled_answer_survives_unavailable_cluster_info() {
         );
     }
 }
+
+#[tokio::test]
+async fn fallback_prefers_answer_capabilities_and_holds_matching_digest() {
+    let d1 = format!("sha256:{}", "1".repeat(64));
+    let d_unknown = format!("sha256:{}", "f".repeat(64));
+    let answer_caps =
+        json!({"activity_lease_renewal": true, "sticky_execution": {"supported": true}});
+    let full_caps = json!({
+        "activity_lease_renewal": true,
+        "sticky_execution": {"supported": true},
+        "workflow_task_turns": {"supported": true}
+    });
+    let (url, requests) = server(vec![
+        json_reply(
+            200,
+            json!({"task": null, "server_capabilities": tagged(&d1)}),
+        ),
+        json_reply(200, json!({})),
+        json_reply(
+            200,
+            json!({"recorded": true, "next_task": {"task_id": "next-1"},
+                "server_capabilities": d_unknown}),
+        ),
+        json_reply(
+            200,
+            json!({
+                "worker_protocol": {
+                    "answer_capabilities": answer_caps,
+                    "answer_capabilities_digest": d_unknown,
+                    "server_capabilities": full_caps,
+                }
+            }),
+        ),
+        json_reply(200, json!({"task": null, "server_capabilities": d_unknown})),
+    ])
+    .await;
+    let client = client(&url);
+    client
+        .poll_workflow_task_response("worker", "queue", Duration::from_secs(1))
+        .await
+        .unwrap();
+    let answer = client
+        .complete_activity_task("task-1", "attempt-1", "worker", json!("done"), "avro")
+        .await
+        .expect("completion answer is kept");
+    assert_eq!(answer["server_capabilities"], answer_caps);
+    assert!(answer["server_capabilities"]
+        .get("workflow_task_turns")
+        .is_none());
+    let next = client
+        .poll_workflow_task_response("worker", "queue", Duration::from_secs(1))
+        .await
+        .unwrap();
+    assert_eq!(next.server_capabilities, Some(answer_caps));
+
+    let heads = requests.await.unwrap();
+    let sent: Vec<_> = heads
+        .iter()
+        .map(|head| header(head, "x-durable-workflow-server-capabilities-digest"))
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            Some("none"),
+            None,
+            Some(d1.as_str()),
+            Some("none"),
+            Some(d_unknown.as_str()),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn fallback_prefers_answer_capabilities_without_holding_mismatched_or_malformed_digest() {
+    let d1 = format!("sha256:{}", "1".repeat(64));
+    let d2 = format!("sha256:{}", "2".repeat(64));
+    let d_unknown = format!("sha256:{}", "f".repeat(64));
+    let answer_caps =
+        json!({"activity_lease_renewal": true, "sticky_execution": {"supported": true}});
+    let full_caps = json!({
+        "activity_lease_renewal": true,
+        "sticky_execution": {"supported": true},
+        "workflow_task_turns": {"supported": true}
+    });
+
+    for bad_digest in [Some(d2.as_str()), Some("sha256:short"), Some("bad"), None] {
+        let mut protocol = json!({
+            "answer_capabilities": answer_caps,
+            "server_capabilities": full_caps,
+        });
+        if let Some(digest) = bad_digest {
+            protocol["answer_capabilities_digest"] = json!(digest);
+        }
+        let (url, requests) = server(vec![
+            json_reply(
+                200,
+                json!({"task": null, "server_capabilities": tagged(&d1)}),
+            ),
+            json_reply(200, json!({})),
+            json_reply(
+                200,
+                json!({"recorded": true, "server_capabilities": d_unknown}),
+            ),
+            json_reply(200, json!({"worker_protocol": protocol})),
+            json_reply(
+                200,
+                json!({"task": null, "server_capabilities": tagged(&d2)}),
+            ),
+        ])
+        .await;
+        let client = client(&url);
+        client
+            .poll_workflow_task_response("worker", "queue", Duration::from_secs(1))
+            .await
+            .unwrap();
+        let answer = client
+            .complete_activity_task("task-1", "attempt-1", "worker", json!("done"), "avro")
+            .await
+            .expect("completion answer is kept");
+        assert_eq!(answer["server_capabilities"], answer_caps);
+        client
+            .poll_workflow_task_response("worker", "queue", Duration::from_secs(1))
+            .await
+            .unwrap();
+
+        let heads = requests.await.unwrap();
+        let sent: Vec<_> = heads
+            .iter()
+            .map(|head| header(head, "x-durable-workflow-server-capabilities-digest"))
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                Some("none"),
+                None,
+                Some(d1.as_str()),
+                Some("none"),
+                Some("none"),
+            ]
+        );
+    }
+}
