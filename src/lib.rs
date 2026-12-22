@@ -42996,8 +42996,9 @@ mod tests {
             "/api/worker/register",
             "/api/worker/heartbeat",
             "/api/worker/activity-tasks/poll",
+            // Not the completion: a stopping worker repeats the result of a
+            // finished activity, see `tests/finish_activities.rs`.
             "/api/worker/activity-tasks/storage-activity/heartbeat",
-            "/api/worker/activity-tasks/storage-activity/complete",
         ] {
             let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
                 storage_activity: true,
