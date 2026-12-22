@@ -1,0 +1,114 @@
+# Cancel part of a workflow
+
+A cancellation scope groups steps, so that you can cancel them together while the
+workflow goes on. It needs a worker with
+[`cooperative_cancellation(true)`](crate::Worker::cooperative_cancellation).
+
+```rust,no_run
+use durable_workflow::{
+    json, CancellationPolicy, ChildWorkflowOptions, Error, Value, Worker,
+};
+use std::time::Duration;
+# fn configure(worker: &mut Worker) {
+
+worker.register_workflow("order", |ctx, _input| async move {
+    let scope = ctx.open_cancellation_scope(false).await?;
+    let work = scope.context();
+    // Start the scope's work without waiting for it.
+    let payment = ctx.start(work.activity("charge-card", json!([42])));
+    let hold = ctx.start(work.sleep(Duration::from_secs(3600)));
+    let shipping = ctx.start(work.start_child_workflow(
+        "ship",
+        ChildWorkflowOptions::new("shipping")
+            .cancellation_policy(CancellationPolicy::TryCancel),
+        json!([42]),
+    ));
+    scope.cancel(Some("customer withdrew"))?;
+    match shipping.await {
+        Err(Error::CancellationScopeRequested(cancelled)) => {
+            let _ = cancelled.context.scope_id();
+        }
+        other => {
+            other?;
+        }
+    }
+    let _ = (payment.await, hold.await);
+    // The workflow keeps running after its scope was cancelled.
+    Ok(Value::Null)
+});
+# }
+```
+
+- Steps that you start from `scope.context()` belong to the scope.
+- [`ctx.start`](crate::WorkflowContext::start) starts a step without waiting for it. Await
+  what it returns later.
+- After `scope.cancel`, the step that the workflow waits for returns
+  [`Error::CancellationScopeRequested`](crate::Error::CancellationScopeRequested). A result
+  that was already there stays.
+- Child workflows follow their `CancellationPolicy`. An activity with
+  `CancellationPolicy::Abandon` runs on.
+- Scopes can be nested. Cancelling the run also cancels its scopes, except those that you
+  opened with `open_cancellation_scope(true)`.
+
+## Clean up
+
+A cancelled scope starts no new steps. Clean up after the scope, or inside it while you
+hold the guard that
+[`ctx.cancellation_shield()`](crate::WorkflowContext::cancellation_shield) returns.
+
+## Wait for a signal or a condition in a scope
+
+These waits belong to a scope as well:
+
+```rust,no_run
+use durable_workflow::{json, ConditionWaitOptions, Error, Worker};
+use std::time::Duration;
+# fn configure(worker: &mut Worker) {
+
+worker.register_workflow("approval", |ctx, _input| async move {
+    let scope = ctx.open_cancellation_scope(false).await?;
+    let approval = ctx.start(scope.context().wait_signal("approve"));
+    let ready = ctx.start(scope.context().wait_condition(
+        ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(3600)),
+        || Ok(false),
+    ));
+    scope.cancel(Some("no longer needed"))?;
+    match approval.await {
+        Err(Error::CancellationScopeRequested(_)) => {}
+        other => {
+            other?;
+        }
+    }
+    let _ = ready.await;
+    Ok(json!("done"))
+});
+# }
+```
+
+A signal that arrives after the cancellation isn't lost.
+[`next_signal`](crate::WorkflowContext::next_signal) returns it.
+
+## Cancel a scope from an update
+
+```rust,no_run
+use durable_workflow::{json, Worker};
+# fn configure(worker: &mut Worker) {
+
+worker.register_update("orders.ship", "stop_shipping", |ctx, _| async move {
+    let scope = ctx.cancellation_scope_id();
+    if let Some(scope) = scope.as_deref() {
+        ctx.request_scope_cancellation(scope, Some("the customer cancelled shipping"))?;
+    }
+    Ok(json!(scope))
+});
+# }
+```
+
+If the handler returns an error, nothing is cancelled. Queries can't cancel.
+
+## A step that the worker can't run
+
+Local activities and service calls can't belong to a scope. Older Servers don't support
+scopes, or signal and condition waits in them. The workflow task then fails, and the log says
+why. Your workflow doesn't get an error, so it doesn't undo its work by mistake. The run
+goes on when the Server supports the step, or when you deploy code without it.

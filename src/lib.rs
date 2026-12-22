@@ -25,6 +25,7 @@ mod deliver_on_stop;
 mod external_signal;
 mod failure_causes;
 mod failure_reporting;
+pub mod guide;
 pub mod interceptors;
 mod lease_credential;
 mod local_activity;
@@ -9133,7 +9134,8 @@ impl ClientBuilder {
     }
 
     /// Send and receive payloads as Avro JSON where the Server allows it
-    /// (default `false`). See the README section *Avro JSON payloads*.
+    /// (default `false`). See
+    /// [Avro JSON for workers](https://durable-workflow.com/docs/polyglot/avro-json-workers).
     ///
     /// Binary Avro stays the default and the fallback. An opted-in client
     /// sends a payload as `{"codec":"avro-json","value":…}` only on a route

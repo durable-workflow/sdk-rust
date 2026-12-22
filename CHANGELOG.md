@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- The README is short: what the SDK is, the first workflow and a worker that runs for
+  good. Its other subjects have a page each in the new module
+  [`guide`](https://rust.durable-workflow.com/durable_workflow/guide/), or are in the
+  [main documentation](https://durable-workflow.com/docs/polyglot/rust/).
+
 ## [6.11.0] - 2026-12-22
 
 **A worker that stops no longer loses the result of a finished activity without a
@@ -10,8 +17,8 @@ word.**
 - **Who is affected:** every release, when a worker is stopped with `run_until`
   while the Server is slow, away or under storage pressure.
 - **How to recognize it:** the activity finished, but its history says
-  `ActivityFailed` with the reason `worker_deregistered`. The worker logged nothing
-  and `run_until` returned `Ok`.
+  `ActivityFailed` with the reason `worker_deregistered`. No error of the
+  worker named the activity, and `run_until` could return `Ok`.
 - **What to do:** upgrade the workers. An affected activity ran again if its retry
   policy allowed it. If not, check whether its work is done before you start a new
   run.
