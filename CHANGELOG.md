@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased
+## [6.9.3] - 2026-12-22
+
+A patch release for cancelled runs and for activities that run while the
+worker loses its registration.
+
+**Who is affected:**
+
+1. every release that can open a cancellation scope, when the scope opens after
+   the run's cancellation was requested. The run closes without its cleanup.
+   **You also need Server 3.75.0.** On 3.74.0 and earlier nothing changes: the
+   task is retried, without a cleanup.
+2. every worker up to 6.9.2 that runs an activity when it loses its
+   registration, for example because another worker took over one of its
+   workflow tasks during an outage. `run` ended at once, and the activity's
+   result was lost.
+
+**How to recognize an affected run:**
+
+1. The run's cancellation is requested, and the worker logs `a workflow task
+   failed` with `cancellation_scope_run_not_active`.
+2. The worker ended with `worker_registration_superseded`,
+   `stale_worker_registration` or `lease_credential_mismatch`, and an activity
+   that it was running failed or started again.
+
+**What to do:** upgrade every worker. A run of the first kind continues on
+Server 3.75.0 if its cleanup time isn't over. If you have activities that must
+not run twice, check those that ran on a worker that ended this way.
+
+Histories that replay on an earlier release replay the same way on this one.
 
 ### Fixed
 
