@@ -12,12 +12,16 @@ use std::{fmt, sync::atomic::Ordering, time::Duration};
 
 use serde_json::Value;
 
+use crate::waiting::{Outage, Outlasted};
 use crate::{
     path_segment, AvroValue, Boundary, Client, Error, RequestProtocol, Result, WorkflowHandle,
 };
 
 /// The cluster capability that advertises `GET /workflows/{id}/updates/{update_id}`.
 pub(crate) const UPDATE_OUTCOME_READS_CAPABILITY: &str = "update_outcome_reads";
+
+/// How long a wait without a timeout of its own outlasts an outage.
+const LONGEST_OUTAGE: Duration = Duration::from_secs(300);
 
 /// Extra transport time allowed beyond a requested completion wait.
 const WAIT_TRANSPORT_MARGIN: Duration = Duration::from_secs(30);
@@ -301,7 +305,7 @@ impl Client {
         wait_for: UpdateWaitStage,
         wait_timeout_seconds: Option<u64>,
     ) -> Result<Value> {
-        let mut path = format!(
+        let path = format!(
             "/workflows/{}/updates/{}",
             path_segment("workflow_id", workflow_id)?,
             path_segment("update_id", update_id)?,
@@ -313,30 +317,29 @@ impl Client {
         }
         self.require_update_outcome_reads().await?;
 
-        let mut query = Vec::new();
-        if wait_for == UpdateWaitStage::Completed {
-            query.push(format!("wait_for={}", wait_for.as_str()));
-        }
-        if let Some(seconds) = wait_timeout_seconds {
-            query.push(format!("wait_timeout_seconds={seconds}"));
-        }
-        if !query.is_empty() {
-            path.push('?');
-            path.push_str(&query.join("&"));
-        }
-        let timeout = wait_timeout_seconds
-            .map(|seconds| Duration::from_secs(seconds).saturating_add(WAIT_TRANSPORT_MARGIN))
-            .unwrap_or(Duration::ZERO)
-            .max(Duration::from_secs(60));
-        let receipt: Value = self
-            .request_json_with_timeout(
-                reqwest::Method::GET,
-                &path,
-                RequestProtocol::ControlPlane,
-                Option::<&Value>::None,
-                timeout,
-            )
-            .await?;
+        let mut outage = Outage::new(
+            format!("update {update_id}"),
+            wait_timeout_seconds.map_or(LONGEST_OUTAGE, Duration::from_secs),
+        );
+        let receipt: Value = loop {
+            // A read after an outage waits only for the rest of the time.
+            let left =
+                wait_timeout_seconds.map(|_| outage.left().as_secs_f64().ceil().max(1.0) as u64);
+            let read = self.read_update(&path, wait_for, left).await;
+            match read {
+                Err(error) if wait_for == UpdateWaitStage::Completed => {
+                    match outage.outlast(&error).await {
+                        Outlasted::ReadAgain => {}
+                        Outlasted::Refused => return Err(error),
+                        Outlasted::TimedOut(message) => {
+                            tracing::warn!(target: "durable_workflow::client", "update {update_id}: {message}");
+                            return Err(error);
+                        }
+                    }
+                }
+                read => break read?,
+            }
+        };
         self.assert_protected_result_receipt(
             &receipt,
             receipt.get("update_status").and_then(Value::as_str) == Some("completed"),
@@ -345,6 +348,38 @@ impl Client {
             return Err(unrecognized(workflow_id, update_id, receipt));
         }
         Ok(receipt)
+    }
+
+    async fn read_update(
+        &self,
+        path: &str,
+        wait_for: UpdateWaitStage,
+        wait_timeout_seconds: Option<u64>,
+    ) -> Result<Value> {
+        let mut query = Vec::new();
+        if wait_for == UpdateWaitStage::Completed {
+            query.push(format!("wait_for={}", wait_for.as_str()));
+        }
+        if let Some(seconds) = wait_timeout_seconds {
+            query.push(format!("wait_timeout_seconds={seconds}"));
+        }
+        let path = if query.is_empty() {
+            path.to_owned()
+        } else {
+            format!("{path}?{}", query.join("&"))
+        };
+        let timeout = wait_timeout_seconds
+            .map(|seconds| Duration::from_secs(seconds).saturating_add(WAIT_TRANSPORT_MARGIN))
+            .unwrap_or(Duration::ZERO)
+            .max(Duration::from_secs(60));
+        self.request_json_with_timeout(
+            reqwest::Method::GET,
+            &path,
+            RequestProtocol::ControlPlane,
+            Option::<&Value>::None,
+            timeout,
+        )
+        .await
     }
 
     async fn completed_update_outcome(

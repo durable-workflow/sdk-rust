@@ -23,6 +23,8 @@
   says that the client keeps asking. If the Server is still away at the timeout,
   the error is `Error::WorkflowTimedOut` and says for how long. Every other
   refusal, such as 401, 403 or 404, ends the wait at once, as before.
+- `update_outcome`, which waits for the outcome of an accepted update, repeats its
+  read in the same way: for as long as its wait timeout, or for 5 minutes without one.
 
 ### Added
 

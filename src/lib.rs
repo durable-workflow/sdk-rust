@@ -9511,7 +9511,10 @@ impl WorkflowHandle {
         // `Error::Timeout` has no text, so the last answer is logged.
         let mut waiting =
             waiting::WaitingRun::new(&self.client, &self.workflow_id, options.timeout, true);
-        let mut outage = waiting::Outage::new(&self.workflow_id, options.timeout);
+        let mut outage = waiting::Outage::new(
+            format!("workflow \"{}\"", self.workflow_id),
+            options.timeout,
+        );
         let mut delay = None;
 
         loop {
@@ -9553,7 +9556,10 @@ impl WorkflowHandle {
         let started = Instant::now();
         let mut waiting =
             waiting::WaitingRun::new(&self.client, &self.workflow_id, options.timeout, false);
-        let mut outage = waiting::Outage::new(&self.workflow_id, options.timeout);
+        let mut outage = waiting::Outage::new(
+            format!("workflow \"{}\"", self.workflow_id),
+            options.timeout,
+        );
         let mut delay = None;
 
         loop {

@@ -190,19 +190,19 @@ fn unanswered(error: &Error) -> Option<Duration> {
 
 /// Repeats the reads of one waiting call until the Server answers again or the
 /// caller's timeout is over.
-pub(crate) struct Outage<'a> {
-    workflow_id: &'a str,
+pub(crate) struct Outage {
+    waits: String,
     started: Instant,
     timeout: Duration,
     answered: Instant,
     delay: Option<Duration>,
 }
 
-impl<'a> Outage<'a> {
-    pub(crate) fn new(workflow_id: &'a str, timeout: Duration) -> Self {
+impl Outage {
+    pub(crate) fn new(waits: String, timeout: Duration) -> Self {
         let now = Instant::now();
         Self {
-            workflow_id,
+            waits,
             started: now,
             timeout,
             answered: now,
@@ -219,7 +219,9 @@ impl<'a> Outage<'a> {
             let read = match run_id {
                 Some(run_id) => {
                     let client = &handle.client;
-                    client.describe_workflow_run(self.workflow_id, run_id).await
+                    client
+                        .describe_workflow_run(&handle.workflow_id, run_id)
+                        .await
                 }
                 None => handle.describe().await,
             };
@@ -229,39 +231,47 @@ impl<'a> Outage<'a> {
                     self.delay = None;
                     return Ok(description);
                 }
-                Err(error) => self.outlast(error, run_id).await?,
+                Err(error) => match self.outlast(&error).await {
+                    Outlasted::ReadAgain => {}
+                    Outlasted::Refused => return Err(error),
+                    Outlasted::TimedOut(message) => {
+                        return Err(Error::WorkflowTimedOut(Box::new(WorkflowTerminalOutcome {
+                            kind: WorkflowTerminalKind::TimedOut,
+                            workflow_id: handle.workflow_id.clone(),
+                            run_id: run_id.map(str::to_owned),
+                            reason: "result_wait_timeout".to_owned(),
+                            failure_category: Some("client_timeout".to_owned()),
+                            failure_id: None,
+                            exception_type: None,
+                            exception_class: None,
+                            non_retryable: None,
+                            message: Some(message),
+                            exception: None,
+                            raw: Value::Null,
+                        })))
+                    }
+                },
             }
         }
     }
 
-    /// Wait before the next read, or return the error that ends the wait.
-    async fn outlast(&mut self, error: Error, run_id: Option<&str>) -> Result<()> {
-        let Some(named) = unanswered(&error) else {
-            return Err(error);
+    /// Wait before the next read, or say why there is none.
+    pub(crate) async fn outlast(&mut self, error: &Error) -> Outlasted {
+        let Some(named) = unanswered(error) else {
+            return Outlasted::Refused;
         };
-        let left = self.timeout.saturating_sub(self.started.elapsed());
+        let waits = &self.waits;
+        let left = self.left();
         if left.is_zero() {
             let away = self.answered.elapsed().as_secs_f64().round();
-            return Err(Error::WorkflowTimedOut(Box::new(WorkflowTerminalOutcome {
-                kind: WorkflowTerminalKind::TimedOut,
-                workflow_id: self.workflow_id.to_owned(),
-                run_id: run_id.map(str::to_owned),
-                reason: "result_wait_timeout".to_owned(),
-                failure_category: Some("client_timeout".to_owned()),
-                failure_id: None,
-                exception_type: None,
-                exception_class: None,
-                non_retryable: None,
-                message: Some(format!("the Server hasn't answered for {away} s: {error}")),
-                exception: None,
-                raw: Value::Null,
-            })));
+            return Outlasted::TimedOut(format!(
+                "the Server hasn't answered for {away} s: {error}"
+            ));
         }
         if self.delay.is_none() {
-            let workflow_id = self.workflow_id;
-            tracing::warn!(target: "durable_workflow::client", "workflow \"{workflow_id}\": the Server doesn't answer, the client keeps asking: {error}");
+            tracing::warn!(target: "durable_workflow::client", "{waits}: the Server doesn't answer, the client keeps asking: {error}");
             without_subscriber(|| {
-                format!("workflow \"{workflow_id}\": the Server doesn't answer, the client keeps asking: {error}")
+                format!("{waits}: the Server doesn't answer, the client keeps asking: {error}")
             });
         }
         let delay = self.delay.map_or(FIRST_OUTAGE_DELAY, |last| {
@@ -269,8 +279,21 @@ impl<'a> Outage<'a> {
         });
         self.delay = Some(delay);
         tokio::time::sleep(delay.max(named).min(left)).await;
-        Ok(())
+        Outlasted::ReadAgain
     }
+
+    /// The rest of the caller's timeout.
+    pub(crate) fn left(&self) -> Duration {
+        self.timeout.saturating_sub(self.started.elapsed())
+    }
+}
+
+pub(crate) enum Outlasted {
+    ReadAgain,
+    /// The Server answered. Its error ends the wait.
+    Refused,
+    /// The caller's timeout is over. The text says how long the Server was away.
+    TimedOut(String),
 }
 
 /// Find the run's next task among the types that no worker of its queue takes.
