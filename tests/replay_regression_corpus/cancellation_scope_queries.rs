@@ -23,6 +23,7 @@ struct Progress {
 
 pub(super) fn query_task(task: &Value) -> bool {
     task["workflow_type"] == WORKFLOW_TYPE
+        || task["workflow_type"] == cancelled_run_query::WORKFLOW_TYPE
 }
 
 /// A cooperative registration, in the task's namespace, on a Server that
@@ -56,7 +57,7 @@ pub(super) fn registration(request: &Value, task: &Value) -> String {
     .to_string()
 }
 
-fn envelope(value: &Value) -> Result<Value, String> {
+pub(super) fn envelope(value: &Value) -> Result<Value, String> {
     serde_json::to_value(encode_payload(value, DEFAULT_CODEC).map_err(|error| error.to_string())?)
         .map_err(|error| error.to_string())
 }
@@ -109,6 +110,16 @@ async fn query(fixture: &Value, history: Value) -> Result<Value, String> {
             }))
         },
     );
+    outcomes(&server, &worker, &task_id).await
+}
+
+/// Registers `worker`, lets it answer the claimed query and returns what it
+/// reported.
+pub(super) async fn outcomes(
+    server: &FixtureServer,
+    worker: &Worker,
+    task_id: &str,
+) -> Result<Value, String> {
     worker.register().await.map_err(|error| error.to_string())?;
     worker.run_once().await.map_err(|error| error.to_string())?;
     let requests = server.requests.lock().expect("captured query requests");

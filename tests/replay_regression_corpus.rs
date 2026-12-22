@@ -63,6 +63,9 @@ mod cancellation_scopes;
 #[path = "replay_regression_corpus/cancellation_scope_queries.rs"]
 mod cancellation_scope_queries;
 
+#[path = "replay_regression_corpus/cancelled_run_query.rs"]
+mod cancelled_run_query;
+
 #[path = "replay_regression_corpus/already_true_waits.rs"]
 mod already_true_waits;
 
@@ -610,6 +613,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancellation_scopes::WORKFLOW_TYPE {
         return cancellation_scopes::execute(fixture);
+    }
+    if workflow_type == cancelled_run_query::WORKFLOW_TYPE {
+        return cancelled_run_query::execute(fixture).await;
     }
     if workflow_type == cancellation_scope_queries::WORKFLOW_TYPE {
         return cancellation_scope_queries::execute(fixture).await;
