@@ -26788,6 +26788,7 @@ mod tests {
     mod runtime_uploads;
     mod schedules;
     mod sdk_behavior_flags;
+    mod server_history_events;
     mod static_credentials;
     mod task_containment;
     mod timeout_cleanup_start;
