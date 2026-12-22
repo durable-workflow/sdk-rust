@@ -226,6 +226,82 @@ async fn admission_latency_does_not_overstate_the_admitted_heartbeat_interval() 
     assert_eq!(server.request_count(RELEASE), 0);
 }
 
+/// The Server had no task for longer than the activity's own timeouts. It
+/// stamps `server_time` and the deadlines when it answers.
+fn long_wait(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    let deadlines = || {
+        json!({"start_to_close":timestamp(Duration::from_secs(1)),
+            "heartbeat":timestamp(Duration::from_millis(900))})
+    };
+    match path {
+        POLL => {
+            std::thread::sleep(Duration::from_millis(1_500));
+            let mut wire = delivery();
+            wire["task"]["lease_expires_at"] = json!(timestamp(Duration::from_secs(1)));
+            wire["task"]["retry_policy"] = json!({"heartbeat_timeout": 1});
+            wire["task"]["deadlines"] = deadlines();
+            Some(("200 OK", wire.to_string()))
+        }
+        ADMIT => {
+            let (status, receipt) = provisional_replies(path, body, number)?;
+            let mut receipt: Value = serde_json::from_str(&receipt).unwrap();
+            receipt["deadlines"] = deadlines();
+            Some((status, receipt.to_string()))
+        }
+        _ => provisional_replies(path, body, number),
+    }
+}
+
+fn long_wait_before_admission(
+    path: &str,
+    body: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
+    let (status, reply) = long_wait(path, body, number)?;
+    let mut reply: Value = serde_json::from_str(&reply).unwrap();
+    if path == POLL {
+        reply["task"]["admission_required"] = json!(true);
+        reply["task"]["deadlines"] = json!({});
+    }
+    Some((status, reply.to_string()))
+}
+
+#[tokio::test]
+async fn a_poll_that_waited_longer_than_the_timeouts_still_runs_the_activity() {
+    /// The first renewal fails, so only the poll shows how long the lease is.
+    fn unconfirmed(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        if path == RENEW && number == 1 {
+            return Some((
+                "503 Service Unavailable",
+                json!({"reason":"backend_lock_pressure"}).to_string(),
+            ));
+        }
+        long_wait(path, body, number)
+    }
+    for (replies, admissions) in [
+        (long_wait as RequestOverride, 0),
+        (long_wait_before_admission as RequestOverride, 1),
+        (unconfirmed as RequestOverride, 0),
+    ] {
+        let server = server(replies);
+        let mut worker = worker(&server);
+        let ran = Arc::new(AtomicUsize::new(0));
+        let calls = Arc::clone(&ran);
+        worker.register_activity("LeaseActivity", move |_ctx, _args| {
+            calls.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!(true)) }
+        });
+
+        worker.register().await.unwrap();
+        worker.poll_activity_once().await.unwrap();
+
+        assert_eq!(ran.load(Ordering::SeqCst), 1, "{admissions} admissions");
+        assert_eq!(server.request_count(ADMIT), admissions);
+        assert_eq!(server.request_count(COMPLETE), 1);
+        assert_eq!(server.request_count(RELEASE), 0);
+    }
+}
+
 #[tokio::test]
 async fn draining_worker_releases_a_provisional_delivery_without_starting_it() {
     static HOLD: std::sync::LazyLock<(Mutex<bool>, std::sync::Condvar)> =
@@ -1161,7 +1237,7 @@ async fn callback_that_stops_after_the_lease_is_not_released() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn delivered_lease_is_measured_from_the_poll_start() {
+async fn unconfirmed_lease_is_measured_from_the_poll_start() {
     fn slow_poll(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
         match path {
             POLL => {

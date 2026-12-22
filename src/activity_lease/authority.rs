@@ -127,18 +127,20 @@ impl State {
         Ok((bound, interval))
     }
 
-    /// `requested` is when the poll request was sent. The Server granted the
-    /// lease at some point after that, so measuring from it never overstates
-    /// the time left.
+    /// `arrived` is when the poll's reply arrived. The reply's `server_time` is
+    /// from just before that, however long the poll waited for a task. The
+    /// reply's own time on the network isn't charged here. The first renewal
+    /// measures from its own start, and [`State::unconfirmed`] covers a renewal
+    /// that fails.
     fn delivery(
         task: &Value,
         server_time: &Value,
         admitted_by: &Value,
         worker: &str,
         namespace: &str,
-        requested: Clock,
+        arrived: Clock,
     ) -> Result<Self> {
-        let captured = requested;
+        let captured = arrived;
         let server_time = timestamp(server_time)?;
         let lease_expiry = timestamp(&task["lease_expires_at"])?;
         let grant = duration(lease_expiry, server_time)?;
@@ -194,6 +196,18 @@ impl State {
         };
         state.remaining()?;
         Ok(state)
+    }
+
+    /// The first renewal failed, so nothing shows how long the poll's reply was
+    /// on its way. End the lease as if the Server had granted it when the poll
+    /// was sent, unless that has already passed: then the poll waited for a
+    /// task, and the lease from its reply is the better estimate.
+    fn unconfirmed(&mut self, sent: Clock) {
+        if let Some(cautious) = sent.checked_add(self.grant) {
+            if cautious > Clock::now() {
+                self.lease_until = self.lease_until.min(cautious);
+            }
+        }
     }
 
     fn observe_progress(&mut self, reply: &Value, server: Timestamp, started: Clock) -> Result<()> {
@@ -348,7 +362,7 @@ impl Authority {
         wire: &Value,
         worker: &str,
         queue: &str,
-        requested: Clock,
+        arrived: Clock,
     ) -> Result<Self> {
         let task = &wire["task"];
         for name in [
@@ -398,7 +412,7 @@ impl Authority {
                 &wire[crate::activity_delivery::ADMITTED_BY],
                 worker,
                 &client.namespace,
-                requested,
+                arrived,
             )?),
             active: AtomicBool::new(true),
             drain_deadline: OnceLock::new(),
@@ -759,7 +773,7 @@ impl Lease {
         wire: &Value,
         worker: &str,
         queue: &str,
-        requested: Clock,
+        times: crate::PollTimes,
     ) -> Result<Option<Arc<Self>>> {
         client.observe_worker_activity_lease_capabilities(&wire["server_capabilities"]);
         if wire["task"].is_null()
@@ -769,7 +783,13 @@ impl Lease {
         {
             return Ok(None);
         }
-        let authority = Arc::new(Authority::delivery(client, wire, worker, queue, requested)?);
+        let authority = Arc::new(Authority::delivery(
+            client,
+            wire,
+            worker,
+            queue,
+            times.arrived,
+        )?);
         // A refusal or a changed identity still ends the claim before the
         // callback starts. A timeout, transport error, 429 or 5xx does not:
         // the poll's own grant stays valid, so the callback starts under it and
@@ -777,6 +797,13 @@ impl Lease {
         // Dropping the claim here would leave the Server holding a lease that
         // nobody settles until it expires (sdk-php#445).
         let confirmed = authority.renew().await?;
+        if !confirmed {
+            authority
+                .state
+                .lock()
+                .map_err(|_| lost("claim state poisoned"))?
+                .unconfirmed(times.sent);
+        }
         if authority.release_due(u32::from(!confirmed))? {
             let error = authority.give_up();
             authority.send_release().await;

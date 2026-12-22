@@ -169,11 +169,11 @@ impl Worker {
     pub(super) async fn settle_activity_delivery(
         &self,
         wire: &mut Value,
-        requested: tokio::time::Instant,
+        times: crate::PollTimes,
         registration: &Registration,
     ) -> Result<()> {
         let delivery = Delivery::from_wire(&wire["task"], &self.worker_id)?;
-        let deadline = crate::poll_lease_deadline(wire, requested)
+        let deadline = crate::poll_lease_deadline(wire, times.arrived)
             .ok_or_else(|| Error::WorkerLoop("invalid provisional activity deadline".into()))?;
         let release = self
             .run_stop
@@ -195,7 +195,7 @@ impl Worker {
         {
             return Err(Error::WorkerLoop("invalid activity admission grant".into()));
         }
-        let admitted_by = admitted_by(wire, &receipt, requested, arrived)?;
+        let admitted_by = admitted_by(wire, &receipt, times.sent, arrived)?;
         wire[ADMITTED_BY] = json!(crate::wire_time::format_micros(admitted_by));
         wire["task"]["lease_expires_at"] = receipt["lease_expires_at"].clone();
         wire["task"]["deadlines"] = receipt["deadlines"].clone();
