@@ -17,10 +17,12 @@ use durable_workflow::{Client, Result, Worker, WorkflowContext};
 // homepage:start
 async fn order(ctx: WorkflowContext, id: String) -> Result<String> {
     // The Server records each finished step.
-    // After a crash, the workflow goes on from there.
+    // After a crash, the workflow goes on
+    // from there.
     ctx.activity_typed::<_, ()>("charge", id.clone()).await?;
 
-    // 30 seconds or three days: no process has to stay up.
+    // 30 seconds or three days:
+    // no process has to stay up.
     ctx.sleep(Duration::from_secs(30)).await?;
 
     let tracking = ctx.activity_typed("ship", id).await?;
