@@ -31,9 +31,5 @@ async fn main() -> durable_workflow::Result<()> {
         Ok([charge, total])
     });
 
-    worker
-        .run_until(async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await
+    worker.run_until(durable_workflow::stop_signal()).await
 }

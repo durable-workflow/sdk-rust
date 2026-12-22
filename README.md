@@ -112,9 +112,23 @@ Each start is a new run, so you can run the program as often as you like. Open
 `docker rm -f durable-workflow-server` removes the Server and its data.
 
 **Next:** [retry a failing activity, wait for a signal and call other
-workflows](https://durable-workflow.com/docs/polyglot/rust/). A worker that runs
-for good calls `worker.run().await` in a process of its own. For production, use a
+workflows](https://durable-workflow.com/docs/polyglot/rust/). For production, use a
 [Server with its own database and tokens](https://durable-workflow.com/docs/polyglot/server/).
+
+## A worker that runs for good
+
+A worker in a process of its own runs until it is asked to stop:
+
+```rust,no_run
+# async fn run(worker: durable_workflow::Worker) -> durable_workflow::Result<()> {
+worker.run_until(durable_workflow::stop_signal()).await
+# }
+```
+
+On SIGTERM, which `docker stop`, systemd and Kubernetes send, and on Ctrl+C, it
+takes no new tasks, finishes the running ones for up to 25 seconds, and returns.
+With `worker.run().await` the process would end at once, and a running activity
+would be lost.
 
 ## Connect to your Server
 

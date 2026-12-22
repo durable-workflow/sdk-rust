@@ -68,6 +68,7 @@ mod signal_with_start;
 mod sticky_signal_sequence;
 mod sticky_worker;
 mod sticky_workflow_cache;
+mod stop_signal;
 #[cfg(feature = "telemetry")]
 pub mod telemetry;
 pub mod testing;
@@ -183,6 +184,7 @@ pub use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
+pub use stop_signal::stop_signal;
 use thiserror::Error;
 pub use transport_error::TransportError;
 pub use update_outcome::{UpdateExecutionFailed, UpdatePending, UpdateWaitStage};
@@ -9509,17 +9511,14 @@ impl WorkflowHandle {
         // `Error::Timeout` has no text, so the last answer is logged.
         let mut waiting =
             waiting::WaitingRun::new(&self.client, &self.workflow_id, options.timeout, true);
+        let mut outage = waiting::Outage::new(
+            format!("workflow \"{}\"", self.workflow_id),
+            options.timeout,
+        );
         let mut delay = None;
 
         loop {
-            let description = match selected_run_id {
-                Some(run_id) => {
-                    self.client
-                        .describe_workflow_run(&self.workflow_id, run_id)
-                        .await?
-                }
-                None => self.describe().await?,
-            };
+            let description = outage.describe(self, selected_run_id).await?;
             if description.is_completed() {
                 return description.output_avro_value.ok_or_else(|| {
                     Error::Codec(
@@ -9557,17 +9556,14 @@ impl WorkflowHandle {
         let started = Instant::now();
         let mut waiting =
             waiting::WaitingRun::new(&self.client, &self.workflow_id, options.timeout, false);
+        let mut outage = waiting::Outage::new(
+            format!("workflow \"{}\"", self.workflow_id),
+            options.timeout,
+        );
         let mut delay = None;
 
         loop {
-            let description = match selected_run_id {
-                Some(run_id) => {
-                    self.client
-                        .describe_workflow_run(&self.workflow_id, run_id)
-                        .await?
-                }
-                None => self.describe().await?,
-            };
+            let description = outage.describe(self, selected_run_id).await?;
             if description.is_completed() {
                 return Ok(description.output.unwrap_or(Value::Null));
             }
@@ -9622,6 +9618,10 @@ impl WorkflowHandle {
 ///
 /// When no worker can take the run's next task, a warning says so after 5 and
 /// 30 seconds, and once more shortly before the timeout or in its error.
+///
+/// The wait outlasts an outage of the Server: a read without an answer, or with
+/// status 429, 502, 503 or 504, is repeated until the timeout. The error is then
+/// [`Error::WorkflowTimedOut`] and says how long the Server was away.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct WorkflowResultOptions {
@@ -12323,6 +12323,10 @@ impl Worker {
     /// poll still waiting for its response is abandoned at once, so an idle
     /// worker returns promptly. If the Server leased a task to that response,
     /// deregistration recovers the lease (or it expires).
+    ///
+    /// A worker in a process of its own stops at SIGTERM and Ctrl+C with
+    /// `worker.run_until(durable_workflow::stop_signal()).await`.
+    ///
     /// This has the same liveness and terminal-error contract as [`Worker::run`].
     pub async fn run_until<F>(&self, shutdown: F) -> Result<()>
     where

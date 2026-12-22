@@ -102,6 +102,32 @@ fn pending_receipt() -> Value {
 }
 
 #[tokio::test]
+async fn waiting_for_the_outcome_outlasts_an_outage() {
+    let away = || (503, json!({"reason": "storage_unavailable"}));
+    let (client, requests) = server(vec![
+        away(),
+        cluster(),
+        away(),
+        (
+            200,
+            json!({"update_id": "upd-1", "update_status": "completed", "wait_timed_out": false,
+                "result": null, "result_envelope": envelope(AvroValue::String("renamed".into()))}),
+        ),
+        away(),
+    ])
+    .await;
+    let outcome = client.update_outcome("order 1", "upd-1", Some(10)).await;
+    assert_eq!(outcome.unwrap(), json!("renamed"));
+    // This one asks for the receipt and doesn't wait.
+    let receipt = client
+        .update_outcome_receipt("order 1", "upd-1", UpdateWaitStage::Accepted, None)
+        .await;
+    assert!(matches!(receipt, Err(Error::Http { .. })), "{receipt:?}");
+    let requests = requests.await.unwrap();
+    assert!(requests.iter().all(|request| request.method == "GET"));
+}
+
+#[tokio::test]
 async fn a_completed_read_returns_the_decoded_result_including_null() {
     let (client, requests) = server(vec![
         cluster(),

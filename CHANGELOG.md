@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [6.10.1] - 2026-12-22
+
+**A client that waits for a result now outlasts a short outage of the Server.**
+
+- **Who is affected:** every release, when the Server restarts or the connection
+  breaks while your code waits in `result`, `result_typed` or one of the other
+  result methods of a `WorkflowHandle`.
+- **How to recognize it:** the wait ended with `Error::Transport` or with an
+  `Error::Http` of status 502, 503 or 504, although the workflow went on and
+  completed.
+- **What to do:** upgrade the client. The workflow itself isn't affected, and
+  waiting for the same workflow ID again returns its result.
+
+### Fixed
+
+- The client repeats a read that the Server didn't answer, or answered with 429,
+  502, 503 or 504, until the `timeout` of your `WorkflowResultOptions`. The delays
+  grow from 0.5 to 5 seconds, or are as long as the Server asks for. One warning
+  says that the client keeps asking. If the Server is still away at the timeout,
+  the error is `Error::WorkflowTimedOut` and says for how long. Every other
+  refusal, such as 401, 403 or 404, ends the wait at once, as before.
+- `update_outcome`, which waits for the outcome of an accepted update, repeats its
+  read in the same way: for as long as its wait timeout, or for 5 minutes without one.
+
+### Added
+
+- `stop_signal()` waits for SIGTERM or Ctrl+C. With
+  `worker.run_until(durable_workflow::stop_signal()).await`, a worker finishes its
+  running tasks before its process ends. With `worker.run().await`, the process
+  ends at once on these signals, and a running activity starts again only after its
+  lease ends.
+
 ## [6.10.0] - 2026-12-22
 
 **A step that the worker can't run is no longer an error in your workflow.** This

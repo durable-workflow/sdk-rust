@@ -32,5 +32,5 @@ async fn main() -> Result<()> {
     });
 
     worker.declare_workflow_signals("approve-order", &["approve"])?;
-    worker.run().await
+    worker.run_until(durable_workflow::stop_signal()).await
 }
