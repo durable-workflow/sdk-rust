@@ -21,6 +21,7 @@ mod cancelled_scope;
 mod condition_input_order;
 mod console;
 mod cooperative_cancellation;
+mod deliver_on_stop;
 mod external_signal;
 mod failure_causes;
 mod failure_reporting;
@@ -10728,6 +10729,9 @@ pub struct Worker {
     /// Set before `run_stop` when the worker stops but the Server still takes
     /// the results of the activities it runs.
     finish_activities: Arc<AtomicBool>,
+    /// Set before `run_stop` when the application stops the worker.
+    graceful_stop: Arc<AtomicBool>,
+    lane_activity: deliver_on_stop::LaneActivity,
     heartbeat_observer: Option<WorkerHeartbeatObserver>,
     cooperative_cancellation_enabled: bool,
     nexus_cooperative_cancellation_enabled: bool,
@@ -10803,6 +10807,8 @@ impl Worker {
             run_stop: None,
             drain_deadline: None,
             finish_activities: Arc::default(),
+            graceful_stop: Arc::default(),
+            lane_activity: Default::default(),
             heartbeat_observer: None,
             cooperative_cancellation_enabled: false,
             nexus_cooperative_cancellation_enabled: false,
@@ -12343,6 +12349,10 @@ impl Worker {
     /// worker returns promptly. If the Server leased a task to that response,
     /// deregistration recovers the lease (or it expires).
     ///
+    /// The worker repeats the report of a finished activity until that time ends,
+    /// and for at least 5 seconds. If the Server never takes it, this returns an
+    /// error that names the activity.
+    ///
     /// A worker in a process of its own stops at SIGTERM and Ctrl+C with
     /// `worker.run_until(durable_workflow::stop_signal()).await`.
     ///
@@ -12391,10 +12401,12 @@ impl Worker {
         worker.run_stop = Some(Arc::clone(&stop));
         worker.drain_deadline = Some(Arc::clone(&drain_deadline));
         worker.finish_activities = Arc::default();
+        worker.graceful_stop = Arc::default();
         let refused = Arc::new(refused_token::RefusedToken::new(self.refused_token_timeout));
         if self.recover_transient_outages && self.retry_policy.max_retries > 0 {
             worker.client.refused_token = Some(Arc::clone(&refused));
         }
+        let worker_stops = Arc::clone(&worker.graceful_stop);
         let run = worker.run_with_storage_admission(Arc::clone(&stop), on_registered);
         tokio::pin!(run);
         tokio::pin!(shutdown);
@@ -12406,6 +12418,7 @@ impl Worker {
             },
             _ = &mut shutdown => {
                 let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
+                worker_stops.store(true, Ordering::SeqCst);
                 stop.store(true, Ordering::SeqCst);
                 return run.await;
             }
@@ -12528,8 +12541,22 @@ impl Worker {
         }
         let deregistration = self
             .client
-            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref())
-            .await;
+            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref());
+        let deregistration = if self.stops_gracefully() {
+            let limit = deliver_on_stop::DEREGISTRATION_LIMIT;
+            tokio::time::timeout(limit, deregistration)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::WorkerLoop(format!(
+                        "the Server did not confirm within {} seconds that worker {} has stopped; \
+                         it drops the worker when its heartbeats stay away",
+                        limit.as_secs(),
+                        self.worker_id
+                    )))
+                })
+        } else {
+            deregistration.await
+        };
         if let Some(retired) = staged_registration.as_ref() {
             let mut active = self
                 .staged_registration
@@ -13379,6 +13406,8 @@ impl Worker {
         worker.client = self.client.with_activity_lease_authority(
             lease.as_ref().map(|lease| Arc::clone(&lease.authority)),
         );
+        self.lane_activity
+            .claimed(console::ActivityLabel::of(&task.task));
         let operation = worker.execute_polled_activity(task, &mut task_metrics);
         let result = match lease.as_ref() {
             Some(lease) => lease.authority.protect(operation).await,
@@ -13386,6 +13415,7 @@ impl Worker {
         };
         match result {
             Err(Error::ActivityExecutionAbandoned(_)) => {
+                self.lane_activity.settled_unless_unanswered();
                 if let Some(lease) = &lease {
                     lease.settle_release().await;
                 }
@@ -13509,34 +13539,46 @@ impl Worker {
     {
         let mut failures = 0_u32;
         let mut outage = OutageLog::default();
+        self.lane_activity.reporting();
         loop {
-            let error = match send().await {
-                Ok(_) => return Ok(ActivitySettlement::Recorded),
+            let sent = tokio::select! {
+                biased;
+                sent = send() => sent,
+                _ = self.request_limit_while_stopping() => Err(Error::Timeout),
+            };
+            let error = match sent {
+                Ok(_) => {
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Recorded);
+                }
                 Err(error)
                     if activity_report_already_recorded(
                         &error, report, task_id, attempt_id, owner,
                     ) =>
                 {
-                    return Ok(ActivitySettlement::Recorded)
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Recorded);
                 }
                 Err(error) if activity_task_rejection_is_final(&error) => {
-                    return Ok(ActivitySettlement::Closed)
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Closed);
                 }
                 Err(error) => error,
             };
+            self.note_unanswered_report(&error);
             let stopping = self
                 .run_stop
                 .as_ref()
                 .is_some_and(|stop| stop.load(Ordering::SeqCst));
             // The request layer owns retries for explicit storage-admission
-            // refusals. Keep those refusals interruptible at shutdown.
-            let storage_refused = worker_storage_admission_body(&error).is_some();
-            let drain_deadline = self
-                .drain_deadline
-                .as_ref()
-                .and_then(|deadline| deadline.get())
-                .filter(|_| !storage_refused);
-            if !self.client.outlasts(&error)
+            // refusals until the worker stops. A graceful stop repeats the
+            // report here; any other end interrupts it.
+            let storage_refused =
+                worker_storage_admission_body(&error).is_some() && !self.stops_gracefully();
+            let storage_refusal_passes =
+                self.stops_gracefully() && worker_storage_admission_body(&error).is_some();
+            let drain_deadline = self.report_deadline().filter(|_| !storage_refused);
+            if !(self.client.outlasts(&error) || storage_refusal_passes)
                 || self.retry_policy.max_retries == 0
                 || (stopping
                     && drain_deadline.is_none()
@@ -13590,6 +13632,11 @@ impl Worker {
                             wait_for_worker_stop(stop).await;
                         } else {
                             self.wait_for_poller_drain_end(stop, true).await;
+                        }
+                        if let Some(deadline) =
+                            self.report_deadline().filter(|_| self.stops_gracefully())
+                        {
+                            tokio::time::sleep_until(deadline).await;
                         }
                     };
                     tokio::select! {

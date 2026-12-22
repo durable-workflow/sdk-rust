@@ -15,10 +15,10 @@ pub(crate) fn without_subscriber(message: impl FnOnce() -> String) {
 
 /// The identity of an activity task, kept for its failure's log line.
 pub(crate) struct ActivityLabel {
-    activity_type: String,
-    attempt: u64,
-    task_id: String,
-    workflow_id: Option<String>,
+    pub(crate) activity_type: String,
+    pub(crate) attempt: u64,
+    pub(crate) task_id: String,
+    pub(crate) workflow_id: Option<String>,
 }
 
 impl ActivityLabel {

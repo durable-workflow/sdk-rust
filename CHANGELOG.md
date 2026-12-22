@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+**A worker that stops no longer loses the result of a finished activity without a
+word.**
+
+- **Who is affected:** every release, when a worker is stopped with `run_until`
+  while the Server is slow, away or under storage pressure.
+- **How to recognize it:** the activity finished, but its history says
+  `ActivityFailed` with the reason `worker_deregistered`. The worker logged nothing
+  and `run_until` returned `Ok`.
+- **What to do:** upgrade the workers. An affected activity ran again if its retry
+  policy allowed it. If not, check whether its work is done before you start a new
+  run.
+
 **Replay tests now find a step whose arguments changed.** After a field of a
 workflow's input is renamed, an open run reads the field as empty and gives its
 next activity an empty value. No replay test noticed.
@@ -21,6 +33,17 @@ arguments on purpose, accept it with
   ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
 - `Worker::changed_arguments(ChangedArguments::Warn)` logs such a step of a running
   workflow, and `Block` holds the run. The default is `Off`.
+
+### Fixed
+
+- A stopping worker repeats the report of a finished activity until its shutdown
+  time ends, and for at least 5 seconds, also under storage pressure. A request
+  without an answer is repeated after 10 seconds. If the Server never takes the
+  report, `run_until` logs and returns an error that names the activity, its
+  workflow and the last failure. A warning names an activity that is still running
+  when the shutdown time ends. The worker waits at most 10 seconds for the Server
+  to confirm its end
+  ([.github#933](https://github.com/durable-workflow/.github/issues/933)).
 
 ### Changed
 
