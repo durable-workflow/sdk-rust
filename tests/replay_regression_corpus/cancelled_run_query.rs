@@ -1,14 +1,19 @@
 //! sdk-rust#656: a replayed query of a run that closed cancelled after its
 //! cleanup. The workflow returned its cancellation request, which is how the
 //! run ended and not a failed replay, so the query reads its last state.
+//!
+//! sdk-rust#664: a replayed query of a run whose cancelled activity is still
+//! stopping. The workflow hasn't received the cancellation, so the query reads
+//! the state from before it.
 
 use super::*;
 
 pub(super) const WORKFLOW_TYPE: &str = "corpus.query-of-a-cancelled-run";
+pub(super) const STOPPING_WORKFLOW_TYPE: &str = "corpus.query-while-a-cancelled-activity-stops";
 
 pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
     let mut task = fixture["worker_task"].clone();
-    task["workflow_type"] = json!(WORKFLOW_TYPE);
+    task["workflow_type"] = fixture["workflow"]["type"].clone();
     task["workflow_arguments"] =
         cancellation_scope_queries::envelope(&fixture["workflow"]["input"])?;
     task["query_arguments"] = cancellation_scope_queries::envelope(&json!([]))?;
@@ -44,11 +49,29 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         }
         outcome
     });
-    worker.register_replayed_query::<String, _, _>(
-        WORKFLOW_TYPE,
-        "stage",
-        |_, stage, _| async move { Ok(json!(*stage)) },
+    worker.register_replayed_workflow(
+        STOPPING_WORKFLOW_TYPE,
+        || "working".to_string(),
+        |ctx, _, stage| async move {
+            let options = ActivityOptions::default()
+                .start_to_close_timeout(Duration::from_secs(180))
+                .cancellation_policy(
+                    durable_workflow::CancellationPolicy::WaitCancellationCompleted,
+                );
+            let result = ctx
+                .activity_with_options("step", options, json!([{"x": 100}]))
+                .await;
+            stage.update(|stage| *stage = "cleaning".into())?;
+            result
+        },
     );
+    for workflow in [WORKFLOW_TYPE, STOPPING_WORKFLOW_TYPE] {
+        worker.register_replayed_query::<String, _, _>(
+            workflow,
+            "stage",
+            |_, stage, _| async move { Ok(json!(*stage)) },
+        );
+    }
     let reports = cancellation_scope_queries::outcomes(&server, &worker, &task_id).await?;
     let actual = json!({"reports": reports});
     fixture_matches(&fixture["expected"], &actual, "query of a cancelled run")?;

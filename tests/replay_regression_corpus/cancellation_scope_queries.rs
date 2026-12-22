@@ -24,6 +24,7 @@ struct Progress {
 pub(super) fn query_task(task: &Value) -> bool {
     task["workflow_type"] == WORKFLOW_TYPE
         || task["workflow_type"] == cancelled_run_query::WORKFLOW_TYPE
+        || task["workflow_type"] == cancelled_run_query::STOPPING_WORKFLOW_TYPE
 }
 
 /// A cooperative registration, in the task's namespace, on a Server that
