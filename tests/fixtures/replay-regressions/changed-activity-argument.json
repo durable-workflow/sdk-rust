@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "rust-changed-activity-argument-warn",
+  "id": "rust-changed-activity-argument",
   "protocol_version": "1.20",
   "bindings": [
     "rust"
@@ -11,7 +11,7 @@
     "input": [],
     "payload_codec": "avro"
   },
-  "changed_arguments": "warn",
+  "changed_arguments": "block",
   "history": [
     {
       "event_type": "ActivityScheduled",
@@ -55,5 +55,6 @@
   "expected": {
     "type": "complete_workflow",
     "result": "unreachable"
-  }
+  },
+  "expected_failure": "activity_identity_mismatch"
 }

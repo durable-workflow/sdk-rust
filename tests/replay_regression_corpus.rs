@@ -2313,6 +2313,23 @@ async fn sticky_hint_replays_recorded_values_identically_after_cache_loss() {
     assert_eq!(first, replacement);
 }
 
+// durable-workflow/.github#879
+#[tokio::test]
+async fn a_worker_continues_after_a_changed_argument_unless_it_blocks() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/replay-regressions/changed-activity-argument.json");
+    let mut fixture: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let error = execute_fixture(&fixture).await.unwrap_err();
+    assert!(error.contains("activity_identity_mismatch"), "{error}");
+    fixture.as_object_mut().unwrap().remove("expected_failure");
+    for setting in ["warn", "off"] {
+        fixture["changed_arguments"] = json!(setting);
+        execute_fixture(&fixture)
+            .await
+            .unwrap_or_else(|error| panic!("{setting}: {error}"));
+    }
+}
+
 #[tokio::test]
 async fn recorded_activity_failure_boundary_is_stable_across_cold_workers() {
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
