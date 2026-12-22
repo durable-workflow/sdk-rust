@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A replayed query answers for a run whose workflow returned an error: a failed
+  run, or a cancelled run that returned its cancellation request after the
+  cleanup. Before, it was refused with `query_workflow_state_unavailable`
+  ([#656](https://github.com/durable-workflow/sdk-rust/issues/656)).
+
 ## [6.9.3] - 2026-12-22
 
 A patch release for short activities on an idle worker, for cancelled runs, and

@@ -14363,7 +14363,16 @@ impl Worker {
                                 )
                             })?;
                     }
-                    Poll::Ready(Ok(_)) => {
+                    Poll::Ready(Err(error)) if !is_workflow_outcome(&error) => {
+                        return Err(QueryTaskExecutionFailure::new(
+                            "query_workflow_state_unavailable",
+                            format!("workflow replay failed before query: {error}"),
+                            "QueryWorkflowStateUnavailable",
+                        ));
+                    }
+                    // The workflow returned a result or an error of its own.
+                    // Either one ends the run, and its state can be read.
+                    Poll::Ready(_) => {
                         workflow_context
                             .ensure_history_consumed()
                             .map_err(|error| {
@@ -14373,13 +14382,6 @@ impl Worker {
                                     "QueryWorkflowStateUnavailable",
                                 )
                             })?;
-                    }
-                    Poll::Ready(Err(error)) => {
-                        return Err(QueryTaskExecutionFailure::new(
-                            "query_workflow_state_unavailable",
-                            format!("workflow replay failed before query: {error}"),
-                            "QueryWorkflowStateUnavailable",
-                        ));
                     }
                     Poll::Pending => {
                         let commands = workflow_context.take_commands().map_err(|error| {
@@ -26303,6 +26305,14 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
     )
 }
 
+/// Whether `error` is how the workflow itself ended its run, and not a fault of
+/// the replay or a command such as continue-as-new.
+fn is_workflow_outcome(error: &Error) -> bool {
+    !matches!(error, Error::ContinueAsNew(_) | Error::HandlerType { .. })
+        && !is_payload_replay_fault(error)
+        && !workflow_task_integrity_error(error)
+}
+
 fn decode_signal_event_arguments(
     event: &HistoryEvent,
     fallback_codec: &str,
@@ -26770,6 +26780,7 @@ mod tests {
     mod protected_client;
     #[cfg(feature = "payload-protection")]
     mod protected_diagnostics;
+    mod query_failed_run;
     mod replayed_query_scopes;
     mod run_closed_settlement;
     mod runtime_payloads;
