@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## [6.11.0] - 2026-12-22
+
 **A worker that stops no longer loses the result of a finished activity without a
 word.**
 
@@ -44,6 +46,12 @@ arguments on purpose, accept it with
   when the shutdown time ends. The worker waits at most 10 seconds for the Server
   to confirm its end
   ([.github#933](https://github.com/durable-workflow/.github/issues/933)).
+- Messages of the first hour say what to do. A wait that ends before the run names
+  the workflow and `WorkflowResultOptions::timeout`. After a changed workflow, the
+  worker names `patched` and `dw workflow:repair` instead of promising that the
+  Server sends the task again. A failed activity without a retry policy says that it
+  doesn't run again. `tokio::time::sleep` in a workflow leads to `ctx.sleep`. An
+  HTTP error no longer prints all capabilities of the Server.
 
 ### Changed
 

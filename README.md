@@ -112,8 +112,8 @@ Each start is a new run, so you can run the program as often as you like. Open
 <http://localhost:8080/waterline> to see your runs and their history.
 `docker rm -f durable-workflow-server` removes the Server and its data.
 
-**Next:** [retry a failing activity, wait for a signal and call other
-workflows](https://durable-workflow.com/docs/polyglot/rust/). For production, use a
+**Next:** [retry a failing activity and wait for a signal in your second
+workflow](https://durable-workflow.com/docs/second-workflow). For production, use a
 [Server with its own database and tokens](https://durable-workflow.com/docs/polyglot/server/).
 
 ## A worker that runs for good

@@ -144,6 +144,7 @@ pub use interceptors::{
 pub use run_activities::{
     WorkflowActivity, WorkflowActivityAttempt, WorkflowActivityList, WorkflowActivityMetadataError,
 };
+use waiting::RESULT_WAIT_TIMEOUT;
 
 pub use cooperative_cancellation::{
     CancellationCallKind, CancellationDelivery, CancellationDeliveryReceipt,
@@ -471,7 +472,7 @@ pub enum Error {
     WorkflowActivityMetadata(#[from] WorkflowActivityMetadataError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("http {status}: {hint}{body}", hint = console::http_hint(*.status, .body))]
+    #[error("http {status}: {hint}{body}", hint = console::http_hint(*.status, .body), body = console::http_body(.body))]
     Http {
         status: reqwest::StatusCode,
         body: String,
@@ -611,7 +612,7 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
-    #[error("workflow future yielded without emitting a durable command")]
+    #[error("workflow future yielded without emitting a durable command: the workflow waits for something that isn't a durable step. Use the methods of its context, for example `ctx.sleep` instead of `tokio::time::sleep`, and move network and file access into an activity")]
     WorkflowYieldedWithoutCommand,
     /// Query or update-validator replay reached a side effect that has no
     /// recorded result. The replay stops there without running the callback,
@@ -2104,7 +2105,13 @@ pub enum WorkflowTerminalKind {
 /// server did not publish that metadata.
 #[derive(Clone, Debug, Error)]
 #[error(
-    "workflow {workflow_id} run {run_id:?} ended as {kind:?} ({reason}){separator}{text}",
+    "workflow {workflow_id}{run}{ended}{separator}{text}",
+    run = .run_id.as_ref().map(|run| format!(" run {run}")).unwrap_or_default(),
+    ended = if .reason == RESULT_WAIT_TIMEOUT {
+        " hasn't ended".to_string()
+    } else {
+        format!(" ended as {:?} ({})", .kind, .reason)
+    },
     separator = if .message.is_some() { ": " } else { "" },
     text = .message.as_deref().unwrap_or_default()
 )]
@@ -9542,6 +9549,7 @@ impl WorkflowHandle {
                 return Err(workflow_terminal_error(outcome));
             }
             if started.elapsed() >= options.timeout {
+                waiting::log_gave_up(&self.workflow_id, options.timeout);
                 return Err(Error::Timeout);
             }
             waiting
@@ -9594,16 +9602,13 @@ impl WorkflowHandle {
                         .run_id
                         .clone()
                         .or_else(|| selected_run_id.map(str::to_string)),
-                    reason: "result_wait_timeout".to_string(),
+                    reason: RESULT_WAIT_TIMEOUT.to_string(),
                     failure_category: Some("client_timeout".to_string()),
                     failure_id: None,
                     exception_type: None,
                     exception_class: None,
                     non_retryable: None,
-                    message: Some(waiting.explained(format!(
-                        "workflow result was not terminal within {:?}",
-                        options.timeout
-                    ))),
+                    message: Some(waiting.explained(waiting::gave_up(options.timeout))),
                     exception: None,
                     raw: description.raw_value(),
                 })));
@@ -13437,6 +13442,7 @@ impl Worker {
         let session = self.track_session_task(task.worker_session.as_ref())?;
         let lease_deadline = task.lease_deadline;
         let invocation = task.invocation(session);
+        let label = console::ActivityLabel::of(&task.task).with_retries(&invocation.retry_info);
         let task = task.task;
 
         let task_id = task.task_id.clone();
@@ -13450,7 +13456,6 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
-        let label = console::ActivityLabel::of(&task);
         let result = self.execute_session_activity_task(task, invocation).await;
         let mut task_outcome = if result.is_ok() {
             "completed"

@@ -140,6 +140,20 @@ pub(super) fn registration_lost(error: &Error) -> bool {
 
 /// `error` for a log line and a task failure. A refused request's body also
 /// carries the Server's whole capability list, which hides the reason.
+/// The Server holds a run whose history doesn't fit the workflow's code, and
+/// sends any other failed task again.
+fn what_happens_now(error: &Error, workflow_id: &str) -> String {
+    if matches!(error, Error::NonDeterministicReplay(_)) {
+        format!(
+            "the run waits until you repair it. Start a worker whose code fits the run's history, \
+             for example with the changed step behind `ctx.patched`, then run \
+             `dw workflow:repair {workflow_id}`"
+        )
+    } else {
+        "the run waits and the Server sends the task again".into()
+    }
+}
+
 fn brief(worker: &Worker, error: &Error) -> String {
     if let Error::Http { status, body } = error {
         if let Ok(Value::Object(mut body)) = serde_json::from_str::<Value>(body) {
@@ -297,13 +311,16 @@ impl Worker {
             task_id = %claim.task_id,
             workflow_task_attempt = claim.attempt,
             error = %brief(self, error),
+            what_happens_now = %what_happens_now(error, claim.workflow_id.as_deref().unwrap_or("<workflow-id>")),
             "a workflow task failed; the worker keeps running"
         );
         crate::console::without_subscriber(|| {
+            let workflow_id = claim.workflow_id.as_deref();
             format!(
-                "a task of workflow {} ({}) failed; the run waits and the Server sends the task again: {}",
+                "a task of workflow {} ({}) failed; {}: {}",
                 claim.workflow_type,
-                claim.workflow_id.as_deref().unwrap_or("unknown ID"),
+                workflow_id.unwrap_or("unknown ID"),
+                what_happens_now(error, workflow_id.unwrap_or("<workflow-id>")),
                 brief(self, error)
             )
         });
