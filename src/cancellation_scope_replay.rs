@@ -257,6 +257,17 @@ fn validate_scoped_group_definition(
 }
 
 impl ScopeReplay {
+    /// Whether the delivery recorded at `sequence` cancels the scope whose code
+    /// runs, as its own scope or as one around it.
+    pub fn cancels_active_scope_at(&self, sequence: u64) -> bool {
+        self.canonical
+            .deliveries
+            .get(&sequence)
+            .is_some_and(|delivered| {
+                self.boundary_states[delivered.context.scope_id()].contains_key(&self.active_scope)
+            })
+    }
+
     pub fn read(
         history: &[HistoryEvent],
         tree: &cancellation_scope::CancellationScopeHistory,

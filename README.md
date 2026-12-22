@@ -2295,6 +2295,7 @@ stops only when the Server refuses the worker itself: its credentials (401 or
 | --- | --- | --- |
 | An activity returns an error or panics | Fails the attempt | The activity's retry policy decides |
 | Workflow code panics | Fails the workflow task | The Server retries it with a growing delay. Fix the code and deploy it, and the run continues |
+| A query panics | Refuses the query, from 6.9.4 | The caller gets the panic's message at once |
 | The Server refuses a workflow's commands, for example a queue name that is too long | Fails the workflow task | The same |
 | The workflow's code no longer matches its history | Fails the workflow task | The run waits. Deploy matching code, then repair the run with `Client::repair_workflow` |
 | The Server refuses to let the worker start an activity, or answers with something the worker can't use | Skips the attempt | The Server hands the activity out again later |
