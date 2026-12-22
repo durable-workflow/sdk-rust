@@ -3193,7 +3193,9 @@ fn remote_activity_responses(
             "remote-heartbeat-post-loss" if number >= 3 => reply["can_continue"] = json!(false),
             _ => {}
         }
-        if case.starts_with("remote-stop-joined-") && number >= 2 {
+        if (case.starts_with("remote-stop-joined-") && number >= 2)
+            || (case.starts_with("remote-missed-") && number >= 3)
+        {
             reply["can_continue"] = json!(false);
             reply["cancel_requested"] = json!(true);
             reply["reason"] = json!("activity_cancelled");
@@ -3224,7 +3226,7 @@ fn remote_activity_responses(
         let mut reply = json!({"task_id":"activity/selected","activity_attempt_id":request["activity_attempt_id"],
             "lease_owner":request["lease_owner"],"request_id":request["request_id"],"acknowledged":true,
             "duplicate":number > 1,"history_event_id":"stop-history","reason":null,"heartbeat_recorded":false});
-        if case.starts_with("remote-stop-joined-") {
+        if case.starts_with("remote-stop-joined-") || case.starts_with("remote-missed-") {
             reply["task_id"] = json!("activity");
         }
         match case {
@@ -3250,6 +3252,17 @@ fn remote_activity_responses(
             _ => {}
         }
         return Some(("200 OK", reply.to_string()));
+    }
+    if case.starts_with("remote-missed-")
+        && (path.ends_with("/complete") || path.ends_with("/fail"))
+    {
+        return Some((
+            "409 Conflict",
+            json!({"task_id":"activity","activity_attempt_id":"attempt-original","lease_owner":"actual-owner",
+                "recorded":false,"reason":"stale_attempt","activity_status":"cancelled","attempt_status":"cancelled",
+                "task_status":"cancelled"})
+            .to_string(),
+        ));
     }
     if path.ends_with("/complete") || path.ends_with("/fail") {
         return Some(("200 OK", json!({"recorded":true}).to_string()));
@@ -3711,6 +3724,49 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
         .any(|request| request.path.ends_with("/heartbeat")
             || request.path.ends_with("/complete")
             || request.path.ends_with("/fail")));
+}
+
+#[tokio::test]
+async fn cooperative_activity_that_ends_without_noticing_its_cancellation_is_acknowledged() {
+    for (case, reported) in [
+        ("remote-missed-result", "complete"),
+        ("remote-missed-failure", "fail"),
+    ] {
+        let server = remote_activity_server();
+        let mut worker = coordinator_worker(&server, case);
+        worker.register_activity("work", move |_, _| async move {
+            if reported == "fail" {
+                return Err(Error::activity_handler("the activity failed"));
+            }
+            Ok(json!("done"))
+        });
+        assert_eq!(
+            worker.poll_activity_once().await.unwrap(),
+            ManagedPollOutcome::Handled,
+            "{case}"
+        );
+        let requests = server.requests.lock().unwrap();
+        let sent: Vec<_> = requests
+            .iter()
+            .map(|request| request.path.rsplit('/').next().unwrap())
+            .filter(|step| *step != "info")
+            .collect();
+        assert_eq!(
+            sent,
+            [
+                "poll",
+                "status",
+                "status",
+                reported,
+                "status",
+                "acknowledge-cancellation"
+            ],
+            "{case}"
+        );
+        let body: Value = serde_json::from_str(&requests.last().unwrap().body).unwrap();
+        assert_eq!(body["request_id"], "local-request", "{case}");
+        assert_eq!(body["activity_attempt_id"], "attempt-original", "{case}");
+    }
 }
 
 #[tokio::test]

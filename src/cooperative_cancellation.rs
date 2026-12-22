@@ -2445,6 +2445,20 @@ impl Worker {
                 .await?
             }
         };
+        // The activity can end between two looks at its claim, without having
+        // noticed its cancellation. The Server then drops the outcome, and holds
+        // the run's cancellation until it knows that the activity has stopped.
+        if settled == crate::ActivitySettlement::Closed && guard.observe().await.is_err() {
+            if let Err(error) = guard.acknowledge_stopped().await {
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    worker_id = %self.worker_id,
+                    task_id = %guard.task_id,
+                    %error,
+                    "the stop of a cancelled activity could not be acknowledged"
+                );
+            }
+        }
         task_metrics.outcome(match settled {
             crate::ActivitySettlement::Recorded => task_outcome,
             crate::ActivitySettlement::Closed if task_outcome == "failed" => task_outcome,
