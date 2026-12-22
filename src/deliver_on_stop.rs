@@ -133,6 +133,7 @@ impl Worker {
                 attempt,
                 task_id,
                 workflow_id,
+                ..
             } = &claim.activity;
             Some(format!(
                 "the worker stopped before the Server took the outcome of activity {activity_type} \
