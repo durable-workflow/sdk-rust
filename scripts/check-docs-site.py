@@ -67,6 +67,11 @@ def main() -> None:
         require(path.is_file() and path.stat().st_size > 0, f"missing documentation asset: {path}")
 
     html = landing.read_text(encoding="utf-8")
+    manifest = (Path(__file__).resolve().parents[1] / "Cargo.toml").read_text(encoding="utf-8")
+    minimum = re.search(r'(?m)^rust-version = "([^"]+)"$', manifest)[1]
+    named = re.findall(r'data-rust-version="([^"]+)"|Rust (\d+\.\d+)(?:\+| or newer)', html)
+    require({first or second for first, second in named} == {minimum},
+            f"the landing page must name Rust {minimum}, the crate's minimum")
     logo_sha = '24e3ef905304b6bbb255ca7855cb47d2e9712d7af82dcfbea15570851ee091f8'
     for name in ('logo.svg', 'favicon.svg'):
         require(hashlib.sha256((build / 'assets' / name).read_bytes()).hexdigest() == logo_sha,
