@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+**Replay tests now find a step whose arguments changed.** After a field of a
+workflow's input is renamed, an open run reads the field as empty and gives its
+next activity an empty value. No replay test noticed.
+
+**A replay test that passed can now fail** with `activity_identity_mismatch`. The
+message shows the step, the recorded value and the new one. If you changed the
+arguments on purpose, accept it with
+`env.accept_changed_arguments(["charge"])`. Running workers behave as before.
+
+### Added
+
+- `WorkflowEnvironment::replay` compares the arguments of activities, local
+  activities and signals to other workflows with the recorded ones, by the same
+  rules as the other SDKs. `accept_changed_arguments` names activities and signals
+  whose arguments may change. `ReplayReport::arguments_not_compared` names the
+  steps whose recorded arguments can't be read
+  ([.github#879](https://github.com/durable-workflow/.github/issues/879)).
+- `Worker::changed_arguments(ChangedArguments::Warn)` logs such a step of a running
+  workflow, and `Block` holds the run. The default is `Off`.
+
+### Changed
+
+- Arguments of a signal to another workflow are compared by the same rules: `2`
+  equals `2.0`, and a null field equals a missing one. The error names the places
+  that differ and no longer contains the values.
+
 ## [6.10.1] - 2026-12-22
 
 **A client that waits for a result now outlasts a short outage of the Server.**

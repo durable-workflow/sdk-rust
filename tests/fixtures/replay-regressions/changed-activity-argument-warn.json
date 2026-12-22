@@ -1,0 +1,59 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-changed-activity-argument-warn",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.activity-policy-author",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "changed_arguments": "warn",
+  "history": [
+    {
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "work",
+        "activity": {
+          "type": "work",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCBNBBAA=="
+          }
+        }
+      }
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "work",
+        "activity": {
+          "type": "work",
+          "arguments": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwCBNBBAA=="
+          }
+        },
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIcGFpZA=="
+        }
+      }
+    }
+  ],
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": "unreachable"
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": "unreachable"
+  }
+}

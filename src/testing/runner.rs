@@ -243,6 +243,7 @@ impl WorkflowEnvironment {
                 "schedule_to_close_timeout":null,"heartbeat_timeout":null,
             },
             "execution_mode":if local {Some("local")} else {None},
+            "arguments":command["arguments"],
         });
         append(history, "ActivityScheduled", payload.clone())?;
         let args = decode_task_avro_arguments(command.get("arguments"), DEFAULT_CODEC)?;

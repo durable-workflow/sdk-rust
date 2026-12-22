@@ -521,13 +521,14 @@ impl Future for ExternalSignalCall {
                 );
             }
             if let Some(recorded_args) = request.arguments {
-                if !crate::avro_json_numbers::matches_recorded(&recorded_args, &args) {
-                    return self.mismatch(
-                        sequence,
-                        "arguments",
-                        format!("{recorded_args:?}"),
-                        format!("{args:?}"),
-                    );
+                if let Err(error) = crate::argument_comparison::Check::signal(
+                    state.argument_check.as_ref(),
+                    &self.signal_name,
+                    sequence,
+                    &recorded_args,
+                    &args,
+                ) {
+                    return Poll::Ready(Err(error));
                 }
             }
             state.command_cursor += 1;

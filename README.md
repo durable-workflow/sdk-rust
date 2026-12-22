@@ -1166,6 +1166,29 @@ commands return `Error::NonDeterministicReplay(ReplayFailure)` with `sequence`,
 fresh in-process run to test new logic. A report contains the reconstructed
 terminal commands or an empty decision for a recorded pending operation.
 
+Replay also compares the arguments of each activity, local activity and signal to
+another workflow with the recorded ones. After you rename a field of the
+workflow's input, an open run reads the field as empty and would give its next
+activity an empty value:
+
+```text
+The arguments of activity "charge" (step 1) differ from the recorded ones (recorded -> now):
+  [0].amount: 4200 -> 0
+```
+
+If you changed the arguments on purpose, accept it by naming the activity or the
+signal: `env.accept_changed_arguments(["charge"])`. The order of map keys doesn't
+matter, a null field equals a missing one, and `2` equals `2.0`.
+`ReplayReport::arguments_not_compared` names the steps whose recorded arguments
+can't be read.
+
+A running worker can compare them as well:
+`worker.changed_arguments(ChangedArguments::Warn)` logs the step once and goes on
+with the recorded result. `ChangedArguments::Block` fails the workflow task with
+`activity_identity_mismatch`. The Server then holds the run until you deploy code
+that passes the recorded arguments and repair the run. The messages name the
+places that differ, never the values. The default is `ChangedArguments::Off`.
+
 When a direct `ctx.activity(...)`, `ctx.local_activity(...)`, or `ctx.sleep(...)`
 call disagrees with history, read `ReplayFailure.message` for the source filename
 and line where the SDK future was built. The SDK can capture that call's source

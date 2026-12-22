@@ -15,7 +15,7 @@ use std::{
 use durable_workflow::testing::{TestingError, WorkflowHistory};
 use durable_workflow::{
     decode_payload, encode_payload, json, ActivityOptions, ActivityRetryPolicy, AvroValue,
-    ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult, ContinueAsNewOptions,
+    ChangedArguments, ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult, ContinueAsNewOptions,
     ContinueAsNewTarget, Error, ParallelFailurePolicy, ParallelOperation, ParallelResult,
     ParallelSettledResult, PayloadEnvelope, SearchAttributeUpdate, SelectionKey,
     StickyCacheOptions, Value, Worker, WorkerRetryPolicy, WorkerSessionOptions, WorkflowContext,
@@ -859,6 +859,11 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 .initial_backoff(Duration::from_millis(1))
                 .max_backoff(Duration::from_millis(1)),
         );
+    match fixture["changed_arguments"].as_str() {
+        Some("block") => worker = worker.changed_arguments(ChangedArguments::Block),
+        Some("warn") => worker = worker.changed_arguments(ChangedArguments::Warn),
+        _ => {}
+    }
     let sticky_capacity = fixture["worker_task"]["sticky_cache_capacity"].as_u64();
     if let Some(capacity) = sticky_capacity {
         worker = worker
