@@ -190,6 +190,11 @@ impl Worker {
             Ok(_) => false,
         };
         if terminal {
+            match result {
+                Err(error) => self.keep_activities_after(error),
+                // The Server drains this worker's build and wants no more polls.
+                Ok(_) => self.finish_activities.store(true, Ordering::SeqCst),
+            }
             if let Some(stop) = &self.run_stop {
                 // Stop queued pollers before this reservation's drop wakes one.
                 stop.store(true, Ordering::SeqCst);

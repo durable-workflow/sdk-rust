@@ -118,6 +118,26 @@ fn concerns_worker(error: &Error) -> bool {
     }
 }
 
+/// Whether the Server refused `error`'s request because the worker's
+/// registration no longer counts. It still takes the results of activities
+/// that the worker already runs.
+pub(super) fn registration_lost(error: &Error) -> bool {
+    let Error::Http { body, .. } = error else {
+        return false;
+    };
+    serde_json::from_str::<Value>(body).is_ok_and(|body| {
+        matches!(
+            body["reason"].as_str(),
+            Some(
+                "worker_registration_superseded"
+                    | "lease_credential_mismatch"
+                    | "stale_worker_registration"
+                    | "worker_not_registered"
+            )
+        )
+    })
+}
+
 /// `error` for a log line and a task failure. A refused request's body also
 /// carries the Server's whole capability list, which hides the reason.
 fn brief(worker: &Worker, error: &Error) -> String {

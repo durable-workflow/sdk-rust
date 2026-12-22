@@ -14,6 +14,17 @@
   Before, 6.9.2 retried the task on every Server version, and 6.9.1 and earlier
   ended the worker process
   ([#644](https://github.com/durable-workflow/sdk-rust/issues/644)).
+- When the Server no longer accepts a worker's registration, the worker lets
+  its running activities finish and report, and then `run` ends with the same
+  error as before. That happens after an outage in which another worker took
+  over one of its workflow tasks, or when another process registers the same
+  worker ID. Before, `run` ended at once and dropped the activities. The Server
+  then counted each one as failed when its lease ended, and started it again
+  only if its retry policy allowed that. **If the worker ID was taken, the
+  results are kept only on Server 3.75.0**; earlier Servers refuse them.
+  The same applies when the Server drains the worker's build.
+  Restart the worker when `run` returns an error, as before
+  ([#638](https://github.com/durable-workflow/sdk-rust/issues/638)).
 
 ## [6.9.2] - 2026-12-22
 
