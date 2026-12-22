@@ -12669,7 +12669,7 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
 
-        let claimed = Box::pin(self.catch_task_panic(async {
+        let claimed = Box::pin(async {
             let mut claimed_worker = self.clone();
             claimed_worker.ordered_condition_claim = pending_input;
             let tracked_replay = if let Some(claim) = tracked {
@@ -12773,8 +12773,8 @@ impl Worker {
                 task_metrics.outcome(task_outcome);
             }
             settled
-        }))
-        .await;
+        });
+        let claimed = self.catch_task_panic(claimed).await;
         self.contain_workflow_task(claim, claimed).await
     }
 
@@ -13140,7 +13140,9 @@ impl Worker {
 
         self.client.release_worker_poll();
         let claim = task_containment::ClaimedActivityTask::new(self, &task.task);
-        let settled = Box::pin(self.catch_task_panic(self.settle_polled_activity(task))).await;
+        let settled = self
+            .catch_task_panic(Box::pin(self.settle_polled_activity(task)))
+            .await;
         self.contain_activity_task(claim, settled).await
     }
 
@@ -13585,7 +13587,7 @@ impl Worker {
             .lease_owner
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
-        let claimed = Box::pin(self.catch_task_panic(async {
+        let claimed = Box::pin(async {
             let codec = task.payload_codec.clone();
             let registration = self
                 .staged_registration
@@ -13743,8 +13745,8 @@ impl Worker {
 
             task_metrics.outcome(task_outcome);
             Ok(ManagedPollOutcome::Handled)
-        }))
-        .await;
+        });
+        let claimed = self.catch_task_panic(claimed).await;
         // The Server gives up on an unanswered query by itself.
         claimed.or_else(|error| self.abandon_claim(&query_task_id, error))
     }

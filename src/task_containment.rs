@@ -14,7 +14,7 @@ use crate::{
 };
 use futures_util::FutureExt;
 use serde_json::{json, Value};
-use std::{any::Any, future::Future, panic::AssertUnwindSafe};
+use std::{any::Any, future::Future, panic::AssertUnwindSafe, pin::Pin};
 
 /// The claim a contained error belongs to, kept after its task has moved on.
 pub(super) struct ClaimedWorkflowTask {
@@ -145,10 +145,11 @@ fn panic_message(panic: &(dyn Any + Send)) -> String {
 
 impl Worker {
     /// Run a claimed task. In a running worker a panic becomes an error of
-    /// this task; `run_once` lets it unwind to its caller.
+    /// this task; `run_once` lets it unwind to its caller. The task is boxed
+    /// because it is large, and a move would copy it onto the caller's stack.
     pub(super) async fn catch_task_panic<T>(
         &self,
-        task: impl Future<Output = Result<T>>,
+        task: Pin<Box<dyn Future<Output = Result<T>> + Send + '_>>,
     ) -> Result<T> {
         if self.run_stop.is_none() {
             return task.await;

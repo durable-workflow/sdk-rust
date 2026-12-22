@@ -2593,7 +2593,7 @@ impl Worker {
             &claim.task,
             claim.sticky_snapshot.as_ref(),
         );
-        let claimed = Box::pin(self.catch_task_panic(async {
+        let claimed = Box::pin(async {
             // Anchor the immutable cleanup deadline once, before replay. Deferring
             // completion must not grant another cleanup budget on each retry.
             let mut completion_worker = self.clone();
@@ -2739,8 +2739,8 @@ impl Worker {
                 task_metrics.outcome(task_outcome);
             }
             settled
-        }))
-        .await;
+        });
+        let claimed = self.catch_task_panic(claimed).await;
         self.contain_workflow_task(claimed_task, claimed).await
     }
 
