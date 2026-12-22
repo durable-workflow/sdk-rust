@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+### Fixed
+
+- A workflow can open a cancellation scope after its run's cancellation was
+  requested and before it is delivered. The scope takes the run's cancellation
+  at the first wait inside it, unless it is shielded. **This needs Server
+  3.75.0.** Server 3.74.0 and earlier refuse the scope: the Server then retries
+  the workflow task with a growing delay, and the run closes without its cleanup
+  when its cleanup time is over. After an upgrade to Server 3.75.0 within that
+  time, the run continues.
+  Before, 6.9.2 retried the task on every Server version, and 6.9.1 and earlier
+  ended the worker process
+  ([#644](https://github.com/durable-workflow/sdk-rust/issues/644)).
+
 ## [6.9.2] - 2026-12-22
 
 A patch release. One faulty workflow or activity no longer stops the whole

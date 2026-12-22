@@ -1,0 +1,490 @@
+{
+  "description": "The first events of two live runs on the Server's main (696f69e). A scope opened after the run's cancellation was requested.",
+  "plain": {
+    "workflow_id": "r4-rustfix-before-timer-0-7932166",
+    "run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+    "history": [
+      {
+        "id": "01MAEHQF75E9TP9YMXYAMZX18C",
+        "sequence": 1,
+        "workflow_task_id": null,
+        "workflow_command_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZP",
+        "recorded_at": "2026-12-22T09:36:10.468000Z",
+        "payload": {
+          "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+          "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+          "workflow_type": "late-scope",
+          "workflow_class": "late-scope",
+          "workflow_command_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZP",
+          "memo": null,
+          "business_key": null,
+          "visibility_labels": null,
+          "search_attributes": null,
+          "outcome": "started_new",
+          "command": {
+            "id": "01MAEHQF6ZNAGQAB8C0JJDV1ZP",
+            "sequence": 1,
+            "type": "start",
+            "target_scope": "instance",
+            "resolved_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+            "payload_codec": "avro",
+            "payload": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCDggGcHJlAgAMaW5zaWRlCgp0aW1lcgxwcmVmaXgCAAxzaGllbGQCAAAA"
+            },
+            "source": "control_plane",
+            "context": {
+              "principal": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              }
+            },
+            "caller_label": "Standalone Server",
+            "principal_type": "auth:token",
+            "principal_id": "legacy-token",
+            "principal_label": "Admin",
+            "auth_status": "authorized",
+            "auth_method": "token",
+            "request_method": "POST",
+            "request_path": "/api/workflows",
+            "request_fingerprint": "sha256:8d245d706cc4bfd925233bb2c7731285f0a039824145c8d7be12e966ac342df6",
+            "status": "accepted",
+            "outcome": "started_new",
+            "accepted_at": "2026-12-22T09:36:10.463000Z",
+            "applied_at": "2026-12-22T09:36:10.463000Z"
+          }
+        },
+        "event_type": "StartAccepted",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQF767NRHHJRJRKNHY4ZX",
+        "sequence": 2,
+        "workflow_task_id": null,
+        "workflow_command_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZP",
+        "recorded_at": "2026-12-22T09:36:10.470000Z",
+        "payload": {
+          "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+          "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+          "workflow_type": "late-scope",
+          "workflow_class": "late-scope",
+          "workflow_command_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZP",
+          "command": {
+            "id": "01MAEHQF6ZNAGQAB8C0JJDV1ZP",
+            "sequence": 1,
+            "type": "start",
+            "target_scope": "instance",
+            "resolved_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+            "payload_codec": "avro",
+            "payload": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCDggGcHJlAgAMaW5zaWRlCgp0aW1lcgxwcmVmaXgCAAxzaGllbGQCAAAA"
+            },
+            "source": "control_plane",
+            "context": {
+              "principal": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              }
+            },
+            "caller_label": "Standalone Server",
+            "principal_type": "auth:token",
+            "principal_id": "legacy-token",
+            "principal_label": "Admin",
+            "auth_status": "authorized",
+            "auth_method": "token",
+            "request_method": "POST",
+            "request_path": "/api/workflows",
+            "request_fingerprint": "sha256:8d245d706cc4bfd925233bb2c7731285f0a039824145c8d7be12e966ac342df6",
+            "status": "accepted",
+            "outcome": "started_new",
+            "accepted_at": "2026-12-22T09:36:10.463000Z",
+            "applied_at": "2026-12-22T09:36:10.463000Z"
+          }
+        },
+        "event_type": "WorkflowStarted",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQNDKPMTVXDS8BEHQ65PG",
+        "sequence": 3,
+        "workflow_task_id": null,
+        "workflow_command_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+        "recorded_at": "2026-12-22T09:36:16.819000Z",
+        "payload": {
+          "workflow_command_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+          "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+          "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+          "command_type": "request_cancellation",
+          "cleanup_deadline_at": "2026-12-22T09:46:16.817000Z",
+          "cancellation": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+            "root_request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+            "root_workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+            "root_workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+            "parent_request_id": null,
+            "reason": null,
+            "requester": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            },
+            "source": "control_plane",
+            "requested_at": "2026-12-22T09:36:16.817000Z",
+            "cleanup_deadline_at": "2026-12-22T09:46:16.817000Z",
+            "lineage": [
+              {
+                "request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+                "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+                "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN"
+              }
+            ]
+          },
+          "command": {
+            "id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+            "sequence": 2,
+            "type": "request_cancellation",
+            "target_scope": "instance",
+            "resolved_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+            "payload_codec": "avro",
+            "payload": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4GGGNhbmNlbGxhdGlvbg4YJmNsZWFudXBfZGVhZGxpbmVfYXQKNjIwMjYtMTItMjJUMDk6NDY6MTYuODE3MDAwWg5saW5lYWdlDAIOBhRyZXF1ZXN0X2lkCjQwMU1BRUhRTkRIMkJDQUREQUM1TU1YWFpDTih3b3JrZmxvd19pbnN0YW5jZV9pZApCcjQtcnVzdGZpeC1iZWZvcmUtdGltZXItMC03OTMyMTY2HndvcmtmbG93X3J1bl9pZAo0MDFNQUVIUUY2Wk5BR1FBQjhDMEpKRFYxWk4AACJwYXJlbnRfcmVxdWVzdF9pZAAMcmVhc29uABRyZXF1ZXN0X2lkCjQwMU1BRUhRTkRIMkJDQUREQUM1TU1YWFpDThhyZXF1ZXN0ZWRfYXQKNjIwMjYtMTItMjJUMDk6MzY6MTYuODE3MDAwWhJyZXF1ZXN0ZXIOBgRpZAoYbGVnYWN5LXRva2VuCmxhYmVsCgpBZG1pbgh0eXBlChRhdXRoOnRva2VuAB5yb290X3JlcXVlc3RfaWQKNDAxTUFFSFFOREgyQkNBRERBQzVNTVhYWkNOMnJvb3Rfd29ya2Zsb3dfaW5zdGFuY2VfaWQKQnI0LXJ1c3RmaXgtYmVmb3JlLXRpbWVyLTAtNzkzMjE2Nihyb290X3dvcmtmbG93X3J1bl9pZAo0MDFNQUVIUUY2Wk5BR1FBQjhDMEpKRFYxWk4Mc2NoZW1hClBkdXJhYmxlLXdvcmtmbG93LmNhbmNlbGxhdGlvbi1jb250ZXh0L3YxDHNvdXJjZQoaY29udHJvbF9wbGFuZQAmY2xlYW51cF9kZWFkbGluZV9hdAo2MjAyNi0xMi0yMlQwOTo0NjoxNi44MTcwMDBaDHJlYXNvbgAA"
+            },
+            "source": "control_plane",
+            "context": {
+              "principal": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              }
+            },
+            "caller_label": "Standalone Server",
+            "principal_type": "auth:token",
+            "principal_id": "legacy-token",
+            "principal_label": "Admin",
+            "auth_status": "authorized",
+            "auth_method": "token",
+            "request_method": "POST",
+            "request_path": "/api/workflows/r4-rustfix-before-timer-0-7932166/request-cancellation",
+            "request_fingerprint": "sha256:57124e2602323633ffecafb5d9700d8d10f69eb38e7aee73af15cd29383aa645",
+            "status": "accepted",
+            "outcome": "cancellation_requested",
+            "accepted_at": "2026-12-22T09:36:16.817000Z",
+            "applied_at": "2026-12-22T09:36:16.817000Z"
+          }
+        },
+        "event_type": "CooperativeCancellationRequested",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQP0JXVYBZDS50FY96VQG",
+        "sequence": 4,
+        "workflow_task_id": "01MAEHQF767NRHHJRJRKNHY4ZY",
+        "workflow_command_id": null,
+        "recorded_at": "2026-12-22T09:36:17.426000Z",
+        "payload": {
+          "schema": "durable-workflow.cancellation-scope/v1",
+          "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+          "sequence": 1,
+          "scope_id": "01MAEHQP0JXVYBZDS50FY96VQF",
+          "parent_scope_id": "root",
+          "shield_parent": false,
+          "task": {
+            "id": "01MAEHQF767NRHHJRJRKNHY4ZY",
+            "type": "workflow",
+            "status": "leased",
+            "attempt_count": 1,
+            "repair_count": 1,
+            "queue": "r4-rustfix-before-timer-0-7932166",
+            "connection": "sqlite",
+            "available_at": "2026-12-22T09:36:10.471000Z",
+            "leased_at": "2026-12-22T09:36:17.152000Z",
+            "lease_expires_at": "2026-12-22T09:36:27.151000Z",
+            "last_dispatch_attempt_at": "2026-12-22T09:36:16.501000Z",
+            "last_dispatched_at": "2026-12-22T09:36:16.501000Z",
+            "lease_owner": "rust-worker-741885-1797932177012"
+          }
+        },
+        "event_type": "CancellationScopeOpened",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQP0MX21C3FE7FF9JGDZG",
+        "sequence": 5,
+        "workflow_task_id": null,
+        "workflow_command_id": null,
+        "recorded_at": "2026-12-22T09:36:17.428000Z",
+        "payload": {
+          "schema": "durable-workflow.cancellation-scope-request/v1",
+          "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+          "scope_id": "01MAEHQP0JXVYBZDS50FY96VQF",
+          "parent_scope_id": "root",
+          "request_id": "01MAEHQP0MX21C3FE7FF9JGDZF",
+          "cancellation": {
+            "schema": "durable-workflow.scoped-cancellation-context/v1",
+            "root_context": {
+              "schema": "durable-workflow.cancellation-context/v1",
+              "request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+              "root_request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+              "root_workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+              "root_workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+              "parent_request_id": null,
+              "reason": null,
+              "requester": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              },
+              "source": "control_plane",
+              "requested_at": "2026-12-22T09:36:16.817000Z",
+              "cleanup_deadline_at": "2026-12-22T09:46:16.817000Z",
+              "lineage": [
+                {
+                  "request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+                  "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+                  "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN"
+                }
+              ]
+            },
+            "lineage": [
+              {
+                "request_id": "01MAEHQNDH2BCADDAC5MMXXZCN",
+                "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+                "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+                "scope_id": "root",
+                "cleanup_deadline_at": "2026-12-22T09:46:16.817000Z"
+              },
+              {
+                "request_id": "01MAEHQP0MX21C3FE7FF9JGDZF",
+                "workflow_instance_id": "r4-rustfix-before-timer-0-7932166",
+                "workflow_run_id": "01MAEHQF6ZNAGQAB8C0JJDV1ZN",
+                "scope_id": "01MAEHQP0JXVYBZDS50FY96VQF",
+                "cleanup_deadline_at": "2026-12-22T09:46:16.817000Z"
+              }
+            ]
+          }
+        },
+        "event_type": "CancellationScopeRequested",
+        "namespace": "default"
+      }
+    ]
+  },
+  "shielded": {
+    "workflow_id": "r4-rustfix-before-timer-1-7932166",
+    "run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+    "history": [
+      {
+        "id": "01MAEHQFAR4JAZMBQHZ7EBWF00",
+        "sequence": 1,
+        "workflow_task_id": null,
+        "workflow_command_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ9",
+        "recorded_at": "2026-12-22T09:36:10.584000Z",
+        "payload": {
+          "workflow_instance_id": "r4-rustfix-before-timer-1-7932166",
+          "workflow_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+          "workflow_type": "late-scope",
+          "workflow_class": "late-scope",
+          "workflow_command_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ9",
+          "memo": null,
+          "business_key": null,
+          "visibility_labels": null,
+          "search_attributes": null,
+          "outcome": "started_new",
+          "command": {
+            "id": "01MAEHQFAPXZEPM6H1WHQ0FSQ9",
+            "sequence": 1,
+            "type": "start",
+            "target_scope": "instance",
+            "resolved_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+            "payload_codec": "avro",
+            "payload": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCDggGcHJlAgAMaW5zaWRlCgp0aW1lcgxwcmVmaXgCAAxzaGllbGQCAQAA"
+            },
+            "source": "control_plane",
+            "context": {
+              "principal": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              }
+            },
+            "caller_label": "Standalone Server",
+            "principal_type": "auth:token",
+            "principal_id": "legacy-token",
+            "principal_label": "Admin",
+            "auth_status": "authorized",
+            "auth_method": "token",
+            "request_method": "POST",
+            "request_path": "/api/workflows",
+            "request_fingerprint": "sha256:19d6f3db9938ec8786a4307c2b1caaa163ae69c65035877148cef4dc8e9a6043",
+            "status": "accepted",
+            "outcome": "started_new",
+            "accepted_at": "2026-12-22T09:36:10.582000Z",
+            "applied_at": "2026-12-22T09:36:10.582000Z"
+          }
+        },
+        "event_type": "StartAccepted",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQFAS812YM40F26APN8KV",
+        "sequence": 2,
+        "workflow_task_id": null,
+        "workflow_command_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ9",
+        "recorded_at": "2026-12-22T09:36:10.585000Z",
+        "payload": {
+          "workflow_instance_id": "r4-rustfix-before-timer-1-7932166",
+          "workflow_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+          "workflow_type": "late-scope",
+          "workflow_class": "late-scope",
+          "workflow_command_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ9",
+          "command": {
+            "id": "01MAEHQFAPXZEPM6H1WHQ0FSQ9",
+            "sequence": 1,
+            "type": "start",
+            "target_scope": "instance",
+            "resolved_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+            "payload_codec": "avro",
+            "payload": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNwwCDggGcHJlAgAMaW5zaWRlCgp0aW1lcgxwcmVmaXgCAAxzaGllbGQCAQAA"
+            },
+            "source": "control_plane",
+            "context": {
+              "principal": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              }
+            },
+            "caller_label": "Standalone Server",
+            "principal_type": "auth:token",
+            "principal_id": "legacy-token",
+            "principal_label": "Admin",
+            "auth_status": "authorized",
+            "auth_method": "token",
+            "request_method": "POST",
+            "request_path": "/api/workflows",
+            "request_fingerprint": "sha256:19d6f3db9938ec8786a4307c2b1caaa163ae69c65035877148cef4dc8e9a6043",
+            "status": "accepted",
+            "outcome": "started_new",
+            "accepted_at": "2026-12-22T09:36:10.582000Z",
+            "applied_at": "2026-12-22T09:36:10.582000Z"
+          }
+        },
+        "event_type": "WorkflowStarted",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQNG3TCNGCZBQ9DAJ7A1Z",
+        "sequence": 3,
+        "workflow_task_id": null,
+        "workflow_command_id": "01MAEHQNG1KBXQ1T3WC11V39F4",
+        "recorded_at": "2026-12-22T09:36:16.898000Z",
+        "payload": {
+          "workflow_command_id": "01MAEHQNG1KBXQ1T3WC11V39F4",
+          "workflow_instance_id": "r4-rustfix-before-timer-1-7932166",
+          "workflow_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+          "command_type": "request_cancellation",
+          "cleanup_deadline_at": "2026-12-22T09:46:16.897000Z",
+          "cancellation": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAEHQNG1KBXQ1T3WC11V39F4",
+            "root_request_id": "01MAEHQNG1KBXQ1T3WC11V39F4",
+            "root_workflow_instance_id": "r4-rustfix-before-timer-1-7932166",
+            "root_workflow_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+            "parent_request_id": null,
+            "reason": null,
+            "requester": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            },
+            "source": "control_plane",
+            "requested_at": "2026-12-22T09:36:16.897000Z",
+            "cleanup_deadline_at": "2026-12-22T09:46:16.897000Z",
+            "lineage": [
+              {
+                "request_id": "01MAEHQNG1KBXQ1T3WC11V39F4",
+                "workflow_instance_id": "r4-rustfix-before-timer-1-7932166",
+                "workflow_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8"
+              }
+            ]
+          },
+          "command": {
+            "id": "01MAEHQNG1KBXQ1T3WC11V39F4",
+            "sequence": 2,
+            "type": "request_cancellation",
+            "target_scope": "instance",
+            "resolved_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+            "payload_codec": "avro",
+            "payload": {
+              "codec": "avro",
+              "blob": "wwHioz3/VYAiNw4GGGNhbmNlbGxhdGlvbg4YJmNsZWFudXBfZGVhZGxpbmVfYXQKNjIwMjYtMTItMjJUMDk6NDY6MTYuODk3MDAwWg5saW5lYWdlDAIOBhRyZXF1ZXN0X2lkCjQwMU1BRUhRTkcxS0JYUTFUM1dDMTFWMzlGNCh3b3JrZmxvd19pbnN0YW5jZV9pZApCcjQtcnVzdGZpeC1iZWZvcmUtdGltZXItMS03OTMyMTY2HndvcmtmbG93X3J1bl9pZAo0MDFNQUVIUUZBUFhaRVBNNkgxV0hRMEZTUTgAACJwYXJlbnRfcmVxdWVzdF9pZAAMcmVhc29uABRyZXF1ZXN0X2lkCjQwMU1BRUhRTkcxS0JYUTFUM1dDMTFWMzlGNBhyZXF1ZXN0ZWRfYXQKNjIwMjYtMTItMjJUMDk6MzY6MTYuODk3MDAwWhJyZXF1ZXN0ZXIOBgRpZAoYbGVnYWN5LXRva2VuCmxhYmVsCgpBZG1pbgh0eXBlChRhdXRoOnRva2VuAB5yb290X3JlcXVlc3RfaWQKNDAxTUFFSFFORzFLQlhRMVQzV0MxMVYzOUY0MnJvb3Rfd29ya2Zsb3dfaW5zdGFuY2VfaWQKQnI0LXJ1c3RmaXgtYmVmb3JlLXRpbWVyLTEtNzkzMjE2Nihyb290X3dvcmtmbG93X3J1bl9pZAo0MDFNQUVIUUZBUFhaRVBNNkgxV0hRMEZTUTgMc2NoZW1hClBkdXJhYmxlLXdvcmtmbG93LmNhbmNlbGxhdGlvbi1jb250ZXh0L3YxDHNvdXJjZQoaY29udHJvbF9wbGFuZQAmY2xlYW51cF9kZWFkbGluZV9hdAo2MjAyNi0xMi0yMlQwOTo0NjoxNi44OTcwMDBaDHJlYXNvbgAA"
+            },
+            "source": "control_plane",
+            "context": {
+              "principal": {
+                "type": "auth:token",
+                "id": "legacy-token",
+                "label": "Admin"
+              }
+            },
+            "caller_label": "Standalone Server",
+            "principal_type": "auth:token",
+            "principal_id": "legacy-token",
+            "principal_label": "Admin",
+            "auth_status": "authorized",
+            "auth_method": "token",
+            "request_method": "POST",
+            "request_path": "/api/workflows/r4-rustfix-before-timer-1-7932166/request-cancellation",
+            "request_fingerprint": "sha256:a08faa5a53efd26d603520020f43f8519852c339dfd60453134c5c98fc96f933",
+            "status": "accepted",
+            "outcome": "cancellation_requested",
+            "accepted_at": "2026-12-22T09:36:16.897000Z",
+            "applied_at": "2026-12-22T09:36:16.897000Z"
+          }
+        },
+        "event_type": "CooperativeCancellationRequested",
+        "namespace": "default"
+      },
+      {
+        "id": "01MAEHQP57Y24NAKH57N30ZVH8",
+        "sequence": 4,
+        "workflow_task_id": "01MAEHQFATM7667W2P027GK4HS",
+        "workflow_command_id": null,
+        "recorded_at": "2026-12-22T09:36:17.575000Z",
+        "payload": {
+          "schema": "durable-workflow.cancellation-scope/v1",
+          "workflow_run_id": "01MAEHQFAPXZEPM6H1WHQ0FSQ8",
+          "sequence": 1,
+          "scope_id": "01MAEHQP56XZCN75ND3G57TE63",
+          "parent_scope_id": "root",
+          "shield_parent": true,
+          "task": {
+            "id": "01MAEHQFATM7667W2P027GK4HS",
+            "type": "workflow",
+            "status": "leased",
+            "attempt_count": 1,
+            "repair_count": 1,
+            "queue": "r4-rustfix-before-timer-1-7932166",
+            "connection": "sqlite",
+            "available_at": "2026-12-22T09:36:10.586000Z",
+            "leased_at": "2026-12-22T09:36:17.229000Z",
+            "lease_expires_at": "2026-12-22T09:36:27.229000Z",
+            "last_dispatch_attempt_at": "2026-12-22T09:36:16.529000Z",
+            "last_dispatched_at": "2026-12-22T09:36:16.529000Z",
+            "lease_owner": "rust-worker-741924-1797932177017"
+          }
+        },
+        "event_type": "CancellationScopeOpened",
+        "namespace": "default"
+      }
+    ]
+  }
+}

@@ -2863,10 +2863,13 @@ impl Worker {
                 )?;
                 continue;
             }
-            let Some(observation) = observation else {
-                let Some(opening) = decision.cancellation_scope_opening.as_ref() else {
-                    return Ok(Some(decision));
-                };
+            // A scope can open until the run's cancellation is delivered. An
+            // unshielded one takes the pending request at once, and the next
+            // replay delivers it at the first wait inside the scope.
+            if let (None, Some(opening)) = (
+                decision.cancellation_delivery.as_ref(),
+                decision.cancellation_scope_opening.as_ref(),
+            ) {
                 if !decision.commands.is_empty() {
                     decision.cancellation_scope_opening = None;
                     return Ok(Some(decision));
@@ -2889,6 +2892,9 @@ impl Worker {
                     || receipt.history().to_vec(),
                 )?;
                 continue;
+            }
+            let Some(observation) = observation else {
+                return Ok(Some(decision));
             };
             let Some(intent) = decision.cancellation_delivery.as_ref() else {
                 return Ok(Some(decision));
@@ -3402,3 +3408,7 @@ mod scope_prefix_tests {
 #[cfg(test)]
 #[path = "tests/cooperative_late_signal_sequence.rs"]
 mod late_signal_sequence_tests;
+
+#[cfg(test)]
+#[path = "tests/scope_opened_after_the_request.rs"]
+mod scope_opened_after_the_request_tests;
