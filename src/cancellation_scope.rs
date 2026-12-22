@@ -267,6 +267,17 @@ impl WorkflowContext {
         }
         if let Some(recorded) = state.recorded_commands.get(cursor) {
             let sequence = recorded.sequence();
+            if !state.cancellation_scope_memberships.contains_key(&sequence)
+                && state
+                    .scope_delivery
+                    .as_ref()
+                    .is_some_and(|replay| replay.cancels_active_scope_at(sequence))
+            {
+                // The delivery took the place of a step that was never sent, so
+                // history knows only the cancelled scope: this one or one
+                // around it.
+                return Ok(());
+            }
             let original = state
                 .cancellation_scope_memberships
                 .get(&sequence)

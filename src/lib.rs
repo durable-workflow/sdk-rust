@@ -13701,9 +13701,14 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     ),
                 })?;
-                worker
-                    .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
+                let answer = worker.catch_task_panic(Box::pin(async {
+                    Ok(worker
+                        .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
+                        .await)
+                }));
+                answer
                     .await
+                    .unwrap_or_else(|panic| Err(self.panicked_query(&query_task_id, &panic)))
             })
             .await;
             let execution = match execution {
@@ -14267,6 +14272,10 @@ impl Worker {
                             "QueryWorkflowStateUnavailable",
                         )
                     })?;
+                // The workflow learns of its cancellation from the recorded
+                // delivery, so until then it waits at the call that takes it.
+                replayed_state.cancellation_delivery_enabled =
+                    self.cooperative_cancellation_enabled;
                 // The rebuilt body reads entry time as the workflow task did.
                 // An unattested entry read fails this query after the body runs.
                 replayed_state.attest_replay_entry(replay_entry);
@@ -14393,6 +14402,13 @@ impl Worker {
                             )
                         })?;
                         if commands.is_empty()
+                            && !workflow_context.opens_scope().map_err(|error| {
+                                QueryTaskExecutionFailure::new(
+                                    "query_workflow_state_unavailable",
+                                    format!("workflow replay failed before query: {error}"),
+                                    "QueryWorkflowStateUnavailable",
+                                )
+                            })?
                             && !workflow_context
                                 .matched_recorded_pending()
                                 .map_err(|error| {
@@ -17311,6 +17327,16 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         Ok(state.observation_frontier)
+    }
+
+    /// Whether the workflow stopped to open a scope that history doesn't
+    /// record yet, which isn't a workflow command.
+    fn opens_scope(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(state.cancellation_scope_opening.is_some())
     }
 
     fn matched_recorded_pending(&self) -> Result<bool> {
@@ -26782,11 +26808,13 @@ mod tests {
     #[cfg(feature = "payload-protection")]
     mod protected_diagnostics;
     mod query_failed_run;
+    mod query_unfinished_steps;
     mod replayed_query_scopes;
     mod run_closed_settlement;
     mod runtime_payloads;
     mod runtime_uploads;
     mod schedules;
+    mod scope_cancelled_before_a_nested_step;
     mod sdk_behavior_flags;
     mod server_history_events;
     mod static_credentials;

@@ -247,6 +247,24 @@ impl Worker {
         ))
     }
 
+    /// Refuse a query whose workflow or handler panicked, so that its caller
+    /// gets an answer at once.
+    pub(super) fn panicked_query(
+        &self,
+        query_task_id: &str,
+        panic: &Error,
+    ) -> crate::QueryTaskExecutionFailure {
+        tracing::error!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            query_task_id,
+            error = %brief(self, panic),
+            "the code of a query panicked; the query is refused and the worker keeps running"
+        );
+        crate::QueryTaskExecutionFailure::new("query_rejected", panic.to_string(), "QueryFailed")
+    }
+
     /// Leave the claim to expire: the Server then gives the task to a worker
     /// again. Nothing about the task is reported.
     pub(super) fn abandon_claim(&self, task_id: &str, error: Error) -> Result<ManagedPollOutcome> {

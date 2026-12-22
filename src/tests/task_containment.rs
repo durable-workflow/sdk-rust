@@ -232,6 +232,49 @@ async fn a_panicking_activity_fails_only_its_own_attempt() {
     );
 }
 
+fn panicking_query(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    match (path, number) {
+        ("/api/worker/query-tasks/poll", 1) => {
+            let task = json!({"task":{"query_task_id":"panics", "query_task_attempt":3,
+                "workflow_id":"workflow", "run_id":"run", "workflow_type":"next",
+                "query_name":"panics", "payload_codec":"avro", "lease_owner":"contained",
+                "workflow_arguments":fixture_envelope(json!([])),
+                "query_arguments":fixture_envelope(json!([])), "history_events":[]}});
+            Some(("200 OK", task.to_string()))
+        }
+        (POLL, _) => None,
+        ("/api/worker/query-tasks/panics/fail", _) => recorded(),
+        _ => faulty_then_next(path, body, number),
+    }
+}
+
+#[tokio::test]
+async fn a_panicking_query_is_refused_at_once() {
+    const FAIL: &str = "/api/worker/query-tasks/panics/fail";
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(panicking_query),
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = worker(&server, false, false);
+    worker.register_query("next", "panics", |_, _| async move {
+        assert!(std::hint::black_box(false), "a panic in query code");
+        Ok(Value::Null)
+    });
+    let answered = async {
+        while server.request_count(FAIL) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), worker.run_until(answered))
+        .await
+        .expect("the worker answers the query")
+        .expect("the panic stays in its query");
+    let report = server.request_body(FAIL);
+    assert_eq!(report["query_task_attempt"], 3);
+    assert_eq!(report["failure"]["reason"], "query_rejected");
+    assert!(report.to_string().contains("a panic in query code"));
+}
+
 /// The run went on while the worker held the update: the first completion is
 /// refused, and the update is delivered again (or not, when the run closed).
 fn queued_behind_wake(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {

@@ -2,12 +2,63 @@
 
 ## Unreleased
 
+## [6.9.4] - 2026-12-22
+
+A patch release for cancelled runs that never clean up, and for queries that
+fail although nothing is wrong with the run.
+
+**Who is affected:**
+
+1. every release with cancellation scopes, when workflow code opens a scope
+   inside another one, and the outer scope is cancelled before the next step in
+   the inner scope starts. The run gets stuck and its cleanup never runs.
+2. every release with cooperative cancellation, when a run is cancelled while it
+   waits for an activity with `CancellationPolicy::WaitCancellationCompleted`,
+   and the activity ends without having noticed the cancellation, for example
+   because it sends no heartbeat. The run closes at the end of its cleanup time,
+   without the cleanup.
+3. every release with replayed queries. A query of a run that ended with an
+   error always fails. A query also fails when it arrives just before the
+   workflow opens a scope, or while a cancelled activity is still stopping. A
+   query that panics leaves its caller waiting for about 30 seconds.
+
+**How to recognize an affected run:**
+
+1. The run stays `waiting`, the worker logged
+   `cancellation_scope_membership_changed` for it, and its history ends with
+   `CancellationScopeDelivered`.
+2. The history has `ActivityCancelled`, but neither
+   `ActivityCancellationAcknowledged` nor `CooperativeCancellationDelivered`
+   after it.
+
+**What to do:** upgrade every worker. A run of the first kind also needs a
+repair **within its cleanup time**, with
+`Client::repair_workflow`. It then cleans up and goes on. The cleanup time of a scope is 30 seconds unless you set another one with
+`cancel_with_cleanup_timeout`. For the queries, ask again after the upgrade.
+
+Histories that replay on an earlier release replay the same way on this one.
+
 ### Fixed
 
+- A step in a scope takes the cancellation of a scope around it, also when the
+  step was never sent. Before, replay refused such a history with
+  `cancellation_scope_membership_changed`
+  ([#662](https://github.com/durable-workflow/sdk-rust/issues/662)).
+- The worker acknowledges that a cancelled activity has stopped when the Server
+  refuses the activity's result because of the cancellation, so the run's
+  cleanup starts
+  ([#661](https://github.com/durable-workflow/sdk-rust/issues/661)).
 - A replayed query answers for a run whose workflow returned an error: a failed
   run, or a cancelled run that returned its cancellation request after the
   cleanup. Before, it was refused with `query_workflow_state_unavailable`
   ([#656](https://github.com/durable-workflow/sdk-rust/issues/656)).
+- A replayed query answers when the workflow is about to open a cancellation
+  scope, and while a cancelled activity is still stopping. It sees the state of
+  the workflow at that point
+  ([#664](https://github.com/durable-workflow/sdk-rust/issues/664)).
+- A query whose code panics is refused at once with `query_rejected` and the
+  panic's message
+  ([#665](https://github.com/durable-workflow/sdk-rust/issues/665)).
 
 ## [6.9.3] - 2026-12-22
 
