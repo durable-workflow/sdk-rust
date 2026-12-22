@@ -2,13 +2,6 @@
 
 ## Unreleased
 
-### Changed
-
-- The README is short: what the SDK is, the first workflow and a worker that runs for
-  good. Its other subjects have a page each in the new module
-  [`guide`](https://rust.durable-workflow.com/durable_workflow/guide/), or are in the
-  [main documentation](https://durable-workflow.com/docs/polyglot/rust/).
-
 ## [6.11.0] - 2026-12-22
 
 **A worker that stops no longer loses the result of a finished activity without a
@@ -62,6 +55,10 @@ arguments on purpose, accept it with
 
 ### Changed
 
+- The README is short: what the SDK is, the first workflow and a worker that runs for
+  good. Its other subjects have a page each in the new module
+  [`guide`](https://rust.durable-workflow.com/durable_workflow/guide/), or are in the
+  [main documentation](https://durable-workflow.com/docs/polyglot/rust/).
 - Arguments of a signal to another workflow are compared by the same rules: `2`
   equals `2.0`, and a null field equals a missing one. The error names the places
   that differ and no longer contains the values.
