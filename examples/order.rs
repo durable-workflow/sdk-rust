@@ -12,21 +12,20 @@
 //! doesn't charge a second time.
 use std::time::Duration;
 
-use durable_workflow::{Client, Result, Worker, WorkflowContext};
+use durable_workflow::{Client, Result, Value, Worker, WorkflowContext};
 
 // homepage:start
-async fn order(ctx: WorkflowContext, id: String) -> Result<String> {
+async fn order(ctx: WorkflowContext, id: String) -> Result<Value> {
     // The Server records each finished step.
     // After a crash, the workflow goes on
     // from there.
-    ctx.activity_typed::<_, ()>("charge", id.clone()).await?;
+    ctx.activity("charge", id.clone()).await?;
 
     // 30 seconds or three days:
     // no process has to stay up.
     ctx.sleep(Duration::from_secs(30)).await?;
 
-    let tracking = ctx.activity_typed("ship", id).await?;
-    Ok(tracking)
+    ctx.activity("ship", id).await
 }
 // homepage:end
 
