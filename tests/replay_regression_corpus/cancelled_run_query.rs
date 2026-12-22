@@ -49,7 +49,8 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         "stage",
         |_, stage, _| async move { Ok(json!(*stage)) },
     );
-    let actual = cancellation_scope_queries::outcomes(&server, &worker, &task_id).await?;
+    let reports = cancellation_scope_queries::outcomes(&server, &worker, &task_id).await?;
+    let actual = json!({"reports": reports});
     fixture_matches(&fixture["expected"], &actual, "query of a cancelled run")?;
     Ok(actual)
 }

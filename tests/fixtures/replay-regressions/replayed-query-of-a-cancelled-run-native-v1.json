@@ -565,10 +565,12 @@
       }
     }
   ],
-  "expected": [
-    {
-      "outcome": "complete",
-      "result": "cancelled"
-    }
-  ]
+  "expected": {
+    "reports": [
+      {
+        "outcome": "complete",
+        "result": "cancelled"
+      }
+    ]
+  }
 }
