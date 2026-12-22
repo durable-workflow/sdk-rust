@@ -3,11 +3,6 @@ from html import escape
 import re
 import textwrap
 
-KEYWORDS = {
-    '//': r'async|await|fn|let|pub|return|if|func|nil',
-    '#': r'class|def|return|yield',
-}
-
 
 def excerpt(source: str, comment: str = '//') -> str:
     """Return the lines between `homepage:start` and `homepage:end`."""
@@ -20,7 +15,7 @@ def excerpt(source: str, comment: str = '//') -> str:
 
 def render(code: str, comment: str = '//') -> str:
     """Give every line its indent, so that a narrow screen can wrap it."""
-    token = re.compile(rf'(?P<comment>{re.escape(comment)}.*)|(?P<string>"[^"]*")|\b(?P<keyword>{KEYWORDS[comment]})\b')
+    token = re.compile(rf'(?P<comment>{re.escape(comment)}.*)|(?P<string>"[^"]*")')
 
     def highlight(line: str) -> str:
         html, position = '', 0

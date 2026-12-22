@@ -41,7 +41,7 @@ def published_landing(html: str, identity: dict) -> str:
     version, revision = identity['version'], identity['source_revision']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version) or not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ValueError('invalid published documentation identity')
-    html = html.replace('Release</strong>', f'Release {escape(version)}</strong>')
+    html = html.replace('<!-- dw:version -->', f' {escape(version)}')
     # The workflow on the page is an excerpt of this checkout, so its link stays on main.
     return re.sub(r'(https://github.com/durable-workflow/sdk-rust/blob/)[^/]+(/examples/)(?!order\.rs")',
                   lambda match: match[1] + revision + match[2], html)

@@ -18,7 +18,7 @@ class DocumentationIdentity(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / "index.html").write_text('<html><head></head><body><!-- dw:header --><main id="main-content"><strong>Release</strong><pre><!-- dw:example --></pre><a href="https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs">Example</a></main><!-- dw:footer --></body></html>')
+        (self.root / "index.html").write_text('<html><head></head><body><!-- dw:header --><main id="main-content"><strong>Rust SDK<!-- dw:version --></strong><pre><!-- dw:example --></pre><a href="https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs">Example</a></main><!-- dw:footer --></body></html>')
         self.api = self.root / "api.html"
         self.content = '<nav class="sidebar"><a href="#method.example">Method</a></nav><main><rustdoc-search></rustdoc-search><h1 id="method.example">Example API</h1><pre>fn example()</pre></main>'
         self.api.write_text('<html><head><meta name="generator" content="rustdoc"></head><body class="rustdoc mod">' + self.content + '</body></html>')
@@ -41,7 +41,7 @@ class DocumentationIdentity(unittest.TestCase):
         (self.root / "__build.json").write_text(json.dumps({'version':'4.12.0', 'source_revision':revision}))
         identity.prepare(self.root)
         html = (self.root / "index.html").read_text()
-        self.assertIn('Release 4.12.0</strong>', html)
+        self.assertIn('Rust SDK 4.12.0</strong>', html)
         self.assertIn('/blob/' + revision + '/examples/', html)
         self.assertNotIn('/blob/main/examples/', html)
 

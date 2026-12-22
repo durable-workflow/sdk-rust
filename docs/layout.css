@@ -45,20 +45,18 @@ body.dw-landing { margin: 0; background: var(--dw-paper); color: var(--dw-ink); 
 .dw-page-heading { display: flex; flex-direction: column; align-items: flex-start; gap: 22px; max-width: 760px; }
 .dw-hero { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,580px); gap: 32px; align-items: center; }
 .dw-example { display: grid; gap: 12px; min-width: 0; }
-.dw-example figure { margin: 0; }
-.dw-example figcaption { padding: 10px 14px; border-bottom: 1px solid #26302c; font: 400 12px/1.5 var(--dw-font-mono); }
-.dw-landing .dw-example figcaption a { color: var(--dw-code-muted); text-decoration: none; }
-.dw-landing .dw-example figcaption a:hover { color: var(--dw-code-foreground); text-decoration: underline; }
-.dw-example figure pre { padding: 14px; line-height: 1.6; font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.dw-example .dw-code { border: 1px solid #2e3934; border-radius: 8px; overflow: hidden; }
+.dw-code-bar { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 10px 16px; border-bottom: 1px solid #2e3934; color: var(--dw-code-muted); font: 400 12px/1.5 var(--dw-font-mono); }
+.dw-landing .dw-code-bar a { text-decoration: none; }
+.dw-landing .dw-code-bar a:hover { color: var(--dw-code-foreground); text-decoration: underline; }
+.dw-code-bar .dw-copy { position: static; padding: 4px 8px; font-size: 12px; }
+.dw-example .dw-code pre { padding: 18px 16px; line-height: 1.65; font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; }
 .dw-code-line { display: block; padding-left: calc((var(--indent) + 4) * 1ch); text-indent: calc((var(--indent) + 4) * -1ch); }
 .dw-code-comment { color: var(--dw-code-muted); }
-.dw-code-keyword { color: #5fe0a6; }
-.dw-code-string { color: #f2bf58; }
+.dw-code-string { color: #7fd8b4; }
 .dw-kicker { margin: 0; color: var(--dw-action); font: 500 12px/1.5 var(--dw-font-mono); letter-spacing: 0.08em; text-transform: uppercase; }
 .dw-kicker--muted { color: var(--dw-muted); }
 .dw-page-heading > [data-landing-lead] { margin: 0; color: var(--dw-ink-2); font-size: 19px; line-height: 1.55; }
-.dw-version { display: flex; flex-wrap: wrap; gap: 8px 20px; margin: 0; color: var(--dw-muted); font: 400 13px/1.5 var(--dw-font-mono); }
-.dw-version strong { color: var(--dw-ink); font-weight: 600; }
 .dw-actions { display: flex; flex-wrap: wrap; gap: 12px; }
 .dw-section-heading { display: flex; flex-direction: column; gap: 8px; margin-bottom: 24px; }
 .dw-section-heading p:last-child { margin: 0; color: var(--dw-ink-2); }
@@ -162,7 +160,8 @@ body.rustdoc.dw-reference pre code { background: transparent; color: var(--dw-co
   .dw-primary-nav { gap: 2px 18px; justify-content: space-between; }
   .dw-landing main { padding-inline: 16px; }
   .dw-landing h1 { font-size: 44px; }
-  .dw-example figure pre { padding: 12px; font-size: 11px; }
+  .dw-example .dw-code pre { padding: 14px 12px; font-size: 11px; }
+  .dw-code-bar { padding-inline: 12px; }
   .dw-actions { width: 100%; flex-direction: column; }
   .dw-steps li, .dw-runtime-cards article { padding: 20px; }
   .dw-footer-columns { padding: 32px 16px 24px; gap: 28px 20px; }
