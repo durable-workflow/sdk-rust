@@ -199,8 +199,9 @@ fn storage_pressure_once(path: &str, _: &str, number: usize) -> Reply {
     match path {
         COMPLETE if number == 1 => Some((
             "503 Service Unavailable",
-            json!({"reason":"storage_pressure","retryable":false,"retry_after_seconds":1})
-                .to_string(),
+            json!({"reason":"storage_pressure","storage_state":"draining","retryable":true,
+                "retry_after_seconds":1,"request_admitted":false})
+            .to_string(),
         )),
         _ => activity(path, number),
     }
