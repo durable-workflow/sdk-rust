@@ -6,6 +6,7 @@ mod activity_error;
 mod activity_hydration;
 mod activity_lease;
 mod activity_retry;
+mod argument_comparison;
 mod avro_decode;
 mod avro_json;
 mod avro_json_numbers;
@@ -119,6 +120,7 @@ pub use workflow_logging::{WorkflowLogger, WorkflowReplayState};
 pub use activity_checkpoint::{ActivityHeartbeatCheckpoint, ActivityHeartbeatResumeUnavailable};
 pub use activity_error::{ActivityError, ActivityErrorWithContext};
 pub use activity_retry::{ActivityAttemptLimit, ActivityRetryInfo};
+pub use argument_comparison::ChangedArguments;
 pub use avro_decode::{avro_decode_limits, set_avro_decode_limits, AvroDecodeLimits};
 pub use cancellation_context::{
     CancellationCause, CancellationContext, CancellationLineage, ScopedCancellationContext,
@@ -10718,6 +10720,7 @@ pub struct Worker {
     retry_policy: WorkerRetryPolicy,
     recover_transient_outages: bool,
     refused_token_timeout: Duration,
+    argument_check: Option<argument_comparison::Check>,
     run_stop: Option<Arc<AtomicBool>>,
     drain_deadline: Option<Arc<OnceLock<tokio::time::Instant>>>,
     /// Set before `run_stop` when the worker stops but the Server still takes
@@ -10794,6 +10797,7 @@ impl Worker {
             retry_policy: WorkerRetryPolicy::default(),
             recover_transient_outages: true,
             refused_token_timeout: refused_token::DEFAULT_TIMEOUT,
+            argument_check: None,
             run_stop: None,
             drain_deadline: None,
             finish_activities: Arc::default(),
@@ -11072,6 +11076,19 @@ impl Worker {
     /// when [`Worker::recover_transient_outages`] is off.
     pub fn refused_token_timeout(mut self, timeout: Duration) -> Self {
         self.refused_token_timeout = timeout;
+        self
+    }
+
+    /// What a replay does when the workflow gives a recorded activity or local
+    /// activity other arguments than history has.
+    ///
+    /// The default is [`ChangedArguments::Off`]. The messages name the places
+    /// that differ, such as `[0].amount`, and never the values. A changed
+    /// signal to another workflow always fails the workflow task.
+    ///
+    /// [`testing::WorkflowEnvironment::replay`] always compares the arguments.
+    pub fn changed_arguments(mut self, setting: ChangedArguments) -> Self {
+        self.argument_check = argument_comparison::Check::worker(setting, &Arc::default());
         self
     }
 
@@ -14359,6 +14376,9 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
+                replayed_state
+                    .argument_check
+                    .clone_from(&self.argument_check);
                 replayed_state.child_workflow_explicit_id_supported = true;
                 // A Nexus call refused live must be refused here too, or the
                 // query would observe the run before its fallback path.
@@ -14804,6 +14824,9 @@ impl Worker {
             self.client.worker_supports_continue_as_new_target(
                 task.lease_owner.as_deref().unwrap_or(&self.worker_id),
             );
+        workflow_state
+            .argument_check
+            .clone_from(&self.argument_check);
         workflow_state.signal_external_workflow_supported = self
             .signal_external_workflow_supported
             .load(Ordering::SeqCst);
@@ -17620,6 +17643,7 @@ struct WorkflowState {
     /// Whether the Server that delivered this task advertises the
     /// `signal_external_workflow` command.
     signal_external_workflow_supported: bool,
+    argument_check: Option<argument_comparison::Check>,
     /// Whether the Server that delivered this task advertises
     /// `child_workflow_explicit_id`.
     child_workflow_explicit_id_supported: bool,
@@ -18124,6 +18148,7 @@ impl WorkflowState {
             message_stream_cursors,
             message_stream_waits: HashMap::new(),
             signal_external_workflow_supported: false,
+            argument_check: None,
             child_workflow_explicit_id_supported: false,
             service_operations_supported: false,
             condition_input_order_supported: false,
@@ -21869,6 +21894,28 @@ impl ActivityCall {
                                     "recorded activity retry policy differs from the current workflow command",
                                 ),
                             )));
+                        }
+                    }
+                    if let (Some(mut check), Some(Ok(args))) =
+                        (state.argument_check.take(), &self.args)
+                    {
+                        let compared = check.activity(
+                            &state.history_events,
+                            (state.workflow_id.as_deref(), state.run_id.as_deref()),
+                            (
+                                if self.local {
+                                    "local activity"
+                                } else {
+                                    "activity"
+                                },
+                                &self.activity_type,
+                                sequence,
+                            ),
+                            &normalize_avro_arguments(args.clone()),
+                        );
+                        state.argument_check = Some(check);
+                        if let Err(error) = compared {
+                            return Poll::Ready(Err(error));
                         }
                     }
                     // Server #1808: a scoped abandon activity that finished

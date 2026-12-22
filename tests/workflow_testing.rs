@@ -562,3 +562,76 @@ async fn a_recorded_structural_limit_failure_replays_to_the_refused_commands() {
         Err(Error::NonDeterministicReplay(failure)) if failure.reason == "unrecorded_command"
     ));
 }
+
+fn charge(amount: durable_workflow::Value, local: bool) -> WorkflowEnvironment {
+    let mut env = WorkflowEnvironment::new().unwrap();
+    env.register_workflow("charge", move |ctx, _| {
+        let order = json!([{"order": "o-1", "amount": amount}]);
+        async move {
+            if local {
+                ctx.local_activity("charge", order).await
+            } else {
+                let paid = ctx.activity("charge", order.clone());
+                let again = ctx.activity("charge", order);
+                paid.await?;
+                again.await
+            }
+        }
+    });
+    env.register_activity("charge", |_, _| async { Ok(json!("paid")) });
+    env
+}
+
+// durable-workflow/.github#879
+#[tokio::test]
+async fn replay_reports_changed_arguments_unless_they_are_accepted() {
+    for local in [false, true] {
+        let mut original = charge(json!(4200), local);
+        original.run_workflow("charge", ()).await.unwrap();
+        let history = original.last_history().unwrap();
+        for same in [json!(4200), json!(4200.0)] {
+            assert!(charge(same, local).replay(history).unwrap().completed);
+        }
+        let Error::NonDeterministicReplay(failure) =
+            charge(json!(null), local).replay(history).unwrap_err()
+        else {
+            panic!("a changed argument must be reported as a divergence");
+        };
+        assert_eq!(failure.reason, "activity_identity_mismatch");
+        assert_eq!(failure.sequence, Some(1));
+        let kind = if local { "local activity" } else { "activity" };
+        for text in [
+            format!("The arguments of {kind} \"charge\" (step 1) differ"),
+            "\n  [0].amount: 4200 -> null\n".to_string(),
+            "accept_changed_arguments([\"charge\"])".to_string(),
+        ] {
+            assert!(failure.message.contains(&text), "{}", failure.message);
+        }
+        let accepting = charge(json!(null), local).accept_changed_arguments(["charge"]);
+        let report = accepting.replay(history).unwrap();
+        assert!(report.completed);
+        assert!(report.arguments_not_compared.is_empty());
+        assert!(charge(json!(null), local)
+            .accept_changed_arguments(["ship"])
+            .replay(history)
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn replay_names_the_steps_whose_arguments_it_cannot_read() {
+    let mut original = charge(json!(4200), true);
+    original.run_workflow("charge", ()).await.unwrap();
+    let mut export = original.last_history().unwrap().export();
+    for event in export["history_events"].as_array_mut().unwrap() {
+        if event["payload"]["activity"].is_object() {
+            event["payload"]["activity"]["arguments"] = json!({"codec": "avro", "blob": "AAAA"});
+        }
+    }
+    let history = WorkflowHistory::from_export(export).unwrap();
+    let report = charge(json!(1), true).replay(&history).unwrap();
+    assert_eq!(
+        report.arguments_not_compared,
+        ["local activity \"charge\" (step 1)"]
+    );
+}

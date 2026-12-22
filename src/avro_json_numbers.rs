@@ -304,9 +304,25 @@ fn fractional(text: &str) -> bool {
     text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
 }
 
-/// Match arguments recorded by exact-comparison replay paths. Older Rust SDKs
-/// could store a JSON number as Serde's private one-field map. Accept that old
-/// wire form here while decoding recorded values as written everywhere else.
+/// The number that a recorded value holds in an old wire form: older Rust SDKs
+/// could store a JSON number as Serde's private one-field map. Only comparisons
+/// with recorded arguments accept it.
+pub(super) fn recorded_number(recorded: &AvroValue) -> Option<AvroValue> {
+    let AvroValue::Map(entries) = recorded else {
+        return None;
+    };
+    let (1, Some(AvroValue::String(text))) = (entries.len(), entries.get(NUMBER)) else {
+        return None;
+    };
+    let number = text.parse::<serde_json::Number>().ok()?;
+    if fractional(text) {
+        number.as_f64().map(AvroValue::Double)
+    } else {
+        number.as_i64().map(AvroValue::Long)
+    }
+}
+
+/// Match arguments recorded by exact-comparison replay paths.
 pub(super) fn matches_recorded(recorded: &AvroValue, current: &AvroValue) -> bool {
     match (recorded, current) {
         (AvroValue::Array(recorded), AvroValue::Array(current)) => {

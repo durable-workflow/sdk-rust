@@ -11,6 +11,9 @@ use std::future::Future;
 pub struct ReplayReport {
     pub completed: bool,
     pub commands: Vec<Value>,
+    /// The steps whose recorded arguments can't be read, for example because
+    /// they are encrypted. Replay doesn't compare them.
+    pub arguments_not_compared: Vec<String>,
 }
 
 /// In-process workflow/activity registration and recorded-history replay.
@@ -18,6 +21,7 @@ pub struct WorkflowEnvironment {
     pub(super) worker: Worker,
     pub(super) last_history: Option<WorkflowHistory>,
     pub(super) max_steps: usize,
+    accepted_arguments: std::sync::Arc<std::collections::BTreeSet<String>>,
 }
 
 impl WorkflowEnvironment {
@@ -53,6 +57,7 @@ impl WorkflowEnvironment {
             worker,
             last_history: None,
             max_steps: 10_000,
+            accepted_arguments: std::sync::Arc::default(),
         }
     }
 
@@ -153,6 +158,20 @@ impl WorkflowEnvironment {
         self.max_steps = limit.max(1);
         self
     }
+
+    /// Name activity types and signals whose arguments may differ from the
+    /// recorded ones, for a change that you made on purpose. [`Self::replay`]
+    /// reports any other changed argument of an activity, a local activity or
+    /// a signal to another workflow.
+    pub fn accept_changed_arguments<I, S>(mut self, names: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.accepted_arguments = std::sync::Arc::new(names.into_iter().map(Into::into).collect());
+        self
+    }
+
     pub fn last_history(&self) -> Option<&WorkflowHistory> {
         self.last_history.as_ref()
     }
@@ -164,6 +183,8 @@ impl WorkflowEnvironment {
         let _observations = crate::workflow_logging::ReconstructionGuard::enter();
         self.worker.validate_registration()?;
         let mut worker = self.worker.clone();
+        let check = crate::argument_comparison::Check::test(self.accepted_arguments.clone());
+        worker.argument_check = Some(check.clone());
         if let Some(queue) = &history.task_queue {
             worker.task_queue = queue.clone();
         }
@@ -266,6 +287,7 @@ impl WorkflowEnvironment {
             return Ok(ReplayReport {
                 completed: true,
                 commands: decision.commands,
+                arguments_not_compared: check.not_compared(),
             });
         }
         validate_commands(&decision.commands, sequence)?;
@@ -273,6 +295,7 @@ impl WorkflowEnvironment {
         Ok(ReplayReport {
             completed: continuation_consumed || decision.commands.iter().any(terminal_command),
             commands: decision.commands,
+            arguments_not_compared: check.not_compared(),
         })
     }
 }

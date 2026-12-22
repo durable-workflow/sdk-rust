@@ -15,9 +15,9 @@ use std::{
 use durable_workflow::testing::{TestingError, WorkflowHistory};
 use durable_workflow::{
     decode_payload, encode_payload, json, ActivityOptions, ActivityRetryPolicy, AvroValue,
-    ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult, ContinueAsNewOptions,
-    ContinueAsNewTarget, Error, ParallelFailurePolicy, ParallelOperation, ParallelResult,
-    ParallelSettledResult, PayloadEnvelope, SearchAttributeUpdate, SelectionKey,
+    ChangedArguments, ChildWorkflowOptions, Client, ConditionWaitOptions, ConditionWaitResult,
+    ContinueAsNewOptions, ContinueAsNewTarget, Error, ParallelFailurePolicy, ParallelOperation,
+    ParallelResult, ParallelSettledResult, PayloadEnvelope, SearchAttributeUpdate, SelectionKey,
     StickyCacheOptions, Value, Worker, WorkerRetryPolicy, WorkerSessionOptions, WorkflowContext,
     WorkflowInstance, DEFAULT_CODEC,
 };
@@ -859,6 +859,11 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 .initial_backoff(Duration::from_millis(1))
                 .max_backoff(Duration::from_millis(1)),
         );
+    match fixture["changed_arguments"].as_str() {
+        Some("block") => worker = worker.changed_arguments(ChangedArguments::Block),
+        Some("warn") => worker = worker.changed_arguments(ChangedArguments::Warn),
+        _ => {}
+    }
     let sticky_capacity = fixture["worker_task"]["sticky_cache_capacity"].as_u64();
     if let Some(capacity) = sticky_capacity {
         worker = worker
@@ -2306,6 +2311,23 @@ async fn sticky_hint_replays_recorded_values_identically_after_cache_loss() {
         .await
         .unwrap();
     assert_eq!(first, replacement);
+}
+
+// durable-workflow/.github#879
+#[tokio::test]
+async fn a_worker_continues_after_a_changed_argument_unless_it_blocks() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("tests/fixtures/replay-regressions/changed-activity-argument.json");
+    let mut fixture: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let error = execute_fixture(&fixture).await.unwrap_err();
+    assert!(error.contains("activity_identity_mismatch"), "{error}");
+    fixture.as_object_mut().unwrap().remove("expected_failure");
+    for setting in ["warn", "off"] {
+        fixture["changed_arguments"] = json!(setting);
+        execute_fixture(&fixture)
+            .await
+            .unwrap_or_else(|error| panic!("{setting}: {error}"));
+    }
 }
 
 #[tokio::test]
