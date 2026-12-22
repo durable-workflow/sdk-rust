@@ -3147,7 +3147,10 @@ fn remote_activity_responses(
                 json!({"reason":"lease_owner_mismatch"}).to_string(),
             ));
         }
-        if case == "remote-offline" {
+        if case == "remote-offline"
+            || (case.starts_with("remote-outage-") && number >= 2)
+            || (case == "remote-stop-outage" && number == 2)
+        {
             return Some((
                 "503 Service Unavailable",
                 json!({"reason":"backend_unavailable"}).to_string(),
@@ -3193,7 +3196,12 @@ fn remote_activity_responses(
             "remote-heartbeat-post-loss" if number >= 3 => reply["can_continue"] = json!(false),
             _ => {}
         }
+        if case == "remote-outage-long" {
+            reply["lease_expires_at"] =
+                json!((jiff::Timestamp::now() + Duration::from_secs(3)).to_string());
+        }
         if (case.starts_with("remote-stop-joined-") && number >= 2)
+            || (case == "remote-stop-outage" && number >= 3)
             || (case.starts_with("remote-missed-") && number >= 3)
         {
             reply["can_continue"] = json!(false);
@@ -3217,6 +3225,12 @@ fn remote_activity_responses(
                 json!({"reason":"callback_not_dropped"}).to_string(),
             ));
         }
+        if case == "remote-stop-outage" && number <= 2 {
+            return Some((
+                "503 Service Unavailable",
+                json!({"reason":"storage_unavailable"}).to_string(),
+            ));
+        }
         if case == "remote-ack-refused" {
             return Some((
                 "409 Conflict",
@@ -3226,7 +3240,7 @@ fn remote_activity_responses(
         let mut reply = json!({"task_id":"activity/selected","activity_attempt_id":request["activity_attempt_id"],
             "lease_owner":request["lease_owner"],"request_id":request["request_id"],"acknowledged":true,
             "duplicate":number > 1,"history_event_id":"stop-history","reason":null,"heartbeat_recorded":false});
-        if case.starts_with("remote-stop-joined-") || case.starts_with("remote-missed-") {
+        if case.starts_with("remote-stop-") || case.starts_with("remote-missed-") {
             reply["task_id"] = json!("activity");
         }
         match case {
@@ -3724,6 +3738,51 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
         .any(|request| request.path.ends_with("/heartbeat")
             || request.path.ends_with("/complete")
             || request.path.ends_with("/fail")));
+}
+
+#[tokio::test]
+async fn cooperative_activity_outlasts_an_outage_while_its_claim_lasts() {
+    for (case, completions) in [("remote-outage-short", 1), ("remote-outage-long", 0)] {
+        let server = remote_activity_server();
+        let mut worker = coordinator_worker(&server, case);
+        worker.register_activity("work", move |ctx, _| async move {
+            tokio::time::sleep(Duration::from_millis(1500)).await;
+            let heartbeat = ctx.heartbeat(json!({"step":1})).await?;
+            assert!(!heartbeat.should_stop());
+            if completions == 0 {
+                std::future::pending::<()>().await;
+            }
+            Ok(json!("done"))
+        });
+        let started = Instant::now();
+        let outcome = worker.poll_activity_once().await.unwrap();
+        assert_eq!(outcome, ManagedPollOutcome::Handled, "{case}");
+        assert!(completions == 1 || started.elapsed() >= Duration::from_secs(3));
+        let requests = server.requests.lock().unwrap();
+        let count = |step: &str| {
+            let ends = |request: &&CapturedRequest| request.path.ends_with(step);
+            requests.iter().filter(ends).count()
+        };
+        assert_eq!(count("/complete"), completions, "{case}");
+        assert_eq!(count("/fail") + count("/acknowledge-cancellation"), 0);
+    }
+}
+
+#[tokio::test]
+async fn cooperative_activity_repeats_its_stop_receipt_during_an_outage() {
+    let server = remote_activity_server();
+    let mut worker = coordinator_worker(&server, "remote-stop-outage");
+    worker.register_activity("work", |_, _| async {
+        std::future::pending::<()>().await;
+        Ok(Value::Null)
+    });
+    let outcome = worker.poll_activity_once().await.unwrap();
+    assert_eq!(outcome, ManagedPollOutcome::Handled);
+    let requests = server.requests.lock().unwrap();
+    let receipts = requests
+        .iter()
+        .filter(|request| request.path.ends_with("/acknowledge-cancellation"));
+    assert_eq!(receipts.count(), 3);
 }
 
 #[tokio::test]

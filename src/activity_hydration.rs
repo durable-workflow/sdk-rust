@@ -120,6 +120,7 @@ impl HydrationClaim {
                 &self.task,
                 self.task.lease_owner.as_deref().unwrap_or_default(),
             )?
+            .claimed_until(Some(self.expires))
             .observe()
             .await?;
         }

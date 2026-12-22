@@ -61,6 +61,15 @@ clients say what they are doing and what went wrong.
 
 ### Fixed
 
+- A short outage of the Server no longer ends the activities that a worker with
+  `cooperative_cancellation(true)` is running. The worker checks once a second
+  whether it still owns an activity, and one failed check stopped the activity,
+  which then ran again from the start. It now goes on while its claim lasts. A
+  heartbeat without an answer returns `heartbeat_recorded: false`
+  ([.github#924](https://github.com/durable-workflow/.github/issues/924)).
+- A cancelled activity repeats the confirmation that it has stopped. It was tried
+  once, and without it a run that waits for the stop waited until its cleanup time
+  was over.
 - Starting an activity survives a slow Server. The worker gave up after two tries
   of 3 seconds, and the attempt was lost although the activity never ran. It now
   waits 10 seconds per try and repeats the request until the reservation ends.
