@@ -16,32 +16,117 @@ durable runtime.
 Use the SDK with a self-hosted Durable Workflow Server. Rust workers scale
 independently from Server.
 
-## Install
+## Run your first workflow
 
-Rust `1.89` or newer is required.
+You need Docker, and Rust 1.89 or later.
+
+Start a Server on your machine. Clients and workers identify themselves with its
+token, here `dev-token`.
 
 ```sh
-cargo add durable-workflow
+docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
+  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true durableworkflow/server:3
+until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
 ```
 
-Applications using Tokio entry points should also enable the Tokio features
-they need:
+Create a project with the SDK.
 
 ```sh
+cargo new hello-workflow && cd hello-workflow
+cargo add durable-workflow tracing-subscriber
 cargo add tokio --features macros,rt-multi-thread
 ```
 
-## Run the example
+Save this program as `src/main.rs`. It is a worker, which runs your workflow and
+its activity, and a client, which starts a run and waits for the result.
+
+```rust,no_run
+use durable_workflow::{Client, Uuid, Worker, WorkflowResultOptions};
+
+#[tokio::main]
+async fn main() {
+    // Show the worker's messages on the console.
+    tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
+        .init();
+    if let Err(error) = run().await {
+        eprintln!("{error}");
+        std::process::exit(1);
+    }
+}
+
+async fn run() -> durable_workflow::Result<()> {
+    let client = Client::builder("http://localhost:8080")
+        .token(Some("dev-token".to_string()))
+        .build()?;
+    let mut worker = Worker::new(client.clone(), "hello");
+
+    // An activity does the work that can fail: it calls APIs, databases and so on.
+    worker.register_typed_activity("hello.greet", |_ctx, name: String| async move {
+        Ok(format!("Hello, {name}!"))
+    });
+
+    // A workflow awaits activities. The Server records every result, so a restarted
+    // worker goes on where the workflow was.
+    worker.register_typed_workflow("hello.workflow", |ctx, name: String| async move {
+        let greeting: String = ctx.activity_typed("hello.greet", name).await?;
+        Ok(greeting)
+    });
+
+    let workflow_id = format!("hello-{}", Uuid::new_v4());
+    let run = client
+        .start_workflow("hello.workflow", "hello", &workflow_id, "Durable Workflow")
+        .await?;
+
+    // Run the worker until the result is here.
+    let mut result = None;
+    worker
+        .run_until(async {
+            result = Some(
+                run.result_typed::<String>(WorkflowResultOptions::new())
+                    .await,
+            );
+        })
+        .await?;
+    if let Some(result) = result {
+        println!("{}", result?);
+    }
+    Ok(())
+}
+```
+
+Run it. The first build takes a minute or two.
+
+```sh
+cargo run
+```
+
+The worker logs that it started, and the last line is the result:
+
+```text
+Hello, Durable Workflow!
+```
+
+Each start is a new run, so you can run the program as often as you like. Open
+<http://localhost:8080/waterline> to see your runs and their history.
+`docker rm -f durable-workflow-server` removes the Server and its data.
+
+**Next:** [retry a failing activity, wait for a signal and call other
+workflows](https://durable-workflow.com/docs/polyglot/rust/). A worker that runs
+for good calls `worker.run().await` in a process of its own. For production, use a
+[Server with its own database and tokens](https://durable-workflow.com/docs/polyglot/server/).
+
+## Connect to your Server
 
 [`examples/hello_world.rs`](https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs) is a complete typed
 workflow and activity example. It starts a workflow, runs two activities,
 demonstrates retry and failure handling, waits for completion, and prints the
 result.
 
-Start a bootstrapped [self-hosted Server](https://durable-workflow.com/docs/polyglot/server/),
-then run the example from this repository:
+Run it from a clone of this repository:
 
 ```sh
+git clone https://github.com/durable-workflow/sdk-rust.git && cd sdk-rust
 DURABLE_WORKFLOW_SERVER_URL=http://127.0.0.1:8080 \
 DURABLE_WORKFLOW_AUTH_TOKEN=dev-token \
 cargo run --example hello_world
@@ -2271,7 +2356,7 @@ it once. A result that is still too large, or cannot be externalized, fails the
 attempt as a non-retryable `ActivityResultTooLarge`; the worker keeps running.
 
 On a poll, a worker heartbeat or registration, an explicit `retryable: false`,
-401, 403, other 4xx and typed protocol refusals (including a 5xx with a specific
+other 4xx and typed protocol refusals (including a 5xx with a specific
 `reason` other than those above) stop the worker: it emits a `tracing` error
 event and returns the error. An error in one task doesn't, as the [next
 section](#one-failing-task-doesnt-stop-the-worker) describes.
@@ -2279,17 +2364,32 @@ section](#one-failing-task-doesnt-stop-the-worker) describes.
 bounded in either mode, and `WorkerRetryPolicy.max_retries = 0` disables
 retries. Keep a process supervisor for crashes.
 
-Credential refusals differ between SDKs. The Rust and PHP workers stop on a
-401 or 403 after logging it as an error, so a supervisor restarts them with new
-credentials. The Python SDK's pollers keep retrying 401 and 403, logging an
-error on every refusal, so credentials can rotate under a running worker.
+**A token that stays refused stops the worker.** When the Server refuses a
+request with 401 or 403, a running worker logs an error and tries again, so it
+survives a short fault in a proxy or a token that is being changed. When one kind
+of request has been refused for 5 minutes, `run` returns
+`Error::WorkerTokenRefused`.
+
+- Each kind of request counts by itself: workflow polls, activity polls,
+  completions, heartbeats and so on. A worker whose heartbeats are refused stops,
+  even if its polls succeed.
+- Only an answer that shows an accepted token starts the 5 minutes again for that
+  kind. A 5xx answer or a lost connection changes nothing.
+- The error names the request's route and the status. It never contains the token.
+- The result of an activity that is refused meanwhile is sent again while its
+  lease lasts. `ActivityContext::heartbeat` returns the refusal to the activity.
+- `Worker::refused_token_timeout` changes the time. `Duration::ZERO` stops at the
+  first refusal.
+
+At startup, a 401 or 403 stops the worker at once. So does every refusal with
+`.recover_transient_outages(false)`.
 
 ### One failing task doesn't stop the worker
 
 From 6.9.2, once `run` or `run_until` has claimed a task, an error or a panic in
 that task fails or skips only that task. The worker logs it and polls again. It
-stops only when the Server refuses the worker itself: its credentials (401 or
-403), its registration or its protocol version.
+stops only when the Server refuses the worker itself: its token for 5 minutes, its
+registration or its protocol version.
 
 | What goes wrong | What the worker does | What happens next |
 | --- | --- | --- |
@@ -2598,9 +2698,21 @@ worker.register_workflow("order", |ctx, _input| async move {
   at the same call. Nothing is raised when the request is made.
 - A run cancellation still reaches every unshielded scope. A scope belongs to
   one run: a continued run starts with none.
-- Local activities can't join a scope. Workflow code gets
+- After a scope's cancellation arrived, no new step starts in the scope. Each one
+  returns the same `Error::CancellationScopeRequested` at once. Run cleanup after
+  the scope, or keep a guard from `ctx.cancellation_shield()` alive. A step that
+  starts under such a shield belongs to the nearest scope that isn't cancelled, or
+  to the run. Timers stay in the cancelled scope as its cleanup. A workflow that
+  tries more than 1,000 steps in a cancelled scope without other progress fails
+  its task.
+- **A step that the worker can't run isn't an error in your workflow.** The
+  workflow task fails, the worker logs the reason, and the Server retries the
+  task. The run goes on when a worker that can run the step takes it, or when you
+  deploy workflow code without it. No error path and no saga compensation runs
+  meanwhile. The next points name these steps.
+- Local activities and Nexus calls can't join a scope. The task fails with
   `Error::CancellationScopeMemberRefused`
-  (`cancellation_scope_member_not_supported: …`) before anything is sent.
+  (`cancellation_scope_member_not_supported: …`).
 - An activity with `CancellationPolicy::Abandon` joins a scope when the
   Server's `cancellation_scopes.activity_cancellation_policies` lists
   `abandon` (Native 3.67.0 and later). On an earlier Server it is refused as
@@ -2610,7 +2722,7 @@ worker.register_workflow("order", |ctx, _input| async move {
   (Native 3.63.0 and later). On an earlier Server they are refused as above.
   See [Signal and condition waits in a scope](#signal-and-condition-waits-in-a-scope).
 - Without the capability, or on a worker without cooperative cancellation,
-  opening a scope returns `Error::CancellationScopeExecutionUnavailable`
+  opening a scope fails the task with `Error::CancellationScopeExecutionUnavailable`
   (`cancellation_scope_execution_not_supported: …`). Native Server 3.57.0 and
   earlier don't advertise it.
 - An update handler can cancel a scope; a query handler can't. See below.
@@ -2722,8 +2834,9 @@ worker.register_update("orders.ship", "stop_shipping", |ctx, _| async move {
   task it shares with the update's `UpdateApplied` and `UpdateCompleted`.
   Workflow code doesn't author it.
 - A query handler that calls it gets `Error::InvalidCooperativeCancellation`,
-  because queries stay read-only. Without the capability the call returns
-  `Error::CancellationScopeExecutionUnavailable`, and the update fails.
+  because queries stay read-only. Without the capability the workflow task fails
+  with `Error::CancellationScopeExecutionUnavailable`, and the Server retries it.
+  The update is handled when a worker that supports scopes takes the task.
 - Query handlers and update validators can call `cancellation_scope_id()`
   too. If the worker can't read the run's scope history, the call returns
   `None` and the worker fails the task with `invalid_cancellation_scope_history`,

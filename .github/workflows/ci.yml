@@ -934,10 +934,25 @@ jobs:
         if: ${{ always() }}
         run: docker rm --force --volumes sdk-rust-laravel-runtime || true
 
+  quickstart:
+    name: README first workflow
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-quickstart-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      # quickstart.yml follows the same text with the published crate.
+      - name: Follow the README's first workflow literally, with this commit's SDK
+        run: python3 scripts/ci/quickstart.py --checkout
+
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, cooperative-server, local-server, history-limit-server, activity-identity-server, laravel]
+    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, cooperative-server, local-server, history-limit-server, activity-identity-server, laravel, quickstart]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -957,6 +972,7 @@ jobs:
           HISTORY_LIMIT_RESULT: ${{ needs.history-limit-server.result }}
           ACTIVITY_IDENTITY_RESULT: ${{ needs.activity-identity-server.result }}
           LARAVEL_RESULT: ${{ needs.laravel.result }}
+          QUICKSTART_RESULT: ${{ needs.quickstart.result }}
           COOPERATIVE_REQUESTED: ${{ inputs.cooperative_qualification }}
           COOPERATIVE_RESULT: ${{ needs.cooperative-server.result }}
           LOCAL_REQUESTED: ${{ inputs.local_qualification }}
@@ -973,6 +989,7 @@ jobs:
           test "$TEST_RESULT" = success
           test "$HISTORY_LIMIT_RESULT" = success
           test "$ACTIVITY_IDENTITY_RESULT" = success
+          test "$QUICKSTART_RESULT" = success
           test "$LARAVEL_RESULT" = success
           if [ "$COOPERATIVE_REQUESTED" = true ]; then
             test "$COOPERATIVE_RESULT" = success

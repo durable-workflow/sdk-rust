@@ -106,13 +106,13 @@ async fn unadvertised_nexus_calls_fail_once_or_fall_back() {
         .await
         .unwrap();
     let failed = tokio::select! {
-        result = uncaught.result(options.clone()) => result,
+        result = uncaught.result(options) => result,
         exit = &mut running => panic!("worker stopped: {exit:?}"),
     };
     let failure = failed.expect_err("the uncaught refusal fails the run");
     assert!(failure.to_string().contains("ended as Failed"), "{failure}");
     let fallback = tokio::select! {
-        result = caught.result(options.clone()) => result.unwrap(),
+        result = caught.result(options) => result.unwrap(),
         exit = &mut running => panic!("worker stopped: {exit:?}"),
     };
     assert_eq!(fallback, json!("fallback"));

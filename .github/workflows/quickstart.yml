@@ -1,0 +1,27 @@
+name: Published quickstart
+
+# A new user's first ten minutes: the README's first workflow with the crate and
+# the Server image that are published now.
+on:
+  schedule:
+    - cron: "51 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: published-quickstart
+  cancel-in-progress: true
+
+jobs:
+  readme:
+    name: README first workflow
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          persist-credentials: false
+      - name: Follow the README's first workflow literally
+        run: python3 scripts/ci/quickstart.py

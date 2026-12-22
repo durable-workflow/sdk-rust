@@ -55,7 +55,7 @@ impl Recorder {
             .collect();
         assert!(!samples.is_empty());
         assert_eq!(samples.len() % 2, 0);
-        for pair in samples.chunks_exact(2) {
+        for pair in samples.as_chunks::<2>().0 {
             assert_eq!(pair[0].method, "increment");
             assert_eq!(pair[0].value, 1.0);
             assert_eq!(pair[1].method, "record");
@@ -193,7 +193,7 @@ async fn requests_match_pinned_contract_and_hide_ids_queries_and_unknown_routes(
     }
     recorder.assert_contract();
     let samples = recorder.samples();
-    for pair in samples[..20].chunks_exact(4) {
+    for pair in samples[..20].as_chunks::<4>().0 {
         assert_eq!(pair[0].tags["route"], pair[2].tags["route"]);
     }
     for sample in &samples {

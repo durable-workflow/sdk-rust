@@ -2,7 +2,7 @@
 
 use crate::{percent_encode_path_segment, Client, Error, RequestProtocol, Result, Worker};
 use serde_json::{json, Value};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(super) const CAPABILITY: &str = "activity_delivery_release_v1";
@@ -86,6 +86,7 @@ impl<'a> Delivery<'a> {
         registration: &Registration,
         release: bool,
         deadline: tokio::time::Instant,
+        stop: Option<&AtomicBool>,
     ) -> Result<Value> {
         let (operation, outcome) = if release {
             ("release", "released")
@@ -101,10 +102,13 @@ impl<'a> Delivery<'a> {
             "lease_owner": self.lease_owner,
             "registration_token": registration.0,
         });
-        // Retry an ambiguous acknowledgement with the same reservation and
-        // incarnation. Once an admit request is in flight, shutdown must allow
-        // time to recover its disposition through the normal drain window.
-        for attempt in 0..2 {
+        // Repeat an ambiguous acknowledgement with the same reservation and
+        // incarnation until the reservation ends: the Server may have started
+        // the attempt already, so giving up early would cost the attempt. A
+        // stopping worker tries twice, to recover the disposition of an admit
+        // request in flight through the normal drain window.
+        let mut attempt = 0;
+        loop {
             let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
             if remaining.is_zero() {
                 return Err(abandoned());
@@ -115,7 +119,7 @@ impl<'a> Delivery<'a> {
                     &path,
                     RequestProtocol::DefaultWorker,
                     Some(&body),
-                    remaining.min(Duration::from_secs(3)),
+                    remaining.min(Duration::from_secs(10)),
                 )
                 .await;
             match result {
@@ -135,11 +139,17 @@ impl<'a> Delivery<'a> {
                 Err(Error::Http { status, .. }) if status == reqwest::StatusCode::CONFLICT => {
                     return Err(abandoned());
                 }
-                Err(error) if attempt == 0 && crate::worker_operation_is_retryable(&error) => {}
+                Err(error)
+                    if (attempt == 0 || !stop.is_some_and(|stop| stop.load(Ordering::SeqCst)))
+                        && (crate::worker_operation_is_retryable(&error)
+                            || client.outlasts(&error)) =>
+                {
+                    attempt += 1;
+                    tokio::time::sleep(crate::worker_outage_delay(attempt).min(remaining)).await;
+                }
                 Err(error) => return Err(error),
             }
         }
-        Err(abandoned())
     }
 }
 
@@ -180,7 +190,13 @@ impl Worker {
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::SeqCst));
         let receipt = delivery
-            .settle(&self.client, registration, release, deadline)
+            .settle(
+                &self.client,
+                registration,
+                release,
+                deadline,
+                self.run_stop.as_deref(),
+            )
             .await?;
         let arrived = tokio::time::Instant::now();
         if release {

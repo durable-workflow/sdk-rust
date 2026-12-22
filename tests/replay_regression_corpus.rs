@@ -614,6 +614,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == cancellation_scopes::WORKFLOW_TYPE {
         return cancellation_scopes::execute(fixture);
     }
+    if workflow_type == cancellation_scopes::AFTER_DELIVERY_WORKFLOW_TYPE {
+        return cancellation_scopes::execute_after_delivery(fixture);
+    }
     if workflow_type == cancelled_run_query::WORKFLOW_TYPE
         || workflow_type == cancelled_run_query::STOPPING_WORKFLOW_TYPE
     {

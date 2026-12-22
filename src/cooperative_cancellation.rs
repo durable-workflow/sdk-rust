@@ -2421,6 +2421,7 @@ impl Worker {
             }
             Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
             Err(error) => {
+                self.log_failed_activity(&crate::console::ActivityLabel::of(&task), &error);
                 let failure = crate::activity_error::ActivityFailureReport::remote_wire(
                     &error,
                     "RustActivityFailure",

@@ -65,7 +65,11 @@ impl fmt::Debug for TransportError {
 
 impl fmt::Display for TransportError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        fmt::Display::fmt(&self.0, f)
+        fmt::Display::fmt(&self.0, f)?;
+        if self.is_connect() {
+            f.write_str("; can't connect, is the Server running there?")?;
+        }
+        Ok(())
     }
 }
 

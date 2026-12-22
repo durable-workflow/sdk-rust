@@ -411,7 +411,8 @@ async fn stub_server_with_start_reply(
                 Some("/api/worker/workflow-tasks/poll" | "/api/worker/activity-tasks/poll")
                     if matches!(start_reply, StubStart::AcceptThenRefusePoll) =>
                 {
-                    ("403 Forbidden", json!({ "message": "poll refused" }))
+                    // The worker outlasts a refused token, but not this answer.
+                    ("400 Bad Request", json!({ "message": "poll refused" }))
                 }
                 _ => ("200 OK", json!({ "request_id": body["request_id"] })),
             };

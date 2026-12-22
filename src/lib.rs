@@ -16,7 +16,9 @@ mod cancellation_scope;
 mod cancellation_scope_capability;
 mod cancellation_scope_history;
 mod cancellation_scope_replay;
+mod cancelled_scope;
 mod condition_input_order;
+mod console;
 mod cooperative_cancellation;
 mod external_signal;
 mod failure_causes;
@@ -53,6 +55,7 @@ pub mod payload_protection {
 mod constructors;
 mod query_authority;
 mod raw_request;
+mod refused_token;
 mod replay_clock;
 mod run_activities;
 mod runtime_payloads;
@@ -83,6 +86,7 @@ mod update_replay;
 mod update_scope;
 mod update_validation;
 mod version_usage;
+mod waiting;
 mod wire_time;
 mod worker_capacity;
 mod worker_payload;
@@ -462,7 +466,7 @@ pub enum Error {
     WorkflowActivityMetadata(#[from] WorkflowActivityMetadataError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("http {status}: {body}")]
+    #[error("http {status}: {hint}{body}", hint = console::http_hint(*.status, .body))]
     Http {
         status: reqwest::StatusCode,
         body: String,
@@ -780,15 +784,32 @@ pub enum Error {
     /// ([`Worker::cooperative_cancellation`]) and a Server that advertises
     /// `server_capabilities.cancellation_scopes` version 1 (Native after
     /// 3.57.0). The same error refuses scoped history this worker can't replay.
+    ///
+    /// The workflow task fails with this error, and the workflow's code doesn't
+    /// get it. The Server retries the task, and a worker that can run the scope
+    /// goes on with the run.
     #[error("cancellation_scope_execution_not_supported: Rust worker cannot run this cancellation scope; scopes need a cooperative worker and a Server that advertises server_capabilities.cancellation_scopes version 1")]
     CancellationScopeExecutionUnavailable,
     /// Workflow code put an operation in a cancellation scope that the scope
     /// contract does not admit: a signal or condition wait, a local activity,
-    /// or an activity with `CancellationPolicy::Abandon`. Nothing was sent.
+    /// or an activity with `CancellationPolicy::Abandon`. The workflow task fails
+    /// with this error, and the workflow's code doesn't get it.
     #[error("cancellation_scope_member_not_supported: {0}")]
     CancellationScopeMemberRefused(String),
+    /// Workflow code kept starting steps in a scope whose cancellation it had
+    /// already received. The workflow task fails with this error.
+    #[error("cancelled_scope_loop: {0}")]
+    CancelledScopeLoop(String),
     #[error("invalid cooperative cancellation: {0}")]
     InvalidCooperativeCancellation(String),
+    /// The Server refused one kind of a running worker's requests with 401 or 403
+    /// for [`Worker::refused_token_timeout`].
+    #[error("the Server has refused {route} with HTTP {status} for {} seconds; check the worker's token", refused_for.as_secs())]
+    WorkerTokenRefused {
+        route: String,
+        status: u16,
+        refused_for: Duration,
+    },
     #[error("activity execution no longer owns its claim: {0}")]
     ActivityExecutionAbandoned(String),
     /// The workflow-task core's own error, as a workflow-task interceptor
@@ -2077,7 +2098,11 @@ pub enum WorkflowTerminalKind {
 /// of parsing its display representation. Fields remain `None` when an older
 /// server did not publish that metadata.
 #[derive(Clone, Debug, Error)]
-#[error("workflow {workflow_id} run {run_id:?} ended as {kind:?} ({reason})")]
+#[error(
+    "workflow {workflow_id} run {run_id:?} ended as {kind:?} ({reason}){separator}{text}",
+    separator = if .message.is_some() { ": " } else { "" },
+    text = .message.as_deref().unwrap_or_default()
+)]
 #[non_exhaustive]
 pub struct WorkflowTerminalOutcome {
     pub kind: WorkflowTerminalKind,
@@ -4537,6 +4562,8 @@ pub struct Client {
     /// Cap on one decoded response body (`ClientBuilder::max_response_bytes`).
     max_response_bytes: usize,
     worker_storage_admission: Option<WorkerStorageAdmission>,
+    /// Set on a running worker's Client.
+    refused_token: Option<Arc<refused_token::RefusedToken>>,
     worker_task_slot: Option<Arc<worker_capacity::TaskSlotMarker>>,
     /// Set on a validator worker's per-poll Client: the multiplexed workflow
     /// poll asks for update-validation tasks and parks a leased one here.
@@ -7810,7 +7837,7 @@ impl Client {
             return false;
         };
         if !is_workflow_task_report(path)
-            || !worker_error_is_transient(error)
+            || !self.outlasts(error)
             || *resends >= admission.policy.max_retries
             || admission.stop.load(Ordering::SeqCst)
         {
@@ -9166,6 +9193,7 @@ impl ClientBuilder {
             max_external_payload_bytes: self.max_external_payload_bytes,
             max_response_bytes: self.max_response_bytes,
             worker_storage_admission: None,
+            refused_token: None,
             worker_task_slot: None,
             update_validation_slot: None,
             cooperative_worker_protocol: false,
@@ -9478,6 +9506,10 @@ impl WorkflowHandle {
         selected_run_id: Option<&str>,
     ) -> Result<AvroValue> {
         let started = Instant::now();
+        // `Error::Timeout` has no text, so the last answer is logged.
+        let mut waiting =
+            waiting::WaitingRun::new(&self.client, &self.workflow_id, options.timeout, true);
+        let mut delay = None;
 
         loop {
             let description = match selected_run_id {
@@ -9508,7 +9540,12 @@ impl WorkflowHandle {
             if started.elapsed() >= options.timeout {
                 return Err(Error::Timeout);
             }
-            tokio::time::sleep(options.poll_interval).await;
+            waiting
+                .check(description.run_id.as_deref().or(selected_run_id))
+                .await;
+            let next = waiting::next_poll_delay(delay, options.poll_interval);
+            delay = Some(next);
+            tokio::time::sleep(waiting.delay(next)).await;
         }
     }
 
@@ -9518,6 +9555,9 @@ impl WorkflowHandle {
         selected_run_id: Option<&str>,
     ) -> Result<Value> {
         let started = Instant::now();
+        let mut waiting =
+            waiting::WaitingRun::new(&self.client, &self.workflow_id, options.timeout, false);
+        let mut delay = None;
 
         loop {
             let description = match selected_run_id {
@@ -9559,23 +9599,34 @@ impl WorkflowHandle {
                     exception_type: None,
                     exception_class: None,
                     non_retryable: None,
-                    message: Some(format!(
+                    message: Some(waiting.explained(format!(
                         "workflow result was not terminal within {:?}",
                         options.timeout
-                    )),
+                    ))),
                     exception: None,
                     raw: description.raw_value(),
                 })));
             }
 
-            tokio::time::sleep(options.poll_interval).await;
+            waiting
+                .check(description.run_id.as_deref().or(selected_run_id))
+                .await;
+            let next = waiting::next_poll_delay(delay, options.poll_interval);
+            delay = Some(next);
+            tokio::time::sleep(waiting.delay(next)).await;
         }
     }
 }
 
+/// How long to wait for a workflow's result.
+///
+/// When no worker can take the run's next task, a warning says so after 5 and
+/// 30 seconds, and once more shortly before the timeout or in its error.
 #[derive(Clone, Copy, Debug)]
 #[non_exhaustive]
 pub struct WorkflowResultOptions {
+    /// The longest delay between two reads. The first ones follow each other
+    /// faster.
     pub poll_interval: Duration,
     pub timeout: Duration,
 }
@@ -10666,6 +10717,7 @@ pub struct Worker {
     heartbeat_interval: Duration,
     retry_policy: WorkerRetryPolicy,
     recover_transient_outages: bool,
+    refused_token_timeout: Duration,
     run_stop: Option<Arc<AtomicBool>>,
     drain_deadline: Option<Arc<OnceLock<tokio::time::Instant>>>,
     /// Set before `run_stop` when the worker stops but the Server still takes
@@ -10741,6 +10793,7 @@ impl Worker {
             heartbeat_interval: Duration::from_secs(60),
             retry_policy: WorkerRetryPolicy::default(),
             recover_transient_outages: true,
+            refused_token_timeout: refused_token::DEFAULT_TIMEOUT,
             run_stop: None,
             drain_deadline: None,
             finish_activities: Arc::default(),
@@ -10988,23 +11041,37 @@ impl Worker {
     /// registration (for example a task settlement) is logged with `tracing`
     /// and retried after a jittered wait, uniform in
     /// `[0, min(4 s, 0.25 s * 2^(n-1))]` for the n-th consecutive failure.
-    /// Shutdown interrupts every wait. An explicit `retryable: false`, 401,
-    /// 403 or other refusal of a poll, a heartbeat or registration stops the
-    /// worker with a `tracing` error event and is returned. An error or a panic
+    /// Shutdown interrupts every wait. An explicit `retryable: false` or another
+    /// refusal of a poll, a heartbeat or registration stops the worker with a
+    /// `tracing` error event and is returned. For a refused token, see
+    /// [`Worker::refused_token_timeout`]. An error or a panic
     /// in one claimed task fails only that task.
     ///
     /// Activity completions, failures and `worker_lost` releases that hit a
     /// transient are resent unchanged while the lease lasts; the Server's
     /// answer to a copy it already recorded counts as recorded.
     ///
-    /// Unlike the Python SDK, whose pollers retry 401 and 403 so credentials
-    /// can rotate, this worker (like PHP's) stops on them after logging.
-    ///
     /// Pass `false` to restore the bounded contract: the worker returns the
     /// error once the retry budget is spent. `run_once` always remains bounded.
     /// `max_retries = 0` disables retries, even when this option is enabled.
     pub fn recover_transient_outages(mut self, enabled: bool) -> Self {
         self.recover_transient_outages = enabled;
+        self
+    }
+
+    /// How long a running worker keeps trying while the Server refuses its token.
+    ///
+    /// The default is 5 minutes. When the Server refuses a request with 401 or
+    /// 403, the worker logs an error and tries again. Once one kind of request,
+    /// for example the heartbeat, has been refused for this long, `run` and
+    /// `run_until` return [`Error::WorkerTokenRefused`]. Each kind counts by
+    /// itself, and only an accepted request of the same kind starts the time
+    /// again. `Duration::ZERO` stops at the first refusal.
+    ///
+    /// A refusal at startup stops the worker at once, and so does every refusal
+    /// when [`Worker::recover_transient_outages`] is off.
+    pub fn refused_token_timeout(mut self, timeout: Duration) -> Self {
+        self.refused_token_timeout = timeout;
         self
     }
 
@@ -12233,7 +12300,8 @@ impl Worker {
     /// Empty long-poll expirations do not stop the worker. Retryable poll and
     /// heartbeat failures use [`WorkerRetryPolicy`] independently. Transient
     /// Server outages never stop it while [`Worker::recover_transient_outages`]
-    /// is on (the default); authentication, protocol and other non-retryable
+    /// is on (the default). A token that stays refused stops it after
+    /// [`Worker::refused_token_timeout`]. Protocol and other non-retryable
     /// failures are logged and returned.
     ///
     /// An error or a panic in one workflow or activity task fails only that
@@ -12300,17 +12368,42 @@ impl Worker {
         worker.run_stop = Some(Arc::clone(&stop));
         worker.drain_deadline = Some(Arc::clone(&drain_deadline));
         worker.finish_activities = Arc::default();
+        let refused = Arc::new(refused_token::RefusedToken::new(self.refused_token_timeout));
+        if self.recover_transient_outages && self.retry_policy.max_retries > 0 {
+            worker.client.refused_token = Some(Arc::clone(&refused));
+        }
         let run = worker.run_with_storage_admission(Arc::clone(&stop), on_registered);
         tokio::pin!(run);
         tokio::pin!(shutdown);
-        tokio::select! {
-            result = &mut run => result,
+        let error = tokio::select! {
+            result = &mut run => match (result, refused.take()) {
+                // The refused request can end the run before the notice does.
+                (Err(_), Some(error)) => error,
+                (result, _) => return result,
+            },
             _ = &mut shutdown => {
                 let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
                 stop.store(true, Ordering::SeqCst);
-                run.await
+                return run.await;
             }
-        }
+            error = refused.expired() => {
+                // No report would be taken any more, so nothing waits for one.
+                let _ = drain_deadline.set(tokio::time::Instant::now());
+                stop.store(true, Ordering::SeqCst);
+                let _ = run.await;
+                error
+            }
+        };
+        tracing::error!(
+            target: "durable_workflow::worker",
+            runtime = %log_endpoint_origin(&self.client.base_url),
+            namespace = ?self.namespace(),
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            error = %error,
+            "worker stopping: its token stayed refused. Check ClientBuilder::worker_token or the shared ClientBuilder::token."
+        );
+        Err(error)
     }
 
     async fn wait_for_poller_drain_end(&self, stop: &AtomicBool, abort_on_worker_error: bool) {
@@ -12380,6 +12473,9 @@ impl Worker {
                 "worker registration for {:?} was not accepted",
                 self.worker_id
             )));
+        }
+        if let Some(refused) = &self.client.refused_token {
+            refused.accept_registration();
         }
         let registered_worker_id = registration.worker_id.clone();
         let staged_registration = self
@@ -12453,6 +12549,7 @@ impl Worker {
         }
         if !stop.load(Ordering::SeqCst) {
             on_registered(&registration);
+            self.log_started();
         }
         let heartbeat_interval = Duration::from_secs(
             registration
@@ -13300,6 +13397,7 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
+        let label = console::ActivityLabel::of(&task);
         let result = self.execute_session_activity_task(task, invocation).await;
         let mut task_outcome = if result.is_ok() {
             "completed"
@@ -13329,6 +13427,7 @@ impl Worker {
                 settlement
             }
             Err(error) => {
+                self.log_failed_activity(&label, &error);
                 let failure = activity_error::ActivityFailureReport::remote_wire(
                     &error,
                     "RustActivityFailure",
@@ -13414,7 +13513,7 @@ impl Worker {
                 .as_ref()
                 .and_then(|deadline| deadline.get())
                 .filter(|_| !storage_refused);
-            if !worker_error_is_transient(&error)
+            if !self.client.outlasts(&error)
                 || self.retry_policy.max_retries == 0
                 || (stopping
                     && drain_deadline.is_none()
@@ -13844,7 +13943,7 @@ impl Worker {
         self.run_stop.is_some()
             && self.recover_transient_outages
             && self.retry_policy.max_retries > 0
-            && worker_error_is_transient(error)
+            && self.client.outlasts(error)
     }
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {
@@ -13899,6 +13998,9 @@ impl Worker {
             retry_in_ms = delay.as_millis() as u64,
             "transient Server failure; the worker keeps running"
         );
+        console::without_subscriber(|| {
+            format!("the Server doesn't answer; the worker keeps trying: {error}")
+        });
         tokio::select! {
             _ = server_retry_after::sleep(delay) => true,
             _ = wait_for_worker_stop(stop) => false,
@@ -13933,12 +14035,13 @@ impl Worker {
                     return Ok(None);
                 }
                 Err(error)
-                    if worker_operation_is_retryable(&error)
+                    if (worker_operation_is_retryable(&error)
+                        || authentication_status(&error).is_some() && self.outlives(&error))
                         && (retries < self.retry_policy.max_retries
                             || (self.recover_transient_outages
                                 && self.run_stop.is_some()
                                 && self.retry_policy.max_retries > 0
-                                && worker_error_is_transient(&error))) =>
+                                && self.client.outlasts(&error))) =>
                 {
                     retries = retries.saturating_add(1);
                     outage.report(&self.worker_id, &self.task_queue, &error);
@@ -14802,6 +14905,7 @@ impl Worker {
         };
         if !state.local_activity_requests.is_empty()
             || state.payload_binding_fault.is_some()
+            || state.step_fault.is_some()
             || state.cancellation_delivery_intent.is_some()
             || state.cancellation_scope_opening.is_some()
             || state
@@ -17273,12 +17377,15 @@ impl WorkflowContext {
     }
 
     fn take_payload_binding_fault(&self) -> Result<Option<Error>> {
-        let fault = self
+        let mut state = self
             .state
             .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .payload_binding_fault
-            .take();
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        if let Some(error) = state.step_fault.take() {
+            return Ok(Some(error));
+        }
+        let fault = state.payload_binding_fault.take();
+        drop(state);
         Ok(fault.map(|fault| match fault {
             PayloadBindingFault::Activity(mismatch) => {
                 Error::PayloadTypeMismatch(Box::new(mismatch))
@@ -17479,6 +17586,9 @@ struct WorkflowState {
     cancellation_scopes: Option<cancellation_scope_capability::ScopeCapability>,
     cancellation_scope_opening: Option<cancellation_scope::CancellationScopeOpening>,
     cancellation_scope_memberships: BTreeMap<u64, String>,
+    /// A step that this worker can't run. The task fails with it.
+    step_fault: Option<Error>,
+    steps_after_delivery: cancelled_scope::StepsAfterDelivery,
     scope_delivery: Option<cancellation_scope_replay::ScopeReplay>,
     resume_signal: Option<ResumeSignal>,
     recorded_commands: Vec<RecordedCommand>,
@@ -17986,6 +18096,8 @@ impl WorkflowState {
             cancellation_scopes: None,
             cancellation_scope_opening: None,
             cancellation_scope_memberships: scopes.memberships,
+            step_fault: None,
+            steps_after_delivery: Default::default(),
             scope_delivery,
             resume_signal,
             recorded_commands,
@@ -19660,6 +19772,7 @@ impl ParallelCall {
             return Ok(());
         }
         let descriptors = &waits.descriptors;
+        let group = self.ctx.group_context(&descriptors[0].operation);
         let authoring = {
             let mut state = self
                 .ctx
@@ -19685,7 +19798,10 @@ impl ParallelCall {
                 }
             }
             let cursor = state.command_cursor;
-            self.ctx.validate_scope_membership(&mut state, cursor)?;
+            group.validate_scope_membership(&mut state, cursor)?;
+            if state.recorded_commands.get(cursor).is_none() {
+                group.end_step_after_delivery(&mut state)?;
+            }
             if state.prepare_parallel_scope_cancellation(descriptors)? {
                 self.pending_scope_delivery = true;
                 return Ok(());
@@ -19745,7 +19861,11 @@ impl ParallelCall {
 
     fn poll_members(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.operations.is_some() {
-            self.initialize()?;
+            if let Err(error) = self.initialize() {
+                let ended = cancelled_scope::end_group(&self.ctx, error);
+                self.pending_scope_delivery = ended.is_pending();
+                return ended;
+            }
         }
         if self.pending_scope_delivery {
             return Poll::Pending;
@@ -20443,6 +20563,7 @@ impl SelectCall {
         };
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
         let group_id = format!("select-calls:{base_sequence}:{}", descriptors.len());
+        let group = self.ctx.group_context(&descriptors[0].operation);
         {
             let mut state = self
                 .ctx
@@ -20450,7 +20571,10 @@ impl SelectCall {
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             let cursor = state.command_cursor;
-            self.ctx.validate_scope_membership(&mut state, cursor)?;
+            group.validate_scope_membership(&mut state, cursor)?;
+            if state.recorded_commands.get(cursor).is_none() {
+                group.end_step_after_delivery(&mut state)?;
+            }
             match state.prepare_parallel_scope_cancellation(&descriptors) {
                 Ok(true) => {
                     self.pending_scope_delivery = true;
@@ -20486,7 +20610,9 @@ impl Future for SelectCall {
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         if self.operations.is_some() {
             if let Err(error) = self.initialize() {
-                return Poll::Ready(Err(error));
+                let ended = cancelled_scope::end_group(&self.ctx, error);
+                self.pending_scope_delivery = ended.is_pending();
+                return ended;
             }
         }
         if self.pending_scope_delivery {
@@ -20658,7 +20784,9 @@ impl Future for SelectCall {
                 .iter()
                 .zip(identities)
                 .map(|(member, identity)| DurableOperationHandle {
-                    ctx: self.ctx.clone(),
+                    ctx: self
+                        .ctx
+                        .in_scope(state.recorded_member_scope(member.base_sequence)),
                     key: member.key.clone(),
                     index: member.index,
                     kind: member.kind.clone(),
@@ -21535,6 +21663,9 @@ impl ActivityCall {
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(AvroValue, Option<u64>)>> {
+        if !self.scheduled {
+            self.ctx.leave_cancelled_scope();
+        }
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
@@ -21616,7 +21747,7 @@ impl ActivityCall {
             CancellationCallKind::Activity
         };
         if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
-            return Poll::Ready(Err(error));
+            return state.end_step(error);
         }
         let recorded = match state.cancellation_replay_command(cursor, call_kind) {
             Ok(recorded) => recorded,
@@ -21880,8 +22011,8 @@ impl ActivityCall {
             } else {
                 cancellation_scope::ScopeMember::Activity
             };
-            if let Err(error) = ctx.apply_scope_membership(&state, &mut command, member) {
-                return Poll::Ready(Err(error));
+            if let Err(error) = ctx.apply_scope_membership(&mut state, &mut command, member) {
+                return state.end_step(error);
             }
             match state.prepare_scalar_cancellation(cursor, call_kind, &self.parallel_group_path) {
                 Ok(true) => {
@@ -21964,7 +22095,7 @@ impl TimerCall {
 
         let cursor = state.command_cursor;
         if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
-            return Poll::Ready(Err(error));
+            return state.end_step(error);
         }
         let recorded = match state.cancellation_replay_command(cursor, CancellationCallKind::Timer)
         {
@@ -22060,11 +22191,11 @@ impl TimerCall {
             }
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
             if let Err(error) = ctx.apply_scope_membership(
-                &state,
+                &mut state,
                 &mut command,
                 cancellation_scope::ScopeMember::Timer,
             ) {
-                return Poll::Ready(Err(error));
+                return state.end_step(error);
             }
             match state.prepare_scalar_cancellation(
                 cursor,
@@ -22119,6 +22250,9 @@ impl Future for ConditionWaitCall {
             Ok(options) => options,
             Err(error) => return Poll::Ready(Err(Error::InvalidConditionWaitOptions(error))),
         };
+        if !self.opened_wait {
+            self.ctx.leave_cancelled_scope();
+        }
         let ctx = self.ctx.clone();
         let occurrence_id = match self.occurrence_id.as_ref() {
             Some(occurrence_id) => occurrence_id.clone(),
@@ -22169,7 +22303,7 @@ impl Future for ConditionWaitCall {
                 return self.poll_unrecorded_condition(options);
             }
             if let Err(error) = ctx.validate_scope_membership(&mut state, initial_cursor) {
-                return Poll::Ready(Err(error));
+                return state.end_step(error);
             }
             let recorded = match state
                 .cancellation_replay_command(initial_cursor, CancellationCallKind::Condition)
@@ -22792,6 +22926,13 @@ impl ConditionWaitCall {
         self: Pin<&mut Self>,
         options: ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
+        let over = match self.ctx.state.lock() {
+            Ok(state) => self.ctx.scope_is_over(&state),
+            Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
+        };
+        if over && self.parallel_group_path.is_empty() {
+            return self.poll_unrecorded_condition(options);
+        }
         self.poll_open_condition(options, None)
     }
 
@@ -22837,10 +22978,18 @@ impl ConditionWaitCall {
             Ok(false) if options.timeout_seconds == Some(0) => {
                 Poll::Ready(Ok(ConditionWaitResult::TimedOut))
             }
-            Ok(false) => Poll::Ready(Err(parallel_conditions::unrecorded_wait_is_false(
-                &self.ctx,
-                &options.condition_key,
-            ))),
+            Ok(false) => {
+                let mut state = match self.ctx.state.lock() {
+                    Ok(state) => state,
+                    Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
+                };
+                match self.ctx.end_step_after_delivery(&mut state) {
+                    Ok(()) => Poll::Ready(Err(parallel_conditions::unrecorded_wait_is_false(
+                        &options.condition_key,
+                    ))),
+                    Err(error) => state.end_step(error),
+                }
+            }
             Err(error) => Poll::Ready(Err(error)),
         }
     }
@@ -22964,11 +23113,11 @@ impl ConditionWaitCall {
         }
         state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
         if let Err(error) = ctx.apply_scope_membership(
-            &state,
+            &mut state,
             &mut command,
             cancellation_scope::ScopeMember::ConditionWait,
         ) {
-            return Poll::Ready(Err(error));
+            return state.end_step(error);
         }
         state.commands.push(Value::Object(command));
         drop(state);
@@ -23111,6 +23260,9 @@ impl ChildWorkflowCall {
                 .ctx
                 .poll_started_call(self.pending_sequence, CancellationCallKind::Child);
         }
+        if !self.scheduled {
+            self.ctx.leave_cancelled_scope();
+        }
 
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
@@ -23120,7 +23272,7 @@ impl ChildWorkflowCall {
 
         let cursor = state.command_cursor;
         if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
-            return Poll::Ready(Err(error));
+            return state.end_step(error);
         }
         let recorded = match state.cancellation_replay_command(cursor, CancellationCallKind::Child)
         {
@@ -23305,11 +23457,11 @@ impl ChildWorkflowCall {
             }
             state.apply_parallel_group_path(object, &self.parallel_group_path);
             if let Err(error) = ctx.apply_scope_membership(
-                &state,
+                &mut state,
                 object,
                 cancellation_scope::ScopeMember::ChildWorkflow,
             ) {
-                return Poll::Ready(Err(error));
+                return state.end_step(error);
             }
             match state.prepare_scalar_cancellation(
                 cursor,
@@ -23407,6 +23559,9 @@ impl SignalCall {
             }
             return Poll::Pending;
         }
+        if !self.opened_wait {
+            self.ctx.leave_cancelled_scope();
+        }
         if !self.runtime_reserved_allowed {
             if let Err(error) = validate_user_signal_name(&self.signal_name) {
                 return Poll::Ready(Err(error));
@@ -23421,7 +23576,7 @@ impl SignalCall {
 
         let cursor = state.command_cursor;
         if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
-            return Poll::Ready(Err(error));
+            return state.end_step(error);
         }
         let recorded = match state.cancellation_replay_command(cursor, CancellationCallKind::Signal)
         {
@@ -23528,13 +23683,6 @@ impl SignalCall {
                     .then_some(sequence);
                     return Poll::Pending;
                 }
-                // History records no wait here: the Server refused the
-                // scoped wait when the run executed (before Native 3.63.0).
-                _ if ctx.cancellation_scope_id != "root" => {
-                    return Poll::Ready(Err(cancellation_scope::wait_refusal(
-                        cancellation_scope::ScopeMember::SignalWait,
-                    )));
-                }
                 other => {
                     return Poll::Ready(Err(command_mismatch(
                         &other,
@@ -23544,6 +23692,15 @@ impl SignalCall {
             }
         }
 
+        let delivered = state
+            .resume_signal
+            .as_ref()
+            .is_some_and(|signal| signal.signal_name == self.signal_name);
+        if !self.opened_wait && !delivered {
+            if let Err(error) = ctx.end_step_after_delivery(&mut state) {
+                return state.end_step(error);
+            }
+        }
         match state.prepare_scalar_cancellation(
             cursor,
             CancellationCallKind::Signal,
@@ -23583,11 +23740,11 @@ impl SignalCall {
             ]);
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
             if let Err(error) = ctx.apply_scope_membership(
-                &state,
+                &mut state,
                 &mut command,
                 cancellation_scope::ScopeMember::SignalWait,
             ) {
-                return Poll::Ready(Err(error));
+                return state.end_step(error);
             }
             state.commands.push(Value::Object(command));
             self.opened_wait = true;
@@ -26785,6 +26942,7 @@ mod tests {
     mod cancellation_scope_opening;
     mod cancellation_scope_replay;
     mod cancelled_groups;
+    mod cancelled_scope_steps;
     mod child_workflow_id_conflict;
     mod child_workflow_policies;
     mod completion_limits;
@@ -29137,6 +29295,66 @@ mod tests {
             Error::NonDeterministicReplay(ReplayFailure { ref reason, .. })
                 if reason == "recorded_command_mismatch"
         ));
+    }
+
+    /// The fixture is a copy of conformance/versioning/patched-cases.json in
+    /// durable-workflow/.github, which every SDK runs.
+    #[test]
+    fn patched_decides_as_in_every_other_sdk() {
+        let shared: Value =
+            serde_json::from_str(include_str!("../tests/fixtures/patched-cases.json"))
+                .expect("shared cases");
+        for case in shared["cases"].as_array().expect("cases") {
+            let name = &case["name"];
+            let history = case["history"].as_array().expect("history").iter();
+            let ctx = workflow_context(
+                history
+                    .map(|event| {
+                        let mut recorded = history_event(
+                            event["type"].as_str().expect("type"),
+                            event["payload"].clone(),
+                        );
+                        recorded
+                            .raw
+                            .insert("recorded_at".into(), event["recorded_at"].clone());
+                        recorded
+                    })
+                    .collect(),
+            );
+            let (mut decisions, mut skip, mut done) = (Vec::new(), false, true);
+            for step in case["workflow"].as_array().expect("workflow") {
+                if let Some(id) = step["patched"].as_str() {
+                    let active = ctx.patched(id).expect("decision");
+                    decisions.push(json!(active));
+                    skip = !active;
+                    continue;
+                }
+                if let Some(id) = step["deprecate_patch"].as_str() {
+                    ctx.deprecate_patch(id).expect("deprecated patch");
+                } else if !skip {
+                    let seconds = step["timer"].as_u64().expect("timer");
+                    let mut timer = Box::pin(ctx.sleep(Duration::from_secs(seconds)));
+                    let mut context = TaskContext::from_waker(noop_waker_ref());
+                    if timer.as_mut().poll(&mut context).is_pending() {
+                        done = false;
+                        break;
+                    }
+                }
+                skip = false;
+            }
+            let mut commands = ctx.take_commands().expect("commands");
+            if done {
+                commands.push(json!({"type": "complete_workflow"}));
+            }
+            let expected = case["commands"].as_array().expect("commands");
+            assert_eq!(json!(decisions), case["decisions"], "{name}");
+            assert_eq!(commands.len(), expected.len(), "{name}: {commands:?}");
+            for (command, expected) in commands.iter().zip(expected) {
+                for (field, value) in expected.as_object().expect("command") {
+                    assert_eq!(&command[field], value, "{name}: {field}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -43133,6 +43351,7 @@ mod tests {
             .expect("client");
         let mut worker = Worker::new(client, "rust-workers")
             .worker_id("combined-failure")
+            .recover_transient_outages(false)
             .poll_timeout(Duration::from_millis(10));
         worker.register_workflow("combined.workflow", |_ctx, _input| async move {
             Ok(Value::Null)
@@ -43845,6 +44064,7 @@ mod tests {
             .max_concurrent_workflow_tasks(1)
             .max_concurrent_activity_tasks(1)
             .recover_transient_outages(true)
+            .refused_token_timeout(Duration::ZERO)
             .retry_policy(WorkerRetryPolicy {
                 max_retries: 1,
                 initial_backoff: Duration::from_secs(5),
@@ -43856,7 +44076,8 @@ mod tests {
             .expect("fatal poll errors must interrupt heartbeat recovery")
             .expect_err("authentication failure is terminal");
         assert!(
-            matches!(error, Error::Http { status, .. } if status == reqwest::StatusCode::UNAUTHORIZED)
+            matches!(error, Error::WorkerTokenRefused { status: 401, .. }),
+            "{error:?}"
         );
         assert_eq!(server.request_count("/api/worker/workflow-tasks/poll"), 1);
     }
@@ -43921,7 +44142,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn worker_does_not_retry_authentication_failures() {
+    async fn worker_without_recovery_does_not_retry_authentication_failures() {
         let server = MockWorkerServer::unauthorized_polls();
         let client = Client::builder(server.base_url())
             .timeout(Duration::from_secs(2))
@@ -43931,7 +44152,8 @@ mod tests {
             .max_concurrent_workflow_tasks(1)
             .max_concurrent_activity_tasks(1)
             .worker_id("unauthorized-worker")
-            .recover_transient_outages(true)
+            // Opting out also stops at the first refused token.
+            .recover_transient_outages(false)
             .poll_timeout(Duration::from_millis(10));
         worker.register_workflow("counter", |_ctx, _input| async move { Ok(Value::Null) });
 

@@ -299,6 +299,14 @@ impl Worker {
             error = %brief(self, error),
             "a workflow task failed; the worker keeps running"
         );
+        crate::console::without_subscriber(|| {
+            format!(
+                "a task of workflow {} ({}) failed; the run waits and the Server sends the task again: {}",
+                claim.workflow_type,
+                claim.workflow_id.as_deref().unwrap_or("unknown ID"),
+                brief(self, error)
+            )
+        });
     }
 
     /// Fail the claimed workflow task that `result`'s error belongs to.
@@ -309,7 +317,7 @@ impl Worker {
     ) -> Result<ManagedPollOutcome> {
         let error = match result {
             Err(error) if self.contains(&error) => error,
-            Err(error) if self.run_stop.is_some() && worker_error_is_transient(&error) => {
+            Err(error) if self.run_stop.is_some() && self.client.outlasts(&error) => {
                 // The lane's own warning names no run. Without this one, a run
                 // whose scope outlived its cleanup time looks like an outage.
                 tracing::warn!(

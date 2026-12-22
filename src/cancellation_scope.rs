@@ -265,6 +265,9 @@ impl WorkflowContext {
         if let Some(replay) = &mut state.scope_delivery {
             replay.active_scope = self.cancellation_scope_id.clone();
         }
+        if cursor < state.recorded_commands.len() {
+            self.end_step_after_delivery(state)?;
+        }
         if let Some(recorded) = state.recorded_commands.get(cursor) {
             let sequence = recorded.sequence();
             if !state.cancellation_scope_memberships.contains_key(&sequence)
@@ -307,14 +310,18 @@ impl WorkflowContext {
     /// Native's scope contract does not admit, before anything is sent.
     pub(super) fn apply_scope_membership(
         &self,
-        state: &WorkflowState,
+        state: &mut WorkflowState,
         command: &mut serde_json::Map<String, Value>,
         member: ScopeMember,
     ) -> Result<()> {
         if self.cancellation_scope_id == "root" {
             return Ok(());
         }
-        admit_member(member, command, state.cancellation_scopes.as_ref())?;
+        self.end_step_after_delivery(state)?;
+        if let Err(error) = admit_member(member, command, state.cancellation_scopes.as_ref()) {
+            state.refuse_step(error);
+            return Err(Error::CancellationScopeExecutionUnavailable);
+        }
         command.insert(
             "cancellation_scope_id".into(),
             json!(self.cancellation_scope_id),
@@ -332,8 +339,15 @@ impl WorkflowContext {
     /// outside the propagation of its parent's cancellation, for cleanup.
     ///
     /// Needs a cooperative worker ([`Worker::cooperative_cancellation`]) and a
-    /// Server that advertises `server_capabilities.cancellation_scopes` version
-    /// 1. Otherwise this returns `cancellation_scope_execution_not_supported`.
+    /// Server with version 1 of `server_capabilities.cancellation_scopes`.
+    /// Otherwise the workflow task fails with
+    /// [`Error::CancellationScopeExecutionUnavailable`], which the workflow's code
+    /// doesn't get. The Server retries the task, and a worker that supports
+    /// scopes goes on with the run.
+    ///
+    /// After the scope's cancellation arrived, no new step starts in it: each one
+    /// returns the same [`Error::CancellationScopeRequested`] at once. Run cleanup
+    /// after the scope, or under [`WorkflowContext::cancellation_shield`].
     pub async fn cancellation_scope<F, Fut, T>(&self, shield_parent: bool, body: F) -> Result<T>
     where
         F: FnOnce(WorkflowContext) -> Fut,
@@ -483,9 +497,7 @@ fn admit_member(
 }
 
 /// The refusal of a signal or condition wait in a scope, on a Server whose
-/// `cancellation_scopes` does not list it as a member. Replay returns it too
-/// where history records no wait, because the wait was refused when the run
-/// executed.
+/// `cancellation_scopes` does not list it as a member.
 pub(super) fn wait_refusal(member: ScopeMember) -> Error {
     let (wait, kind, outside) = match member {
         ScopeMember::SignalWait => ("signal wait", "signal_wait", "signal"),
@@ -580,6 +592,7 @@ impl CancellationScope {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         if state.cancellation_scopes.is_none() {
+            state.refuse_step(Error::CancellationScopeExecutionUnavailable);
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
         if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
@@ -706,7 +719,14 @@ impl Future for ScopeOpeningCall {
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
         if !state.allow_cancellation_scope_authoring {
-            return Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable));
+            state.refuse_step(Error::CancellationScopeExecutionUnavailable);
+            return state.end_step(Error::CancellationScopeExecutionUnavailable);
+        }
+        let parent = self.ctx.opening_parent(&state, self.shield_parent);
+        if parent == self.ctx.cancellation_scope_id {
+            if let Err(error) = self.ctx.end_step_after_delivery(&mut state) {
+                return state.end_step(error);
+            }
         }
         if state.cancellation_consumed {
             return Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable));
@@ -731,7 +751,7 @@ impl Future for ScopeOpeningCall {
                     parent_scope_id,
                     shield_parent,
                 } if original == sequence
-                    && parent_scope_id == self.ctx.cancellation_scope_id
+                    && parent_scope_id == parent
                     && shield_parent == self.shield_parent =>
                 {
                     state.command_cursor += 1;
@@ -766,7 +786,7 @@ impl Future for ScopeOpeningCall {
         }
         state.cancellation_scope_opening = Some(CancellationScopeOpening {
             sequence,
-            parent_scope_id: self.ctx.cancellation_scope_id.clone(),
+            parent_scope_id: parent,
             shield_parent: self.shield_parent,
             command_count: state.commands.len(),
         });

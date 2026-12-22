@@ -145,8 +145,9 @@ impl QueryContext {
     ///
     /// A query handler gets [`Error::InvalidCooperativeCancellation`]:
     /// queries stay read-only. Without a Server that advertises
-    /// `cancellation_scopes` version 1 to this cooperative worker, the call
-    /// returns [`Error::CancellationScopeExecutionUnavailable`].
+    /// `cancellation_scopes` version 1 to this cooperative worker, the workflow
+    /// task fails with [`Error::CancellationScopeExecutionUnavailable`], whatever
+    /// the handler returns, and the Server retries it.
     pub fn request_scope_cancellation(&self, scope_id: &str, reason: Option<&str>) -> Result<()> {
         self.request_scope(scope_id, reason, None)
     }
@@ -174,7 +175,9 @@ impl QueryContext {
             ));
         };
         if !requests.advertised {
-            return Err(Error::CancellationScopeExecutionUnavailable);
+            return Err(
+                self.record_scope_read_failure(Error::CancellationScopeExecutionUnavailable)
+            );
         }
         let cleanup_timeout_seconds =
             cancellation_scope::request_arguments(reason, cleanup_timeout)?;
@@ -303,13 +306,13 @@ mod tests {
     #[test]
     fn an_update_needs_a_server_that_advertises_scopes() {
         let requests = UpdateScopeRequests::new(false);
-        let error = context(scoped(), Some(requests.clone()))
-            .request_scope_cancellation("scope-a", None)
-            .unwrap_err();
-        assert!(
-            matches!(error, Error::CancellationScopeExecutionUnavailable),
-            "{error}"
-        );
+        let ctx = context(scoped(), Some(requests.clone()));
+        ctx.request_scope_cancellation("scope-a", None).unwrap_err();
+        // The worker fails the task with it, whatever the handler returns.
+        assert!(matches!(
+            take_scope_read_failure(&ctx.scope_read_failure),
+            Some(Error::CancellationScopeExecutionUnavailable)
+        ));
         assert!(requests.take().is_empty());
     }
 

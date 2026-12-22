@@ -494,7 +494,14 @@ impl Future for NexusServiceCall {
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
         if ctx.cancellation_scope_id != "root" {
-            return Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable));
+            if let Err(error) = ctx.end_step_after_delivery(&mut state) {
+                return state.end_step(error);
+            }
+            state.refuse_step(Error::CancellationScopeMemberRefused(
+                "a Nexus operation can't run in a cancellation scope; call it outside the scope"
+                    .into(),
+            ));
+            return state.end_step(Error::CancellationScopeExecutionUnavailable);
         }
         let cursor = state.command_cursor;
         if !state.service_operations_supported

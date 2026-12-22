@@ -2,6 +2,76 @@
 
 ## Unreleased
 
+## [6.10.0] - 2026-12-22
+
+**A step that the worker can't run is no longer an error in your workflow.** This
+is for workflows that use cancellation scopes.
+
+- **Before,** the workflow got an `Error::CancellationScopeExecutionUnavailable` or
+  an `Error::CancellationScopeMemberRefused`, for example when it opened a scope on
+  a worker without `cooperative_cancellation(true)`, or called a local activity in a
+  scope. Code that handles errors took that for a failure: a saga compensated steps
+  that had succeeded.
+- **Now,** the workflow task fails, the worker logs the reason, and the Server
+  retries the task. A worker that can run the step goes on with the run.
+- **If you caught the error on purpose,** for example to go on without a scope,
+  remove that code. The run now waits at this step until a suitable worker or
+  changed workflow code takes over.
+
+**Before you upgrade,** finish or terminate the open runs that use cancellation
+scopes. Workflows without scopes need nothing: their histories replay the same
+way.
+
+**The first start is easier.** The README's first workflow starts a Server with
+one Docker command, runs as written and works on every further run. Workers and
+clients say what they are doing and what went wrong.
+
+### Added
+
+- A worker logs that it started, with its Server, namespace, task queue,
+  workflows and activities, and logs every failed activity attempt.
+- Without a `tracing` subscriber, the worker writes its start, failed activities,
+  failed workflow tasks and an unreachable Server to standard error. Before, such
+  an application saw nothing.
+
+### Changed
+
+- The text of an error says what to do when the Server can't be reached, when the
+  token is missing or wrong, and when the workflow ID is already used. The text of
+  `Error::WorkflowFailed` has the message that the workflow failed with.
+- A client that waits for a result says when no worker can take the run's next
+  task, for example `no worker on the task queue "hello" runs the workflow type
+  "greter" yet; its workers run "greeter"`. A mistyped workflow type, activity
+  type or task queue looked like a slow run. The warning comes after 5 and 30
+  seconds, and the timeout error repeats it
+  ([.github#921](https://github.com/durable-workflow/.github/issues/921)).
+- A result arrives sooner. The client first reads after 50 milliseconds and slows
+  down to `poll_interval`, instead of waiting half a second each time.
+- A step that the worker refuses in a cancellation scope, or a scope that it can't
+  open, fails the workflow task instead of returning an error to the workflow or
+  the update handler
+  ([.github#917](https://github.com/durable-workflow/.github/issues/917)).
+- A running worker no longer stops at the first request that the Server refuses
+  with 401 or 403. It logs an error and tries again, and stops when one kind of
+  request has been refused for 5 minutes. `run` then returns the new
+  `Error::WorkerTokenRefused`, which names the route and the status. The new
+  `Worker::refused_token_timeout` changes the time. At startup, a refusal still
+  stops the worker at once
+  ([.github#911](https://github.com/durable-workflow/.github/issues/911)).
+
+### Fixed
+
+- Starting an activity survives a slow Server. The worker gave up after two tries
+  of 3 seconds, and the attempt was lost although the activity never ran. It now
+  waits 10 seconds per try and repeats the request until the reservation ends.
+- A new step in a cancelled scope returns the scope's cancellation at once. Before,
+  the Server refused the step when the code went on in the scope, for example
+  because an activity had completed just before the cancellation, and the run got
+  stuck without its cleanup. Shielded cleanup that starts after the cancellation
+  works for every kind of step, and in a new scope too. A workflow that tries more
+  than 1,000 steps in a cancelled scope fails its task with an error that names the
+  scope ([.github#916](https://github.com/durable-workflow/.github/issues/916)).
+
 ## [6.9.4] - 2026-12-22
 
 A patch release for cancelled runs that never clean up, and for queries that
