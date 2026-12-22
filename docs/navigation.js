@@ -151,6 +151,24 @@
     if (typeof ResizeObserver === 'function') new ResizeObserver(resize).observe(header);
     else window.addEventListener('resize', resize);
   }
+  // On a phone, the header is one row, and "Menu" opens the rest of it.
+  const navToggle = document.querySelector('[data-dw-nav-toggle]');
+  if (header && navToggle) {
+    const openMenu = (open) => {
+      header.classList.toggle('is-open', open);
+      navToggle.setAttribute('aria-expanded', String(open));
+    };
+    navToggle.addEventListener('click', () => openMenu(!header.classList.contains('is-open')));
+    header.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && !event.defaultPrevented && header.classList.contains('is-open')) {
+        openMenu(false);
+        navToggle.focus();
+      }
+    });
+    header.addEventListener('click', function (event) {
+      if (event.target.closest('a')) openMenu(false);
+    });
+  }
   for (const menu of document.querySelectorAll('.dw-sdk-switcher')) {
     menu.addEventListener('keydown', function (event) {
       if (event.key === 'Escape' && menu.open) {
