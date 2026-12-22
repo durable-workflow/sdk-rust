@@ -28,6 +28,7 @@ pub mod metrics;
 mod namespaces;
 mod nexus;
 pub mod pagination;
+mod parallel_conditions;
 mod parallel_policy;
 pub use parallel_policy::ParallelFailurePolicy;
 
@@ -16389,6 +16390,7 @@ impl WorkflowContext {
             options,
             predicate: Box::new(predicate),
             occurrence_id: None,
+            evaluated_open: false,
             opened_wait: false,
             started_sequence: None,
             parallel_group_path: Vec::new(),
@@ -19426,6 +19428,7 @@ fn parallel_leaf_call(
                 options,
                 predicate,
                 occurrence_id: None,
+                evaluated_open: false,
                 opened_wait: false,
                 started_sequence: None,
                 parallel_group_path,
@@ -19473,7 +19476,10 @@ pub struct ParallelCall {
     ctx: WorkflowContext,
     operations: Option<Vec<ParallelOperation>>,
     shape: Option<ParallelShape>,
+    /// The members that open in history, in declaration order.
     leaves: Vec<ParallelLeaf>,
+    /// The condition members that resolved without opening.
+    settled: Vec<parallel_conditions::Settled>,
     pending_scope_delivery: bool,
     worker_session: Option<WorkerSessionOptions>,
     failure_policy: Option<ParallelFailurePolicy>,
@@ -19486,6 +19492,7 @@ impl ParallelCall {
             operations: Some(operations),
             shape: None,
             leaves: Vec::new(),
+            settled: Vec::new(),
             pending_scope_delivery: false,
             worker_session: None,
             failure_policy: None,
@@ -19531,6 +19538,12 @@ impl ParallelCall {
         };
 
         let descriptors = parallel_descriptors(operations, base_sequence)?;
+        let mut waits = self.replayed_conditions(descriptors, base_sequence)?;
+        self.take_occurrences(std::mem::take(&mut waits.settled))?;
+        if waits.descriptors.is_empty() {
+            return Ok(());
+        }
+        let descriptors = &waits.descriptors;
         let authoring = {
             let mut state = self
                 .ctx
@@ -19542,7 +19555,7 @@ impl ParallelCall {
                     return Err(Error::ParallelGroupPolicyUnavailable(policy));
                 }
             }
-            for descriptor in &descriptors {
+            for descriptor in descriptors {
                 if let Some(policy) = self.failure_policy {
                     validate_explicit_parallel_member(descriptor, policy)?;
                 }
@@ -19557,17 +19570,17 @@ impl ParallelCall {
             }
             let cursor = state.command_cursor;
             self.ctx.validate_scope_membership(&mut state, cursor)?;
-            if state.prepare_parallel_scope_cancellation(&descriptors)? {
+            if state.prepare_parallel_scope_cancellation(descriptors)? {
                 self.pending_scope_delivery = true;
                 return Ok(());
             }
-            state.expand_cancellation_group(&descriptors)?;
-            state.prepare_group_cancellation(&descriptors)?;
+            state.expand_cancellation_group(descriptors)?;
+            state.prepare_group_cancellation(descriptors)?;
             state.recorded_commands.get(cursor).is_none()
         };
         if let Some(policy) = self.failure_policy {
             if authoring {
-                validate_new_parallel_conditions(&descriptors)?;
+                validate_new_parallel_conditions(descriptors)?;
             }
             let root = &descriptors[0].group_path[0];
             self.ctx
@@ -19577,7 +19590,14 @@ impl ParallelCall {
                 .authored_parallel_policies
                 .insert(root.parallel_group_id.clone(), policy);
         }
-        self.leaves = descriptors
+        if authoring && self.failure_policy.is_none() {
+            waits = self.new_conditions(waits, base_sequence)?;
+        }
+        self.take_occurrences(waits.settled + waits.opened.len() as u64)?;
+        let mut occurrences = waits.opened.into_iter();
+        let evaluated_open = waits.evaluated;
+        self.leaves = waits
+            .descriptors
             .into_iter()
             .map(|descriptor| {
                 let mut call = parallel_leaf_call(
@@ -19589,6 +19609,10 @@ impl ParallelCall {
                     (&self.worker_session, &mut call)
                 {
                     activity.worker_session = Some(session.clone());
+                }
+                if let ParallelLeafCall::Condition(condition) = &mut call {
+                    condition.occurrence_id = occurrences.next();
+                    condition.evaluated_open = evaluated_open;
                 }
                 ParallelLeaf {
                     call,
@@ -19721,7 +19745,7 @@ impl ParallelCall {
             }
         }
         let tracked = state.turn_replay.as_ref().filter(|_| tracked_group);
-        let completed = self
+        let mut completed = self
             .leaves
             .iter()
             .filter(|leaf| {
@@ -19741,7 +19765,12 @@ impl ParallelCall {
                         result,
                     })
             })
-            .collect();
+            .chain(self.settled.iter().map(|settled| ParallelCompletion {
+                member_path: settled.member_path.clone(),
+                result: ParallelResult::Condition(settled.result),
+            }))
+            .collect::<Vec<_>>();
+        completed.sort_by(|left, right| left.member_path.cmp(&right.member_path));
         let group_id = failed
             .group_path
             .first()
@@ -19784,12 +19813,12 @@ impl ParallelCall {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Vec<ParallelAvroResult>>> {
         std::task::ready!(self.poll_members(cx))?;
-        let mut flat_results = self
+        let opened = self
             .leaves
             .iter_mut()
             .map(|leaf| leaf.result.take().expect("completed parallel leaf"))
-            .collect::<Vec<_>>()
-            .into_iter();
+            .collect();
+        let mut flat_results = parallel_conditions::in_order(&self.settled, opened);
         let results = parallel_results_for_shape(
             self.shape.as_ref().expect("initialized parallel shape"),
             &mut flat_results,
@@ -21925,6 +21954,8 @@ pub struct ConditionWaitCall {
     options: ConditionWaitOptions,
     predicate: Box<dyn Fn() -> Result<bool> + Send + 'static>,
     occurrence_id: Option<String>,
+    /// Its group already evaluated the predicate for this open: it was false.
+    evaluated_open: bool,
     opened_wait: bool,
     /// A scoped wait's recorded open sequence, while it stays open in this
     /// replay. Awaiting it again is a scope delivery boundary (Server #1808).
@@ -21979,6 +22010,25 @@ impl Future for ConditionWaitCall {
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
             };
             let initial_cursor = state.command_cursor;
+            if self.parallel_group_path.is_empty()
+                && state
+                    .recorded_commands
+                    .get(initial_cursor)
+                    .is_some_and(|recorded| {
+                        recorded_command_follows_unrecorded_condition(recorded, &occurrence_id)
+                    })
+            {
+                // A wait that was satisfied when first evaluated recorded no
+                // command, so the command at the cursor belongs to later code,
+                // and so do its scope and any cancellation delivered there.
+                let delivering = state.cancellation_delivery_pending();
+                drop(state);
+                if delivering {
+                    self.opened_wait = true;
+                    return Poll::Pending;
+                }
+                return self.poll_unrecorded_condition(options);
+            }
             if let Err(error) = ctx.validate_scope_membership(&mut state, initial_cursor) {
                 return Poll::Ready(Err(error));
             }
@@ -21992,14 +22042,6 @@ impl Future for ConditionWaitCall {
                 drop(state);
                 return self.poll_new_condition(options);
             };
-            if self.parallel_group_path.is_empty()
-                && recorded_command_follows_unrecorded_condition(&recorded, &occurrence_id)
-            {
-                // A wait that was satisfied when first evaluated recorded no
-                // command, so the command at the cursor belongs to later code.
-                drop(state);
-                return self.poll_unrecorded_condition(options);
-            }
             if !matches!(recorded, RecordedCommand::ConditionWait { .. }) {
                 return Poll::Ready(Err(command_mismatch(&recorded, "condition wait")));
             }
@@ -22644,12 +22686,9 @@ impl ConditionWaitCall {
     /// zero timeout. It must resolve the same way now, because opening a wait
     /// here would contradict the recorded command at the cursor.
     fn poll_unrecorded_condition(
-        mut self: Pin<&mut Self>,
+        self: Pin<&mut Self>,
         options: ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
-        if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
-            return poll;
-        }
         let predicate_result = {
             let _clock = replay_clock::Guard::unavailable();
             (self.predicate)()
@@ -22659,21 +22698,10 @@ impl ConditionWaitCall {
             Ok(false) if options.timeout_seconds == Some(0) => {
                 Poll::Ready(Ok(ConditionWaitResult::TimedOut))
             }
-            // A scoped wait that history doesn't record was refused when the
-            // run executed, on a Server that listed no condition_wait member.
-            Ok(false) if self.ctx.cancellation_scope_id != "root" => Poll::Ready(Err(
-                cancellation_scope::wait_refusal(cancellation_scope::ScopeMember::ConditionWait),
-            )),
-            Ok(false) => Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
-                "condition_wait_unrecorded_but_unsatisfied",
-                None,
-                Some("a condition satisfied when first evaluated".to_string()),
-                Some(format!(
-                    "condition {} is false on replay",
-                    options.condition_key
-                )),
-                "history records no wait for this condition, but its predicate is false on replay",
-            )))),
+            Ok(false) => Poll::Ready(Err(parallel_conditions::unrecorded_wait_is_false(
+                &self.ctx,
+                &options.condition_key,
+            ))),
             Err(error) => Poll::Ready(Err(error)),
         }
     }
@@ -22706,7 +22734,8 @@ impl ConditionWaitCall {
             .parallel_group_path
             .first()
             .is_some_and(|entry| entry.parallel_group_mode.as_deref() == Some("select"));
-        let predicate_result = if initial_group_condition {
+        let predicate_result = if initial_group_condition || (self.evaluated_open && !recorded_wait)
+        {
             // The group already evaluated every new condition before emitting commands.
             Ok(false)
         } else {
@@ -22734,7 +22763,12 @@ impl ConditionWaitCall {
         }
         // A recorded wait reopened after its deadline still opens, with a zero
         // timeout, so the Server resolves its wait and timer as timed out.
-        if options.timeout_seconds == Some(0) && !selection_member && !recorded_wait {
+        // So does a group's: its result has to come from history, because a
+        // later signal can make the predicate hold on replay.
+        if options.timeout_seconds == Some(0)
+            && self.parallel_group_path.is_empty()
+            && !recorded_wait
+        {
             return Poll::Ready(Ok(ConditionWaitResult::TimedOut));
         }
 
@@ -22811,7 +22845,7 @@ impl ConditionWaitCall {
 /// including one that resolves at once without a command. A recorded wait with
 /// a later occurrence, or a recorded non-condition command, therefore follows
 /// an unrecorded condition. A recorded wait with an earlier or unparseable
-/// occurrence, and cancellation bookkeeping, keep their existing checks.
+/// occurrence keeps its existing checks.
 fn recorded_command_follows_unrecorded_condition(
     recorded: &RecordedCommand,
     occurrence_id: &str,
@@ -22828,10 +22862,15 @@ fn recorded_command_follows_unrecorded_condition(
             (ordinal(recorded_occurrence_id), ordinal(occurrence_id)),
             (Some(recorded), Some(current)) if recorded > current
         ),
-        RecordedCommand::CancellationScope { .. }
-        | RecordedCommand::ScopeCancellationRequest { .. }
-        | RecordedCommand::CancellationGroup { .. }
-        | RecordedCommand::CancellationBoundary { .. } => false,
+        RecordedCommand::CancellationBoundary {
+            original: Some(original),
+            ..
+        } => recorded_command_follows_unrecorded_condition(original, occurrence_id),
+        // Without its operation, a boundary names only the kind of call that
+        // took the cancellation.
+        RecordedCommand::CancellationBoundary { call_kind, .. } => {
+            *call_kind != CancellationCallKind::Condition
+        }
         _ => true,
     }
 }
@@ -26585,6 +26624,7 @@ mod tests {
     mod activity_cancellation_policies;
     mod activity_lease_worker;
     mod activity_result_binding;
+    mod already_true_waits;
     mod avro_decode_limits;
     mod avro_encode_depth;
     mod avro_json;

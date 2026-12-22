@@ -2,6 +2,51 @@
 
 ## Unreleased
 
+## [6.9.1] - 2026-12-22
+
+A patch release. It fixes runs that got stuck around a condition wait that was
+already true when the workflow reached it. The worker process often stopped as
+well. No run got a wrong result.
+
+**Who is affected:** workflows that use `wait_condition` or
+`ParallelOperation::condition`, when a condition is already true and
+
+1. it is a member of a `parallel` group;
+2. the next step opens a cancellation scope, or the wait is the last step in
+   one; or
+3. the next step is a timer, an activity, a child workflow or a group, and the
+   run or the scope is cancelled there.
+
+**How to recognize an affected run:** it makes no progress, and `run` or
+`run_until` returns an error:
+
+- in the first case the Server's refusal
+  `development_parallel_group_unqualified`, or a replay error that names a
+  condition wait;
+- in the second case `recorded_command_mismatch` or
+  `cancellation_scope_membership_changed`;
+- in the third case the Server's refusal
+  `cancellation_delivery_shape_mismatch`.
+
+**What to do:** upgrade every worker. Runs that the Server still retries then
+continue on their own. Repair the runs that it blocked. A scope can only be
+cancelled within its cleanup time, which is 30 seconds unless you set it. If
+that has passed, terminate the run.
+
+### Fixed
+
+- A `parallel` group accepts conditions that already hold. The group records
+  only the members that open, and results keep their order
+  ([#636](https://github.com/durable-workflow/sdk-rust/issues/636)). With an
+  explicit failure policy, such a condition is still refused.
+- A condition wait that already holds leaves the next step's scope and
+  cancellation to that step
+  ([#640](https://github.com/durable-workflow/sdk-rust/issues/640)).
+- A condition with a zero timeout in a group is recorded when it is false, so
+  a later signal can't change its result on replay.
+
+Histories that replayed on 6.9.0 replay the same way.
+
 ## [6.9.0] - 2026-12-21
 
 The client administers namespaces, matching the Go, PHP and Python clients
