@@ -821,8 +821,11 @@ future and fence retained callback Clients against late completion, failure,
 heartbeat or result upload. Retryable renewal errors grant no additional time.
 Older runtimes keep their existing path.
 
-A delivered lease is measured from when the poll request was sent, so local
-time never overstates the Server's grant. A timeout, transport error, 429 or 5xx
+A delivered claim's deadlines are measured from when the poll's reply arrived,
+because a long poll can wait for most of a minute before the Server has a task.
+The first renewal then corrects them. If it fails, the lease ends as if it had
+been granted when the poll was sent, so a slow reply can't overstate it, unless
+that time has already passed. A timeout, transport error, 429 or 5xx
 on a renewal, including the first one before the callback, keeps the claim under
 its last acknowledged grant. The renewal is retried after a wait drawn uniformly
 from `[0, min(4 s, 0.25 s * 2^n)]` after the n-th consecutive failure (n from 0,

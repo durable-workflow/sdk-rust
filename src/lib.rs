@@ -6936,7 +6936,7 @@ impl Client {
         poll_request_id: &str,
         transport_retries: usize,
     ) -> Result<worker_session::SessionPollResponse> {
-        let (wire, requested) = self
+        let (wire, times) = self
             .poll_activity_task_wire(
                 worker_id,
                 task_queue,
@@ -6950,7 +6950,7 @@ impl Client {
                 "a provisional activity needs managed worker admission".into(),
             ));
         }
-        self.resolve_activity_task_poll(wire, worker_id, task_queue, requested, false)
+        self.resolve_activity_task_poll(wire, worker_id, task_queue, times, false)
             .await
     }
 
@@ -6961,15 +6961,14 @@ impl Client {
         timeout: Duration,
         poll_request_id: &str,
         transport_retries: usize,
-    ) -> Result<(Value, tokio::time::Instant)> {
+    ) -> Result<(Value, PollTimes)> {
         let body = json!({
             "worker_id": worker_id,
             "task_queue": task_queue,
             "poll_request_id": poll_request_id,
             "timeout_seconds": long_poll_timeout_seconds(timeout),
         });
-        // A delivered lease is measured from the poll's start, not its reply.
-        let requested = tokio::time::Instant::now();
+        let sent = tokio::time::Instant::now();
         let wire = self
             .poll_request_json_unresolved(
                 "/worker/activity-tasks/poll",
@@ -6979,7 +6978,8 @@ impl Client {
                 transport_retries,
             )
             .await?;
-        Ok((wire, requested))
+        let arrived = tokio::time::Instant::now();
+        Ok((wire, PollTimes { sent, arrived }))
     }
 
     async fn resolve_activity_task_poll(
@@ -6987,15 +6987,14 @@ impl Client {
         mut wire: Value,
         worker_id: &str,
         task_queue: &str,
-        requested: tokio::time::Instant,
+        times: PollTimes,
         admission_confirmed: bool,
     ) -> Result<worker_session::SessionPollResponse> {
         let ready_age = metrics::ready_age_from_poll(&wire);
-        let lease_deadline = poll_lease_deadline(&wire, requested);
-        let lease = activity_lease::authority::Lease::confirm(
-            self, &wire, worker_id, task_queue, requested,
-        )
-        .await?;
+        let lease_deadline = poll_lease_deadline(&wire, times.arrived);
+        let lease =
+            activity_lease::authority::Lease::confirm(self, &wire, worker_id, task_queue, times)
+                .await?;
         let observed = self.with_activity_lease_authority(
             lease.as_ref().map(|lease| Arc::clone(&lease.authority)),
         );
@@ -8527,16 +8526,28 @@ impl Outage {
     }
 }
 
+/// When an activity poll was sent and when its reply arrived.
+///
+/// A long poll can wait for most of a minute before the Server has a task, and
+/// the reply's `server_time` is from the end of that wait. The task's deadlines
+/// are therefore measured from `arrived`. From `sent`, an idle worker would
+/// take every activity with a shorter timeout than the wait for expired.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct PollTimes {
+    pub(crate) sent: tokio::time::Instant,
+    pub(crate) arrived: tokio::time::Instant,
+}
+
 /// The delivered activity lease's end on the local clock, measured from when
-/// the poll was sent (`lease_expires_at - server_time`).
+/// the poll's reply arrived (`lease_expires_at - server_time`).
 fn poll_lease_deadline(
     wire: &Value,
-    requested: tokio::time::Instant,
+    arrived: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
     let parse = |value: &Value| wire_time::parse_instant(value.as_str()?);
     let expires = parse(&wire["task"]["lease_expires_at"])?;
     let server = parse(&wire["server_time"])?;
-    requested.checked_add(wire_time::until(expires, server)?)
+    arrived.checked_add(wire_time::until(expires, server)?)
 }
 
 fn worker_storage_admission_body(error: &Error) -> Option<Value> {
@@ -13191,7 +13202,7 @@ impl Worker {
         &self,
         request_id: &str,
     ) -> Result<worker_session::SessionPollResponse> {
-        let (mut wire, requested) = self
+        let (mut wire, times) = self
             .client
             .poll_activity_task_wire(
                 &self.worker_id,
@@ -13204,32 +13215,20 @@ impl Worker {
         let Some(registration) = self.activity_delivery_incarnation(&wire)? else {
             return self
                 .client
-                .resolve_activity_task_poll(
-                    wire,
-                    &self.worker_id,
-                    &self.task_queue,
-                    requested,
-                    false,
-                )
+                .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times, false)
                 .await;
         };
         self.client.release_worker_poll();
         let delivered = task_containment::DeliveredActivityTask::new(&wire["task"]);
         let accepted = Box::pin(async {
-            self.settle_activity_delivery(&mut wire, requested, &registration)
+            self.settle_activity_delivery(&mut wire, times, &registration)
                 .await?;
             // This is now admitted work. The activity poller owns the drain
             // deadline, so finish hydration even if shutdown began in flight.
             let mut client = self.client.clone();
             client.worker_storage_admission = None;
             client
-                .resolve_activity_task_poll(
-                    wire,
-                    &self.worker_id,
-                    &self.task_queue,
-                    requested,
-                    true,
-                )
+                .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times, true)
                 .await
         });
         let accepted = accepted.await;
