@@ -9515,22 +9515,7 @@ impl WorkflowHandle {
         let mut delay = None;
 
         loop {
-            let read = match selected_run_id {
-                Some(run_id) => {
-                    self.client
-                        .describe_workflow_run(&self.workflow_id, run_id)
-                        .await
-                }
-                None => self.describe().await,
-            };
-            let description = match read {
-                Ok(description) => description,
-                Err(error) => {
-                    outage.outlast(error, selected_run_id).await?;
-                    continue;
-                }
-            };
-            outage.over();
+            let description = outage.describe(self, selected_run_id).await?;
             if description.is_completed() {
                 return description.output_avro_value.ok_or_else(|| {
                     Error::Codec(
@@ -9572,22 +9557,7 @@ impl WorkflowHandle {
         let mut delay = None;
 
         loop {
-            let read = match selected_run_id {
-                Some(run_id) => {
-                    self.client
-                        .describe_workflow_run(&self.workflow_id, run_id)
-                        .await
-                }
-                None => self.describe().await,
-            };
-            let description = match read {
-                Ok(description) => description,
-                Err(error) => {
-                    outage.outlast(error, selected_run_id).await?;
-                    continue;
-                }
-            };
-            outage.over();
+            let description = outage.describe(self, selected_run_id).await?;
             if description.is_completed() {
                 return Ok(description.output.unwrap_or(Value::Null));
             }

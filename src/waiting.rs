@@ -13,8 +13,8 @@ use serde_json::Value;
 
 use crate::console::without_subscriber;
 use crate::{
-    path_segment, Client, Error, RequestProtocol, Result, WorkflowTerminalKind,
-    WorkflowTerminalOutcome,
+    path_segment, Client, Error, RequestProtocol, Result, WorkflowDescription, WorkflowHandle,
+    WorkflowTerminalKind, WorkflowTerminalOutcome,
 };
 
 const WARN_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
@@ -210,14 +210,32 @@ impl<'a> Outage<'a> {
         }
     }
 
-    /// The Server answered.
-    pub(crate) fn over(&mut self) {
-        self.answered = Instant::now();
-        self.delay = None;
+    pub(crate) async fn describe(
+        &mut self,
+        handle: &WorkflowHandle,
+        run_id: Option<&str>,
+    ) -> Result<WorkflowDescription> {
+        loop {
+            let read = match run_id {
+                Some(run_id) => {
+                    let client = &handle.client;
+                    client.describe_workflow_run(self.workflow_id, run_id).await
+                }
+                None => handle.describe().await,
+            };
+            match read {
+                Ok(description) => {
+                    self.answered = Instant::now();
+                    self.delay = None;
+                    return Ok(description);
+                }
+                Err(error) => self.outlast(error, run_id).await?,
+            }
+        }
     }
 
     /// Wait before the next read, or return the error that ends the wait.
-    pub(crate) async fn outlast(&mut self, error: Error, run_id: Option<&str>) -> Result<()> {
+    async fn outlast(&mut self, error: Error, run_id: Option<&str>) -> Result<()> {
         let Some(named) = unanswered(&error) else {
             return Err(error);
         };
