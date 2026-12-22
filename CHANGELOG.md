@@ -13,8 +13,10 @@ and every other run on that worker stopped with them, when
 1. workflow code panicked, or the Server refused a command, for example a
    queue name that is too long;
 2. cooperative cancellation is on, and a workflow's code no longer matches a
-   run's history; or
-3. a cancellation scope was cancelled while its workflow waited at a `select`.
+   run's history;
+3. a cancellation scope was cancelled while its workflow waited at a `select`;
+   or
+4. the Server refused to let the worker start one activity.
 
 **How to recognize it:** the worker process ends with an error, and often ends
 again after a restart, because it gets the same task.
@@ -36,8 +38,13 @@ names the workflow, the run and the error of each failed task, with the text
 ### Fixed
 
 - An error or a panic in one task fails only that task. The worker still stops
-  when the Server refuses its credentials or its registration
+  when the Server refuses its credentials, its protocol version or its
+  registration
   ([#643](https://github.com/durable-workflow/sdk-rust/issues/643)).
+- An activity that the Server refuses to start, or starts with an answer that
+  the worker can't use, is logged with its task ID and the reason, and the
+  worker keeps polling. The Server hands the activity out again later
+  ([#881](https://github.com/durable-workflow/.github/issues/881)).
   `run_once` returns every error, as before.
 - Cancelling a scope or a run is delivered at an open `select`, at a `select`
   or `parallel` that hasn't started yet, and at the next step after a `select`

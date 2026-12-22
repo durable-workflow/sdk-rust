@@ -148,19 +148,30 @@ fn abandoned() -> Error {
 }
 
 impl Worker {
-    pub(super) async fn settle_activity_delivery(
+    /// The incarnation that has to admit this delivery, if it needs admission.
+    pub(super) fn activity_delivery_incarnation(
         &self,
-        wire: &mut Value,
-        requested: tokio::time::Instant,
-    ) -> Result<()> {
-        let registration = self
-            .activity_delivery_registration
+        wire: &Value,
+    ) -> Result<Option<Registration>> {
+        if !required(wire) {
+            return Ok(None);
+        }
+        self.activity_delivery_registration
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
             .clone()
             .ok_or_else(|| {
                 Error::WorkerLoop("activity delivery has no registered incarnation".into())
-            })?;
+            })
+            .map(Some)
+    }
+
+    pub(super) async fn settle_activity_delivery(
+        &self,
+        wire: &mut Value,
+        requested: tokio::time::Instant,
+        registration: &Registration,
+    ) -> Result<()> {
         let delivery = Delivery::from_wire(&wire["task"], &self.worker_id)?;
         let deadline = crate::poll_lease_deadline(wire, requested)
             .ok_or_else(|| Error::WorkerLoop("invalid provisional activity deadline".into()))?;
@@ -169,7 +180,7 @@ impl Worker {
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::SeqCst));
         let receipt = delivery
-            .settle(&self.client, &registration, release, deadline)
+            .settle(&self.client, registration, release, deadline)
             .await?;
         let arrived = tokio::time::Instant::now();
         if release {

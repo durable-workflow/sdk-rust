@@ -13160,15 +13160,28 @@ impl Worker {
                 0,
             )
             .await?;
-        let admission_confirmed = activity_delivery::required(&wire);
-        if admission_confirmed {
-            self.client.release_worker_poll();
-            self.settle_activity_delivery(&mut wire, requested).await?;
+        let Some(registration) = self.activity_delivery_incarnation(&wire)? else {
+            return self
+                .client
+                .resolve_activity_task_poll(
+                    wire,
+                    &self.worker_id,
+                    &self.task_queue,
+                    requested,
+                    false,
+                )
+                .await;
+        };
+        self.client.release_worker_poll();
+        let delivered = task_containment::DeliveredActivityTask::new(&wire["task"]);
+        let accepted = Box::pin(async {
+            self.settle_activity_delivery(&mut wire, requested, &registration)
+                .await?;
             // This is now admitted work. The activity poller owns the drain
             // deadline, so finish hydration even if shutdown began in flight.
             let mut client = self.client.clone();
             client.worker_storage_admission = None;
-            return client
+            client
                 .resolve_activity_task_poll(
                     wire,
                     &self.worker_id,
@@ -13176,11 +13189,10 @@ impl Worker {
                     requested,
                     true,
                 )
-                .await;
-        }
-        self.client
-            .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, requested, false)
-            .await
+                .await
+        });
+        let accepted = accepted.await;
+        self.contain_activity_delivery(delivered, accepted)
     }
 
     async fn settle_polled_activity(
@@ -26691,6 +26703,7 @@ mod tests {
     mod cancellation_scope_history;
     mod cancellation_scope_opening;
     mod cancellation_scope_replay;
+    mod cancelled_groups;
     mod child_workflow_id_conflict;
     mod child_workflow_policies;
     mod completion_limits;

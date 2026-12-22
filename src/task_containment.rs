@@ -3,7 +3,8 @@
 //! Once a running worker has claimed a task, an error about that task, or a
 //! panic in its code, fails the task or leaves its claim to expire. Only
 //! errors about the worker itself still end [`Worker::run_until`]: refused
-//! credentials and a registration the Server no longer accepts. A transient
+//! credentials, a refused protocol version and a registration the Server no
+//! longer accepts. A transient
 //! error keeps its outage backoff. [`Worker::run_once`] returns every error,
 //! as documented there.
 use crate::sticky_worker::StickySnapshot;
@@ -78,6 +79,26 @@ impl ClaimedActivityTask {
     }
 }
 
+/// An activity task that still needs the Server's admission.
+pub(super) struct DeliveredActivityTask {
+    task_id: String,
+    activity_type: String,
+    workflow_id: Option<String>,
+    run_id: Option<String>,
+}
+
+impl DeliveredActivityTask {
+    pub(super) fn new(task: &Value) -> Self {
+        let text = |field: &str| task[field].as_str().map(ToOwned::to_owned);
+        Self {
+            task_id: text("task_id").unwrap_or_default(),
+            activity_type: text("activity_type").unwrap_or_default(),
+            workflow_id: text("workflow_id"),
+            run_id: text("run_id"),
+        }
+    }
+}
+
 /// Whether `error` concerns the worker rather than the task it held.
 fn concerns_worker(error: &Error) -> bool {
     if authentication_status(error).is_some() || worker_error_is_transient(error) {
@@ -92,7 +113,7 @@ fn concerns_worker(error: &Error) -> bool {
                     .map(|reason| reason.starts_with("worker_"))
             })
             .unwrap_or(false),
-        Error::WorkerLoop(_) | Error::WorkerShutdown { .. } => true,
+        Error::Protocol(_) | Error::WorkerLoop(_) | Error::WorkerShutdown { .. } => true,
         _ => false,
     }
 }
@@ -167,6 +188,43 @@ impl Worker {
     /// Whether a running worker keeps polling after `error` of a task it held.
     fn contains(&self, error: &Error) -> bool {
         self.run_stop.is_some() && !concerns_worker(error)
+    }
+
+    /// Keep polling when one delivered activity can't be accepted: the Server
+    /// refused its admission, or sent a grant or an input that this SDK can't
+    /// use (.github#881). The delivery is left to expire, and the Server then
+    /// hands the activity out again.
+    pub(super) fn contain_activity_delivery<T>(
+        &self,
+        delivered: DeliveredActivityTask,
+        accepted: Result<T>,
+    ) -> Result<T> {
+        let error = match accepted {
+            Err(error) if crate::activity_hydration::stopped(&error) => return Err(error),
+            // Here it says that the delivery or its grant is not valid.
+            Err(error @ Error::WorkerLoop(_)) if self.run_stop.is_some() => error,
+            Err(error)
+                if self.contains(&error)
+                    && !matches!(error, Error::ActivityExecutionAbandoned(_)) =>
+            {
+                error
+            }
+            accepted => return accepted,
+        };
+        tracing::error!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            activity_type = %delivered.activity_type,
+            workflow_id = delivered.workflow_id.as_deref(),
+            run_id = delivered.run_id.as_deref(),
+            task_id = %delivered.task_id,
+            error = %brief(self, &error),
+            "an activity task could not be accepted; the worker keeps running"
+        );
+        Err(Error::ActivityExecutionAbandoned(
+            "the delivered activity could not be accepted".into(),
+        ))
     }
 
     /// Leave the claim to expire: the Server then gives the task to a worker
