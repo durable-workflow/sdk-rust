@@ -2637,7 +2637,7 @@ worker.register_workflow("approval", |ctx, _input| async move {
   the scope is cancelled, the cancellation is delivered at that handle
   (`selection_handle`) when the Server's `delivery_call_kinds` lists it. A
   scoped `select` that is still waiting when its scope is cancelled returns
-  `Error::CancellationScopeExecutionUnavailable`, as before.
+  `Error::CancellationScopeRequested`.
 - The worker checks each delivery's `wait_cancellations` receipts against
   history. Replay recomputes each preparation's `wait_members` and their
   descriptor hashes from history, and refuses a wait whose scope, timeout or

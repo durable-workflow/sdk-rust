@@ -41,6 +41,8 @@ pub(super) struct ScopeReplay {
     /// `request_outcome: accepted`), by request id, at their step sequence.
     /// Replay delivers such a request only after it has replayed the step.
     pub authored: BTreeMap<String, u64>,
+    /// Sequences that update handlers took to request a cancellation.
+    update_requests: BTreeSet<u64>,
     /// Signal and condition waits a scope's delivery cancelled
     /// (`SignalWaitCancelled` or `ConditionWaitCancelled` with a scope
     /// block, Server #1808), by the wait's sequence, with the wait's scope.
@@ -352,6 +354,7 @@ impl ScopeReplay {
                 .filter_map(|row| row.payload.get("cancellation_cleanup").map(|snapshot|
                     (row.payload["sequence"].as_u64().unwrap(), json!({"scope_id":snapshot["scope_id"],
                      "request_id":snapshot["request_id"], "delivery_history_event_id":snapshot["delivery_history_event_id"]})))).collect(),
+            update_requests: updates.clone(),
             intent: None,
             authored: history
                 .iter()
@@ -428,7 +431,15 @@ impl ScopeReplay {
                         || command.sequence() < sequence
                 });
                 let original: Vec<_> = commands.drain(index..end).collect();
-                if original.len() as u64 != delivered.boundary.sequence_span
+                // A group the cancellation reached before it was scheduled
+                // has no members, but it keeps its sequences.
+                let before = index
+                    .checked_sub(1)
+                    .map_or(0, |index| commands[index].sequence());
+                let unscheduled = original.is_empty()
+                    && (before.saturating_add(1)..sequence)
+                        .all(|skipped| self.update_requests.contains(&skipped));
+                if (!unscheduled && original.len() as u64 != delivered.boundary.sequence_span)
                     || original
                         .iter()
                         .enumerate()
@@ -513,7 +524,18 @@ impl WorkflowState {
             if span != descriptors.len() as u64 {
                 return Err(invalid(sequence, "scoped group changed its original span"));
             }
-            self.validate_scoped_group_members(descriptors, &original)?;
+            let original = if original.is_empty() {
+                (sequence..sequence + span)
+                    .map(|sequence| RecordedCommand::CancellationBoundary {
+                        sequence,
+                        call_kind: CancellationCallKind::Parallel,
+                        original: None,
+                    })
+                    .collect()
+            } else {
+                self.validate_scoped_group_members(descriptors, &original)?;
+                original
+            };
             let conditions = descriptors
                 .iter()
                 .filter(|descriptor| {
@@ -560,14 +582,21 @@ impl WorkflowState {
                         && scope_operation_terminal(&event.event_type)
                 })
         };
-        if (sequence..sequence + span).all(resolved) {
+        if (sequence..sequence + span).all(resolved)
+            || descriptors[0]
+                .group_path
+                .first()
+                .is_some_and(|group| self.group_ended_before(group, request.history_index))
+        {
             return Ok(false);
         }
         // Recorded commands are in replay order, where a grouped condition
         // member's reopens follow it (#193), so select the original members by
         // sequence rather than by position.
         let original = scoped_group_originals(&self.recorded_commands, sequence, span);
-        self.validate_scoped_group_members(descriptors, &original)?;
+        if !original.is_empty() || index < self.recorded_commands.len() {
+            self.validate_scoped_group_members(descriptors, &original)?;
+        }
         let boundary = CancellationDelivery {
             request_id: request.context.request_id().into(),
             sequence,
@@ -601,6 +630,47 @@ impl WorkflowState {
             &descriptors[0].group_path[0].parallel_group_id,
         );
         Ok(true)
+    }
+
+    /// Whether the workflow left this group before history's entry `index`,
+    /// although some members were still open: a selection had its winner, or a
+    /// failed member had ended an ordinary group. A later cancellation is then
+    /// delivered at the call the workflow waits for now.
+    fn group_ended_before(&self, group: &ParallelGroupMetadata, index: usize) -> bool {
+        let base = group.parallel_group_base_sequence;
+        let selection = group.parallel_group_id.starts_with("select-calls:");
+        let size = group.parallel_group_size as u64;
+        let settles = !selection && self.recorded_parallel_policies.settles_within(base, size);
+        self.history_events.iter().take(index).any(|event| {
+            if selection {
+                return event.event_type == "SelectionResolved"
+                    && event.payload["selection_group_base_sequence"].as_u64() == Some(base);
+            }
+            !settles
+                && matches!(
+                    event.event_type.as_str(),
+                    "ActivityFailed"
+                        | "ActivityCancelled"
+                        | "ActivityTimedOut"
+                        | "ChildRunFailed"
+                        | "ChildRunCancelled"
+                        | "ChildRunTerminated"
+                )
+                && durable_event_sequence(event)
+                    .is_some_and(|sequence| sequence >= base && sequence - base < size)
+        })
+    }
+
+    /// Leave the selection at `base` behind. A winner that was recorded while
+    /// its cancellation was being delivered must not answer a later selection.
+    pub(super) fn pass_selection(&mut self, base: u64) {
+        if self
+            .selection_markers
+            .get(self.selection_marker_cursor)
+            .is_some_and(|marker| marker.selection_group_base_sequence == base)
+        {
+            self.selection_marker_cursor += 1;
+        }
     }
 
     fn validate_scoped_group_members(
@@ -739,6 +809,12 @@ impl WorkflowState {
                             | "ChildRunTerminated"
                     )
             })
+        {
+            return Ok(false);
+        }
+        if path
+            .first()
+            .is_some_and(|group| self.group_ended_before(group, request.history_index))
         {
             return Ok(false);
         }

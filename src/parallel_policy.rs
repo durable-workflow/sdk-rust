@@ -298,6 +298,19 @@ impl Recorded {
         Ok(())
     }
 
+    /// Whether a group that starts in `base..base + size` waits for every
+    /// member, so a failed member doesn't end it.
+    pub(super) fn settles_within(&self, base: u64, size: u64) -> bool {
+        self.groups.iter().any(|(group, policy)| {
+            *policy == Some(ParallelFailurePolicy::Settle)
+                && group
+                    .split(':')
+                    .nth(1)
+                    .and_then(|start| start.parse::<u64>().ok())
+                    .is_some_and(|start| start >= base && start - base < size)
+        })
+    }
+
     pub(super) fn failure(&self, sequence: u64) -> Option<FailureOrder> {
         self.failures.get(&sequence).copied()
     }

@@ -2588,141 +2588,160 @@ impl Worker {
         self.client.release_worker_poll();
         let mut task_metrics = self.metrics.worker(true, "workflow", &self.task_queue);
         task_metrics.outcome("failed");
-        // Anchor the immutable cleanup deadline once, before replay. Deferring
-        // completion must not grant another cleanup budget on each retry.
-        let mut completion_worker = self.clone();
-        if let (Some(request), Some(admission)) = (
-            claim.cancellation_request.as_ref(),
-            completion_worker.client.worker_storage_admission.as_mut(),
-        ) {
-            let deadline = wire_time::parse_instant(&request.cleanup_deadline_at)
-                .ok_or_else(|| invalid("invalid original cleanup deadline"))?;
-            let monotonic_now = tokio::time::Instant::now();
-            let now = wire_time::now().ok_or(Error::Timeout)?;
-            let remaining = wire_time::until(deadline, now).unwrap_or(Duration::ZERO);
-            admission.workflow_completion_retry_deadline = Some(monotonic_now + remaining);
-        }
-        let initial_replay = claim
-            .tracked
-            .as_ref()
-            .map(|tracked| {
-                let registration = registration.as_ref().ok_or_else(|| {
-                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                })?;
-                workflow_turn_replay::Replay::from_claim(
-                    &tracked.history,
-                    &registration.declared,
-                    registration.flag_reader,
-                )
-            })
-            .transpose();
-        // An uncertain observation, delivery or canonical refresh cannot become
-        // an application failure or be published as a workflow-task decision.
-        let context = self.workflow_task_interceptor_context(&claim.task);
-        let replay = match initial_replay {
-            Ok(initial) => {
-                completion_worker.tracked_replay = initial.map(Arc::new);
-                self.intercept_workflow_task_tracked(
-                    context,
-                    completion_worker
-                        .replay_cooperative_workflow_claim(&claim, registration.as_ref()),
-                )
-                .await
+        let claimed_task = crate::task_containment::ClaimedWorkflowTask::new(
+            self,
+            &claim.task,
+            claim.sticky_snapshot.as_ref(),
+        );
+        let claimed = Box::pin(async {
+            // Anchor the immutable cleanup deadline once, before replay. Deferring
+            // completion must not grant another cleanup budget on each retry.
+            let mut completion_worker = self.clone();
+            if let (Some(request), Some(admission)) = (
+                claim.cancellation_request.as_ref(),
+                completion_worker.client.worker_storage_admission.as_mut(),
+            ) {
+                let deadline = wire_time::parse_instant(&request.cleanup_deadline_at)
+                    .ok_or_else(|| invalid("invalid original cleanup deadline"))?;
+                let monotonic_now = tokio::time::Instant::now();
+                let now = wire_time::now().ok_or(Error::Timeout)?;
+                let remaining = wire_time::until(deadline, now).unwrap_or(Duration::ZERO);
+                admission.workflow_completion_retry_deadline = Some(monotonic_now + remaining);
             }
-            Err(error) => (Err(error), CoreProgress::NotStarted),
-        };
-        let decision = match replay {
-            (Ok(Some(decision)), _) => Ok(decision),
-            (Ok(None), _) => return Ok(ManagedPollOutcome::Handled),
-            (
-                Err(Error::UnsupportedStagedWorkflowPatch {
-                    change_id,
-                    recorded_version,
-                }),
-                _,
-            ) => {
-                let registration = registration.as_ref().ok_or_else(|| {
-                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                })?;
-                self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
-                match registration
-                    .release_workflow(&self.client, &claim.task, &change_id, recorded_version)
+            let initial_replay = claim
+                .tracked
+                .as_ref()
+                .map(|tracked| {
+                    let registration = registration.as_ref().ok_or_else(|| {
+                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                    })?;
+                    workflow_turn_replay::Replay::from_claim(
+                        &tracked.history,
+                        &registration.declared,
+                        registration.flag_reader,
+                    )
+                })
+                .transpose();
+            // An uncertain observation, delivery or canonical refresh cannot become
+            // an application failure or be published as a workflow-task decision.
+            let context = self.workflow_task_interceptor_context(&claim.task);
+            let replay = match initial_replay {
+                Ok(initial) => {
+                    completion_worker.tracked_replay = initial.map(Arc::new);
+                    self.intercept_workflow_task_tracked(
+                        context,
+                        completion_worker
+                            .replay_cooperative_workflow_claim(&claim, registration.as_ref()),
+                    )
                     .await
-                {
-                    Ok(()) => task_metrics.outcome("released"),
-                    Err(error)
-                        if workflow_task_report_is_settled(
-                            &error,
-                            &claim.task.task_id,
-                            claim.task.workflow_task_attempt,
-                            claim.task.run_id.as_deref(),
-                        ) =>
-                    {
-                        task_metrics.outcome("expired")
-                    }
-                    Err(error) => return Err(error),
                 }
-                return Ok(ManagedPollOutcome::Handled);
-            }
-            // No workflow code ran. An unconfirmed release stays a worker
-            // error and never becomes an ordinary task failure.
-            (
-                Err(Error::UnsupportedSdkBehaviorFlag {
-                    flag_id,
-                    turn_sequence,
-                }),
-                CoreProgress::NotStarted,
-            ) => {
-                let registration = registration.as_ref().ok_or_else(|| {
-                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                })?;
-                self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
-                match registration
-                    .release_unsupported_flag(&self.client, &claim.task, &flag_id, turn_sequence)
-                    .await
-                {
-                    Ok(()) => task_metrics.outcome("released"),
-                    Err(error)
-                        if workflow_task_report_is_settled(
-                            &error,
-                            &claim.task.task_id,
-                            claim.task.workflow_task_attempt,
-                            claim.task.run_id.as_deref(),
-                        ) =>
+                Err(error) => (Err(error), CoreProgress::NotStarted),
+            };
+            let decision = match replay {
+                (Ok(Some(decision)), _) => Ok(decision),
+                (Ok(None), _) => return Ok(ManagedPollOutcome::Handled),
+                (
+                    Err(Error::UnsupportedStagedWorkflowPatch {
+                        change_id,
+                        recorded_version,
+                    }),
+                    _,
+                ) => {
+                    let registration = registration.as_ref().ok_or_else(|| {
+                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                    })?;
+                    self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
+                    match registration
+                        .release_workflow(&self.client, &claim.task, &change_id, recorded_version)
+                        .await
                     {
-                        task_metrics.outcome("expired")
+                        Ok(()) => task_metrics.outcome("released"),
+                        Err(error)
+                            if workflow_task_report_is_settled(
+                                &error,
+                                &claim.task.task_id,
+                                claim.task.workflow_task_attempt,
+                                claim.task.run_id.as_deref(),
+                            ) =>
+                        {
+                            task_metrics.outcome("expired")
+                        }
+                        Err(error) => return self.abandon_claim(&claim.task.task_id, error),
                     }
-                    Err(error) => return Err(error),
+                    return Ok(ManagedPollOutcome::Handled);
                 }
-                return Ok(ManagedPollOutcome::Handled);
+                // No workflow code ran. An unconfirmed release stays a worker
+                // error and never becomes an ordinary task failure.
+                (
+                    Err(Error::UnsupportedSdkBehaviorFlag {
+                        flag_id,
+                        turn_sequence,
+                    }),
+                    CoreProgress::NotStarted,
+                ) => {
+                    let registration = registration.as_ref().ok_or_else(|| {
+                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
+                    })?;
+                    self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
+                    match registration
+                        .release_unsupported_flag(
+                            &self.client,
+                            &claim.task,
+                            &flag_id,
+                            turn_sequence,
+                        )
+                        .await
+                    {
+                        Ok(()) => task_metrics.outcome("released"),
+                        Err(error)
+                            if workflow_task_report_is_settled(
+                                &error,
+                                &claim.task.task_id,
+                                claim.task.workflow_task_attempt,
+                                claim.task.run_id.as_deref(),
+                            ) =>
+                        {
+                            task_metrics.outcome("expired")
+                        }
+                        Err(error) => return self.abandon_claim(&claim.task.task_id, error),
+                    }
+                    return Ok(ManagedPollOutcome::Handled);
+                }
+                // An interceptor failure after a completed replay, or before the
+                // replay began, fails only this workflow task; nothing is recorded.
+                // A replay dropped partway through a delivery stays uncertain.
+                (
+                    Err(error @ Error::WorkflowTaskInterceptor(_)),
+                    CoreProgress::Completed | CoreProgress::NotStarted,
+                ) => Err(error),
+                (Err(error), CoreProgress::Completed) if is_payload_replay_fault(&error) => {
+                    Err(error)
+                }
+                (Err(error), _) => return Err(error),
+            };
+            let (owner, _) = cancellation_claim(&claim.task)?;
+            if let Err(error) = &decision {
+                self.log_failed_workflow_task(&claimed_task, error);
             }
-            // An interceptor failure after a completed replay, or before the
-            // replay began, fails only this workflow task; nothing is recorded.
-            // A replay dropped partway through a delivery stays uncertain.
-            (
-                Err(error @ Error::WorkflowTaskInterceptor(_)),
-                CoreProgress::Completed | CoreProgress::NotStarted,
-            ) => Err(error),
-            (Err(error), CoreProgress::Completed) if is_payload_replay_fault(&error) => Err(error),
-            (Err(error), _) => return Err(error),
-        };
-        let (owner, _) = cancellation_claim(&claim.task)?;
-        let task_outcome = crate::metrics::workflow_task_outcome(decision.as_ref().ok());
-        let settled = completion_worker
-            .settle_workflow_task_decision(
-                &claim.task.task_id,
-                owner,
-                claim.task.workflow_task_attempt,
-                claim.task.run_id.as_deref(),
-                decision,
-                memo_updates_supported,
-                claim.sticky_snapshot.clone(),
-            )
-            .await;
-        if settled.is_ok() {
-            task_metrics.outcome(task_outcome);
-        }
-        settled
+            let task_outcome = crate::metrics::workflow_task_outcome(decision.as_ref().ok());
+            let settled = completion_worker
+                .settle_workflow_task_decision(
+                    &claim.task.task_id,
+                    owner,
+                    claim.task.workflow_task_attempt,
+                    claim.task.run_id.as_deref(),
+                    decision,
+                    memo_updates_supported,
+                    claim.sticky_snapshot.clone(),
+                )
+                .await;
+            if settled.is_ok() {
+                task_metrics.outcome(task_outcome);
+            }
+            settled
+        });
+        let claimed = self.catch_task_panic(claimed).await;
+        self.contain_workflow_task(claimed_task, claimed).await
     }
 
     async fn replay_cooperative_workflow_claim(

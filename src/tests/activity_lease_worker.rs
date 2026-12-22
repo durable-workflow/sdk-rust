@@ -1309,3 +1309,103 @@ fn other_activity_failures_have_no_lease_loss_reason() {
         .unwrap_err();
     assert_eq!(timed_out.lease_loss_reason(), None);
 }
+
+/// The first activity can't be accepted; the poll after it brings a usable one.
+fn unaccepted(
+    path: &str,
+    body: &str,
+    number: usize,
+    (status, answer): (&'static str, Value),
+) -> Option<(&'static str, String)> {
+    match (path, number) {
+        ("/api/worker/register", _) => {
+            let (status, reply) = provisional_replies(path, body, number)?;
+            let mut reply: Value = serde_json::from_str(&reply).unwrap();
+            reply["registered"] = json!(true);
+            Some((status, reply.to_string()))
+        }
+        ("/api/worker/activity-tasks/lease-task/admit", 1) => Some((status, answer.to_string())),
+        (POLL, 3..) => Some(("200 OK", json!({"task": null}).to_string())),
+        _ => provisional_replies(path, body, number),
+    }
+}
+
+async fn run_after(overrides: RequestOverride) -> (Result<()>, usize, String) {
+    let server = server(overrides);
+    let mut worker = worker(&server)
+        .max_concurrent_activity_tasks(1)
+        .poll_timeout(Duration::from_millis(10));
+    worker.register_activity("LeaseActivity", |_, _| async { Ok(json!(true)) });
+    let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
+    let _log = tracing::subscriber::set_default(log.clone());
+    let done = async {
+        while server.request_count(COMPLETE) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    let result = tokio::time::timeout(Duration::from_secs(10), worker.run_until(done))
+        .await
+        .expect("the worker completes the next activity or stops");
+    (result, server.request_count(COMPLETE), log.fields())
+}
+
+#[tokio::test]
+async fn an_activity_that_cannot_be_accepted_does_not_stop_the_worker() {
+    let cases: [(RequestOverride, &str); 3] = [
+        (
+            |path, body, number| {
+                let refusal = json!({"reason":"activity_not_admissible","message":"refused"});
+                unaccepted(path, body, number, ("422 Unprocessable Entity", refusal))
+            },
+            "activity_not_admissible",
+        ),
+        (
+            |path, body, number| {
+                unaccepted(
+                    path,
+                    body,
+                    number,
+                    ("404 Not Found", json!({"reason":"task_not_found"})),
+                )
+            },
+            "task_not_found",
+        ),
+        (
+            |path, body, number| {
+                let grant = json!({"task_id":"lease-task","activity_attempt_id":"lease-attempt",
+                    "lease_owner":"lease-worker","outcome":"admitted","attempt_number":7,
+                    "lease_expires_at":timestamp(Duration::from_secs(10)),"deadlines":{}});
+                unaccepted(path, body, number, ("200 OK", grant))
+            },
+            "invalid activity admission grant",
+        ),
+    ];
+    for (overrides, reason) in cases {
+        let (result, completions, log) = run_after(overrides).await;
+        result.expect(reason);
+        assert_eq!(completions, 1, "{reason}");
+        for expected in ["lease-task", reason] {
+            assert!(log.contains(expected), "{expected} in {log}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_admission_refused_for_the_credentials_or_the_protocol_stops_the_worker() {
+    let cases: [RequestOverride; 2] = [
+        |path, body, number| {
+            let refusal = json!({"reason":"unauthorized"});
+            unaccepted(path, body, number, ("401 Unauthorized", refusal))
+        },
+        |path, body, number| {
+            let refusal = json!({"reason":"unsupported_protocol_version",
+                "message":"unsupported","supported_version":"1.30","requested_version":"1.20"});
+            unaccepted(path, body, number, ("400 Bad Request", refusal))
+        },
+    ];
+    for overrides in cases {
+        let (result, completions, _) = run_after(overrides).await;
+        assert!(result.is_err());
+        assert_eq!(completions, 0);
+    }
+}

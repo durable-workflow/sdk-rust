@@ -1257,17 +1257,6 @@ fn assert_complete_group(
             }
             _ => return Err(invalid("scope group requires its original admitted path")),
         };
-        if path.iter().any(|entry| {
-            entry["parallel_group_mode"].as_str().unwrap_or("all") != "all"
-                || entry["parallel_group_id"]
-                    .as_str()
-                    .unwrap_or_default()
-                    .starts_with("select-calls:")
-        }) {
-            return Err(invalid(
-                "scoped selection needs its original selection proof",
-            ));
-        }
         if path[0]["parallel_group_base_sequence"].as_u64() != Some(boundary.sequence)
             || path[0]["parallel_group_size"].as_u64() != Some(boundary.sequence_span)
             || path[0]["parallel_group_index"].as_u64() != Some(sequence - boundary.sequence)
@@ -1277,7 +1266,8 @@ fn assert_complete_group(
             ));
         }
     }
-    if members.len() as u64 != boundary.sequence_span {
+    // The cancellation can also reach a group that was never scheduled.
+    if !members.is_empty() && members.len() as u64 != boundary.sequence_span {
         return Err(invalid("scope group omits an admitted member"));
     }
     Ok(())
