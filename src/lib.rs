@@ -14376,7 +14376,9 @@ impl Worker {
                 // Query replay never submits commands, so an external signal
                 // past the recorded history waits like any new command.
                 replayed_state.signal_external_workflow_supported = true;
-                replayed_state.argument_check.clone_from(&self.argument_check);
+                replayed_state
+                    .argument_check
+                    .clone_from(&self.argument_check);
                 replayed_state.child_workflow_explicit_id_supported = true;
                 // A Nexus call refused live must be refused here too, or the
                 // query would observe the run before its fallback path.
@@ -14822,7 +14824,9 @@ impl Worker {
             self.client.worker_supports_continue_as_new_target(
                 task.lease_owner.as_deref().unwrap_or(&self.worker_id),
             );
-        workflow_state.argument_check.clone_from(&self.argument_check);
+        workflow_state
+            .argument_check
+            .clone_from(&self.argument_check);
         workflow_state.signal_external_workflow_supported = self
             .signal_external_workflow_supported
             .load(Ordering::SeqCst);
@@ -21899,7 +21903,11 @@ impl ActivityCall {
                             &state.history_events,
                             (state.workflow_id.as_deref(), state.run_id.as_deref()),
                             (
-                                if self.local { "local activity" } else { "activity" },
+                                if self.local {
+                                    "local activity"
+                                } else {
+                                    "activity"
+                                },
                                 &self.activity_type,
                                 sequence,
                             ),

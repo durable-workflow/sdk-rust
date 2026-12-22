@@ -217,9 +217,8 @@ fn step_name(kind: &str, name: &str, sequence: u64) -> String {
 
 /// The error of a replay test. It shows the values and how to accept them.
 fn changed(reason: &str, step: &str, name: &str, sequence: u64, found: &[Difference]) -> Error {
-    let mut text = format!(
-        "The arguments of {step} differ from the recorded ones (recorded -> now):\n"
-    );
+    let mut text =
+        format!("The arguments of {step} differ from the recorded ones (recorded -> now):\n");
     for difference in found.iter().take(SHOWN_DIFFERENCES) {
         let _ = writeln!(
             text,
