@@ -2354,7 +2354,8 @@ impl Worker {
         let lease_deadline = task.lease_deadline;
         let metadata = task.invocation(session);
         let task = task.task;
-        let guard = ActivityClaimGuard::new(&self.client, &task, &self.worker_id)?;
+        let guard = ActivityClaimGuard::new(&self.client, &task, &self.worker_id)?
+            .claimed_until(lease_deadline);
         let _abandon_on_drop = AbandonActivityOnDrop(guard.clone());
         if guard.observe().await.is_err() {
             return Ok(ManagedPollOutcome::Handled);
@@ -2367,17 +2368,19 @@ impl Worker {
                 &mut callback_started,
                 metadata,
             );
-            tokio::pin!(invocation);
-            loop {
-                tokio::select! {
-                    biased;
-                    result = &mut invocation => break Some(result),
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
-                        if guard.observe().await.is_err() {
-                            break None;
-                        }
+            // The activity goes on while a slow Server answers.
+            let claim_lost = async {
+                loop {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    if guard.observe().await.is_err() {
+                        break;
                     }
                 }
+            };
+            tokio::select! {
+                biased;
+                result = invocation => Some(result),
+                () = claim_lost => None,
             }
         };
         // The invocation and its callback future are dropped before any receipt.
@@ -3043,6 +3046,14 @@ pub(super) struct ActivityClaimGuard {
     owner: String,
     active: Arc<AtomicBool>,
     cancellation_receipt: Arc<Mutex<Option<Value>>>,
+    claim: Arc<Mutex<ConfirmedClaim>>,
+}
+
+/// What the Server last said about a claim.
+#[derive(Debug, Default)]
+struct ConfirmedClaim {
+    until: Option<tokio::time::Instant>,
+    unanswered_since: Option<tokio::time::Instant>,
 }
 
 struct AbandonActivityOnDrop(ActivityClaimGuard);
@@ -3078,7 +3089,57 @@ impl ActivityClaimGuard {
             owner: owner.to_owned(),
             active: Arc::new(AtomicBool::new(true)),
             cancellation_receipt: Arc::new(Mutex::new(None)),
+            claim: Arc::default(),
         })
+    }
+
+    /// The end of the claim, as the Server gave it with the task.
+    pub(super) fn claimed_until(self, until: Option<tokio::time::Instant>) -> Self {
+        if let Ok(mut claim) = self.claim.lock() {
+            claim.until = until;
+        }
+        self
+    }
+
+    /// Whether the claim still holds although a request about it got no usable
+    /// answer. An outage says nothing about the claim, which holds until the
+    /// lease or deadline ends that the Server last confirmed.
+    fn outlasts(&self, error: &Error) -> bool {
+        let Ok(mut claim) = self.claim.lock() else {
+            return false;
+        };
+        let now = tokio::time::Instant::now();
+        if !self.active.load(Ordering::SeqCst)
+            || !self.client.outlasts(error)
+            || claim.until.is_none_or(|until| until <= now)
+        {
+            return false;
+        }
+        if claim.unanswered_since.is_none() {
+            claim.unanswered_since = Some(now);
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                task_id = %self.task_id,
+                %error,
+                "the Server doesn't answer for a running activity, which goes on while its claim lasts"
+            );
+        }
+        true
+    }
+
+    fn confirmed(&self, remaining: Duration) {
+        if let Ok(mut claim) = self.claim.lock() {
+            let now = tokio::time::Instant::now();
+            claim.until = now.checked_add(remaining);
+            if let Some(since) = claim.unanswered_since.take() {
+                tracing::info!(
+                    target: "durable_workflow::worker",
+                    task_id = %self.task_id,
+                    unanswered_seconds = now.saturating_duration_since(since).as_secs(),
+                    "the Server answers for a running activity again"
+                );
+            }
+        }
     }
 
     fn abandon(&self) {
@@ -3093,15 +3154,37 @@ impl ActivityClaimGuard {
             .lock()
             .map_err(|_| invalid("activity cancellation receipt lock was poisoned"))?
             .clone();
-        if let Some(receipt) = receipt {
-            self.client
-                .acknowledge_activity_cancellation(
-                    &self.task_id,
-                    &self.attempt_id,
-                    &self.owner,
-                    text(&receipt, "request_id")?,
-                )
-                .await?;
+        let Some(receipt) = receipt else {
+            return Ok(());
+        };
+        // The run waits for this confirmation until its cleanup time is over.
+        let cleanup = remaining(text(&receipt, "cleanup_deadline_at")?)?;
+        let until = tokio::time::Instant::now() + cleanup.unwrap_or_default();
+        let mut failures = 0;
+        while let Err(error) = self
+            .client
+            .acknowledge_activity_cancellation(
+                &self.task_id,
+                &self.attempt_id,
+                &self.owner,
+                text(&receipt, "request_id")?,
+            )
+            .await
+        {
+            failures += 1;
+            let delay = worker_outage_delay(failures);
+            let stopping = self
+                .client
+                .worker_storage_admission
+                .as_ref()
+                .is_some_and(|value| value.stop.load(Ordering::SeqCst));
+            if stopping
+                || !self.client.outlasts(&error)
+                || tokio::time::Instant::now() + delay >= until
+            {
+                return Err(error);
+            }
+            tokio::time::sleep(delay).await;
         }
         Ok(())
     }
@@ -3210,23 +3293,22 @@ impl ActivityClaimGuard {
                     bounds.push(text(session, "lease_expires_at")?);
                     bounds.push(text(session, "ttl_expires_at")?);
                 }
+                let mut lasts = Duration::MAX;
                 for bound in bounds {
-                    let deadline = wire_time::parse_instant(bound)
-                        .ok_or_else(|| invalid("activity deadline must include a timezone"))?;
-                    let now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map_err(|_| invalid("activity observation clock precedes the epoch"))?;
-                    if !u128::try_from(deadline.as_millisecond())
-                        .is_ok_and(|millis| millis > now.as_millis())
-                    {
-                        return Err(invalid("activity ownership or execution deadline elapsed"));
-                    }
+                    lasts = lasts.min(remaining(bound)?.ok_or_else(|| {
+                        invalid("activity ownership or execution deadline elapsed")
+                    })?);
                 }
-                self.boundary()
+                self.boundary()?;
+                self.confirmed(lasts);
+                Ok(())
             });
-        result.map_err(|error| {
+        result.or_else(|error| {
+            if self.outlasts(&error) {
+                return Ok(());
+            }
             self.abandon();
-            Error::ActivityExecutionAbandoned(error.to_string())
+            Err(Error::ActivityExecutionAbandoned(error.to_string()))
         })
     }
 
@@ -3269,13 +3351,40 @@ impl ActivityClaimGuard {
             }
             serde_json::from_value(value).map_err(Error::from)
         }).await.map_err(|_| Error::Timeout).and_then(|result| result);
-        let response = result.map_err(|error| {
+        let response = result.or_else(|error| {
+            if self.outlasts(&error) {
+                return Ok(ActivityHeartbeatResponse {
+                    cancel_requested: false,
+                    heartbeat_recorded: false,
+                    can_continue: Some(true),
+                    reason: None,
+                    run_closed_reason: None,
+                    run_closed_at: None,
+                    lease_expires_at: None,
+                    last_heartbeat_at: None,
+                });
+            }
             self.abandon();
-            Error::ActivityExecutionAbandoned(error.to_string())
+            Err(Error::ActivityExecutionAbandoned(error.to_string()))
         })?;
         self.observe().await?;
         Ok(response)
     }
+}
+
+/// The time until `bound`, or `None` when it is over.
+fn remaining(bound: &str) -> Result<Option<Duration>> {
+    let deadline = wire_time::parse_instant(bound)
+        .ok_or_else(|| invalid("activity deadline must include a timezone"))?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(|_| invalid("activity observation clock precedes the epoch"))?;
+    let millis = i128::from(deadline.as_millisecond())
+        - i128::try_from(now.as_millis()).unwrap_or(i128::MAX);
+    Ok(u64::try_from(millis)
+        .ok()
+        .filter(|millis| *millis > 0)
+        .map(Duration::from_millis))
 }
 
 pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {
