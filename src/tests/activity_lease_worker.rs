@@ -1349,8 +1349,9 @@ fn lease_loss_reason_names_released_and_server_settled_attempts() {
         "lost"
     );
 
-    let revoked = failure_from(json!({"exception":{"class":lease_class,
-        "properties":{"failure_reason":"worker_deregistered"}}}));
+    // durable-workflow/server#2114: the Server names no PHP class.
+    let revoked = failure_from(json!({"exception_type":"activity_lease_expired",
+        "failure_category":"internal","failure_reason":"worker_deregistered"}));
     assert_eq!(
         revoked.lease_loss_reason(),
         Some(LeaseLossReason::WorkerDeregistered)
@@ -1360,7 +1361,7 @@ fn lease_loss_reason_names_released_and_server_settled_attempts() {
         "worker_deregistered"
     );
 
-    let bare = failure_from(json!({"exception":{"class":lease_class,"message":"lost"}}));
+    let bare = failure_from(json!({"exception_class":lease_class,"message":"lost"}));
     assert_eq!(
         bare.lease_loss_reason(),
         Some(LeaseLossReason::LeaseExpired)
@@ -1372,12 +1373,25 @@ fn other_activity_failures_have_no_lease_loss_reason() {
     let application = failure_from(json!({"exception_type":"PaymentDeclined",
         "exception_class":"payments.PaymentDeclined","message":"declined"}));
     assert_eq!(application.lease_loss_reason(), None);
-    // A failure_reason alone does not make an application failure a lease loss.
-    let stray = failure_from(json!({"exception_type":"Custom","failure_reason":"lease_expired"}));
-    assert_eq!(stray.lease_loss_reason(), None);
+    // An activity can choose its exception, but not the event's failure_reason.
+    let lease_class = "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
+    for payload in [
+        json!({"exception_type":"activity_lease_expired"}),
+        json!({"exception_type":"Custom","exception":{"failure_reason":"lease_expired"}}),
+        json!({"exception_type":"Custom",
+            "exception":{"properties":{"failure_reason":"lease_expired"}}}),
+        json!({"exception":{"class":lease_class}}),
+        json!({"exception_class":lease_class,"failure_reason":"something_else"}),
+    ] {
+        assert_eq!(
+            failure_from(payload.clone()).lease_loss_reason(),
+            None,
+            "{payload}"
+        );
+    }
     let event = HistoryEvent {
         event_type: "ActivityTimedOut".into(),
-        payload: json!({"timeout_kind":"start_to_close"}),
+        payload: json!({"timeout_kind":"start_to_close","failure_reason":"lease_expired"}),
         raw: HashMap::new(),
     };
     let timed_out = activity_outcome(&event, DEFAULT_CODEC, None)

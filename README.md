@@ -944,7 +944,8 @@ of the lease is left (at most 1 s), nothing is sent and the Server records
 `lease_expired`, so one attempt never runs twice. A Server refusal such as
 `lease_expired` ends the claim without a release. In workflow code,
 `ActivityFailure::lease_loss_reason()` reports `WorkerLost`, `LeaseExpired` or
-`WorkerDeregistered`.
+`WorkerDeregistered`. The last two come from the `failure_reason` that the Server
+records with the failure. Code that an activity runs can't set it.
 
 Runtime lease pings do not record application progress or satisfy a configured
 heartbeat timeout. Continue calling `ctx.heartbeat(...)` for real progress; only

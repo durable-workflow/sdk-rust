@@ -27,6 +27,13 @@ arguments on purpose, accept it with
 - Arguments of a signal to another workflow are compared by the same rules: `2`
   equals `2.0`, and a null field equals a missing one. The error names the places
   that differ and no longer contains the values.
+- `ActivityFailure::lease_loss_reason` recognizes a lost worker by the
+  `failure_reason` that the Server records, no longer by the name of an exception
+  class. The reason is also in the new field `ActivityFailure::failure_reason`. A
+  `failure_reason` inside `exception` no longer counts, so a test that builds such
+  a failure sets the new field. A history that has only the class name is still
+  recognized
+  ([server#2114](https://github.com/durable-workflow/server/issues/2114)).
 
 ## [6.10.1] - 2026-12-22
 

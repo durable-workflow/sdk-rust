@@ -2215,6 +2215,11 @@ pub struct ActivityFailure {
     pub exception_class: Option<String>,
     pub code: Option<Value>,
     pub exception: Option<Value>,
+    /// The reason the Server recorded beside the exception, such as
+    /// `lease_expired`. A failure that an activity reports has none.
+    pub failure_reason: Option<String>,
+    /// `exception_class` came from the exception, not from the event itself.
+    pub(crate) class_from_exception: bool,
 }
 
 /// An application-authored cause recorded with a remote activity failure.
@@ -2231,8 +2236,7 @@ pub struct ActivityFailureCause<'a> {
 pub enum LeaseLossReason {
     /// The Server settled the attempt because its lease expired.
     LeaseExpired,
-    /// The Server settled the attempt because its worker deregistered. Only
-    /// reported when the recorded exception carries that `failure_reason`.
+    /// The Server settled the attempt because its worker deregistered.
     WorkerDeregistered,
     /// The worker released the attempt because it could not renew the lease.
     WorkerLost,
@@ -2255,7 +2259,7 @@ impl std::fmt::Display for LeaseLossReason {
     }
 }
 
-/// `exception_class` the Server records when it settles a lost activity lease.
+/// `exception_class` in older histories for an attempt that lost its lease.
 const ACTIVITY_LEASE_EXPIRED_CLASS: &str =
     "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
 
@@ -2276,29 +2280,27 @@ impl ActivityFailure {
     ///
     /// `WorkerLost` means a worker released the attempt (`exception_type`
     /// `worker_lost`) because it could not keep the lease. A lease the Server
-    /// settled (`ActivityLeaseExpiredException`) reports the Server's recorded
-    /// `failure_reason`: `WorkerDeregistered`, or `LeaseExpired` by default.
-    /// The Server records that reason beside the exception in the history
-    /// payload; replay copies it into `exception.failure_reason`, so this
-    /// works without a new field. Whether to retry is the retry policy's
-    /// choice; the default policy is unchanged.
+    /// settled reports the `failure_reason` the Server recorded: `LeaseExpired`
+    /// or `WorkerDeregistered`. An older history without that reason names only
+    /// an exception class and reports `LeaseExpired`. Whether to retry is the
+    /// retry policy's choice; the default policy is unchanged.
     pub fn lease_loss_reason(&self) -> Option<LeaseLossReason> {
         if self.exception_type.as_deref() == Some(activity_lease::authority::WORKER_LOST_TYPE) {
             return Some(LeaseLossReason::WorkerLost);
         }
-        if self.exception_class.as_deref() != Some(ACTIVITY_LEASE_EXPIRED_CLASS) {
+        if self.kind != ActivityFailureKind::Failed {
             return None;
         }
-        let recorded = self.exception.as_ref().and_then(|exception| {
-            exception
-                .get("failure_reason")
-                .or_else(|| exception.get("properties")?.get("failure_reason"))
-                .and_then(Value::as_str)
-        });
-        Some(match recorded {
-            Some("worker_deregistered") => LeaseLossReason::WorkerDeregistered,
-            _ => LeaseLossReason::LeaseExpired,
-        })
+        // Only the Server writes `failure_reason`. An activity can choose any
+        // exception type and fill the exception, so neither proves anything.
+        match self.failure_reason.as_deref() {
+            Some("lease_expired") => Some(LeaseLossReason::LeaseExpired),
+            Some("worker_deregistered") => Some(LeaseLossReason::WorkerDeregistered),
+            Some(_) => None,
+            None => (!self.class_from_exception
+                && self.exception_class.as_deref() == Some(ACTIVITY_LEASE_EXPIRED_CLASS))
+            .then_some(LeaseLossReason::LeaseExpired),
+        }
     }
 }
 
@@ -26086,9 +26088,8 @@ fn activity_outcome(
         .get("exception")
         .filter(|value| !value.is_null())
         .cloned();
-    // A Server-settled lease loss records `failure_reason` beside the
-    // exception. Carry it in the exception descriptor so that
-    // `ActivityFailure::lease_loss_reason` can read it without a new field.
+    // Older histories: workflow code may read the reason of a lost lease from
+    // the exception, so it stays there for the old exception class.
     if payload_string(payload, "exception_class").as_deref() == Some(ACTIVITY_LEASE_EXPIRED_CLASS) {
         if let Some(reason) = payload_string(payload, "failure_reason") {
             match &mut exception {
@@ -26158,6 +26159,8 @@ fn activity_outcome(
             .get("code")
             .filter(|value| !value.is_null())
             .cloned(),
+        failure_reason: payload_string(payload, "failure_reason"),
+        class_from_exception: payload_string(payload, "exception_class").is_none(),
         exception,
     })))
 }
