@@ -1,9 +1,13 @@
 import importlib.util
+from html import unescape
 import json
 from pathlib import Path
+import re
+import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).parent))
 spec = importlib.util.spec_from_file_location("docs_identity", Path(__file__).with_name("prepare-docs-identity.py"))
 identity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(identity)
@@ -14,7 +18,7 @@ class DocumentationIdentity(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / "index.html").write_text('<html><head></head><body><!-- dw:header --><main id="main-content"><strong>Stable release</strong><a href="https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs">Example</a></main><!-- dw:footer --></body></html>')
+        (self.root / "index.html").write_text('<html><head></head><body><!-- dw:header --><main id="main-content"><strong>Release</strong><pre><!-- dw:example --></pre><a href="https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs">Example</a></main><!-- dw:footer --></body></html>')
         self.api = self.root / "api.html"
         self.content = '<nav class="sidebar"><a href="#method.example">Method</a></nav><main><rustdoc-search></rustdoc-search><h1 id="method.example">Example API</h1><pre>fn example()</pre></main>'
         self.api.write_text('<html><head><meta name="generator" content="rustdoc"></head><body class="rustdoc mod">' + self.content + '</body></html>')
@@ -37,9 +41,20 @@ class DocumentationIdentity(unittest.TestCase):
         (self.root / "__build.json").write_text(json.dumps({'version':'4.12.0', 'source_revision':revision}))
         identity.prepare(self.root)
         html = (self.root / "index.html").read_text()
-        self.assertIn('Stable release 4.12.0</strong>', html)
+        self.assertIn('Release 4.12.0</strong>', html)
         self.assertIn('/blob/' + revision + '/examples/', html)
         self.assertNotIn('/blob/main/examples/', html)
+
+    def test_the_page_shows_the_marked_lines_of_the_example(self):
+        identity.prepare(self.root)
+        code = identity.excerpt(identity.EXAMPLE.read_text())
+        self.assertTrue(12 <= len(code.splitlines()) <= 18, code)
+        self.assertLessEqual(max(map(len, code.splitlines())), 68)
+        page = (self.root / 'index.html').read_text()
+        shown = re.sub(r'<[^>]+>', '', page.split('<pre>')[1].split('</pre>')[0])
+        self.assertEqual(unescape(shown), code + '\n')
+        with self.assertRaisesRegex(ValueError, 'homepage:start'):
+            identity.excerpt('fn main() {}')
 
     def test_go_link_in_landing_and_api_navigation(self):
         identity.prepare(self.root)

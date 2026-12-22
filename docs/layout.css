@@ -7,7 +7,7 @@
 body.dw-landing { margin: 0; background: var(--dw-paper); color: var(--dw-ink); font: 400 16px/1.5 var(--dw-font-body); }
 .dw-landing a, .dw-site-header a, .dw-site-footer a { color: inherit; }
 .dw-landing :is(h1,h2,h3), .dw-brand__name { font-family: var(--dw-font-display); font-weight: 600; }
-.dw-landing h1 { margin: 0; max-width: 760px; font-size: 64px; line-height: 1.05; letter-spacing: -0.03em; }
+.dw-landing h1 { margin: 0; max-width: 760px; font-size: 60px; line-height: 1.05; letter-spacing: -0.03em; }
 .dw-landing h2 { margin: 0; font-size: 36px; line-height: 1.2; letter-spacing: -0.02em; }
 .dw-landing h3 { margin: 0; font-size: 20px; line-height: 1.3; }
 .dw-sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; border: 0; }
@@ -43,6 +43,17 @@ body.dw-landing { margin: 0; background: var(--dw-paper); color: var(--dw-ink); 
 .dw-nav-start { padding-inline: 16px; font-size: 14px; }
 .dw-landing main { display: flex; flex-direction: column; gap: 80px; width: 100%; max-width: 1200px; margin: 0 auto; padding: 72px 24px 96px; min-width: 0; }
 .dw-page-heading { display: flex; flex-direction: column; align-items: flex-start; gap: 22px; max-width: 760px; }
+.dw-hero { display: grid; grid-template-columns: minmax(0,1fr) minmax(0,580px); gap: 32px; align-items: center; }
+.dw-example { display: grid; gap: 12px; min-width: 0; }
+.dw-example figure { margin: 0; }
+.dw-example figcaption { padding: 10px 14px; border-bottom: 1px solid #26302c; font: 400 12px/1.5 var(--dw-font-mono); }
+.dw-landing .dw-example figcaption a { color: var(--dw-code-muted); text-decoration: none; }
+.dw-landing .dw-example figcaption a:hover { color: var(--dw-code-foreground); text-decoration: underline; }
+.dw-example figure pre { padding: 14px; line-height: 1.6; font-variant-ligatures: none; white-space: pre-wrap; overflow-wrap: anywhere; tab-size: 4; }
+.dw-code-line { display: block; padding-left: calc((var(--indent) + 4) * 1ch); text-indent: calc((var(--indent) + 4) * -1ch); }
+.dw-code-comment { color: var(--dw-code-muted); }
+.dw-code-keyword { color: #5fe0a6; }
+.dw-code-string { color: #f2bf58; }
 .dw-kicker { margin: 0; color: var(--dw-action); font: 500 12px/1.5 var(--dw-font-mono); letter-spacing: 0.08em; text-transform: uppercase; }
 .dw-kicker--muted { color: var(--dw-muted); }
 .dw-page-heading > [data-landing-lead] { margin: 0; color: var(--dw-ink-2); font-size: 19px; line-height: 1.55; }
@@ -120,6 +131,7 @@ body.rustdoc.dw-reference pre code { background: transparent; color: var(--dw-co
 .dw-cloud-promotion__links { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
 .dw-cloud-promotion__action { display: inline-flex; align-items: center; min-height: 44px; padding: 10px 16px; border: 1px solid var(--dw-action); border-radius: 6px; color: var(--dw-action); font-weight: 600; text-decoration: none; }
 @media (max-width:1000px) {
+  .dw-hero { grid-template-columns: minmax(0,1fr); }
   .dw-primary-nav { order: 2; flex-basis: 100%; justify-content: center; }
   .dw-nav { justify-content: space-between; gap: 4px 20px; }
   .dw-steps { grid-template-columns: 1fr; }
@@ -150,6 +162,7 @@ body.rustdoc.dw-reference pre code { background: transparent; color: var(--dw-co
   .dw-primary-nav { gap: 2px 18px; justify-content: space-between; }
   .dw-landing main { padding-inline: 16px; }
   .dw-landing h1 { font-size: 44px; }
+  .dw-example figure pre { padding: 12px; font-size: 11px; }
   .dw-actions { width: 100%; flex-direction: column; }
   .dw-steps li, .dw-runtime-cards article { padding: 20px; }
   .dw-footer-columns { padding: 32px 16px 24px; gap: 28px 20px; }
