@@ -26,7 +26,7 @@ workflow in the namespace, open or closed. Otherwise the parent waits with the e
 `child_workflow_id_unavailable` in the worker's log.
 
 Changing the ID for runs that already started the child breaks their replay. Use a
-[patch](super::versioning) for that.
+[patch](crate::guide::versioning) for that.
 
 ## Signal another workflow
 

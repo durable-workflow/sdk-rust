@@ -44,7 +44,7 @@ assert!(report.completed); // A running snapshot can remain durably pending.
 No activity runs. If a step changed, you get
 [`Error::NonDeterministicReplay`](crate::Error::NonDeterministicReplay) with the step, what
 was expected and, for a plain call, the line in your code. A step beyond the end of the
-history also fails. To accept your own change, use a [patch](super::versioning).
+history also fails. To accept your own change, use a [patch](crate::guide::versioning).
 
 The arguments of activities and signals are compared as well:
 
@@ -59,7 +59,7 @@ changed the arguments on purpose, name the activity:
 
 A running worker can compare them too. `worker.changed_arguments(ChangedArguments::Warn)`
 logs a difference and goes on. `ChangedArguments::Block` holds the run until you deploy code
-that fits and [repair](super::operations) it. The default is `Off`.
+that fits and [repair](crate::guide::operations) it. The default is `Off`.
 
 ## Code that replays
 
