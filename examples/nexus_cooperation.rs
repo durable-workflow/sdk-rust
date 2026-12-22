@@ -77,7 +77,7 @@ async fn main() -> Result<()> {
             "NEXUS_ROLE must be caller or target".into(),
         ));
     }
-    worker.run_until(shutdown()).await
+    worker.run_until(durable_workflow::stop_signal()).await
 }
 
 async fn run_caller(
@@ -176,21 +176,4 @@ fn admission_options(
         .idempotency_key(key);
     options.target_namespace = target_namespace.map(str::to_owned);
     Ok(options)
-}
-
-async fn shutdown() {
-    #[cfg(unix)]
-    {
-        let mut terminate =
-            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
-                .expect("install SIGTERM handler");
-        tokio::select! {
-            _ = tokio::signal::ctrl_c() => {},
-            _ = terminate.recv() => {},
-        }
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = tokio::signal::ctrl_c().await;
-    }
 }

@@ -2,7 +2,8 @@
 //!
 //! A mistyped workflow type, activity type or task queue otherwise looks like a
 //! slow run. durable-workflow/.github#921 holds the rule and the texts that all
-//! SDKs share.
+//! SDKs share. A wait also outlasts an outage of the Server
+//! (durable-workflow/.github#928).
 
 use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
@@ -11,11 +12,16 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::console::without_subscriber;
-use crate::{path_segment, Client, RequestProtocol, Result};
+use crate::{
+    path_segment, Client, Error, RequestProtocol, Result, WorkflowTerminalKind,
+    WorkflowTerminalOutcome,
+};
 
 const WARN_AFTER: [Duration; 2] = [Duration::from_secs(5), Duration::from_secs(30)];
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(5);
 const MOST_NAMED_TYPES: usize = 10;
+const FIRST_OUTAGE_DELAY: Duration = Duration::from_millis(500);
+const LONGEST_OUTAGE_DELAY: Duration = Duration::from_secs(5);
 
 /// The delay after `last`. Delays are short at first, so that the result of a
 /// short run arrives when it ends.
@@ -157,6 +163,95 @@ impl<'a> WaitingRun<'a> {
                 REQUEST_TIMEOUT,
             )
             .await
+    }
+}
+
+/// The delay that the Server names, if it didn't answer or can't answer now.
+fn unanswered(error: &Error) -> Option<Duration> {
+    let (status, body) = match error {
+        Error::Transport(error) => {
+            return (error.is_timeout()
+                || error.is_connect()
+                || error.is_request()
+                || error.is_body())
+            .then_some(Duration::ZERO);
+        }
+        Error::Http { status, body } => (status.as_u16(), serde_json::from_str(body).ok()),
+        Error::Protocol(failure) => (failure.status, Some(failure.body.clone())),
+        _ => return None,
+    };
+    let named = body
+        .as_ref()
+        .and_then(|body: &Value| body.get("retry_after_seconds"))
+        .and_then(Value::as_u64)
+        .unwrap_or_default();
+    matches!(status, 429 | 502..=504).then(|| Duration::from_secs(named))
+}
+
+/// Repeats the reads of one waiting call until the Server answers again or the
+/// caller's timeout is over.
+pub(crate) struct Outage<'a> {
+    workflow_id: &'a str,
+    started: Instant,
+    timeout: Duration,
+    answered: Instant,
+    delay: Option<Duration>,
+}
+
+impl<'a> Outage<'a> {
+    pub(crate) fn new(workflow_id: &'a str, timeout: Duration) -> Self {
+        let now = Instant::now();
+        Self {
+            workflow_id,
+            started: now,
+            timeout,
+            answered: now,
+            delay: None,
+        }
+    }
+
+    /// The Server answered.
+    pub(crate) fn over(&mut self) {
+        self.answered = Instant::now();
+        self.delay = None;
+    }
+
+    /// Wait before the next read, or return the error that ends the wait.
+    pub(crate) async fn outlast(&mut self, error: Error, run_id: Option<&str>) -> Result<()> {
+        let Some(named) = unanswered(&error) else {
+            return Err(error);
+        };
+        let left = self.timeout.saturating_sub(self.started.elapsed());
+        if left.is_zero() {
+            let away = self.answered.elapsed().as_secs_f64().round();
+            return Err(Error::WorkflowTimedOut(Box::new(WorkflowTerminalOutcome {
+                kind: WorkflowTerminalKind::TimedOut,
+                workflow_id: self.workflow_id.to_owned(),
+                run_id: run_id.map(str::to_owned),
+                reason: "result_wait_timeout".to_owned(),
+                failure_category: Some("client_timeout".to_owned()),
+                failure_id: None,
+                exception_type: None,
+                exception_class: None,
+                non_retryable: None,
+                message: Some(format!("the Server hasn't answered for {away} s: {error}")),
+                exception: None,
+                raw: Value::Null,
+            })));
+        }
+        if self.delay.is_none() {
+            let workflow_id = self.workflow_id;
+            tracing::warn!(target: "durable_workflow::client", "workflow \"{workflow_id}\": the Server doesn't answer, the client keeps asking: {error}");
+            without_subscriber(|| {
+                format!("workflow \"{workflow_id}\": the Server doesn't answer, the client keeps asking: {error}")
+            });
+        }
+        let delay = self.delay.map_or(FIRST_OUTAGE_DELAY, |last| {
+            (last * 2).min(LONGEST_OUTAGE_DELAY)
+        });
+        self.delay = Some(delay);
+        tokio::time::sleep(delay.max(named).min(left)).await;
+        Ok(())
     }
 }
 
@@ -320,6 +415,81 @@ mod tests {
             times(60_000),
             [(at(5_000), true), (at(30_000), true), (at(59_000), false)]
         );
+    }
+
+    /// Answers one connection per status; 0 closes it without an answer, and
+    /// the last status answers every further one.
+    fn server(answers: &'static [u16]) -> String {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        let address = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            for (index, connection) in listener.incoming().enumerate() {
+                let mut connection = connection.expect("connection");
+                let status = answers[index.min(answers.len() - 1)];
+                let mut request = [0; 4096];
+                let _ = connection.read(&mut request);
+                if status == 0 {
+                    continue;
+                }
+                let body = if status == 200 {
+                    r#"{"workflow_id":"order","run_id":"run","workflow_type":"flow","status":"completed"}"#
+                } else {
+                    r#"{"reason":"storage_unavailable"}"#
+                };
+                let _ = write!(
+                    connection,
+                    "HTTP/1.1 {status} Status\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+            }
+        });
+        format!("http://{address}")
+    }
+
+    async fn wait(answers: &'static [u16], timeout: Duration) -> Result<Value> {
+        let options = crate::WorkflowResultOptions {
+            timeout,
+            ..crate::WorkflowResultOptions::default()
+        };
+        let handle = Client::new(server(answers))
+            .expect("client")
+            .workflow_handle("order", Some("run".to_owned()));
+        handle.result_selected_run(options).await
+    }
+
+    #[tokio::test]
+    async fn a_waiting_client_outlasts_an_outage() {
+        let result = wait(&[503, 0, 502, 200], Duration::from_secs(20)).await;
+        assert!(result.is_ok(), "{result:?}");
+    }
+
+    #[tokio::test]
+    async fn the_error_at_the_timeout_says_how_long_the_server_was_away() {
+        let error = wait(&[504], Duration::from_millis(1_200))
+            .await
+            .expect_err("the Server stays away");
+        let Error::WorkflowTimedOut(outcome) = &error else {
+            panic!("{error:?}");
+        };
+        let message = outcome.message.as_deref().unwrap_or_default();
+        assert!(
+            message.starts_with("the Server hasn't answered for 1 s: http 504"),
+            "{message}"
+        );
+    }
+
+    #[tokio::test]
+    async fn another_answer_ends_the_wait() {
+        for status in [401_u16, 403, 404, 500] {
+            let answers: &'static [u16] = Box::leak(Box::new([503, status]));
+            let started = Instant::now();
+            let error = wait(answers, Duration::from_secs(20))
+                .await
+                .expect_err("refused");
+            assert!(started.elapsed() < Duration::from_secs(5), "{status}");
+            assert!(!matches!(error, Error::WorkflowTimedOut(_)), "{error:?}");
+        }
     }
 
     #[test]
