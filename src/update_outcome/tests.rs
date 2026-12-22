@@ -105,6 +105,7 @@ fn pending_receipt() -> Value {
 async fn waiting_for_the_outcome_outlasts_an_outage() {
     let away = || (503, json!({"reason": "storage_unavailable"}));
     let (client, requests) = server(vec![
+        away(),
         cluster(),
         away(),
         (

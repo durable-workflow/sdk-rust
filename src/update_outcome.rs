@@ -315,8 +315,6 @@ impl Client {
                 "an update outcome read needs the update id".to_string(),
             ));
         }
-        self.require_update_outcome_reads().await?;
-
         let mut outage = Outage::new(
             format!("update {update_id}"),
             wait_timeout_seconds.map_or(LONGEST_OUTAGE, Duration::from_secs),
@@ -356,6 +354,7 @@ impl Client {
         wait_for: UpdateWaitStage,
         wait_timeout_seconds: Option<u64>,
     ) -> Result<Value> {
+        self.require_update_outcome_reads().await?;
         let mut query = Vec::new();
         if wait_for == UpdateWaitStage::Completed {
             query.push(format!("wait_for={}", wait_for.as_str()));
