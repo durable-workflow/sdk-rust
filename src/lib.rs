@@ -10657,6 +10657,9 @@ pub struct Worker {
     recover_transient_outages: bool,
     run_stop: Option<Arc<AtomicBool>>,
     drain_deadline: Option<Arc<OnceLock<tokio::time::Instant>>>,
+    /// Set before `run_stop` when the worker stops but the Server still takes
+    /// the results of the activities it runs.
+    finish_activities: Arc<AtomicBool>,
     heartbeat_observer: Option<WorkerHeartbeatObserver>,
     cooperative_cancellation_enabled: bool,
     nexus_cooperative_cancellation_enabled: bool,
@@ -10729,6 +10732,7 @@ impl Worker {
             recover_transient_outages: true,
             run_stop: None,
             drain_deadline: None,
+            finish_activities: Arc::default(),
             heartbeat_observer: None,
             cooperative_cancellation_enabled: false,
             nexus_cooperative_cancellation_enabled: false,
@@ -12223,6 +12227,11 @@ impl Worker {
     /// An error or a panic in one workflow or activity task fails only that
     /// task. The worker logs the workflow, the run and the error, and keeps
     /// polling. A build with `panic = "abort"` still ends at a panic.
+    ///
+    /// When the Server no longer accepts the worker's registration, for example
+    /// because another process registered the same worker ID, the worker takes
+    /// no more tasks. Its running activities finish and report first, however
+    /// long they take, and then this returns the error.
     pub async fn run(&self) -> Result<()> {
         self.run_until(std::future::pending::<()>()).await
     }
@@ -12278,6 +12287,7 @@ impl Worker {
         let mut worker = self.with_storage_admission(Arc::clone(&stop));
         worker.run_stop = Some(Arc::clone(&stop));
         worker.drain_deadline = Some(Arc::clone(&drain_deadline));
+        worker.finish_activities = Arc::default();
         let run = worker.run_with_storage_admission(Arc::clone(&stop), on_registered);
         tokio::pin!(run);
         tokio::pin!(shutdown);
@@ -12293,14 +12303,35 @@ impl Worker {
 
     async fn wait_for_poller_drain_end(&self, stop: &AtomicBool, abort_on_worker_error: bool) {
         wait_for_worker_stop(stop).await;
-        if let Some(deadline) = self
-            .drain_deadline
-            .as_ref()
-            .and_then(|deadline| deadline.get())
+        loop {
+            if let Some(deadline) = self
+                .drain_deadline
+                .as_ref()
+                .and_then(|deadline| deadline.get())
+            {
+                return tokio::time::sleep_until(*deadline).await;
+            }
+            if abort_on_worker_error && !self.finish_activities.load(Ordering::SeqCst) {
+                return;
+            }
+            // A shutdown can still begin, and then sets the deadline.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
+    /// Let running activities finish and report before the worker ends with
+    /// `error`, if it only lost its registration (sdk-rust#638). Call this
+    /// before setting `run_stop`.
+    fn keep_activities_after(&self, error: &Error) {
+        if task_containment::registration_lost(error)
+            && !self.finish_activities.swap(true, Ordering::SeqCst)
         {
-            tokio::time::sleep_until(*deadline).await;
-        } else if !abort_on_worker_error {
-            std::future::pending::<()>().await;
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                worker_id = %self.worker_id,
+                task_queue = %self.task_queue,
+                "the worker takes no more tasks; it ends when its running activities have reported"
+            );
         }
     }
 
@@ -13385,7 +13416,9 @@ impl Worker {
                 .filter(|_| !storage_refused);
             if !worker_error_is_transient(&error)
                 || self.retry_policy.max_retries == 0
-                || (stopping && drain_deadline.is_none())
+                || (stopping
+                    && drain_deadline.is_none()
+                    && !self.finish_activities.load(Ordering::SeqCst))
             {
                 return Err(error);
             }
@@ -13783,6 +13816,7 @@ impl Worker {
             };
             match outcome {
                 Ok(ManagedPollOutcome::Stop) => {
+                    self.finish_activities.store(true, Ordering::SeqCst);
                     stop.store(true, Ordering::SeqCst);
                     break;
                 }
@@ -13809,6 +13843,7 @@ impl Worker {
     }
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {
+        self.keep_activities_after(error);
         if let Some(status) = authentication_status(error) {
             tracing::error!(
                 target: "durable_workflow::worker",
@@ -26722,6 +26757,7 @@ mod tests {
     mod continue_as_new_target;
     mod cooperative_cancellation;
     mod external_signal;
+    mod finish_activities;
     mod formal_compensation;
     mod history_transaction_limit;
     mod interceptors;
