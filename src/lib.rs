@@ -8241,10 +8241,20 @@ fn workflow_task_report_is_settled(
         return false;
     }
 
-    let Some(run_id) = run_id else {
+    let Ok(body) = serde_json::from_str::<Value>(body) else {
         return false;
     };
-    let Ok(body) = serde_json::from_str::<Value>(body) else {
+    // The run went on after the history that this task was delivered, so the
+    // Server recorded nothing and put the task back in its queue (#647).
+    if matches!(
+        body.get("reason").and_then(Value::as_str),
+        Some("update_queued_behind_wake" | "signal_queued_behind_selection")
+    ) && body.get("recorded").and_then(Value::as_bool) == Some(false)
+        && body.get("task_id").and_then(Value::as_str) == Some(task_id)
+    {
+        return true;
+    }
+    let Some(run_id) = run_id else {
         return false;
     };
 
