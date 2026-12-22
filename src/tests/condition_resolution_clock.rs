@@ -738,7 +738,7 @@ fn three_waits_distinguish_signals_seen_before_and_during_the_prior_lease() {
                 };
                 let ((first, second, third), timer) =
                     futures_util::future::join(waits, timers).await;
-                (first?, second?, third?, timer?);
+                let _ = (first?, second?, third?, timer?);
                 Ok(Value::Null)
             });
         },

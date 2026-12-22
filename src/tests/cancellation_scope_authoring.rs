@@ -38,6 +38,12 @@ fn context(history: Vec<HistoryEvent>) -> WorkflowContext {
     }
 }
 
+fn refusal(ctx: &WorkflowContext) -> Error {
+    ctx.take_payload_binding_fault()
+        .unwrap()
+        .expect("a refused step")
+}
+
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
     let mut cx = TaskContext::from_waker(noop_waker_ref());
     Pin::new(future).poll(&mut cx)
@@ -71,9 +77,11 @@ fn cancellation_scope_authoring_default_context_refuses_before_body() {
         #[allow(unreachable_code)]
         Ok(())
     }));
+    // The task fails. The workflow's code doesn't get the refusal.
+    assert!(poll(&mut scope).is_pending());
     assert!(matches!(
-        poll(&mut scope),
-        Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable))
+        refusal(&ctx),
+        Error::CancellationScopeExecutionUnavailable
     ));
 }
 
@@ -284,16 +292,16 @@ fn cancellation_scope_authoring_admits_waits_only_when_the_server_lists_them() {
     ctx.state.lock().unwrap().cancellation_scopes =
         Some(ScopeCapability::native_v1().without_wait_members());
     let (mut signal, mut condition) = waits(&scoped);
-    assert!(matches!(
-        poll(&mut signal),
-        Poll::Ready(Err(Error::CancellationScopeMemberRefused(detail)))
-            if detail.contains("signal_wait")
-    ));
-    assert!(matches!(
-        poll(&mut condition),
-        Poll::Ready(Err(Error::CancellationScopeMemberRefused(detail)))
-            if detail.contains("condition_wait")
-    ));
+    assert!(poll(&mut signal).is_pending());
+    assert!(
+        matches!(refusal(&ctx), Error::CancellationScopeMemberRefused(detail)
+        if detail.contains("signal_wait"))
+    );
+    assert!(poll(&mut condition).is_pending());
+    assert!(
+        matches!(refusal(&ctx), Error::CancellationScopeMemberRefused(detail)
+        if detail.contains("condition_wait"))
+    );
     assert!(ctx.take_commands().unwrap().is_empty());
     // Native 3.63.0 lists both.
     ctx.state.lock().unwrap().cancellation_scopes = Some(ScopeCapability::native_v1());
@@ -312,45 +320,6 @@ fn cancellation_scope_authoring_admits_waits_only_when_the_server_lists_them() {
             .get(crate::replay_clock::resolution::POLICY_FIELD)
             .is_none());
     }
-}
-
-/// A scoped wait that history doesn't record was refused when the run
-/// executed (before Native 3.63.0): replay refuses it again rather than
-/// reporting a changed workflow, also on a Server that now lists waits.
-#[test]
-fn cancellation_scope_authoring_replays_a_recorded_wait_refusal() {
-    let history = vec![
-        started(),
-        opening(1, "outer", "root", false, 2),
-        event(
-            "TimerScheduled",
-            json!({"sequence":2,"timer_id":"timer-one","delay_seconds":1,"cancellation_scope_id":"outer"}),
-            3,
-        ),
-    ];
-    let ctx = context(history);
-    ctx.state.lock().unwrap().cancellation_scopes =
-        Some(crate::cancellation_scope_capability::ScopeCapability::native_v1());
-    let mut scope = Box::pin(ctx.cancellation_scope(false, |scoped| async move { Ok(scoped) }));
-    let Poll::Ready(Ok(scoped)) = poll(&mut scope) else {
-        panic!("scope must replay");
-    };
-    let mut signal = scoped.wait_signal("resume");
-    assert!(matches!(
-        poll(&mut signal),
-        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
-    ));
-    let mut condition = scoped
-        .wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
-            Ok(false)
-        });
-    assert!(matches!(
-        poll(&mut condition),
-        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
-    ));
-    // The recorded timer is still next.
-    let mut timer = scoped.sleep(Duration::from_secs(1));
-    assert!(poll(&mut timer).is_pending());
 }
 
 #[test]
@@ -415,19 +384,18 @@ fn cancellation_scope_authoring_all_supported_operation_futures_keep_creation_co
         .wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
             Ok(false)
         });
+    assert!(poll(&mut signal).is_pending());
+    assert!(poll(&mut condition).is_pending());
     assert!(matches!(
-        poll(&mut signal),
-        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
-    ));
-    assert!(matches!(
-        poll(&mut condition),
-        Poll::Ready(Err(Error::CancellationScopeMemberRefused(_)))
+        refusal(&ctx),
+        Error::CancellationScopeMemberRefused(_)
     ));
     let mut child =
         scoped.start_child_workflow("child", ChildWorkflowOptions::new("queue"), json!([]));
+    assert!(poll(&mut child).is_pending());
     assert!(matches!(
-        poll(&mut child),
-        Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable))
+        refusal(&ctx),
+        Error::CancellationScopeExecutionUnavailable
     ));
     ctx.state.lock().unwrap().cancellation_scopes =
         Some(crate::cancellation_scope_capability::ScopeCapability::native_v1());

@@ -1410,6 +1410,7 @@ async fn run_after(overrides: RequestOverride) -> (Result<()>, usize, String) {
     let server = server(overrides);
     let mut worker = worker(&server)
         .max_concurrent_activity_tasks(1)
+        .refused_token_timeout(Duration::ZERO)
         .poll_timeout(Duration::from_millis(10));
     worker.register_activity("LeaseActivity", |_, _| async { Ok(json!(true)) });
     let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));

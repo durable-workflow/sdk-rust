@@ -782,7 +782,8 @@ impl Worker {
                 .await;
             match completion {
                 Err(error)
-                    if crate::worker_operation_is_retryable(&error)
+                    if (crate::worker_operation_is_retryable(&error)
+                        || self.client.outlasts(&error))
                         && retries < self.retry_policy.max_retries =>
                 {
                     retries += 1;

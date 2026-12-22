@@ -48,12 +48,7 @@ fn holds(predicate: &Predicate) -> Result<bool> {
 }
 
 /// The failure of a wait that history doesn't record and that is false now.
-pub(super) fn unrecorded_wait_is_false(ctx: &WorkflowContext, key: &str) -> Error {
-    // A scoped wait that history doesn't record was refused when the run
-    // executed, on a Server that listed no condition_wait member.
-    if ctx.cancellation_scope_id != "root" {
-        return cancellation_scope::wait_refusal(cancellation_scope::ScopeMember::ConditionWait);
-    }
+pub(super) fn unrecorded_wait_is_false(key: &str) -> Error {
     Error::NonDeterministicReplay(ReplayFailure::new(
         "condition_wait_unrecorded_but_unsatisfied",
         None,
@@ -111,7 +106,7 @@ impl ParallelCall {
                 if options.timeout == Some(Duration::ZERO) {
                     return Ok(Some(ConditionWaitResult::TimedOut));
                 }
-                Err(unrecorded_wait_is_false(&ctx, &options.condition_key))
+                Err(unrecorded_wait_is_false(&options.condition_key))
             },
         )
     }

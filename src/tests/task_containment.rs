@@ -165,22 +165,114 @@ async fn a_refused_failure_report_leaves_the_claim_to_expire() {
 }
 
 #[tokio::test]
-async fn refused_credentials_still_stop_the_worker() {
+async fn a_token_that_stays_refused_stops_the_worker() {
     for cooperative in [false, true] {
         let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
             request_override: Some(credentials_refused),
             ..MockWorkerBehavior::default()
         });
+        let worker =
+            worker(&server, cooperative, false).refused_token_timeout(Duration::from_millis(600));
+        let started = std::time::Instant::now();
         let error = tokio::time::timeout(
-            Duration::from_secs(10),
-            worker(&server, cooperative, false).run_until(std::future::pending()),
+            Duration::from_secs(20),
+            worker.run_until(std::future::pending()),
         )
         .await
         .expect("the worker stops")
         .expect_err("refused credentials concern the worker");
-        assert_eq!(authentication_status(&error), Some(401), "{error:?}");
+        assert!(started.elapsed() >= Duration::from_millis(600));
+        assert!(
+            matches!(&error, Error::WorkerTokenRefused { status: 401, route, .. }
+                if route.starts_with("/worker/workflow-tasks/")),
+            "{error:?}"
+        );
         assert_eq!(server.request_count(FAULTY_FAIL), 0);
     }
+}
+
+#[tokio::test]
+async fn a_refused_token_at_startup_stops_the_worker_at_once() {
+    fn refused(path: &str, _: &str, _: usize) -> Option<(&'static str, String)> {
+        (path == "/api/worker/register").then(|| {
+            (
+                "401 Unauthorized",
+                json!({"reason":"unauthorized"}).to_string(),
+            )
+        })
+    }
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(refused),
+        ..MockWorkerBehavior::default()
+    });
+    let error = tokio::time::timeout(
+        Duration::from_secs(5),
+        worker(&server, false, false).run_until(std::future::pending()),
+    )
+    .await
+    .expect("the worker stops")
+    .expect_err("a refused registration");
+    assert_eq!(authentication_status(&error), Some(401), "{error:?}");
+    assert_eq!(server.request_count("/api/worker/register"), 1);
+}
+
+/// A short refusal costs neither the worker nor the outcome of finished work.
+#[tokio::test]
+async fn a_worker_outlasts_a_short_refusal() {
+    fn refused(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        let short = path.ends_with("/heartbeat") && number == 1
+            || path == "/api/worker/activity-tasks/poll" && number == 2
+            || path.ends_with("/works/complete") && number <= 2;
+        if short {
+            return Some(("403 Forbidden", json!({"reason":"forbidden"}).to_string()));
+        }
+        match path {
+            "/api/worker/activity-tasks/poll" if number == 1 => panicking_activity(path, body, 2),
+            _ if path.ends_with("/complete") => recorded(),
+            _ => None,
+        }
+    }
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(refused),
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = worker(&server, false, false).max_concurrent_activity_tasks(1);
+    worker.register_activity("works", |_, _| async move { Ok(Value::Null) });
+    worker
+        .run_until(tokio::time::sleep(Duration::from_secs(4)))
+        .await
+        .expect("the worker keeps running");
+    assert_eq!(
+        server.request_count("/api/worker/activity-tasks/works/complete"),
+        3
+    );
+    assert!(server.request_count("/api/worker/activity-tasks/poll") > 2);
+}
+
+/// Each kind of request counts by itself, and only its own success resets it.
+#[test]
+fn each_kind_of_request_is_refused_for_itself() {
+    let refused = refused_token::RefusedToken::new(Duration::from_secs(300));
+    let (heartbeat, poll) = ("/worker/heartbeat", "/worker/workflow-tasks/poll");
+    let start = tokio::time::Instant::now();
+    let answer = |route, status, second| {
+        refused.answered_at(route, status, start + Duration::from_secs(second));
+        futures_util::FutureExt::now_or_never(refused.expired())
+    };
+    assert!(answer(heartbeat, 401, 0).is_none());
+    assert!(answer(heartbeat, 401, 400).is_none(), "not registered yet");
+    refused.accept_registration();
+    for second in (400..700).step_by(10) {
+        assert!(answer(heartbeat, 401, second).is_none());
+        assert!(answer(poll, 403, second).is_none());
+        assert!(answer(poll, 200, second + 5).is_none());
+        assert!(answer(heartbeat, 503, second + 5).is_none());
+    }
+    assert!(matches!(
+        answer(heartbeat, 401, 700),
+        Some(Error::WorkerTokenRefused { route, status: 401, refused_for })
+            if route == heartbeat && refused_for == Duration::from_secs(300)
+    ));
 }
 
 fn panicking_activity(path: &str, _body: &str, number: usize) -> Option<(&'static str, String)> {

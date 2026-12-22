@@ -148,13 +148,15 @@ async fn auth_and_non_retryable_failures_stop_the_worker() {
             request_override: Some(handler),
             ..MockWorkerBehavior::default()
         });
-        let error = tokio::time::timeout(Duration::from_secs(5), worker(&server).run())
+        let worker = worker(&server).refused_token_timeout(Duration::ZERO);
+        let error = tokio::time::timeout(Duration::from_secs(5), worker.run())
             .await
             .unwrap_or_else(|_| panic!("{name}: a fatal failure must stop the worker"))
             .expect_err(name);
         let observed = match &error {
             Error::Http { status, .. } => status.as_u16(),
             Error::Protocol(failure) => failure.status,
+            Error::WorkerTokenRefused { status, .. } => *status,
             other => panic!("{name}: unexpected error {other:?}"),
         };
         assert_eq!(observed, status, "{name}");
@@ -184,7 +186,7 @@ async fn worker_authentication_log_contains_context_without_response_body() {
             .namespace("onboarding")
             .build()
             .unwrap();
-        let worker = Worker::new(client, "rust-workers");
+        let worker = Worker::new(client, "rust-workers").refused_token_timeout(Duration::ZERO);
         let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
         let error = tokio::time::timeout(
             Duration::from_secs(5),
@@ -206,7 +208,7 @@ async fn worker_authentication_log_contains_context_without_response_body() {
         for expected in [
             format!("runtime={runtime}").as_str(),
             "namespace=\"onboarding\"",
-            format!("http_status={}", expected_status.as_u16()).as_str(),
+            expected_status.as_str(),
             "ClientBuilder::worker_token",
             "ClientBuilder::token",
         ] {
@@ -216,11 +218,17 @@ async fn worker_authentication_log_contains_context_without_response_body() {
             );
         }
 
-        let Error::Http { status, body } = error else {
-            panic!("{request}: expected the original HTTP error, got {error:?}");
-        };
-        assert_eq!(status, expected_status, "{request}");
-        assert!(body.contains("server_capabilities"), "{request}");
+        match error {
+            Error::Http { status, body } if request == "/api/worker/register" => {
+                assert_eq!(status, expected_status);
+                assert!(body.contains("server_capabilities"));
+            }
+            Error::WorkerTokenRefused { route, status, .. } => {
+                assert_eq!(status, expected_status.as_u16());
+                assert_eq!(format!("/api{route}"), request);
+            }
+            error => panic!("{request}: unexpected {error:?}"),
+        }
         assert_eq!(server.request_count(request), 1, "{request}");
     }
 }

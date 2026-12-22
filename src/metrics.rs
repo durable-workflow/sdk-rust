@@ -4,7 +4,8 @@
 //! from SDK operations. Durations use a monotonic clock and seconds; observations
 //! describe this process, not durable execution counts or billing units.
 use crate::{
-    Client, Error, JsonPayloads, JsonRequestOptions, RequestProtocol, Result, WorkerPollOutcome,
+    refused_token, Client, Error, JsonPayloads, JsonRequestOptions, RequestProtocol, Result,
+    WorkerPollOutcome,
 };
 use serde::{de::DeserializeOwned, Serialize};
 use std::{
@@ -184,6 +185,7 @@ impl Drop for WorkerObservation {
 }
 
 pub(super) struct ClientObservation {
+    refused_token: Option<(Arc<refused_token::RefusedToken>, &'static str)>,
     metrics: Metrics,
     start: Instant,
     status: AtomicU16,
@@ -201,6 +203,11 @@ impl ClientObservation {
             _ => "worker",
         };
         Self {
+            refused_token: client
+                .refused_token
+                .as_ref()
+                .filter(|_| plane == "worker")
+                .map(|refused| (Arc::clone(refused), route(path))),
             metrics: client.metrics.clone(),
             start: Instant::now(),
             status: AtomicU16::new(0),
@@ -220,6 +227,9 @@ impl ClientObservation {
     }
     pub(super) fn status(&self, status: reqwest::StatusCode) {
         self.status.store(status.as_u16(), Ordering::Relaxed);
+        if let Some((refused, route)) = &self.refused_token {
+            refused.answered(route, status.as_u16());
+        }
     }
     /// Whether any response to this request has arrived.
     fn responded(&self) -> bool {

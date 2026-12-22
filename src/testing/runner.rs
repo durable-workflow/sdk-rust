@@ -150,6 +150,9 @@ impl WorkflowEnvironment {
             .map_err(|_| Error::WorkflowStatePoisoned)?
             .local_activity_requests
             .clear();
+        if let Some(error) = context.take_payload_binding_fault()? {
+            return Err(error);
+        }
         match outcome {
             Poll::Ready(Err(error)) => {
                 if crate::workflow_task_integrity_error(&error) {

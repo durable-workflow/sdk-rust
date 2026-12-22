@@ -621,6 +621,8 @@ impl Authority {
             {
                 Some(format!("renew-lease returned HTTP {}", status.as_u16()))
             }
+            Err(error) if self.client.outlasts(error) => crate::authentication_status(error)
+                .map(|status| format!("renew-lease returned HTTP {status}")),
             _ => None,
         };
         if let Some(cause) = transient {
@@ -927,7 +929,7 @@ impl Authority {
                 .lock()
                 .map(|state| state.lease_until.saturating_duration_since(Clock::now()))
                 .unwrap_or_default();
-            if !crate::worker_error_is_transient(&error) || left <= margin + delay {
+            if !self.client.outlasts(&error) || left <= margin + delay {
                 tracing::warn!(
                     target: "durable_workflow::activity_lease",
                     task_id = %self.task_id,

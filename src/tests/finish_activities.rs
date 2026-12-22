@@ -122,6 +122,7 @@ async fn run(replies: RequestOverride, work: Duration, shutdown_after: Option<Du
     });
     let mut worker = Worker::new(Client::new(server.base_url()).unwrap(), "finish")
         .worker_id("finishing-worker")
+        .refused_token_timeout(Duration::ZERO)
         .max_concurrent_activity_tasks(2);
     worker.register_activity("long", move |_, _| async move {
         tokio::time::sleep(work).await;
@@ -179,8 +180,12 @@ async fn a_shutdown_still_ends_the_wait_for_a_running_activity() {
 }
 
 #[tokio::test]
-async fn refused_credentials_still_end_the_worker_at_once() {
+async fn a_token_that_stays_refused_ends_the_worker_without_waiting_for_activities() {
     let ended = run(unauthorized, Duration::from_secs(60), None).await;
-    assert_eq!(ended.reason(), "authentication_failed");
+    assert!(
+        matches!(&ended.result, Err(Error::WorkerTokenRefused { .. })),
+        "{:?}",
+        ended.result
+    );
     assert!(ended.requests(COMPLETE).is_empty());
 }
