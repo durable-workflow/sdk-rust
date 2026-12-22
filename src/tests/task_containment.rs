@@ -231,3 +231,78 @@ async fn a_panicking_activity_fails_only_its_own_attempt() {
         log.fields()
     );
 }
+
+/// The run went on while the worker held the update: the first completion is
+/// refused, and the update is delivered again (or not, when the run closed).
+fn queued_behind_wake(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    const COMPLETE: &str = "/api/worker/workflow-tasks/update/complete";
+    match (path, number) {
+        (POLL, 1 | 2) => {
+            let history = json!([
+                {"id":"1", "sequence":1, "namespace":"default", "event_type":"WorkflowStarted", "payload":{}},
+                {"id":"2", "sequence":2, "namespace":"default", "event_type":"UpdateAccepted",
+                    "payload":{"update_id":"update-one", "update_name":"rename",
+                        "arguments":fixture_envelope(json!([]))}}]);
+            let (status, task) = workflow_task("update", history)?;
+            let mut task: Value = serde_json::from_str(&task).unwrap();
+            task["task"]["workflow_type"] = json!("next");
+            task["task"]["workflow_wait_kind"] = json!("update");
+            task["task"]["workflow_update_id"] = json!("update-one");
+            Some((status, task.to_string()))
+        }
+        (POLL, 3) => workflow_task("next", json!([])),
+        (COMPLETE, 1) => Some((
+            "409 Conflict",
+            json!({"reason":"update_queued_behind_wake", "recorded":false, "task_id":"update",
+                "run_id":"run-update", "workflow_task_attempt":2, "task_status":"ready"})
+            .to_string(),
+        )),
+        (COMPLETE, _) => recorded(),
+        (POLL, _) => None,
+        _ => faulty_then_next(path, body, number),
+    }
+}
+
+fn queued_and_not_delivered_again(
+    path: &str,
+    body: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
+    match (path, number) {
+        (POLL, 2) => workflow_task("next", json!([])),
+        (POLL, 3..) => None,
+        _ => queued_behind_wake(path, body, number),
+    }
+}
+
+#[tokio::test]
+async fn an_update_queued_behind_a_wake_is_dropped_until_its_next_delivery() {
+    for cooperative in [false, true] {
+        for (answers, completions) in [
+            (queued_behind_wake as RequestOverride, 2),
+            (queued_and_not_delivered_again as RequestOverride, 1),
+        ] {
+            let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+                request_override: Some(answers),
+                ..MockWorkerBehavior::default()
+            });
+            let mut worker = worker(&server, cooperative, false);
+            worker.register_update("next", "rename", |_, _| async move { Ok(json!("renamed")) });
+            let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
+            let _log = tracing::subscriber::set_default(log.clone());
+            until_next_task(&server, &worker)
+                .await
+                .expect("the refusal is about the update's delivery only");
+            let bodies = server.request_bodies("/api/worker/workflow-tasks/update/complete");
+            assert_eq!(bodies.len(), completions, "cooperative {cooperative}");
+            assert!(bodies
+                .iter()
+                .all(|body| body["commands"][0]["type"] == "complete_update"));
+            assert_eq!(
+                server.request_count("/api/worker/workflow-tasks/update/fail"),
+                0
+            );
+            assert_eq!(log.fields(), "");
+        }
+    }
+}
