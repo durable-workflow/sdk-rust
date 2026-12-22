@@ -8,6 +8,8 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).parent))
+import asset_versions  # noqa: E402
+
 spec = importlib.util.spec_from_file_location("docs_identity", Path(__file__).with_name("prepare-docs-identity.py"))
 identity = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(identity)
@@ -35,6 +37,22 @@ class DocumentationIdentity(unittest.TestCase):
         before = {p.name:p.read_bytes() for p in self.root.iterdir()}
         identity.prepare(self.root)
         self.assertEqual(before, {p.name:p.read_bytes() for p in self.root.iterdir()})
+
+    def test_a_changed_stylesheet_gets_a_new_address(self):
+        (self.root / 'layout.css').write_text('a {}')
+        (self.root / 'static').mkdir()
+        (self.root / 'static/rustdoc-0123abcd.css').write_text('b {}')
+        links = '<link rel="stylesheet" href="/layout.css"><link href="static/rustdoc-0123abcd.css"><script src="/missing.js"></script><a href="/layout.css">'
+        self.api.write_text(links)
+        self.assertEqual(asset_versions.version_assets(self.root), 1)
+        first = self.api.read_text()
+        self.assertRegex(first, r'^<link rel="stylesheet" href="/layout\.css\?v=[0-9a-f]{10}">')
+        self.assertEqual(first[first.index('<link href'):], links[links.index('<link href'):])
+        self.assertEqual(asset_versions.version_assets(self.root), 0)
+        self.api.write_text(links)
+        (self.root / 'layout.css').write_text('a { color: red }')
+        asset_versions.version_assets(self.root)
+        self.assertNotEqual(self.api.read_text(), first)
 
     def test_published_identity_drives_badge_and_example_links(self):
         revision = 'a' * 40

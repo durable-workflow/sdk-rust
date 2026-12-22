@@ -65,3 +65,4 @@ python3 scripts/check-docs-site.py target/stable-docs
 python3 scripts/ci/validate-example-base-urls.py --root "$stable_source" --rendered-docs target/stable-docs
 node scripts/ci/test-docs-analytics.mjs
 node scripts/ci/test-docs-navigation.mjs
+python3 scripts/ci/asset_versions.py target/stable-docs

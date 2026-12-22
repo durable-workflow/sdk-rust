@@ -374,6 +374,7 @@ jobs:
           python3 scripts/ci/validate-example-base-urls.py --rendered-docs target/doc
           node scripts/ci/test-docs-analytics.mjs
           node scripts/ci/test-docs-navigation.mjs
+          python3 scripts/ci/asset_versions.py target/doc
 
   package:
     name: Package
