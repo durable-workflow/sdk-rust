@@ -2270,18 +2270,43 @@ limit, the worker rediscovers the policy, encodes the report again and resends
 it once. A result that is still too large, or cannot be externalized, fails the
 attempt as a non-retryable `ActivityResultTooLarge`; the worker keeps running.
 
-An explicit `retryable: false`, 401, 403, other 4xx and typed protocol
-refusals (including a 5xx with a specific `reason` other than those above),
-codec and handler failures stop the worker: it emits a `tracing` error event and
-returns the error. `.recover_transient_outages(false)` restores bounded retries,
-`run_once` remains bounded in either mode, and
-`WorkerRetryPolicy.max_retries = 0` disables retries. Keep a process supervisor
-for crashes.
+On a poll, a worker heartbeat or registration, an explicit `retryable: false`,
+401, 403, other 4xx and typed protocol refusals (including a 5xx with a specific
+`reason` other than those above) stop the worker: it emits a `tracing` error
+event and returns the error. An error in one task doesn't, as the [next
+section](#one-failing-task-doesnt-stop-the-worker) describes.
+`.recover_transient_outages(false)` restores bounded retries, `run_once` remains
+bounded in either mode, and `WorkerRetryPolicy.max_retries = 0` disables
+retries. Keep a process supervisor for crashes.
 
 Credential refusals differ between SDKs. The Rust and PHP workers stop on a
 401 or 403 after logging it as an error, so a supervisor restarts them with new
 credentials. The Python SDK's pollers keep retrying 401 and 403, logging an
 error on every refusal, so credentials can rotate under a running worker.
+
+### One failing task doesn't stop the worker
+
+From 6.9.2, once `run` or `run_until` has claimed a task, an error or a panic in
+that task fails or skips only that task. The worker logs it and polls again. It
+stops only when the Server refuses the worker itself: its credentials (401 or
+403), its registration or its protocol version.
+
+| What goes wrong | What the worker does | What happens next |
+| --- | --- | --- |
+| An activity returns an error or panics | Fails the attempt | The activity's retry policy decides |
+| Workflow code panics | Fails the workflow task | The Server retries it with a growing delay. Fix the code and deploy it, and the run continues |
+| The Server refuses a workflow's commands, for example a queue name that is too long | Fails the workflow task | The same |
+| The workflow's code no longer matches its history | Fails the workflow task | The run waits. Deploy matching code, then repair the run with `Client::repair_workflow` |
+| The Server refuses to let the worker start an activity, or answers with something the worker can't use | Skips the attempt | The Server hands the activity out again later |
+| The Server refuses the report about a task | Leaves the task | The Server hands it out again when its lease ends. It gives up on a query by itself |
+
+Except for the first row, the log has an error with the text `the worker keeps
+running`. It names the task and the reason and, unless a report was refused, also
+the workflow ID and the run ID. Alert on it: a run that keeps failing doesn't show
+up as a stopped worker.
+
+`run_once` has no loop to protect. It returns these errors to its caller, and
+doesn't catch a panic.
 
 ### Runnable examples
 

@@ -10989,8 +10989,9 @@ impl Worker {
     /// and retried after a jittered wait, uniform in
     /// `[0, min(4 s, 0.25 s * 2^(n-1))]` for the n-th consecutive failure.
     /// Shutdown interrupts every wait. An explicit `retryable: false`, 401,
-    /// 403, other protocol refusals, codec and handler failures stop the worker
-    /// with a `tracing` error event and are returned.
+    /// 403 or other refusal of a poll, a heartbeat or registration stops the
+    /// worker with a `tracing` error event and is returned. An error or a panic
+    /// in one claimed task fails only that task.
     ///
     /// Activity completions, failures and `worker_lost` releases that hit a
     /// transient are resent unchanged while the lease lasts; the Server's
