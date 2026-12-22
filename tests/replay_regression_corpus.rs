@@ -66,6 +66,9 @@ mod cancellation_scope_queries;
 #[path = "replay_regression_corpus/already_true_waits.rs"]
 mod already_true_waits;
 
+#[path = "replay_regression_corpus/cancelled_groups.rs"]
+mod cancelled_groups;
+
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
 
@@ -613,6 +616,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == already_true_waits::WORKFLOW_TYPE {
         return already_true_waits::execute(fixture);
+    }
+    if workflow_type == cancelled_groups::WORKFLOW_TYPE {
+        return cancelled_groups::execute(fixture);
     }
     if workflow_type == selection_pairs::WORKFLOW_TYPE {
         return selection_pairs::execute(fixture);

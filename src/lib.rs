@@ -73,6 +73,7 @@ pub use pagination::{
     PaginationError, WorkflowHistoryIterator, WorkflowHistoryOptions, WorkflowHistoryPage,
     WorkflowIterator, WorkflowListOptions, WorkflowListPage, WorkflowSummary,
 };
+mod task_containment;
 mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
@@ -821,6 +822,10 @@ pub enum Error {
     /// completes once the Server is upgraded.
     #[error("{WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE}")]
     WorkflowStreamDirectivesUnavailable,
+    /// A workflow, handler or activity panicked while a running worker held
+    /// its task. The worker fails that task and keeps running.
+    #[error("the code of this task panicked: {0}")]
+    TaskPanicked(String),
     #[doc(hidden)]
     #[error("workflow requested continue as new")]
     ContinueAsNew(ContinueAsNewRequest),
@@ -12204,6 +12209,10 @@ impl Worker {
     /// Server outages never stop it while [`Worker::recover_transient_outages`]
     /// is on (the default); authentication, protocol and other non-retryable
     /// failures are logged and returned.
+    ///
+    /// An error or a panic in one workflow or activity task fails only that
+    /// task. The worker logs the workflow, the run and the error, and keeps
+    /// polling. A build with `panic = "abort"` still ends at a panic.
     pub async fn run(&self) -> Result<()> {
         self.run_until(std::future::pending::<()>()).await
     }
@@ -12651,6 +12660,7 @@ impl Worker {
 
         let mut task_metrics = self.metrics.worker(true, "workflow", &self.task_queue);
         task_metrics.outcome("failed");
+        let claim = task_containment::ClaimedWorkflowTask::new(self, &task, snapshot.as_ref());
         let task_id = task.task_id.clone();
         let attempt = task.workflow_task_attempt;
         let run_id = task.run_id.clone();
@@ -12659,106 +12669,113 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
 
-        let mut claimed_worker = self.clone();
-        claimed_worker.ordered_condition_claim = pending_input;
-        let tracked_replay = if let Some(claim) = tracked {
-            match claim.replay {
-                Ok(replay) => Ok(Some(Arc::new(replay))),
-                Err(Error::UnsupportedStagedWorkflowPatch {
-                    change_id,
-                    recorded_version,
-                }) => {
-                    self.discard_sticky_snapshot(snapshot.as_ref())?;
-                    let result = claim
-                        .registration
-                        .release_workflow(&self.client, &task, &change_id, recorded_version)
-                        .await;
-                    match result {
-                        Ok(()) => {
-                            task_metrics.outcome("released");
+        let claimed = Box::pin(self.catch_task_panic(async {
+            let mut claimed_worker = self.clone();
+            claimed_worker.ordered_condition_claim = pending_input;
+            let tracked_replay = if let Some(claim) = tracked {
+                match claim.replay {
+                    Ok(replay) => Ok(Some(Arc::new(replay))),
+                    Err(Error::UnsupportedStagedWorkflowPatch {
+                        change_id,
+                        recorded_version,
+                    }) => {
+                        self.discard_sticky_snapshot(snapshot.as_ref())?;
+                        let result = claim
+                            .registration
+                            .release_workflow(&self.client, &task, &change_id, recorded_version)
+                            .await;
+                        match result {
+                            Ok(()) => {
+                                task_metrics.outcome("released");
+                            }
+                            Err(error)
+                                if workflow_task_report_is_settled(
+                                    &error,
+                                    &task_id,
+                                    attempt,
+                                    run_id.as_deref(),
+                                ) =>
+                            {
+                                task_metrics.outcome("expired");
+                            }
+                            Err(error) => return self.abandon_claim(&task_id, error),
                         }
-                        Err(error)
-                            if workflow_task_report_is_settled(
-                                &error,
-                                &task_id,
-                                attempt,
-                                run_id.as_deref(),
-                            ) =>
-                        {
-                            task_metrics.outcome("expired");
-                        }
-                        Err(error) => return Err(error),
+                        return Ok(ManagedPollOutcome::Handled);
                     }
-                    return Ok(ManagedPollOutcome::Handled);
-                }
-                // No workflow code ran. Release the claim so a worker that
-                // knows the flag takes this turn. An unconfirmed release stays
-                // a worker error and never becomes an ordinary task failure.
-                Err(Error::UnsupportedSdkBehaviorFlag {
-                    flag_id,
-                    turn_sequence,
-                }) => {
-                    self.discard_sticky_snapshot(snapshot.as_ref())?;
-                    let result = claim
-                        .registration
-                        .release_unsupported_flag(&self.client, &task, &flag_id, turn_sequence)
-                        .await;
-                    match result {
-                        Ok(()) => {
-                            task_metrics.outcome("released");
+                    // No workflow code ran. Release the claim so a worker that
+                    // knows the flag takes this turn. An unconfirmed release stays
+                    // a worker error and never becomes an ordinary task failure.
+                    Err(Error::UnsupportedSdkBehaviorFlag {
+                        flag_id,
+                        turn_sequence,
+                    }) => {
+                        self.discard_sticky_snapshot(snapshot.as_ref())?;
+                        let result = claim
+                            .registration
+                            .release_unsupported_flag(&self.client, &task, &flag_id, turn_sequence)
+                            .await;
+                        match result {
+                            Ok(()) => {
+                                task_metrics.outcome("released");
+                            }
+                            Err(error)
+                                if workflow_task_report_is_settled(
+                                    &error,
+                                    &task_id,
+                                    attempt,
+                                    run_id.as_deref(),
+                                ) =>
+                            {
+                                task_metrics.outcome("expired");
+                            }
+                            Err(error) => return self.abandon_claim(&task_id, error),
                         }
-                        Err(error)
-                            if workflow_task_report_is_settled(
-                                &error,
-                                &task_id,
-                                attempt,
-                                run_id.as_deref(),
-                            ) =>
-                        {
-                            task_metrics.outcome("expired");
-                        }
-                        Err(error) => return Err(error),
-                    }
-                    return Ok(ManagedPollOutcome::Handled);
-                }
-                Err(error) => Err(error),
-            }
-        } else {
-            Ok(None)
-        };
-        let decision = match tracked_replay {
-            Ok(replay) => {
-                claimed_worker.tracked_replay = replay;
-                match claimed_worker
-                    .execute_workflow_with_local_activities(task, local_failure_details_limit)
-                    .await
-                {
-                    Ok(Some(decision)) => Ok(decision),
-                    Ok(None) => {
-                        task_metrics.outcome("expired");
                         return Ok(ManagedPollOutcome::Handled);
                     }
                     Err(error) => Err(error),
                 }
+            } else {
+                Ok(None)
+            };
+            let decision = match tracked_replay {
+                Ok(replay) => {
+                    claimed_worker.tracked_replay = replay;
+                    match claimed_worker
+                        .execute_workflow_with_local_activities(task, local_failure_details_limit)
+                        .await
+                    {
+                        Ok(Some(decision)) => Ok(decision),
+                        Ok(None) => {
+                            task_metrics.outcome("expired");
+                            return Ok(ManagedPollOutcome::Handled);
+                        }
+                        Err(error) => Err(error),
+                    }
+                }
+                Err(error) => Err(error),
+            };
+            if let Err(error) = &decision {
+                self.log_failed_workflow_task(&claim, error);
             }
-            Err(error) => Err(error),
-        };
-        let task_outcome = metrics::workflow_task_outcome(decision.as_ref().ok());
-        let settled = claimed_worker
-            .settle_workflow_task_decision(
-                &task_id,
-                &lease_owner,
-                attempt,
-                run_id.as_deref(),
-                decision,
-                memo_updates_supported,
-                snapshot,
-            )
-            .await;
-        if settled.is_ok() {
-            task_metrics.outcome(task_outcome);
-        }
-        settled
+            let task_outcome = metrics::workflow_task_outcome(decision.as_ref().ok());
+            let settled = claimed_worker
+                .settle_workflow_task_decision(
+                    &task_id,
+                    &lease_owner,
+                    attempt,
+                    run_id.as_deref(),
+                    decision,
+                    memo_updates_supported,
+                    snapshot,
+                )
+                .await;
+            if settled.is_ok() {
+                task_metrics.outcome(task_outcome);
+            }
+            settled
+        }))
+        .await;
+        self.contain_workflow_task(claim, claimed).await
     }
 
     /// Answer a typed oversized-completion refusal (Server 3.6.0
@@ -12998,14 +13015,19 @@ impl Worker {
                     reported => reported,
                 }
             }
-            Err(error @ Error::CancellationScopeExecutionUnavailable) => return Err(error),
+            // A running worker fails the task instead, and keeps polling.
+            Err(error @ Error::CancellationScopeExecutionUnavailable)
+                if self.run_stop.is_none() =>
+            {
+                return Err(error);
+            }
             Err(Error::ParallelGroupPolicyUnavailable(_)) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
                 return Ok(ManagedPollOutcome::Handled);
             }
             Err(error @ Error::ContinueAsNewTargetUnsupported) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
-                return Err(error);
+                return self.abandon_claim(task_id, error);
             }
             Err(error @ Error::FailureReporting(_)) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
@@ -13117,7 +13139,9 @@ impl Worker {
         };
 
         self.client.release_worker_poll();
-        self.settle_polled_activity(task).await
+        let claim = task_containment::ClaimedActivityTask::new(self, &task.task);
+        let settled = Box::pin(self.catch_task_panic(self.settle_polled_activity(task))).await;
+        self.contain_activity_task(claim, settled).await
     }
 
     async fn poll_activity_for_worker(
@@ -13561,163 +13585,168 @@ impl Worker {
             .lease_owner
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
-        let codec = task.payload_codec.clone();
-        let registration = self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .clone();
-        let observed = workflow_turn_replay::observed_replay(
-            registration.as_ref(),
-            &wire["task"],
-            &task.history_events,
-        );
-        drop(wire);
-        if let (
-            Some(registration),
-            Err(Error::UnsupportedStagedWorkflowPatch {
-                change_id,
-                recorded_version,
-            }),
-        ) = (registration.as_ref(), &observed)
-        {
-            let released = query_authority::Authority::protect(
-                authority.as_ref(),
-                self,
-                registration.release_query(&self.client, &task, change_id, *recorded_version),
-            )
+        let claimed = Box::pin(self.catch_task_panic(async {
+            let codec = task.payload_codec.clone();
+            let registration = self
+                .staged_registration
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?
+                .clone();
+            let observed = workflow_turn_replay::observed_replay(
+                registration.as_ref(),
+                &wire["task"],
+                &task.history_events,
+            );
+            drop(wire);
+            if let (
+                Some(registration),
+                Err(Error::UnsupportedStagedWorkflowPatch {
+                    change_id,
+                    recorded_version,
+                }),
+            ) = (registration.as_ref(), &observed)
+            {
+                let released = query_authority::Authority::protect(
+                    authority.as_ref(),
+                    self,
+                    registration.release_query(&self.client, &task, change_id, *recorded_version),
+                )
+                .await;
+                if let Ok(result) = released {
+                    match result {
+                        Ok(()) => task_metrics.outcome("released"),
+                        Err(error) if query_task_rejection_is_final(&error) => {}
+                        Err(error) => return Err(error),
+                    }
+                }
+                return Ok(ManagedPollOutcome::Handled);
+            }
+
+            let execution = query_authority::Authority::protect(authority.as_ref(), self, async {
+                protected_offer.map_err(|_| {
+                    QueryTaskExecutionFailure::new(
+                        "invalid_query_arguments",
+                        "Protected query argument validation failed.",
+                        "QueryPayloadDecodeFailed",
+                    )
+                })?;
+                let mut worker = self.clone();
+                worker.tracked_replay = observed.map_err(|error| match error {
+                    // No query handler runs against a turn this SDK cannot replay.
+                    Error::UnsupportedSdkBehaviorFlag { .. } => QueryTaskExecutionFailure::new(
+                        sdk_behavior_flags::UNSUPPORTED_REASON,
+                        error.to_string(),
+                        "UnsupportedSdkBehaviorFlag",
+                    ),
+                    error => QueryTaskExecutionFailure::new(
+                        "query_workflow_state_unavailable",
+                        error.to_string(),
+                        "QueryWorkflowStateUnavailable",
+                    ),
+                })?;
+                worker
+                    .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
+                    .await
+            })
             .await;
-            if let Ok(result) = released {
-                match result {
-                    Ok(()) => task_metrics.outcome("released"),
-                    Err(error) if query_task_rejection_is_final(&error) => {}
-                    Err(error) => return Err(error),
+            let execution = match execution {
+                Err(_) => return Ok(ManagedPollOutcome::Handled),
+                Ok(Err(failure)) if failure.reason == "query_authority_lost" => {
+                    return Ok(ManagedPollOutcome::Handled)
                 }
-            }
-            return Ok(ManagedPollOutcome::Handled);
-        }
-
-        let execution = query_authority::Authority::protect(authority.as_ref(), self, async {
-            protected_offer.map_err(|_| {
-                QueryTaskExecutionFailure::new(
-                    "invalid_query_arguments",
-                    "Protected query argument validation failed.",
-                    "QueryPayloadDecodeFailed",
-                )
-            })?;
-            let mut worker = self.clone();
-            worker.tracked_replay = observed.map_err(|error| match error {
-                // No query handler runs against a turn this SDK cannot replay.
-                Error::UnsupportedSdkBehaviorFlag { .. } => QueryTaskExecutionFailure::new(
-                    sdk_behavior_flags::UNSUPPORTED_REASON,
-                    error.to_string(),
-                    "UnsupportedSdkBehaviorFlag",
-                ),
-                error => QueryTaskExecutionFailure::new(
-                    "query_workflow_state_unavailable",
-                    error.to_string(),
-                    "QueryWorkflowStateUnavailable",
-                ),
-            })?;
-            worker
-                .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
-                .await
-        })
-        .await;
-        let execution = match execution {
-            Err(_) => return Ok(ManagedPollOutcome::Handled),
-            Ok(Err(failure)) if failure.reason == "query_authority_lost" => {
-                return Ok(ManagedPollOutcome::Handled)
-            }
-            Ok(result) => result,
-        };
-        let task_outcome = if execution.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        };
-        match execution {
-            Ok(value) => {
-                let result_envelope =
-                    match self
-                        .client
-                        .seal_worker_payload(&value, &codec, Boundary::QueryResult)
-                    {
-                        Ok(result_envelope) => result_envelope,
-                        Err(error) => {
-                            let failure = query_authority::Authority::protect(
-                                authority.as_ref(),
-                                self,
-                                self.client.fail_query_task(
-                                    &query_task_id,
-                                    &lease_owner,
-                                    attempt,
-                                    error.to_string(),
-                                    "query_result_encode_failed",
-                                    "QueryResultEncodeFailed",
-                                ),
-                            )
-                            .await;
-                            let Ok(failure) = failure else {
-                                return Ok(ManagedPollOutcome::Handled);
-                            };
-                            if let Err(error) = failure {
-                                if !query_task_rejection_is_final(&error) {
-                                    return Err(error);
+                Ok(result) => result,
+            };
+            let task_outcome = if execution.is_ok() {
+                "completed"
+            } else {
+                "failed"
+            };
+            match execution {
+                Ok(value) => {
+                    let result_envelope =
+                        match self
+                            .client
+                            .seal_worker_payload(&value, &codec, Boundary::QueryResult)
+                        {
+                            Ok(result_envelope) => result_envelope,
+                            Err(error) => {
+                                let failure = query_authority::Authority::protect(
+                                    authority.as_ref(),
+                                    self,
+                                    self.client.fail_query_task(
+                                        &query_task_id,
+                                        &lease_owner,
+                                        attempt,
+                                        error.to_string(),
+                                        "query_result_encode_failed",
+                                        "QueryResultEncodeFailed",
+                                    ),
+                                )
+                                .await;
+                                let Ok(failure) = failure else {
+                                    return Ok(ManagedPollOutcome::Handled);
+                                };
+                                if let Err(error) = failure {
+                                    if !query_task_rejection_is_final(&error) {
+                                        return Err(error);
+                                    }
                                 }
+                                return Ok(ManagedPollOutcome::Handled);
                             }
-                            return Ok(ManagedPollOutcome::Handled);
-                        }
+                        };
+
+                    let completion = query_authority::Authority::protect(
+                        authority.as_ref(),
+                        self,
+                        self.client.complete_query_task_with_envelope(
+                            &query_task_id,
+                            &lease_owner,
+                            attempt,
+                            value.clone().into_json()?,
+                            result_envelope,
+                        ),
+                    )
+                    .await;
+                    let Ok(completion) = completion else {
+                        return Ok(ManagedPollOutcome::Handled);
                     };
-
-                let completion = query_authority::Authority::protect(
-                    authority.as_ref(),
-                    self,
-                    self.client.complete_query_task_with_envelope(
-                        &query_task_id,
-                        &lease_owner,
-                        attempt,
-                        value.clone().into_json()?,
-                        result_envelope,
-                    ),
-                )
-                .await;
-                let Ok(completion) = completion else {
-                    return Ok(ManagedPollOutcome::Handled);
-                };
-                if let Err(error) = completion {
-                    if !query_task_rejection_is_final(&error) {
-                        return Err(error);
+                    if let Err(error) = completion {
+                        if !query_task_rejection_is_final(&error) {
+                            return Err(error);
+                        }
+                    }
+                }
+                Err(failure) => {
+                    let result = query_authority::Authority::protect(
+                        authority.as_ref(),
+                        self,
+                        self.client.fail_query_task(
+                            &query_task_id,
+                            &lease_owner,
+                            attempt,
+                            failure.message,
+                            failure.reason,
+                            failure.failure_type,
+                        ),
+                    )
+                    .await;
+                    let Ok(result) = result else {
+                        return Ok(ManagedPollOutcome::Handled);
+                    };
+                    if let Err(error) = result {
+                        if !query_task_rejection_is_final(&error) {
+                            return Err(error);
+                        }
                     }
                 }
             }
-            Err(failure) => {
-                let result = query_authority::Authority::protect(
-                    authority.as_ref(),
-                    self,
-                    self.client.fail_query_task(
-                        &query_task_id,
-                        &lease_owner,
-                        attempt,
-                        failure.message,
-                        failure.reason,
-                        failure.failure_type,
-                    ),
-                )
-                .await;
-                let Ok(result) = result else {
-                    return Ok(ManagedPollOutcome::Handled);
-                };
-                if let Err(error) = result {
-                    if !query_task_rejection_is_final(&error) {
-                        return Err(error);
-                    }
-                }
-            }
-        }
 
-        task_metrics.outcome(task_outcome);
-        Ok(ManagedPollOutcome::Handled)
+            task_metrics.outcome(task_outcome);
+            Ok(ManagedPollOutcome::Handled)
+        }))
+        .await;
+        // The Server gives up on an unanswered query by itself.
+        claimed.or_else(|error| self.abandon_claim(&query_task_id, error))
     }
 
     async fn poll_queries_until_stopped(self, stop: Arc<AtomicBool>) -> Result<()> {
@@ -20286,6 +20315,7 @@ pub struct SelectCall {
     members: Vec<SelectionMemberPlan>,
     leaves: Vec<SelectionLeaf>,
     group_id: Option<String>,
+    pending_scope_delivery: bool,
 }
 
 impl SelectCall {
@@ -20296,6 +20326,7 @@ impl SelectCall {
             members: Vec::new(),
             leaves: Vec::new(),
             group_id: None,
+            pending_scope_delivery: false,
         }
     }
 
@@ -20331,6 +20362,21 @@ impl SelectCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
+            let cursor = state.command_cursor;
+            self.ctx.validate_scope_membership(&mut state, cursor)?;
+            match state.prepare_parallel_scope_cancellation(&descriptors) {
+                Ok(true) => {
+                    self.pending_scope_delivery = true;
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(error) => {
+                    if matches!(error, Error::CancellationScopeRequested(_)) {
+                        state.pass_selection(base_sequence);
+                    }
+                    return Err(error);
+                }
+            }
             state.expand_cancellation_group(&descriptors)?;
             state.prepare_group_cancellation(&descriptors)?;
         }
@@ -20355,6 +20401,9 @@ impl Future for SelectCall {
             if let Err(error) = self.initialize() {
                 return Poll::Ready(Err(error));
             }
+        }
+        if self.pending_scope_delivery {
+            return Poll::Pending;
         }
 
         for leaf in &mut self.leaves {
@@ -20390,12 +20439,15 @@ impl Future for SelectCall {
                 Some(Err(Error::CooperativeCancellationRequested(_)))
             )
         }) {
-            return Poll::Ready(
-                leaf.outcome
-                    .take()
-                    .expect("matched cancellation")
-                    .map(|_| unreachable!()),
-            );
+            let cancelled = leaf.outcome.take().expect("matched cancellation");
+            if let Some(member) = self.members.first() {
+                self.ctx
+                    .state
+                    .lock()
+                    .map_err(|_| Error::WorkflowStatePoisoned)?
+                    .pass_selection(member.base_sequence);
+            }
+            return Poll::Ready(cancelled.map(|_| unreachable!()));
         }
 
         let all_members_terminal = self.leaves.iter().all(|leaf| leaf.outcome.is_some());
@@ -25084,6 +25136,9 @@ impl WorkflowState {
         self.recorded_commands
             .iter()
             .map(RecordedCommand::sequence)
+            // An update handler's scope request isn't a step of the workflow
+            // code, but it took a sequence all the same.
+            .chain(update_scope::update_request_sequences(&self.history_events))
             .max()
             .unwrap_or(0)
     }
@@ -26662,6 +26717,7 @@ mod tests {
     mod schedules;
     mod sdk_behavior_flags;
     mod static_credentials;
+    mod task_containment;
     mod timeout_cleanup_start;
     mod typed_activity_arguments;
     mod typed_signal_readers;

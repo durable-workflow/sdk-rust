@@ -2,6 +2,53 @@
 
 ## Unreleased
 
+## [6.9.2] - 2026-12-22
+
+A patch release. One faulty workflow or activity no longer stops the whole
+worker, and a scope can be cancelled while its workflow waits at a `select`.
+
+**Who is affected:** every worker up to 6.9.1. `run` and `run_until` ended,
+and every other run on that worker stopped with them, when
+
+1. workflow code panicked, or the Server refused a command, for example a
+   queue name that is too long;
+2. cooperative cancellation is on, and a workflow's code no longer matches a
+   run's history; or
+3. a cancellation scope was cancelled while its workflow waited at a `select`.
+
+**How to recognize it:** the worker process ends with an error, and often ends
+again after a restart, because it gets the same task.
+
+**What to do:** upgrade every worker. The other runs continue. The log now
+names the workflow, the run and the error of each failed task, with the text
+`the worker keeps running`. Then, for the faulty run:
+
+- After a panic or a refused command, the Server retries the task with a
+  growing delay. Fix the code and deploy it, and the run continues.
+- When the code no longer matches the history, the Server blocks the run, as
+  it already did with cooperative cancellation off. Deploy matching code, then
+  repair the run.
+- A run whose scope was cancelled at a `select` continues on its own, if the
+  new worker takes it within the scope's cleanup time. That is 30 seconds
+  unless you set it. After that the run keeps waiting, and you have to
+  terminate it. The log then names it with `a workflow task was not finished`.
+
+### Fixed
+
+- An error or a panic in one task fails only that task. The worker still stops
+  when the Server refuses its credentials or its registration
+  ([#643](https://github.com/durable-workflow/sdk-rust/issues/643)).
+  `run_once` returns every error, as before.
+- Cancelling a scope or a run is delivered at an open `select`, at a `select`
+  or `parallel` that hasn't started yet, and at the next step after a `select`
+  or a failed group that still has open members.
+- After an update handler cancels a scope, the workflow's next `select` or
+  `parallel` gets the right sequence number. Before, the run got stuck there.
+- When the Server refuses a `select`, the error says which pairs of steps it
+  can race.
+
+Histories that replayed on 6.9.1 replay the same way.
+
 ## [6.9.1] - 2026-12-22
 
 A patch release. It fixes runs that got stuck around a condition wait that was

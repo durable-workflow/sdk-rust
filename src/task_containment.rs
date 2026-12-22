@@ -1,0 +1,298 @@
+//! One task never stops a running worker (sdk-rust#643).
+//!
+//! Once a running worker has claimed a task, an error about that task, or a
+//! panic in its code, fails the task or leaves its claim to expire. Only
+//! errors about the worker itself still end [`Worker::run_until`]: refused
+//! credentials and a registration the Server no longer accepts. A transient
+//! error keeps its outage backoff. [`Worker::run_once`] returns every error,
+//! as documented there.
+use crate::sticky_worker::StickySnapshot;
+use crate::{
+    authentication_status, reportable_error_message, worker_error_is_transient,
+    workflow_task_report_is_settled, ActivityTask, Error, ManagedPollOutcome, Result, Worker,
+    WorkflowTask,
+};
+use futures_util::FutureExt;
+use serde_json::{json, Value};
+use std::{any::Any, future::Future, panic::AssertUnwindSafe};
+
+/// The claim a contained error belongs to, kept after its task has moved on.
+pub(super) struct ClaimedWorkflowTask {
+    workflow_type: String,
+    workflow_id: Option<String>,
+    run_id: Option<String>,
+    task_id: String,
+    lease_owner: String,
+    attempt: u64,
+    snapshot: Option<StickySnapshot>,
+}
+
+impl ClaimedWorkflowTask {
+    pub(super) fn new(
+        worker: &Worker,
+        task: &WorkflowTask,
+        snapshot: Option<&StickySnapshot>,
+    ) -> Self {
+        Self {
+            workflow_type: task.workflow_type.clone(),
+            workflow_id: task.workflow_id.clone(),
+            run_id: task.run_id.clone(),
+            task_id: task.task_id.clone(),
+            lease_owner: task
+                .lease_owner
+                .clone()
+                .unwrap_or_else(|| worker.worker_id.clone()),
+            attempt: task.workflow_task_attempt,
+            snapshot: snapshot.cloned(),
+        }
+    }
+}
+
+/// The same for an activity attempt.
+pub(super) struct ClaimedActivityTask {
+    activity_type: String,
+    workflow_id: Option<String>,
+    run_id: Option<String>,
+    task_id: String,
+    attempt_id: String,
+    lease_owner: String,
+}
+
+impl ClaimedActivityTask {
+    pub(super) fn new(worker: &Worker, task: &ActivityTask) -> Self {
+        Self {
+            activity_type: task.activity_type.clone(),
+            workflow_id: task.workflow_id.clone(),
+            run_id: task.run_id.clone(),
+            task_id: task.task_id.clone(),
+            attempt_id: task
+                .activity_attempt_id
+                .clone()
+                .or_else(|| task.attempt_id.clone())
+                .unwrap_or_default(),
+            lease_owner: task
+                .lease_owner
+                .clone()
+                .unwrap_or_else(|| worker.worker_id.clone()),
+        }
+    }
+}
+
+/// Whether `error` concerns the worker rather than the task it held.
+fn concerns_worker(error: &Error) -> bool {
+    if authentication_status(error).is_some() || worker_error_is_transient(error) {
+        return true;
+    }
+    match error {
+        Error::Http { body, .. } => serde_json::from_str::<Value>(body)
+            .ok()
+            .and_then(|body| {
+                body["reason"]
+                    .as_str()
+                    .map(|reason| reason.starts_with("worker_"))
+            })
+            .unwrap_or(false),
+        Error::WorkerLoop(_) | Error::WorkerShutdown { .. } => true,
+        _ => false,
+    }
+}
+
+/// `error` for a log line and a task failure. A refused request's body also
+/// carries the Server's whole capability list, which hides the reason.
+fn brief(worker: &Worker, error: &Error) -> String {
+    if let Error::Http { status, body } = error {
+        if let Ok(Value::Object(mut body)) = serde_json::from_str::<Value>(body) {
+            body.retain(|field, _| {
+                !matches!(field.as_str(), "server_capabilities" | "protocol_version")
+            });
+            let hint = if body.get("reason").and_then(Value::as_str)
+                == Some("development_selection_shape_unqualified")
+            {
+                " A select() can only race the pairs of steps that the Server lists in \
+                 selection_member_pairs. Two activities or two timers aren't among them."
+            } else {
+                ""
+            };
+            return format!(
+                "the Server refused the task with HTTP {status}: {}{hint}",
+                Value::Object(body)
+            );
+        }
+    }
+    reportable_error_message(error, worker.client.protection_enabled())
+}
+
+/// Without a reason, the Server searches the text for signs of a replay
+/// failure and may block the run. A panic or a refused request can quote any
+/// text, so it names its reason, and the Server retries the task.
+fn task_failure(error: &Error, message: String) -> Value {
+    let mut failure = json!({"message": message, "type": "RustWorkflowTaskFailure"});
+    match error {
+        Error::TaskPanicked(_) => failure["reason"] = json!("workflow_task_panicked"),
+        Error::Http { .. } => failure["reason"] = json!("workflow_task_refused"),
+        _ => {}
+    }
+    failure
+}
+
+fn panic_message(panic: &(dyn Any + Send)) -> String {
+    panic
+        .downcast_ref::<&str>()
+        .map(|message| (*message).to_owned())
+        .or_else(|| panic.downcast_ref::<String>().cloned())
+        .unwrap_or_else(|| "a value that is not text".to_owned())
+}
+
+impl Worker {
+    /// Run a claimed task. In a running worker a panic becomes an error of
+    /// this task; `run_once` lets it unwind to its caller.
+    pub(super) async fn catch_task_panic<T>(
+        &self,
+        task: impl Future<Output = Result<T>>,
+    ) -> Result<T> {
+        if self.run_stop.is_none() {
+            return task.await;
+        }
+        match AssertUnwindSafe(task).catch_unwind().await {
+            Ok(result) => result,
+            Err(panic) => Err(Error::TaskPanicked(if self.client.protection_enabled() {
+                crate::PROTECTED_DIAGNOSTIC.to_owned()
+            } else {
+                panic_message(panic.as_ref())
+            })),
+        }
+    }
+
+    /// Whether a running worker keeps polling after `error` of a task it held.
+    fn contains(&self, error: &Error) -> bool {
+        self.run_stop.is_some() && !concerns_worker(error)
+    }
+
+    /// Leave the claim to expire: the Server then gives the task to a worker
+    /// again. Nothing about the task is reported.
+    pub(super) fn abandon_claim(&self, task_id: &str, error: Error) -> Result<ManagedPollOutcome> {
+        if !self.contains(&error) {
+            return Err(error);
+        }
+        tracing::error!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            task_id,
+            error = %brief(self, &error),
+            "a task could not be settled; its claim will expire and the worker keeps running"
+        );
+        Ok(ManagedPollOutcome::Handled)
+    }
+
+    /// Say which workflow a running worker failed a task of, and why.
+    pub(super) fn log_failed_workflow_task(&self, claim: &ClaimedWorkflowTask, error: &Error) {
+        if !self.contains(error) {
+            return;
+        }
+        tracing::error!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            workflow_type = %claim.workflow_type,
+            workflow_id = claim.workflow_id.as_deref(),
+            run_id = claim.run_id.as_deref(),
+            task_id = %claim.task_id,
+            workflow_task_attempt = claim.attempt,
+            error = %brief(self, error),
+            "a workflow task failed; the worker keeps running"
+        );
+    }
+
+    /// Fail the claimed workflow task that `result`'s error belongs to.
+    pub(super) async fn contain_workflow_task(
+        &self,
+        claim: ClaimedWorkflowTask,
+        result: Result<ManagedPollOutcome>,
+    ) -> Result<ManagedPollOutcome> {
+        let error = match result {
+            Err(error) if self.contains(&error) => error,
+            Err(error) if self.run_stop.is_some() && worker_error_is_transient(&error) => {
+                // The lane's own warning names no run. Without this one, a run
+                // whose scope outlived its cleanup time looks like an outage.
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    worker_id = %self.worker_id,
+                    task_queue = %self.task_queue,
+                    workflow_type = %claim.workflow_type,
+                    workflow_id = claim.workflow_id.as_deref(),
+                    run_id = claim.run_id.as_deref(),
+                    task_id = %claim.task_id,
+                    workflow_task_attempt = claim.attempt,
+                    error = %brief(self, &error),
+                    "a workflow task was not finished; the Server hands it out again when its lease ends"
+                );
+                return Err(error);
+            }
+            result => return result,
+        };
+        self.log_failed_workflow_task(&claim, &error);
+        self.discard_sticky_snapshot(claim.snapshot.as_ref())?;
+        match self
+            .client
+            .fail_workflow_task_with_failure(
+                &claim.task_id,
+                &claim.lease_owner,
+                claim.attempt,
+                task_failure(&error, brief(self, &error)),
+            )
+            .await
+        {
+            Ok(_) => Ok(ManagedPollOutcome::Handled),
+            Err(report)
+                if workflow_task_report_is_settled(
+                    &report,
+                    &claim.task_id,
+                    claim.attempt,
+                    claim.run_id.as_deref(),
+                ) =>
+            {
+                Ok(ManagedPollOutcome::Handled)
+            }
+            Err(report) => self.abandon_claim(&claim.task_id, report),
+        }
+    }
+
+    /// Fail the claimed activity attempt that `result`'s error belongs to.
+    pub(super) async fn contain_activity_task(
+        &self,
+        claim: ClaimedActivityTask,
+        result: Result<ManagedPollOutcome>,
+    ) -> Result<ManagedPollOutcome> {
+        let error = match result {
+            Err(error) if self.contains(&error) => error,
+            result => return result,
+        };
+        tracing::error!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            activity_type = %claim.activity_type,
+            workflow_id = claim.workflow_id.as_deref(),
+            run_id = claim.run_id.as_deref(),
+            task_id = %claim.task_id,
+            activity_attempt_id = %claim.attempt_id,
+            error = %brief(self, &error),
+            "an activity task failed; the worker keeps running"
+        );
+        match self
+            .client
+            .fail_activity_task(
+                &claim.task_id,
+                &claim.attempt_id,
+                &claim.lease_owner,
+                brief(self, &error),
+                false,
+            )
+            .await
+        {
+            Ok(_) => Ok(ManagedPollOutcome::Handled),
+            Err(report) => self.abandon_claim(&claim.task_id, report),
+        }
+    }
+}
