@@ -1265,6 +1265,15 @@ impl WorkflowState {
         Ok(())
     }
 
+    /// Whether a call already chose where this task delivers a cancellation.
+    pub(super) fn cancellation_delivery_pending(&self) -> bool {
+        self.cancellation_delivery_intent.is_some()
+            || self
+                .scope_delivery
+                .as_ref()
+                .is_some_and(|replay| replay.intent.is_some())
+    }
+
     pub(super) fn prepare_scalar_cancellation(
         &mut self,
         index: usize,
