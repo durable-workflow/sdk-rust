@@ -119,8 +119,10 @@ workflows](https://durable-workflow.com/docs/polyglot/rust/). For production, us
 
 A worker in a process of its own runs until it is asked to stop:
 
-```rust
-worker.run_until(durable_workflow::stop_signal()).await?;
+```rust,no_run
+# async fn run(worker: durable_workflow::Worker) -> durable_workflow::Result<()> {
+worker.run_until(durable_workflow::stop_signal()).await
+# }
 ```
 
 On SIGTERM, which `docker stop`, systemd and Kubernetes send, and on Ctrl+C, it
