@@ -72,14 +72,8 @@ body.dw-landing { margin: 0; background: var(--dw-paper); color: var(--dw-ink); 
 .dw-code code > [aria-hidden] { color: #5fe0a6; }
 .dw-copy { position: absolute; right: 7px; top: 8px; min-height: 30px; padding: 4px 6px; border: 1px solid #3b4541; border-radius: 4px; background: var(--dw-code-background); color: var(--dw-code-foreground); font: 400 10px var(--dw-font-mono); cursor: pointer; }
 .dw-example-links { display: grid; gap: 6px; }
-.dw-example-links a, .dw-runtime-cards a { color: var(--dw-action); font-size: 14px; font-weight: 600; text-decoration: none; }
-.dw-example-links a:hover, .dw-runtime-cards a:hover { text-decoration: underline; text-underline-offset: 3px; }
-.dw-runtime-cards { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 16px; }
-.dw-runtime-cards article { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-width: 0; padding: 28px; border: 1px solid var(--dw-line); border-radius: 8px; background: var(--dw-surface); }
-.dw-runtime-cards h3 { font-size: 22px; }
-.dw-runtime-cards article > p:not(.dw-kicker) { margin: 0; color: var(--dw-ink-2); font-size: 15px; line-height: 1.55; }
-.dw-runtime-cards a { margin-top: 6px; font-size: 15px; }
-.dw-runtime-cards .dw-secondary-link { margin-top: 0; font-size: 13px; font-weight: 400; }
+.dw-example-links a { color: var(--dw-action); font-size: 14px; font-weight: 600; text-decoration: none; }
+.dw-example-links a:hover { text-decoration: underline; text-underline-offset: 3px; }
 .dw-site-footer { width: 100%; border-top: 1px solid var(--dw-line); background: var(--dw-surface); color: var(--dw-ink); font: 400 14px/1.5 var(--dw-font-body); }
 .dw-footer-columns { display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 32px; max-width: 1200px; margin: 0 auto; padding: 48px 24px 32px; }
 .dw-footer-brand p { margin: 12px 0 0; color: var(--dw-muted); line-height: 1.55; }
@@ -143,7 +137,6 @@ body.rustdoc.dw-reference pre code { background: transparent; color: var(--dw-co
   .dw-landing main { padding: 48px 24px 64px; gap: 56px; }
   .dw-landing h1 { font-size: 48px; }
   .dw-landing h2 { font-size: 30px; }
-  .dw-runtime-cards { grid-template-columns: 1fr; }
   .dw-cloud-promotion { flex-direction: column; align-items: flex-start; }
   body.rustdoc.dw-reference { grid-template-columns: minmax(0,1fr); grid-template-rows: auto 44px 1fr auto; }
   .dw-reference > .mobile-topbar { grid-column: 1; grid-row: 2; top: var(--dw-header-height); position: sticky; }
@@ -174,7 +167,7 @@ body.rustdoc.dw-reference pre code { background: transparent; color: var(--dw-co
   .dw-example .dw-code pre { padding: 14px 12px; font-size: 11px; }
   .dw-code-bar { padding-inline: 12px; }
   .dw-actions { width: 100%; flex-direction: column; }
-  .dw-steps li, .dw-runtime-cards article { padding: 20px; }
+  .dw-steps li { padding: 20px; }
   .dw-footer-columns { padding: 32px 16px 24px; gap: 28px 20px; }
   .dw-footer-brand { grid-column: 1 / -1; }
   .dw-footer-bottom { margin-inline: 16px; align-items: flex-start; flex-direction: column; }
