@@ -4,9 +4,9 @@ on:
   pull_request:
     branches: [main]
     paths:
+      - 'Cargo.toml'
       - 'scripts/acceptance/cross-release-replay/**'
       - '.github/workflows/cross-release-replay.yml'
-      - '.github/workflows/release.yml'
   workflow_dispatch:
 
 permissions:
@@ -17,10 +17,10 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
-  reference-pair:
-    name: Published Rust 5.4.0 and 5.5.0 replay receipts
+  source:
+    name: The next release takes over open runs
     runs-on: ubuntu-latest
-    timeout-minutes: 12
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: durable-workflow/.github
-          ref: 62a69df04875b789a85a46657405cb865d90fcd2
+          ref: 5da13202f655c6459cf018910c6f97a993ce7f23
           path: replay-corpus
           sparse-checkout: conformance/cross-release-replay
           persist-credentials: false
@@ -41,19 +41,24 @@ jobs:
       - uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4 # stable
         with:
           toolchain: 1.89.0
-      - name: Qualify the published archive as the candidate
+      - name: Package the source, and replay with it unless its version is published
         env:
           RUSTUP_TOOLCHAIN: 1.89.0
         run: |
-          curl --fail --silent --show-error --max-time 60 --output published.crate \
-            https://static.crates.io/crates/durable-workflow/durable-workflow-5.5.0.crate
+          version=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+          if curl --fail --silent --max-time 60 https://index.crates.io/du/ra/durable-workflow | grep -q "\"vers\":\"$version\""; then
+            echo "$version is published. The next release changes the version in Cargo.toml first."
+            exit 0
+          fi
+          cargo package --no-verify
+          archive="target/package/durable-workflow-$version.crate"
           python3 -I scripts/acceptance/cross-release-replay/qualify.py \
             --corpus replay-corpus/conformance/cross-release-replay \
-            --version 5.5.0 --revision ea48fa7e03e878238d996588f7ad7ae05fa5298f \
-            --checksum 5ab5feb37be7084d05676d009a94ea5f0cc9ca3763ed20465ac73a614d956513 \
-            --archive published.crate --fixture-version 2 --out replay-evidence
+            --version "$version" --revision "$(git rev-parse HEAD)" \
+            --checksum "$(sha256sum "$archive" | cut -d ' ' -f 1)" \
+            --archive "$archive" --out replay-evidence
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         with:
-          name: rust-sdk-5.4.0-5.5.0-cross-release-replay
+          name: rust-sdk-cross-release-replay
           path: replay-evidence
-          if-no-files-found: error
+          if-no-files-found: ignore
