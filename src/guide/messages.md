@@ -6,10 +6,12 @@
 that no earlier call has returned, also one that came while the workflow did something
 else. If there is none, it waits:
 
-```rust,no_run
+```rust
 use durable_workflow::{json, Worker};
 use std::time::Duration;
-# fn register(worker: &mut Worker) -> durable_workflow::Result<()> {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 
 worker.register_workflow("expense", |ctx, _input| async move {
     let mut approvals = 0;
@@ -22,7 +24,15 @@ worker.register_workflow("expense", |ctx, _input| async move {
     }
     Ok(json!("approved"))
 });
-worker.declare_workflow_signals("expense", &["vote"])
+worker.declare_workflow_signals("expense", &["vote"])?;
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# env.signal("vote", [true])?;
+# env.signal_after(Duration::from_secs(86_400), "vote", [true])?;
+# assert_eq!(env.run_workflow("expense", ()).await?, json!("approved"));
+# env.signal("vote", [false])?;
+# assert_eq!(env.run_workflow("expense", ()).await?, json!("rejected"));
+# assert_eq!(env.run_workflow("expense", ()).await?, json!("expired"));
+# Ok(())
 # }
 ```
 

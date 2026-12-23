@@ -403,10 +403,11 @@ async fn redacted_payloads_new_local_commands_and_unsupported_simulations_are_re
         )
         .await
     });
-    assert!(matches!(
-        timeout.run_workflow("timeout", ()).await,
-        Err(Error::Testing(TestingError::UnsupportedCommand(_)))
-    ));
+    timeout.register_activity("a", |_, _| async { Ok(json!("in time")) });
+    assert_eq!(
+        timeout.run_workflow("timeout", ()).await.unwrap(),
+        json!("in time")
+    );
 }
 
 #[tokio::test]

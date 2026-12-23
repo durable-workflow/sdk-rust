@@ -3,9 +3,11 @@
 An open run must take the same steps as before when it is replayed. Keep the old code for it,
 and choose with a patch:
 
-```rust,no_run
+```rust
 # use durable_workflow::{json, Value, Worker};
-# fn configure(worker: &mut Worker) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 worker.register_workflow("orders", |ctx, order: Value| async move {
     if ctx.patched("pricing-v2")? {
         ctx.activity("price-v2", order).await
@@ -13,6 +15,10 @@ worker.register_workflow("orders", |ctx, order: Value| async move {
         ctx.activity("price", order).await
     }
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# env.mock_activity("price-v2", |_, _| async { Ok(json!(42)) });
+# assert_eq!(env.run_workflow("orders", ()).await?, json!(42));
+# Ok(())
 # }
 ```
 

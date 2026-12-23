@@ -1,9 +1,16 @@
-use super::WorkflowHistory;
+use super::{run::Input, WorkflowHistory};
 use crate::{
-    decode_wire_avro_value, encode_avro_value, ActivityContext, AvroValue, Client, Error,
-    ReplayFailure, Result, Value, Worker, WorkflowContext, DEFAULT_CODEC,
+    decode_wire_avro_value, encode_avro_value, encode_typed_envelope, normalize_avro_arguments,
+    ActivityContext, AvroValue, Client, Error, ExternalSignalOutcome, ReplayFailure, Result, Value,
+    Worker, WorkflowContext, DEFAULT_CODEC,
 };
-use std::future::Future;
+use serde::Serialize;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    future::Future,
+    pin::Pin,
+    time::Duration,
+};
 
 /// The outcome of replaying one recorded workflow snapshot.
 #[derive(Clone, Debug)]
@@ -22,6 +29,27 @@ pub struct WorkflowEnvironment {
     pub(super) last_history: Option<WorkflowHistory>,
     pub(super) max_steps: usize,
     accepted_arguments: std::sync::Arc<std::collections::BTreeSet<String>>,
+    pub(super) inputs: Vec<(Duration, Input)>,
+    pub(super) start_time: Option<jiff::Timestamp>,
+    /// Activities that never finish.
+    pub(super) open_activities: BTreeSet<String>,
+    /// `None` for a child workflow that never finishes.
+    pub(super) child_mocks: BTreeMap<String, Option<ChildMock>>,
+    pub(super) external_outcomes: BTreeMap<String, ExternalSignalOutcome>,
+    pub(super) sent_signals: Vec<SentSignal>,
+}
+
+pub(super) type ChildMock =
+    Box<dyn Fn(Value) -> Pin<Box<dyn Future<Output = Result<Value>> + Send>> + Send + Sync>;
+
+/// A signal that a workflow sent to another workflow in a test.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+pub struct SentSignal {
+    pub workflow_id: String,
+    pub run_id: Option<String>,
+    pub signal_name: String,
+    pub arguments: Value,
 }
 
 impl WorkflowEnvironment {
@@ -44,6 +72,12 @@ impl WorkflowEnvironment {
         // Offline replay treats Nexus calls as runnable unless told otherwise.
         worker.service_operations_supported =
             std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        worker.child_workflow_explicit_id_supported =
+            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+        // The policies that the worker asked for, as a Server confirms them.
+        worker.confirmed_parallel_policies = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
+            worker.requested_parallel_policies.0,
+        ));
         // A cooperative worker replays as on a Native Server that advertises
         // cancellation scopes (Server #1800), as its registration would.
         if worker.cooperative_cancellation_enabled {
@@ -58,6 +92,12 @@ impl WorkflowEnvironment {
             last_history: None,
             max_steps: 10_000,
             accepted_arguments: std::sync::Arc::default(),
+            inputs: Vec::new(),
+            start_time: None,
+            open_activities: BTreeSet::new(),
+            child_mocks: BTreeMap::new(),
+            external_outcomes: BTreeMap::new(),
+            sent_signals: Vec::new(),
         }
     }
 
@@ -127,6 +167,95 @@ impl WorkflowEnvironment {
             name.clone(),
             mock.activities.remove(&name).expect("registered mock"),
         );
+    }
+
+    /// Leave every call of this activity open, for example so that a timer or a
+    /// signal wins the race against it.
+    pub fn activity_never_finishes(&mut self, name: impl Into<String>) {
+        self.open_activities.insert(name.into());
+    }
+
+    /// Answer the calls of a child workflow. An error fails the child.
+    pub fn mock_child_workflow<F, Fut>(&mut self, workflow_type: impl Into<String>, handler: F)
+    where
+        F: Fn(Value) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Result<Value>> + Send + 'static,
+    {
+        self.child_mocks.insert(
+            workflow_type.into(),
+            Some(Box::new(move |arguments| Box::pin(handler(arguments)))),
+        );
+    }
+
+    /// Leave every run of this child workflow open.
+    pub fn child_workflow_never_finishes(&mut self, workflow_type: impl Into<String>) {
+        self.child_mocks.insert(workflow_type.into(), None);
+    }
+
+    /// Send a signal at the start of the next [`Self::run_workflow`].
+    pub fn signal<T: Serialize>(&mut self, name: impl Into<String>, input: T) -> Result<()> {
+        self.signal_after(Duration::ZERO, name, input)
+    }
+
+    /// Send a signal once so much of the run's time has passed. A timer of an
+    /// hour fires before a signal after two hours. If the workflow continues as
+    /// new before that, the signal reaches the next run.
+    pub fn signal_after<T: Serialize>(
+        &mut self,
+        delay: Duration,
+        name: impl Into<String>,
+        input: T,
+    ) -> Result<()> {
+        let arguments = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
+        self.inputs.push((
+            delay,
+            Input::Signal {
+                name: name.into(),
+                arguments: encode_typed_envelope(&arguments, DEFAULT_CODEC)?,
+            },
+        ));
+        Ok(())
+    }
+
+    /// Request the cancellation of the next run at its start. The step that the
+    /// workflow waits for returns an error for which
+    /// [`Error::is_cancellation`] is true, and the workflow can clean up.
+    ///
+    /// Create the environment with [`Self::from_worker`] and a worker that has
+    /// [`cooperative_cancellation(true)`](Worker::cooperative_cancellation).
+    pub fn cancel(&mut self, reason: impl Into<String>) {
+        self.cancel_after(Duration::ZERO, reason);
+    }
+
+    /// Like [`Self::cancel`], once so much of the run's time has passed.
+    pub fn cancel_after(&mut self, delay: Duration, reason: impl Into<String>) {
+        self.inputs.push((
+            delay,
+            Input::Cancel {
+                reason: reason.into(),
+            },
+        ));
+    }
+
+    /// When the next run starts. The default is now.
+    /// [`WorkflowContext::replay_now`] moves on from it.
+    pub fn start_time(&mut self, time: jiff::Timestamp) {
+        self.start_time = Some(time);
+    }
+
+    /// Set the outcome of signals to another workflow. Without this call, every
+    /// signal is delivered.
+    pub fn external_signal_outcome(
+        &mut self,
+        workflow_id: impl Into<String>,
+        outcome: ExternalSignalOutcome,
+    ) {
+        self.external_outcomes.insert(workflow_id.into(), outcome);
+    }
+
+    /// The signals to other workflows of the last [`Self::run_workflow`].
+    pub fn sent_signals(&self) -> &[SentSignal] {
+        &self.sent_signals
     }
 
     /// Replay as a Server that does not list `start_service_operation` in its

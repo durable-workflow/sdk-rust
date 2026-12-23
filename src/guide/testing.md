@@ -4,7 +4,8 @@
 
 ```rust
 use durable_workflow::{json, testing::WorkflowEnvironment};
-# async fn test() -> durable_workflow::Result<()> {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
 let mut env = WorkflowEnvironment::new()?;
 env.register_activity("greet", |_, args| async move {
     Ok(json!(format!("Hello, {}!", args[0].as_str().unwrap())))
@@ -19,14 +20,70 @@ assert_eq!(env.run_workflow("hello", "Ada").await?, json!("mock greeting"));
 # }
 ```
 
-Workflow code runs with the same engine as on a worker. Timers and the delays between
-retries take no time. Signals, child workflows, `select`, sessions, continue-as-new and
-cancellation need a Server; they return
-[`Error::Testing`](crate::Error::Testing) here.
+Workflow code runs with the same engine as on a worker, so a call that this crate
+documents behaves here as it does there. A test runs in memory, with its own clock: timers
+and the delays between retries take no time, and
+[`ctx.replay_now()`](crate::WorkflowContext::replay_now) moves on with the timers. An activity
+finishes at once, unless you say that it
+[never finishes](crate::testing::WorkflowEnvironment::activity_never_finishes).
 
+### Signals and cancellation
+
+Say before the run what arrives, and when:
+
+```rust
+use durable_workflow::{json, testing::WorkflowEnvironment, Client, ParallelOperation, Worker};
+use std::time::Duration;
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+
+let worker = Worker::new(Client::new("http://localhost:8080")?, "orders")
+    .cooperative_cancellation(true); // As in your application.
+let mut env = WorkflowEnvironment::from_worker(worker);
+env.register_workflow("approval", |ctx, _| async move {
+    let race = ctx
+        .select_keyed(vec![
+            ("approved", ParallelOperation::signal("approve")),
+            ("expired", ParallelOperation::timer(Duration::from_secs(3600))),
+        ])
+        .await?;
+    Ok(json!(race.key))
+});
+
+// The signal comes after a minute of the workflow's time.
+env.signal_after(Duration::from_secs(60), "approve", json!([true]))?;
+assert_eq!(env.run_workflow("approval", ()).await?, json!("approved"));
+
+// Nobody approves.
+assert_eq!(env.run_workflow("approval", ()).await?, json!("expired"));
+
+// Someone cancels the run after a minute.
+env.cancel_after(Duration::from_secs(60), "withdrawn");
+assert!(env.run_workflow("approval", ()).await.unwrap_err().is_cancellation());
+# Ok(())
+# }
+```
+
+Signals and cancellations are for the next run only. If nothing ends a wait, the test fails
+and says what the workflow waits for.
+
+### Child workflows
+
+A child workflow doesn't run in its parent's test. Say what it returns with
+[`mock_child_workflow`](crate::testing::WorkflowEnvironment::mock_child_workflow), and test
+it on its own.
+[`sent_signals`](crate::testing::WorkflowEnvironment::sent_signals) has the signals that the
+workflow sent to others. After `continue_as_new` the next run follows in the same test.
+
+### What needs a Server
+
+Cancelling a [scope](crate::guide::cancellation), queries and updates, Nexus calls and worker
+sessions return [`Error::Testing`](crate::Error::Testing) or aren't available here. Test them
+against a Server.
+
+Steps in `ctx.parallel` run one after the other, so a test doesn't show which one is faster.
 A test stops after 10,000 steps. Change that with
-[`max_steps`](crate::testing::WorkflowEnvironment::max_steps). Steps in `ctx.parallel` run one
-after the other here, so a test doesn't show which one is faster.
+[`max_steps`](crate::testing::WorkflowEnvironment::max_steps).
 
 ## Replay histories before you deploy
 

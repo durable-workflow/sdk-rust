@@ -4,9 +4,11 @@
 
 Give a child an ID that you can work out later, so that other code can signal or query it:
 
-```rust,no_run
+```rust
 # use durable_workflow::{json, ChildWorkflowOptions, Worker};
-# fn configure(worker: &mut Worker) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 worker.register_workflow("orders.parent", |ctx, input| async move {
     let order = input[0].as_str().unwrap_or_default().to_string();
     let shipment = ctx
@@ -18,6 +20,11 @@ worker.register_workflow("orders.parent", |ctx, input| async move {
         .await?;
     Ok(json!({"shipment": shipment.child.workflow_id, "result": shipment.result}))
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# env.mock_child_workflow("orders.ship", |_| async { Ok(json!("sent")) });
+# let result = env.run_workflow("orders.parent", ["order-42"]).await?;
+# assert_eq!(result, json!({"shipment": "order-42-shipment", "result": "sent"}));
+# Ok(())
 # }
 ```
 
@@ -30,9 +37,11 @@ Changing the ID for runs that already started the child breaks their replay. Use
 
 ## Signal another workflow
 
-```rust,no_run
+```rust
 # use durable_workflow::{Client, ExternalSignalOutcome, Worker, json};
-# fn configure(client: Client) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let client = Client::new("http://localhost:8080")?;
 let mut worker = Worker::new(client, "orders");
 worker.register_workflow("orders.approve", |ctx, _input| async move {
     let sent = ctx
@@ -45,6 +54,10 @@ worker.register_workflow("orders.approve", |ctx, _input| async move {
         _ => Ok(json!({"not_delivered": sent.outcome.as_str(), "reason": sent.reason})),
     }
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# assert_eq!(env.run_workflow("orders.approve", ()).await?, json!("approved"));
+# assert_eq!(env.sent_signals()[0].workflow_id, "order-42");
+# Ok(())
 # }
 ```
 

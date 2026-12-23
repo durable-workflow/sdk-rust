@@ -2,8 +2,20 @@
 
 ## Unreleased
 
+### Added
+
+- `WorkflowEnvironment` runs workflows with signals, `select`, conditions, child workflows,
+  continue-as-new, activity timeouts, signals to other workflows and the cancellation of the
+  run. Until now it refused them. The run has its own clock, so a timer of an hour takes no
+  time and a signal can come before or after it: `signal`, `signal_after`, `cancel`,
+  `cancel_after`, `start_time`. `mock_child_workflow`, `activity_never_finishes`,
+  `child_workflow_never_finishes`, `external_signal_outcome` and `sent_signals` complete it.
+  [How to test workflows](https://rust.durable-workflow.com/durable_workflow/guide/testing/index.html)
+
 ### Fixed
 
+- In `WorkflowEnvironment`, an activity's failure keeps its `causes()`, a child workflow can
+  have a workflow ID, and the group policies that the worker asks for work.
 - `ctx.replay_now()` returned `ReplayClockUnavailable` in every workflow of a worker with
   `cooperative_cancellation(true)`, also in runs that nobody cancelled. It now returns the
   time of the last recorded step there too. Only right after a cancellation arrives is it
