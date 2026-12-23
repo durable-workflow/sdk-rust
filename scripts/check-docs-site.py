@@ -104,6 +104,8 @@ def main() -> None:
         '<meta property="og:image" content="https://rust.durable-workflow.com/assets/social-card.png">',
         '<meta name="twitter:card" content="summary_large_image">',
         'href="durable_workflow/"',
+        'href="https://github.com/durable-workflow/sdk-rust#run-your-first-workflow"',
+        '<span class="dw-code-line"',
         'href="https://durable-workflow.com/docs/polyglot/rust/"',
         'href="https://github.com/durable-workflow/sdk-rust"',
     ):

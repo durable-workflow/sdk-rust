@@ -1,8 +1,14 @@
 import importlib.util
+from html import unescape
 import json
 from pathlib import Path
+import re
+import sys
 import tempfile
 import unittest
+
+sys.path.insert(0, str(Path(__file__).parent))
+import asset_versions  # noqa: E402
 
 spec = importlib.util.spec_from_file_location("docs_identity", Path(__file__).with_name("prepare-docs-identity.py"))
 identity = importlib.util.module_from_spec(spec)
@@ -14,7 +20,7 @@ class DocumentationIdentity(unittest.TestCase):
         self.temp = tempfile.TemporaryDirectory()
         self.addCleanup(self.temp.cleanup)
         self.root = Path(self.temp.name)
-        (self.root / "index.html").write_text('<html><head></head><body><!-- dw:header --><main id="main-content"><strong>Stable release</strong><a href="https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs">Example</a></main><!-- dw:footer --></body></html>')
+        (self.root / "index.html").write_text('<html><head></head><body><!-- dw:header --><main id="main-content"><strong>Rust SDK<!-- dw:version --></strong><pre><!-- dw:example --></pre><a href="https://github.com/durable-workflow/sdk-rust/blob/main/examples/hello_world.rs">Example</a></main><!-- dw:footer --></body></html>')
         self.api = self.root / "api.html"
         self.content = '<nav class="sidebar"><a href="#method.example">Method</a></nav><main><rustdoc-search></rustdoc-search><h1 id="method.example">Example API</h1><pre>fn example()</pre></main>'
         self.api.write_text('<html><head><meta name="generator" content="rustdoc"></head><body class="rustdoc mod">' + self.content + '</body></html>')
@@ -32,14 +38,41 @@ class DocumentationIdentity(unittest.TestCase):
         identity.prepare(self.root)
         self.assertEqual(before, {p.name:p.read_bytes() for p in self.root.iterdir()})
 
+    def test_a_changed_stylesheet_gets_a_new_address(self):
+        (self.root / 'layout.css').write_text('a {}')
+        (self.root / 'static').mkdir()
+        (self.root / 'static/rustdoc-0123abcd.css').write_text('b {}')
+        links = '<link rel="stylesheet" href="/layout.css"><link href="static/rustdoc-0123abcd.css"><script src="/missing.js"></script><a href="/layout.css">'
+        self.api.write_text(links)
+        self.assertEqual(asset_versions.version_assets(self.root), 1)
+        first = self.api.read_text()
+        self.assertRegex(first, r'^<link rel="stylesheet" href="/layout\.css\?v=[0-9a-f]{10}">')
+        self.assertEqual(first[first.index('<link href'):], links[links.index('<link href'):])
+        self.assertEqual(asset_versions.version_assets(self.root), 0)
+        self.api.write_text(links)
+        (self.root / 'layout.css').write_text('a { color: red }')
+        asset_versions.version_assets(self.root)
+        self.assertNotEqual(self.api.read_text(), first)
+
     def test_published_identity_drives_badge_and_example_links(self):
         revision = 'a' * 40
         (self.root / "__build.json").write_text(json.dumps({'version':'4.12.0', 'source_revision':revision}))
         identity.prepare(self.root)
         html = (self.root / "index.html").read_text()
-        self.assertIn('Stable release 4.12.0</strong>', html)
+        self.assertIn('Rust SDK 4.12.0</strong>', html)
         self.assertIn('/blob/' + revision + '/examples/', html)
         self.assertNotIn('/blob/main/examples/', html)
+
+    def test_the_page_shows_the_marked_lines_of_the_example(self):
+        identity.prepare(self.root)
+        code = identity.excerpt(identity.EXAMPLE.read_text())
+        self.assertTrue(12 <= len(code.splitlines()) <= 18, code)
+        self.assertLessEqual(max(map(len, code.splitlines())), 68)
+        page = (self.root / 'index.html').read_text()
+        shown = re.sub(r'<[^>]+>', '', page.split('<pre>')[1].split('</pre>')[0])
+        self.assertEqual(unescape(shown), code + '\n')
+        with self.assertRaisesRegex(ValueError, 'homepage:start'):
+            identity.excerpt('fn main() {}')
 
     def test_go_link_in_landing_and_api_navigation(self):
         identity.prepare(self.root)

@@ -4,7 +4,11 @@
 //! would see nothing at all, so the few messages that a first start needs go to
 //! standard error then.
 
-use crate::{reportable_error_message, ActivityTask, Error, Worker};
+use serde_json::Value;
+
+use crate::{
+    reportable_error_message, ActivityAttemptLimit, ActivityRetryInfo, ActivityTask, Error, Worker,
+};
 
 /// Print `message` if no `tracing` subscriber can show it.
 pub(crate) fn without_subscriber(message: impl FnOnce() -> String) {
@@ -15,10 +19,12 @@ pub(crate) fn without_subscriber(message: impl FnOnce() -> String) {
 
 /// The identity of an activity task, kept for its failure's log line.
 pub(crate) struct ActivityLabel {
-    activity_type: String,
-    attempt: u64,
-    task_id: String,
-    workflow_id: Option<String>,
+    pub(crate) activity_type: String,
+    pub(crate) attempt: u64,
+    pub(crate) task_id: String,
+    pub(crate) workflow_id: Option<String>,
+    /// The attempts that the activity has, if this one is the last.
+    pub(crate) last_of: Option<u64>,
 }
 
 impl ActivityLabel {
@@ -28,6 +34,26 @@ impl ActivityLabel {
             attempt: task.attempt_number,
             task_id: task.task_id.clone(),
             workflow_id: task.workflow_id.clone(),
+            last_of: None,
+        }
+    }
+
+    pub(crate) fn with_retries(mut self, retries: &ActivityRetryInfo) -> Self {
+        if let ActivityAttemptLimit::Bounded(limit) = retries.attempt_limit() {
+            self.last_of = (self.attempt >= limit).then_some(limit);
+        }
+        self
+    }
+
+    fn what_happens_now(&self) -> String {
+        match self.last_of {
+            Some(1) => "it doesn't run again, because it has no retry policy with more than one \
+                        attempt"
+                .into(),
+            Some(limit) => {
+                format!("it doesn't run again, because its retry policy allows {limit} attempts")
+            }
+            None => "it runs again if its retry policy allows it".into(),
         }
     }
 }
@@ -59,6 +85,7 @@ impl Worker {
 
     pub(crate) fn log_failed_activity(&self, activity: &ActivityLabel, error: &Error) {
         let error = reportable_error_message(error, self.client.protection_enabled());
+        let what_happens_now = activity.what_happens_now();
         tracing::warn!(
             target: "durable_workflow::worker",
             worker_id = %self.worker_id,
@@ -68,14 +95,34 @@ impl Worker {
             workflow_id = activity.workflow_id.as_deref(),
             task_id = %activity.task_id,
             %error,
-            "an activity failed; its retry policy decides whether it runs again"
+            "an activity failed; {what_happens_now}"
         );
         without_subscriber(|| {
             format!(
-                "activity {} failed in attempt {}; its retry policy decides whether it runs again: {error}",
+                "activity {} failed in attempt {}; {what_happens_now}: {error}",
                 activity.activity_type, activity.attempt
             )
         });
+    }
+}
+
+/// The part of an HTTP answer that helps a person. An answer can carry all
+/// capabilities of the Server, which is about 20 KB.
+pub(crate) fn http_body(body: &str) -> String {
+    const LONGEST_FIELD: usize = 400;
+    const LONGEST_TEXT: usize = 2_000;
+    let text = match serde_json::from_str::<Value>(body) {
+        Ok(Value::Object(mut fields)) if body.len() > LONGEST_TEXT => {
+            fields.retain(|_, value| {
+                !(value.is_object() || value.is_array()) || value.to_string().len() <= LONGEST_FIELD
+            });
+            Value::Object(fields).to_string()
+        }
+        _ => body.to_owned(),
+    };
+    match text.char_indices().nth(LONGEST_TEXT) {
+        Some((end, _)) => format!("{}… ({} bytes)", &text[..end], body.len()),
+        None => text,
     }
 }
 
@@ -90,5 +137,56 @@ pub(crate) fn http_hint(status: reqwest::StatusCode, body: &str) -> &'static str
          OpenRunPolicy::UseExisting to join an open run: "
     } else {
         ""
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn an_http_error_leaves_out_the_capabilities_of_the_server() {
+        let body = json!({"reason": "unauthorized", "message": "Unauthorized",
+            "server_capabilities": (0..2_000).collect::<Vec<_>>()})
+        .to_string();
+        let error = Error::Http {
+            status: reqwest::StatusCode::UNAUTHORIZED,
+            body,
+        };
+        assert_eq!(
+            error.to_string(),
+            "http 401 Unauthorized: the token is missing or wrong: \
+             {\"message\":\"Unauthorized\",\"reason\":\"unauthorized\"}"
+        );
+        assert_eq!(http_body("a proxy's page"), "a proxy's page");
+        assert!(http_body(&"é".repeat(5_000)).ends_with("… (10000 bytes)"));
+    }
+
+    #[test]
+    fn a_failed_activity_says_whether_it_runs_again() {
+        let after = |attempt, policy| {
+            ActivityLabel {
+                activity_type: "charge".into(),
+                attempt,
+                task_id: "t".into(),
+                workflow_id: None,
+                last_of: None,
+            }
+            .with_retries(&ActivityRetryInfo::new(attempt, policy))
+            .what_happens_now()
+        };
+        assert!(after(1, Some(json!({"max_attempts": 1}))).starts_with("it doesn't run again"));
+        assert!(after(3, Some(json!({"max_attempts": 3}))).ends_with("allows 3 attempts"));
+        for policy in [
+            None,
+            Some(json!({"max_attempts": 3})),
+            Some(json!({"max_attempts": null})),
+        ] {
+            assert_eq!(
+                after(2, policy),
+                "it runs again if its retry policy allows it"
+            );
+        }
     }
 }

@@ -114,8 +114,8 @@ async function run() {
   await page.keyboard.press('Escape');
   check(await page.locator('.dw-sdk-switcher').getAttribute('open') === null, 'Escape closes SDK switcher');
   check(await summary.evaluate(element => element === document.activeElement), 'Escape restores switcher focus');
-  await page.locator('[data-docs-priority="primary"]').click();
-  check(new URL(page.url()).pathname === '/durable_workflow/', 'API primary action works');
+  await page.locator('.dw-actions [data-docs-destination="api-reference"]').click();
+  check(new URL(page.url()).pathname === '/durable_workflow/', 'API reference action works');
   await page.locator('.sidebar-menu-toggle').click();
   check(await page.locator('main').evaluate(element => element.inert), 'compact API sidebar isolates main');
   await page.keyboard.press('Escape');

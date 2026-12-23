@@ -166,6 +166,24 @@ impl<'a> WaitingRun<'a> {
     }
 }
 
+/// The reason of a wait that ended before the run did.
+pub(crate) const RESULT_WAIT_TIMEOUT: &str = "result_wait_timeout";
+
+/// What a caller gets to know when its wait ends before the run.
+pub(crate) fn gave_up(timeout: Duration) -> String {
+    format!(
+        "no result within {timeout:?}; the run goes on. To wait longer, set \
+         WorkflowResultOptions::timeout"
+    )
+}
+
+/// `Error::Timeout` has no text.
+pub(crate) fn log_gave_up(workflow_id: &str, timeout: Duration) {
+    let message = gave_up(timeout);
+    tracing::warn!(target: "durable_workflow::client", "workflow \"{workflow_id}\": {message}");
+    without_subscriber(|| format!("workflow \"{workflow_id}\": {message}"));
+}
+
 /// The delay that the Server names, if it didn't answer or can't answer now.
 fn unanswered(error: &Error) -> Option<Duration> {
     let (status, body) = match error {

@@ -2,7 +2,8 @@
 <header class="dw-site-header" data-landing-region="primary-navigation">
   <div class="dw-nav">
     <a class="dw-brand" href="/" aria-label="Durable Workflow Rust home"><span class="dw-logo-chip"><img src="/assets/logo.svg" width="30" height="30" alt=""></span><span class="dw-brand__name">Durable Workflow</span><span class="dw-brand__separator" aria-hidden="true">/</span><span class="dw-brand__surface">rust</span></a>
-    <nav class="dw-primary-nav" aria-label="Primary">
+    <button class="dw-nav-toggle" type="button" data-dw-nav-toggle aria-expanded="false" aria-controls="dw-primary-nav dw-nav-actions">Menu</button>
+    <nav class="dw-primary-nav" id="dw-primary-nav" aria-label="Primary">
       <a href="https://durable-workflow.com/docs/introduction/">Docs</a>
       <details class="dw-sdk-switcher">
         <summary><span>SDKs <span class="dw-sdk-indicator" aria-hidden="true">▾</span></span></summary>
@@ -15,6 +16,6 @@
         </div>
       </details>
     </nav>
-    <div class="dw-nav-actions"><button class="dw-theme-toggle" type="button" data-dw-theme-toggle aria-label="Switch to dark theme" aria-pressed="false"><span aria-hidden="true">◐</span><span data-dw-theme-label>Dark</span></button><a class="dw-github" href="https://github.com/durable-workflow/sdk-rust">GitHub</a><a class="dw-button dw-button--primary dw-nav-start" href="/#install-title">Get started</a></div>
+    <div class="dw-nav-actions" id="dw-nav-actions"><button class="dw-theme-toggle" type="button" data-dw-theme-toggle aria-label="Switch to dark theme" aria-pressed="false"><span aria-hidden="true">◐</span><span data-dw-theme-label>Dark</span></button><a class="dw-github" href="https://github.com/durable-workflow/sdk-rust">GitHub</a><a class="dw-button dw-button--primary dw-nav-start" href="https://github.com/durable-workflow/sdk-rust#run-your-first-workflow">Get started</a></div>
   </div>
 </header>

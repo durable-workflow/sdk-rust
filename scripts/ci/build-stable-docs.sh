@@ -33,15 +33,8 @@ cp docs/analytics/analytics.js target/stable-docs/analytics/
 cp -R docs/assets/. target/stable-docs/assets/
 cp "$stable_identity" target/stable-docs/__build.json
 python3 - <<'PY'
-import json
 from pathlib import Path
 import re
-identity = json.loads(Path('target/stable-docs/__build.json').read_text())
-landing = Path('target/stable-docs/index.html')
-html = landing.read_text().replace('Stable release</strong>', f"Stable release {identity['version']}</strong>")
-html = re.sub(r'(https://github.com/durable-workflow/sdk-rust/blob/)[^/]+(/examples/)', rf"\g<1>{identity['source_revision']}\2", html)
-landing.write_text(html)
-
 # The crate root incorporates its published README. Remove the retired service
 # presentation from the rendered page while keeping the verified crate intact.
 crate_home = Path('target/stable-docs/durable_workflow/index.html')
@@ -72,3 +65,4 @@ python3 scripts/check-docs-site.py target/stable-docs
 python3 scripts/ci/validate-example-base-urls.py --root "$stable_source" --rendered-docs target/stable-docs
 node scripts/ci/test-docs-analytics.mjs
 node scripts/ci/test-docs-navigation.mjs
+python3 scripts/ci/asset_versions.py target/stable-docs

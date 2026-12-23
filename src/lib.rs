@@ -21,9 +21,11 @@ mod cancelled_scope;
 mod condition_input_order;
 mod console;
 mod cooperative_cancellation;
+mod deliver_on_stop;
 mod external_signal;
 mod failure_causes;
 mod failure_reporting;
+pub mod guide;
 pub mod interceptors;
 mod lease_credential;
 mod local_activity;
@@ -143,6 +145,7 @@ pub use interceptors::{
 pub use run_activities::{
     WorkflowActivity, WorkflowActivityAttempt, WorkflowActivityList, WorkflowActivityMetadataError,
 };
+use waiting::RESULT_WAIT_TIMEOUT;
 
 pub use cooperative_cancellation::{
     CancellationCallKind, CancellationDelivery, CancellationDeliveryReceipt,
@@ -470,7 +473,7 @@ pub enum Error {
     WorkflowActivityMetadata(#[from] WorkflowActivityMetadataError),
     #[error("json error: {0}")]
     Json(#[from] serde_json::Error),
-    #[error("http {status}: {hint}{body}", hint = console::http_hint(*.status, .body))]
+    #[error("http {status}: {hint}{body}", hint = console::http_hint(*.status, .body), body = console::http_body(.body))]
     Http {
         status: reqwest::StatusCode,
         body: String,
@@ -610,7 +613,7 @@ pub enum Error {
         #[source]
         source: Box<Error>,
     },
-    #[error("workflow future yielded without emitting a durable command")]
+    #[error("workflow future yielded without emitting a durable command: the workflow waits for something that isn't a durable step. Use the methods of its context, for example `ctx.sleep` instead of `tokio::time::sleep`, and move network and file access into an activity")]
     WorkflowYieldedWithoutCommand,
     /// Query or update-validator replay reached a side effect that has no
     /// recorded result. The replay stops there without running the callback,
@@ -2103,7 +2106,13 @@ pub enum WorkflowTerminalKind {
 /// server did not publish that metadata.
 #[derive(Clone, Debug, Error)]
 #[error(
-    "workflow {workflow_id} run {run_id:?} ended as {kind:?} ({reason}){separator}{text}",
+    "workflow {workflow_id}{run}{ended}{separator}{text}",
+    run = .run_id.as_ref().map(|run| format!(" run {run}")).unwrap_or_default(),
+    ended = if .reason == RESULT_WAIT_TIMEOUT {
+        " hasn't ended".to_string()
+    } else {
+        format!(" ended as {:?} ({})", .kind, .reason)
+    },
     separator = if .message.is_some() { ": " } else { "" },
     text = .message.as_deref().unwrap_or_default()
 )]
@@ -2215,6 +2224,11 @@ pub struct ActivityFailure {
     pub exception_class: Option<String>,
     pub code: Option<Value>,
     pub exception: Option<Value>,
+    /// The reason the Server recorded beside the exception, such as
+    /// `lease_expired`. A failure that an activity reports has none.
+    pub failure_reason: Option<String>,
+    /// `exception_class` came from the exception, not from the event itself.
+    pub(crate) class_from_exception: bool,
 }
 
 /// An application-authored cause recorded with a remote activity failure.
@@ -2231,8 +2245,7 @@ pub struct ActivityFailureCause<'a> {
 pub enum LeaseLossReason {
     /// The Server settled the attempt because its lease expired.
     LeaseExpired,
-    /// The Server settled the attempt because its worker deregistered. Only
-    /// reported when the recorded exception carries that `failure_reason`.
+    /// The Server settled the attempt because its worker deregistered.
     WorkerDeregistered,
     /// The worker released the attempt because it could not renew the lease.
     WorkerLost,
@@ -2255,7 +2268,7 @@ impl std::fmt::Display for LeaseLossReason {
     }
 }
 
-/// `exception_class` the Server records when it settles a lost activity lease.
+/// `exception_class` in older histories for an attempt that lost its lease.
 const ACTIVITY_LEASE_EXPIRED_CLASS: &str =
     "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
 
@@ -2276,29 +2289,27 @@ impl ActivityFailure {
     ///
     /// `WorkerLost` means a worker released the attempt (`exception_type`
     /// `worker_lost`) because it could not keep the lease. A lease the Server
-    /// settled (`ActivityLeaseExpiredException`) reports the Server's recorded
-    /// `failure_reason`: `WorkerDeregistered`, or `LeaseExpired` by default.
-    /// The Server records that reason beside the exception in the history
-    /// payload; replay copies it into `exception.failure_reason`, so this
-    /// works without a new field. Whether to retry is the retry policy's
-    /// choice; the default policy is unchanged.
+    /// settled reports the `failure_reason` the Server recorded: `LeaseExpired`
+    /// or `WorkerDeregistered`. An older history without that reason names only
+    /// an exception class and reports `LeaseExpired`. Whether to retry is the
+    /// retry policy's choice; the default policy is unchanged.
     pub fn lease_loss_reason(&self) -> Option<LeaseLossReason> {
         if self.exception_type.as_deref() == Some(activity_lease::authority::WORKER_LOST_TYPE) {
             return Some(LeaseLossReason::WorkerLost);
         }
-        if self.exception_class.as_deref() != Some(ACTIVITY_LEASE_EXPIRED_CLASS) {
+        if self.kind != ActivityFailureKind::Failed {
             return None;
         }
-        let recorded = self.exception.as_ref().and_then(|exception| {
-            exception
-                .get("failure_reason")
-                .or_else(|| exception.get("properties")?.get("failure_reason"))
-                .and_then(Value::as_str)
-        });
-        Some(match recorded {
-            Some("worker_deregistered") => LeaseLossReason::WorkerDeregistered,
-            _ => LeaseLossReason::LeaseExpired,
-        })
+        // Only the Server writes `failure_reason`. An activity can choose any
+        // exception type and fill the exception, so neither proves anything.
+        match self.failure_reason.as_deref() {
+            Some("lease_expired") => Some(LeaseLossReason::LeaseExpired),
+            Some("worker_deregistered") => Some(LeaseLossReason::WorkerDeregistered),
+            Some(_) => None,
+            None => (!self.class_from_exception
+                && self.exception_class.as_deref() == Some(ACTIVITY_LEASE_EXPIRED_CLASS))
+            .then_some(LeaseLossReason::LeaseExpired),
+        }
     }
 }
 
@@ -9123,7 +9134,8 @@ impl ClientBuilder {
     }
 
     /// Send and receive payloads as Avro JSON where the Server allows it
-    /// (default `false`). See the README section *Avro JSON payloads*.
+    /// (default `false`). See
+    /// [Avro JSON for workers](https://durable-workflow.com/docs/polyglot/avro-json-workers).
     ///
     /// Binary Avro stays the default and the fallback. An opted-in client
     /// sends a payload as `{"codec":"avro-json","value":…}` only on a route
@@ -9539,6 +9551,7 @@ impl WorkflowHandle {
                 return Err(workflow_terminal_error(outcome));
             }
             if started.elapsed() >= options.timeout {
+                waiting::log_gave_up(&self.workflow_id, options.timeout);
                 return Err(Error::Timeout);
             }
             waiting
@@ -9591,16 +9604,13 @@ impl WorkflowHandle {
                         .run_id
                         .clone()
                         .or_else(|| selected_run_id.map(str::to_string)),
-                    reason: "result_wait_timeout".to_string(),
+                    reason: RESULT_WAIT_TIMEOUT.to_string(),
                     failure_category: Some("client_timeout".to_string()),
                     failure_id: None,
                     exception_type: None,
                     exception_class: None,
                     non_retryable: None,
-                    message: Some(waiting.explained(format!(
-                        "workflow result was not terminal within {:?}",
-                        options.timeout
-                    ))),
+                    message: Some(waiting.explained(waiting::gave_up(options.timeout))),
                     exception: None,
                     raw: description.raw_value(),
                 })));
@@ -10726,6 +10736,9 @@ pub struct Worker {
     /// Set before `run_stop` when the worker stops but the Server still takes
     /// the results of the activities it runs.
     finish_activities: Arc<AtomicBool>,
+    /// Set before `run_stop` when the application stops the worker.
+    graceful_stop: Arc<AtomicBool>,
+    lane_activity: deliver_on_stop::LaneActivity,
     heartbeat_observer: Option<WorkerHeartbeatObserver>,
     cooperative_cancellation_enabled: bool,
     nexus_cooperative_cancellation_enabled: bool,
@@ -10801,6 +10814,8 @@ impl Worker {
             run_stop: None,
             drain_deadline: None,
             finish_activities: Arc::default(),
+            graceful_stop: Arc::default(),
+            lane_activity: Default::default(),
             heartbeat_observer: None,
             cooperative_cancellation_enabled: false,
             nexus_cooperative_cancellation_enabled: false,
@@ -12341,6 +12356,10 @@ impl Worker {
     /// worker returns promptly. If the Server leased a task to that response,
     /// deregistration recovers the lease (or it expires).
     ///
+    /// The worker repeats the report of a finished activity until that time ends,
+    /// and for at least 5 seconds. If the Server never takes it, this returns an
+    /// error that names the activity.
+    ///
     /// A worker in a process of its own stops at SIGTERM and Ctrl+C with
     /// `worker.run_until(durable_workflow::stop_signal()).await`.
     ///
@@ -12389,10 +12408,12 @@ impl Worker {
         worker.run_stop = Some(Arc::clone(&stop));
         worker.drain_deadline = Some(Arc::clone(&drain_deadline));
         worker.finish_activities = Arc::default();
+        worker.graceful_stop = Arc::default();
         let refused = Arc::new(refused_token::RefusedToken::new(self.refused_token_timeout));
         if self.recover_transient_outages && self.retry_policy.max_retries > 0 {
             worker.client.refused_token = Some(Arc::clone(&refused));
         }
+        let worker_stops = Arc::clone(&worker.graceful_stop);
         let run = worker.run_with_storage_admission(Arc::clone(&stop), on_registered);
         tokio::pin!(run);
         tokio::pin!(shutdown);
@@ -12404,6 +12425,7 @@ impl Worker {
             },
             _ = &mut shutdown => {
                 let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
+                worker_stops.store(true, Ordering::SeqCst);
                 stop.store(true, Ordering::SeqCst);
                 return run.await;
             }
@@ -12526,8 +12548,22 @@ impl Worker {
         }
         let deregistration = self
             .client
-            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref())
-            .await;
+            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref());
+        let deregistration = if self.stops_gracefully() {
+            let limit = deliver_on_stop::DEREGISTRATION_LIMIT;
+            tokio::time::timeout(limit, deregistration)
+                .await
+                .unwrap_or_else(|_| {
+                    Err(Error::WorkerLoop(format!(
+                        "the Server did not confirm within {} seconds that worker {} has stopped; \
+                         it drops the worker when its heartbeats stay away",
+                        limit.as_secs(),
+                        self.worker_id
+                    )))
+                })
+        } else {
+            deregistration.await
+        };
         if let Some(retired) = staged_registration.as_ref() {
             let mut active = self
                 .staged_registration
@@ -13377,6 +13413,8 @@ impl Worker {
         worker.client = self.client.with_activity_lease_authority(
             lease.as_ref().map(|lease| Arc::clone(&lease.authority)),
         );
+        self.lane_activity
+            .claimed(console::ActivityLabel::of(&task.task));
         let operation = worker.execute_polled_activity(task, &mut task_metrics);
         let result = match lease.as_ref() {
             Some(lease) => lease.authority.protect(operation).await,
@@ -13384,6 +13422,7 @@ impl Worker {
         };
         match result {
             Err(Error::ActivityExecutionAbandoned(_)) => {
+                self.lane_activity.settled_unless_unanswered();
                 if let Some(lease) = &lease {
                     lease.settle_release().await;
                 }
@@ -13405,6 +13444,7 @@ impl Worker {
         let session = self.track_session_task(task.worker_session.as_ref())?;
         let lease_deadline = task.lease_deadline;
         let invocation = task.invocation(session);
+        let label = console::ActivityLabel::of(&task.task).with_retries(&invocation.retry_info);
         let task = task.task;
 
         let task_id = task.task_id.clone();
@@ -13418,7 +13458,6 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
-        let label = console::ActivityLabel::of(&task);
         let result = self.execute_session_activity_task(task, invocation).await;
         let mut task_outcome = if result.is_ok() {
             "completed"
@@ -13507,34 +13546,46 @@ impl Worker {
     {
         let mut failures = 0_u32;
         let mut outage = OutageLog::default();
+        self.lane_activity.reporting();
         loop {
-            let error = match send().await {
-                Ok(_) => return Ok(ActivitySettlement::Recorded),
+            let sent = tokio::select! {
+                biased;
+                sent = send() => sent,
+                _ = self.request_limit_while_stopping() => Err(Error::Timeout),
+            };
+            let error = match sent {
+                Ok(_) => {
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Recorded);
+                }
                 Err(error)
                     if activity_report_already_recorded(
                         &error, report, task_id, attempt_id, owner,
                     ) =>
                 {
-                    return Ok(ActivitySettlement::Recorded)
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Recorded);
                 }
                 Err(error) if activity_task_rejection_is_final(&error) => {
-                    return Ok(ActivitySettlement::Closed)
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Closed);
                 }
                 Err(error) => error,
             };
+            self.note_unanswered_report(&error);
             let stopping = self
                 .run_stop
                 .as_ref()
                 .is_some_and(|stop| stop.load(Ordering::SeqCst));
             // The request layer owns retries for explicit storage-admission
-            // refusals. Keep those refusals interruptible at shutdown.
-            let storage_refused = worker_storage_admission_body(&error).is_some();
-            let drain_deadline = self
-                .drain_deadline
-                .as_ref()
-                .and_then(|deadline| deadline.get())
-                .filter(|_| !storage_refused);
-            if !self.client.outlasts(&error)
+            // refusals until the worker stops. A graceful stop repeats the
+            // report here; any other end interrupts it.
+            let storage_refused =
+                worker_storage_admission_body(&error).is_some() && !self.stops_gracefully();
+            let storage_refusal_passes =
+                self.stops_gracefully() && worker_storage_admission_body(&error).is_some();
+            let drain_deadline = self.report_deadline().filter(|_| !storage_refused);
+            if !(self.client.outlasts(&error) || storage_refusal_passes)
                 || self.retry_policy.max_retries == 0
                 || (stopping
                     && drain_deadline.is_none()
@@ -13588,6 +13639,11 @@ impl Worker {
                             wait_for_worker_stop(stop).await;
                         } else {
                             self.wait_for_poller_drain_end(stop, true).await;
+                        }
+                        if let Some(deadline) =
+                            self.report_deadline().filter(|_| self.stops_gracefully())
+                        {
+                            tokio::time::sleep_until(deadline).await;
                         }
                     };
                     tokio::select! {
@@ -26086,9 +26142,8 @@ fn activity_outcome(
         .get("exception")
         .filter(|value| !value.is_null())
         .cloned();
-    // A Server-settled lease loss records `failure_reason` beside the
-    // exception. Carry it in the exception descriptor so that
-    // `ActivityFailure::lease_loss_reason` can read it without a new field.
+    // Older histories: workflow code may read the reason of a lost lease from
+    // the exception, so it stays there for the old exception class.
     if payload_string(payload, "exception_class").as_deref() == Some(ACTIVITY_LEASE_EXPIRED_CLASS) {
         if let Some(reason) = payload_string(payload, "failure_reason") {
             match &mut exception {
@@ -26158,6 +26213,8 @@ fn activity_outcome(
             .get("code")
             .filter(|value| !value.is_null())
             .cloned(),
+        failure_reason: payload_string(payload, "failure_reason"),
+        class_from_exception: payload_string(payload, "exception_class").is_none(),
         exception,
     })))
 }
@@ -42946,8 +43003,9 @@ mod tests {
             "/api/worker/register",
             "/api/worker/heartbeat",
             "/api/worker/activity-tasks/poll",
+            // Not the completion: a stopping worker repeats the result of a
+            // finished activity, see `tests/finish_activities.rs`.
             "/api/worker/activity-tasks/storage-activity/heartbeat",
-            "/api/worker/activity-tasks/storage-activity/complete",
         ] {
             let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
                 storage_activity: true,

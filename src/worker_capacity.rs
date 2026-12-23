@@ -217,7 +217,8 @@ impl Worker {
         };
         let mut lanes = FuturesUnordered::new();
         for _ in 0..count {
-            let worker = self.clone();
+            let mut worker = self.clone();
+            worker.lane_activity = Default::default();
             let stop = stop.clone();
             lanes.push(async move {
                 let mut outage = crate::Outage::default();
@@ -230,11 +231,30 @@ impl Worker {
                             TaskFamily::Activity => Box::pin(worker.poll_activity_once()).await,
                         }
                     };
-                    let outcome = tokio::select! {
+                    tokio::pin!(poll);
+                    let mut outcome = tokio::select! {
                         biased;
-                        _ = worker.wait_for_poller_drain_end(&stop, matches!(family, TaskFamily::Activity)) => break,
-                        outcome = poll => outcome,
+                        _ = worker.wait_for_poller_drain_end(&stop, matches!(family, TaskFamily::Activity)) => None,
+                        outcome = &mut poll => Some(outcome),
                     };
+                    // A finished activity still gets the time to report.
+                    while outcome.is_none() && worker.stops_gracefully() {
+                        let now = tokio::time::Instant::now();
+                        let Some(deadline) = worker.report_deadline().filter(|at| *at > now) else {
+                            break;
+                        };
+                        outcome = tokio::time::timeout_at(deadline, &mut poll).await.ok();
+                    }
+                    if let Some(error) = worker.undelivered_on_stop() {
+                        return Err(error);
+                    }
+                    let Some(outcome) = outcome else {
+                        if worker.stops_gracefully() {
+                            worker.warn_interrupted_activity();
+                        }
+                        break;
+                    };
+                    worker.lane_activity.settled();
                     match outcome {
                         Ok(ManagedPollOutcome::Stop) => {
                             stop.store(true, Ordering::SeqCst);

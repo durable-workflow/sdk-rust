@@ -2,10 +2,6 @@ use durable_workflow::{Client, Uuid, Worker, WorkflowResultOptions};
 
 #[tokio::main]
 async fn main() {
-    // Show the worker's messages on the console.
-    tracing_subscriber::fmt()
-        .with_writer(std::io::stderr)
-        .init();
     if let Err(error) = run().await {
         eprintln!("{error}");
         std::process::exit(1);

@@ -6,8 +6,11 @@ from pathlib import Path
 import re
 import sys
 
+from example_excerpt import excerpt, render
+
 REPOSITORY = Path(__file__).resolve().parents[2]
 DOCS = REPOSITORY / 'docs'
+EXAMPLE = REPOSITORY / 'examples/order.rs'
 
 
 def region(name: str, content: str) -> str:
@@ -38,8 +41,9 @@ def published_landing(html: str, identity: dict) -> str:
     version, revision = identity['version'], identity['source_revision']
     if not re.fullmatch(r'\d+\.\d+\.\d+', version) or not re.fullmatch(r'[0-9a-f]{40}', revision):
         raise ValueError('invalid published documentation identity')
-    html = html.replace('Stable release</strong>', f'Stable release {escape(version)}</strong>')
-    return re.sub(r'(https://github.com/durable-workflow/sdk-rust/blob/)[^/]+(/examples/)',
+    html = html.replace('<!-- dw:version -->', f' {escape(version)}')
+    # The workflow on the page is an excerpt of this checkout, so its link stays on main.
+    return re.sub(r'(https://github.com/durable-workflow/sdk-rust/blob/)[^/]+(/examples/)(?!order\.rs")',
                   lambda match: match[1] + revision + match[2], html)
 
 
@@ -55,6 +59,7 @@ def page_content(path: Path, root: Path, header: str, footer: str, identity: dic
     if not landing:
         return re.sub(r'(<body\b[^>]*\bclass=")([^"]*)(")',
                       lambda match: match[1] + ' '.join(dict.fromkeys([*match[2].split(), 'dw-reference'])) + match[3], html, count=1)
+    html = html.replace('<!-- dw:example -->', render(excerpt(EXAMPLE.read_text(encoding='utf-8'))))
     return published_landing(html, identity) if identity else html
 
 

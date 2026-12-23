@@ -125,6 +125,8 @@ impl ActivityFailure {
             exception_class: None,
             code: None,
             exception: None,
+            failure_reason: None,
+            class_from_exception: false,
         }
     }
 }

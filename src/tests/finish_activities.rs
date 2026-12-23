@@ -189,3 +189,104 @@ async fn a_token_that_stays_refused_ends_the_worker_without_waiting_for_activiti
     );
     assert!(ended.requests(COMPLETE).is_empty());
 }
+
+// durable-workflow/.github#933: SIGTERM while an activity runs, and the Server
+// doesn't take its result at first.
+const SHORT: Duration = Duration::from_millis(250);
+const STOP: Option<Duration> = Some(Duration::from_millis(100));
+
+fn storage_pressure_once(path: &str, _: &str, number: usize) -> Reply {
+    match path {
+        COMPLETE if number == 1 => Some((
+            "503 Service Unavailable",
+            json!({"reason":"storage_pressure","storage_state":"draining","retryable":true,
+                "retry_after_seconds":1,"request_admitted":false})
+            .to_string(),
+        )),
+        _ => activity(path, number),
+    }
+}
+
+fn unavailable_after_the_shutdown_time(path: &str, _: &str, number: usize) -> Reply {
+    match path {
+        COMPLETE if number <= 2 => refusal("503 Service Unavailable", "backend_unavailable"),
+        _ => activity(path, number),
+    }
+}
+
+fn never_takes_a_report(path: &str, _: &str, number: usize) -> Reply {
+    match path {
+        COMPLETE => refusal("503 Service Unavailable", "backend_unavailable"),
+        _ => activity(path, number),
+    }
+}
+
+fn never_answers_a_report(path: &str, _: &str, number: usize) -> Reply {
+    if path == COMPLETE {
+        std::thread::sleep(Duration::from_secs(8));
+    }
+    activity(path, number)
+}
+
+fn attempt_closed(path: &str, _: &str, number: usize) -> Reply {
+    match path {
+        COMPLETE => Some((
+            "409 Conflict",
+            json!({"reason":"attempt_closed","recorded":false,"task_id":"long",
+                "activity_attempt_id":"a"})
+            .to_string(),
+        )),
+        _ => activity(path, number),
+    }
+}
+
+#[tokio::test]
+async fn a_stopping_worker_repeats_its_report_until_the_server_takes_it() {
+    for replies in [
+        storage_pressure_once as RequestOverride,
+        unavailable_after_the_shutdown_time,
+    ] {
+        let ended = run(replies, SHORT, STOP).await;
+        assert!(ended.result.is_ok(), "{:?}", ended.result);
+        assert!(ended.requests(COMPLETE).len() > 1);
+        ended.reported_before_deregistering();
+    }
+}
+
+#[tokio::test]
+async fn a_stopping_worker_names_the_activity_it_could_not_report() {
+    for (replies, failure) in [
+        (
+            never_takes_a_report as RequestOverride,
+            "backend_unavailable",
+        ),
+        (never_answers_a_report, "the Server did not answer"),
+    ] {
+        let ended = run(replies, SHORT, STOP).await;
+        let Err(Error::WorkerLoop(message)) = &ended.result else {
+            panic!("a lost outcome must end in an error: {:?}", ended.result);
+        };
+        for part in [
+            "outcome of activity long (workflow w, attempt 1, task long)",
+            failure,
+            "it runs again if its retry policy allows it",
+        ] {
+            assert!(message.contains(part), "{message}");
+        }
+        ended.reported_before_deregistering();
+    }
+}
+
+#[tokio::test]
+async fn a_closed_attempt_and_an_unfinished_activity_are_no_error_of_a_stopping_worker() {
+    let ended = run(attempt_closed, SHORT, STOP).await;
+    assert!(ended.result.is_ok(), "{:?}", ended.result);
+    let ended = run(
+        |path, _, number| activity(path, number),
+        Duration::from_secs(60),
+        STOP,
+    )
+    .await;
+    assert!(ended.result.is_ok(), "{:?}", ended.result);
+    assert!(ended.requests(COMPLETE).is_empty());
+}

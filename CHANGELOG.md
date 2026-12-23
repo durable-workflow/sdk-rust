@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## [6.11.0] - 2026-12-22
+
+**A worker that stops no longer loses the result of a finished activity without a
+word.**
+
+- **Who is affected:** every release, when a worker is stopped with `run_until`
+  while the Server is slow, away or under storage pressure.
+- **How to recognize it:** the activity finished, but its history says
+  `ActivityFailed` with the reason `worker_deregistered`. No error of the
+  worker named the activity, and `run_until` could return `Ok`.
+- **What to do:** upgrade the workers. An affected activity ran again if its retry
+  policy allowed it. If not, check whether its work is done before you start a new
+  run.
+
 **Replay tests now find a step whose arguments changed.** After a field of a
 workflow's input is renamed, an open run reads the field as empty and gives its
 next activity an empty value. No replay test noticed.
@@ -22,11 +36,39 @@ arguments on purpose, accept it with
 - `Worker::changed_arguments(ChangedArguments::Warn)` logs such a step of a running
   workflow, and `Block` holds the run. The default is `Off`.
 
+### Fixed
+
+- A stopping worker repeats the report of a finished activity until its shutdown
+  time ends, and for at least 5 seconds, also under storage pressure. A request
+  without an answer is repeated after 10 seconds. If the Server never takes the
+  report, `run_until` logs and returns an error that names the activity, its
+  workflow and the last failure. A warning names an activity that is still running
+  when the shutdown time ends. The worker waits at most 10 seconds for the Server
+  to confirm its end
+  ([.github#933](https://github.com/durable-workflow/.github/issues/933)).
+- Messages of the first hour say what to do. A wait that ends before the run names
+  the workflow and `WorkflowResultOptions::timeout`. After a changed workflow, the
+  worker names `patched` and `dw workflow:repair` instead of promising that the
+  Server sends the task again. A failed activity without a retry policy says that it
+  doesn't run again. `tokio::time::sleep` in a workflow leads to `ctx.sleep`. An
+  HTTP error no longer prints all capabilities of the Server.
+
 ### Changed
 
+- The README is short: what the SDK is, the first workflow and a worker that runs for
+  good. Its other subjects have a page each in the new module
+  [`guide`](https://rust.durable-workflow.com/durable_workflow/guide/), or are in the
+  [main documentation](https://durable-workflow.com/docs/polyglot/rust/).
 - Arguments of a signal to another workflow are compared by the same rules: `2`
   equals `2.0`, and a null field equals a missing one. The error names the places
   that differ and no longer contains the values.
+- `ActivityFailure::lease_loss_reason` recognizes a lost worker by the
+  `failure_reason` that the Server records, no longer by the name of an exception
+  class. The reason is also in the new field `ActivityFailure::failure_reason`. A
+  `failure_reason` inside `exception` no longer counts, so a test that builds such
+  a failure sets the new field. A history that has only the class name is still
+  recognized
+  ([server#2114](https://github.com/durable-workflow/server/issues/2114)).
 
 ## [6.10.1] - 2026-12-22
 
