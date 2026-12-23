@@ -74,6 +74,8 @@ mod cancelled_groups;
 
 #[path = "replay_regression_corpus/clock_with_cancellation.rs"]
 mod clock_with_cancellation;
+#[path = "replay_regression_corpus/error_text.rs"]
+mod error_text;
 #[path = "replay_regression_corpus/signal_clock.rs"]
 mod signal_clock;
 
@@ -641,6 +643,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == signal_clock::WORKFLOW_TYPE {
         return signal_clock::execute(fixture);
+    }
+    if workflow_type == error_text::WORKFLOW_TYPE {
+        return error_text::execute(fixture);
     }
     if workflow_type == selection_pairs::WORKFLOW_TYPE {
         return selection_pairs::execute(fixture);

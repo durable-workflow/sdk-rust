@@ -35,7 +35,10 @@ fn invalid(result: Result<Client>, option: &str) {
         error.to_string(),
         format!("invalid static credential option {option}: leading or trailing Unicode whitespace or control character")
     );
-    assert_eq!(format!("{error:?}"), error.to_string());
+    assert_eq!(
+        format!("{error:?}"),
+        format!("InvalidStaticCredential {{ option: {option:?} }}")
+    );
 }
 
 #[test]

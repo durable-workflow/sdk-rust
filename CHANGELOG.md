@@ -14,10 +14,11 @@ them.** This is also the release to roll back to when a later one moves the cloc
   goes on without it. A build that turns warnings into errors stops there. Write
   `let _ = ...` to leave a step out on purpose
   ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
-- `{:?}` of `Error` prints the same text as `{}`. Rust shows it when `main` returns an error,
-  so a program without a Server now ends with `can't connect, is the Server running there?`
-  instead of the HTTP client's internal structure. Code that reads the variant's name out of
-  the `{:?}` text has to match on the variant instead.
+- `{:?}` of `Error::Http` and `Error::Transport` prints the same text as `{}`. Rust shows it
+  when `main` returns an error, so a program without a Server now ends with `can't connect, is
+  the Server running there?` instead of the HTTP client's internal structure. `{:#?}` still
+  prints the structure. All other errors print what they did, because a workflow can pass
+  that text to its next step.
 - The text of an HTTP error leaves out `control_plane`, the Server's description of its
   protocol. The error's `body` still has it.
 - The worker understands runs of a later release, in which `ctx.replay_now()` shows after

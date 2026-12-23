@@ -24,6 +24,7 @@ mod cooperative_cancellation;
 mod decided_selection;
 mod deliver_on_stop;
 mod early_signal;
+mod error_debug;
 mod external_signal;
 mod failure_causes;
 mod failure_reporting;
@@ -429,8 +430,9 @@ pub use nexus::{
 
 /// An error of the SDK.
 ///
-/// `{:?}` prints the same text as `{}`, because that is what Rust shows when
-/// `main` returns an error. Match on the variant to read its fields.
+/// For [`Http`](Self::Http) and [`Transport`](Self::Transport), `{:?}` prints
+/// the same text as `{}`, because that is what Rust shows when `main` returns an
+/// error. `{:#?}` prints their fields.
 #[derive(Error)]
 #[non_exhaustive]
 pub enum Error {
@@ -874,134 +876,6 @@ pub enum Error {
     #[doc(hidden)]
     #[error("workflow requested continue as new")]
     ContinueAsNew(ContinueAsNewRequest),
-}
-
-impl std::fmt::Debug for Error {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        std::fmt::Display::fmt(self, f)
-    }
-}
-
-macro_rules! variant_names {
-    ($($(#[$attribute:meta])* $variant:ident,)*) => {
-        impl Error {
-            /// The variant's name, for example `"Http"`.
-            pub(crate) fn variant_name(&self) -> &'static str {
-                match self {
-                    $($(#[$attribute])* Self::$variant { .. } => stringify!($variant),)*
-                }
-            }
-        }
-    };
-}
-
-variant_names! {
-    ReplayClockUnavailable,
-    UnsupportedStagedWorkflowPatch,
-    UnsupportedSdkBehaviorFlag,
-    Transport,
-    InvalidBaseUrl,
-    InvalidStaticCredential,
-    InvalidRootCertificates,
-    InvalidRawRequest,
-    InvalidPathSegment,
-    FailureReporting,
-    Testing,
-    Pagination,
-    WorkflowActivityMetadata,
-    Json,
-    Http,
-    Codec,
-    #[cfg(feature = "payload-protection")] PayloadProtection,
-    QueryFailed,
-    Protocol,
-    WorkflowTaskCompletionTooLarge,
-    WorkflowTaskHistoryLimitExceeded,
-    NonDeterministicReplay,
-    UpdateArgumentDecode,
-    UpdateReplayFault,
-    SignalReplayFault,
-    ChildResultReplayFault,
-    RecordedExternalPayloadFault,
-    WorkflowHydrationFaultSettled,
-    PayloadTypeMismatch,
-    ChildWorkflowFailed,
-    ActivityFailed,
-    ActivityError,
-    ActivityErrorWithContext,
-    ActivityHandler,
-    NexusOperationFailed,
-    ParallelFailed,
-    ParallelGroupPolicyUnavailable,
-    SagaCompensationFailed,
-    InvalidParallelGroup,
-    DurableOperationCancelled,
-    WorkflowCancellationRequested,
-    CooperativeCancellationRequested,
-    CancellationScopeRequested,
-    WorkflowCommandRejected,
-    WorkflowFailed,
-    WorkflowCancelled,
-    WorkflowTerminated,
-    WorkflowTimedOut,
-    ActivityTaskRejected,
-    ActivityLeaseRenewalUnavailable,
-    WorkflowNotRegistered,
-    ActivityNotRegistered,
-    HandlerType,
-    ArgumentEncoding,
-    ResultDecoding,
-    WorkflowYieldedWithoutCommand,
-    ObservationFrontier,
-    MissingWorkflowCommandIdentity,
-    WorkflowStatePoisoned,
-    TimerDurationOverflow,
-    InvalidConditionWaitOptions,
-    InvalidSearchAttributeUpdate,
-    Timeout,
-    ResponseBodyTooLarge,
-    MissingRoleCredentials,
-    WorkerLoop,
-    UnsupportedUpdateValidators,
-    UpdateRejection,
-    UpdateValidationUnavailable,
-    WorkerShutdown,
-    InvalidChildWorkflowOptions,
-    InvalidTimeoutCleanup,
-    TimeoutCleanupNotSupported,
-    InvalidVersionUsageOptions,
-    WorkflowVersionUsageUnavailable,
-    InvalidVersionUsageResponse,
-    InvalidScheduleOptions,
-    InvalidScheduleResponse,
-    InvalidNamespaceOptions,
-    InvalidNamespaceResponse,
-    InvalidMemoUpdate,
-    WorkflowMemoUpdatesUnavailable,
-    SignalExternalWorkflowUnavailable,
-    ChildWorkflowExplicitIdUnavailable,
-    ServiceOperationsUnavailable,
-    InvalidExternalSignal,
-    UpdateStillPending,
-    UpdateOutcomeReadsUnavailable,
-    SignalWithStartUnavailable,
-    UnrecognizedUpdateOutcome,
-    CooperativeCancellationUnavailable,
-    CancellationScopeExecutionUnavailable,
-    CancellationScopeMemberRefused,
-    CancelledScopeLoop,
-    InvalidCooperativeCancellation,
-    WorkerTokenRefused,
-    ActivityExecutionAbandoned,
-    WorkflowTaskFailed,
-    WorkflowTaskInterceptor,
-    InvalidActivityOptions,
-    InvalidContinueAsNewOptions,
-    InvalidContinueAsNewTarget,
-    ContinueAsNewTargetUnsupported,
-    WorkflowStreamDirectivesUnavailable,
-    TaskPanicked,
-    ContinueAsNew,
 }
 
 impl Error {
