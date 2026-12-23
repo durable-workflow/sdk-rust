@@ -28,6 +28,20 @@ pub(crate) fn unknown(error: &Error) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|body| body["reason"] == "worker_not_registered")
 }
 
+/// Servers before 3.76.0 answer a query poll like this at once, and also if
+/// they don't know the worker. The other polls or a heartbeat find out what is
+/// the case, so the worker only waits before its next query poll.
+pub(crate) async fn wait_after_stale_query_poll(stop: Option<&AtomicBool>) {
+    let pause = tokio::time::sleep(Duration::from_secs(1));
+    match stop {
+        Some(stop) => tokio::select! {
+            () = wait_for_worker_stop(stop) => {}
+            () = pause => {}
+        },
+        None => pause.await,
+    }
+}
+
 fn wait_before(attempt: u32) -> Duration {
     match attempt {
         0 => Duration::ZERO,

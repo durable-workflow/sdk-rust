@@ -13865,6 +13865,9 @@ impl Worker {
             return Ok(ManagedPollOutcome::Stop);
         }
         let Some(task) = response.task else {
+            if response.poll_status.as_deref() == Some("stale_worker_registration") {
+                register_again::wait_after_stale_query_poll(self.run_stop.as_deref()).await;
+            }
             return Ok(ManagedPollOutcome::Idle);
         };
 

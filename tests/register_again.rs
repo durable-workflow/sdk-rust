@@ -15,6 +15,8 @@ struct State {
     known: bool,
     registrations: usize,
     polls: usize,
+    stale_queries: bool,
+    stale_query_polls: usize,
     refuse: bool,
     offer: bool,
     results: usize,
@@ -75,6 +77,14 @@ fn answer(state: &mut State, path: &str) -> (u16, Value) {
     if path.ends_with("/complete") || path.ends_with("/fail") {
         state.results += 1;
         return (404, json!({"reason": "task_not_found"}));
+    }
+    if path.ends_with("/query-tasks/poll") && (state.stale_queries || !state.known) {
+        // As Servers before 3.76.0 answer.
+        state.stale_query_polls += 1;
+        return (
+            200,
+            json!({"task": null, "poll_status": "stale_worker_registration"}),
+        );
     }
     if path.ends_with("/poll") {
         if !state.known {
@@ -196,6 +206,32 @@ async fn a_forgotten_worker_registers_again_and_its_activity_finishes() {
     stop.notify_one();
     run.await.unwrap().unwrap();
     assert_eq!(server.state.lock().unwrap().registrations, 2);
+}
+
+#[tokio::test]
+async fn a_query_poll_leaves_the_registration_to_the_other_polls() {
+    let server = Server::start(false).await;
+    server.state.lock().unwrap().stale_queries = true;
+    let mut worker = server.worker();
+    worker.register_workflow("idle", |_ctx, _input| async { Ok(Value::Null) });
+    worker.register_query("idle", "state", |_ctx, _input| async { Ok(Value::Null) });
+    let stop = Arc::new(Notify::new());
+    let stopped = stop.clone();
+    let run = tokio::spawn(async move {
+        worker
+            .run_until(async move { stopped.notified().await })
+            .await
+    });
+    server
+        .until("a query poll", |state| state.stale_query_polls > 0)
+        .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    {
+        let state = server.state.lock().unwrap();
+        assert_eq!((state.stale_query_polls, state.registrations), (1, 1));
+    }
+    stop.notify_one();
+    run.await.unwrap().unwrap();
 }
 
 #[tokio::test]

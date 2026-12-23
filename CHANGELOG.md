@@ -11,6 +11,8 @@
   forgets the worker again within 3 minutes, the worker waits longer each time, up to a
   minute. If the Server refuses the new registration, `run` returns that error
   ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
+- A worker whose registration the Server doesn't accept any more asks for queries once a
+  second. It used to ask again at once.
 
 ## [6.13.0] - 2026-12-23
 
