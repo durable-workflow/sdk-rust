@@ -107,14 +107,19 @@ impl Worker {
 }
 
 /// The part of an HTTP answer that helps a person. An answer can carry all
-/// capabilities of the Server, which is about 20 KB.
+/// capabilities of the Server, which is about 20 KB. `control_plane` describes
+/// the protocol, not the problem.
 pub(crate) fn http_body(body: &str) -> String {
     const LONGEST_FIELD: usize = 400;
     const LONGEST_TEXT: usize = 2_000;
     let text = match serde_json::from_str::<Value>(body) {
-        Ok(Value::Object(mut fields)) if body.len() > LONGEST_TEXT => {
-            fields.retain(|_, value| {
-                !(value.is_object() || value.is_array()) || value.to_string().len() <= LONGEST_FIELD
+        Ok(Value::Object(mut fields)) => {
+            let long = body.len() > LONGEST_TEXT;
+            fields.retain(|name, value| {
+                name != "control_plane"
+                    && !(long
+                        && (value.is_object() || value.is_array())
+                        && value.to_string().len() > LONGEST_FIELD)
             });
             Value::Object(fields).to_string()
         }
@@ -160,6 +165,12 @@ mod tests {
              {\"message\":\"Unauthorized\",\"reason\":\"unauthorized\"}"
         );
         assert_eq!(http_body("a proxy's page"), "a proxy's page");
+        assert_eq!(
+            http_body(
+                r#"{"reason":"not_found","control_plane":{"version":1},"errors":{"id":["required"]}}"#
+            ),
+            r#"{"errors":{"id":["required"]},"reason":"not_found"}"#
+        );
         assert!(http_body(&"é".repeat(5_000)).ends_with("… (10000 bytes)"));
     }
 

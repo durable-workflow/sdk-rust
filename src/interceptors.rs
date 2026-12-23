@@ -336,29 +336,23 @@ impl WorkflowTaskOutcome {
 pub struct WorkflowTaskFailure(Arc<FailureView>);
 
 struct FailureView {
-    kind: String,
+    kind: &'static str,
     message: String,
     debug: String,
 }
 
 impl WorkflowTaskFailure {
     fn describe(error: &Error) -> Self {
-        let debug = format!("{error:?}");
-        let kind = debug
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .next()
-            .unwrap_or_default()
-            .to_owned();
         Self(Arc::new(FailureView {
-            kind,
+            kind: error.variant_name(),
             message: error.to_string(),
-            debug,
+            debug: format!("{error:?}"),
         }))
     }
 
     /// The [`Error`](enum@crate::Error) variant name, such as `"WorkflowNotRegistered"`.
     pub fn kind(&self) -> &str {
-        &self.0.kind
+        self.0.kind
     }
 
     /// The error's display text.

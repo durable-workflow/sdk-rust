@@ -15,10 +15,16 @@ deployments, with [Durable Workflow](https://durable-workflow.com/).
 You need Docker, and Rust 1.89 or later. Start a Server on your machine:
 
 ```sh
-docker run -d --name durable-workflow-server -p 127.0.0.1:8080:8080 \
-  -e DW_AUTH_TOKEN=dev-token -e DW_WATERLINE_ENABLED=true \
-  -e DW_WATERLINE_COOKIE_SECURE=false durableworkflow/server:3
-until curl -sf http://localhost:8080/api/ready > /dev/null; do sleep 1; done
+docker rm -f durable-workflow-server >/dev/null 2>&1 || true
+docker run -d --name durable-workflow-server \
+  -p 127.0.0.1:8080:8080 \
+  -v durable-workflow-quickstart:/app/database \
+  -e DW_AUTH_TOKEN=dev-token \
+  -e DW_WATERLINE_ENABLED=true \
+  -e DW_WATERLINE_COOKIE_SECURE=false \
+  durableworkflow/server:3 &&
+until curl -sf http://localhost:8080/api/ready >/dev/null; do sleep 1; done &&
+echo "The Server is ready."
 ```
 
 Create a project:
