@@ -55,19 +55,29 @@ fn ledger_failure() -> Error {
 
 Workflow code reads the list with [`ActivityFailure::causes()`](crate::ActivityFailure::causes):
 
-```rust,no_run
+```rust
 use durable_workflow::{json, Error, Worker};
-# fn configure(worker: &mut Worker) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 
 worker.register_workflow("booking", |ctx, _input| async move {
     match ctx.activity("ledger.post", json!([])).await {
         Err(Error::ActivityFailed(failure)) => {
-            let types: Vec<_> = failure.causes().iter().map(|c| c.failure_type.clone()).collect();
+            let types: Vec<_> = failure.causes().iter().map(|cause| cause.failure_type).collect();
             Ok(json!(types))
         }
         other => other,
     }
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# env.mock_activity("ledger.post", |_, _| async {
+#     Err(durable_workflow::ActivityError::new("ledger.unavailable", "not posted")
+#         .with_source(durable_workflow::FailureCause::new("ledger.busy", "Storage busy"))
+#         .into())
+# });
+# assert_eq!(env.run_workflow("booking", ()).await?, json!(["ledger.busy"]));
+# Ok(())
 # }
 ```
 

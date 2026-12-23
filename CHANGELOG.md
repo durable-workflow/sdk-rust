@@ -1,16 +1,36 @@
 # Changelog
 
-## Unreleased
+## [6.13.0] - 2026-12-23
+
+**`ctx.replay_now()` works on workers that accept cancellations, and tests without a
+Server can run every kind of step.**
+
+- **Who is affected:** every worker with `cooperative_cancellation(true)` whose workflows
+  call `ctx.replay_now()`.
+- **How to recognize it:** the call returns `ReplayClockUnavailable`, also in runs that
+  nobody cancelled.
+- **What to do:** upgrade the workers. If your workflow handles that error and goes on with
+  another value, its open runs now read the recorded time. Let them finish before you
+  upgrade, or keep the old value behind a
+  [patch](https://rust.durable-workflow.com/durable_workflow/guide/versioning/index.html).
 
 ### Fixed
 
-- `ctx.replay_now()` returned `ReplayClockUnavailable` in every workflow of a worker with
-  `cooperative_cancellation(true)`, also in runs that nobody cancelled. It now returns the
-  time of the last recorded step there too. Only right after a cancellation arrives is it
-  unavailable, until the next step of the cleanup ends. Before you upgrade: if your
-  workflow handles that error and goes on with another value, its open runs now read the
-  recorded time. Let them finish first, or keep the old value behind a
-  [patch](https://rust.durable-workflow.com/durable_workflow/guide/versioning/index.html).
+- `ctx.replay_now()` returns the time of the last recorded step on such workers too. Only
+  right after a cancellation arrives is it unavailable, until the next step of the cleanup
+  ends ([#686](https://github.com/durable-workflow/sdk-rust/issues/686)).
+- In `WorkflowEnvironment`, an activity's failure keeps its `causes()`, a child workflow can
+  have a workflow ID, and the group policies that the worker asks for work.
+
+### Added
+
+- `WorkflowEnvironment` runs workflows with signals, `select`, conditions, child workflows,
+  continue-as-new, activity timeouts, signals to other workflows and the cancellation of the
+  run. Until now it refused them. The run has its own clock, so a timer of an hour takes no
+  time and a signal can come before or after it: `signal`, `signal_after`, `cancel`,
+  `cancel_after`, `start_time`. `mock_child_workflow`, `activity_never_finishes`,
+  `child_workflow_never_finishes`, `external_signal_outcome` and `sent_signals` complete it.
+  [How to test workflows](https://rust.durable-workflow.com/durable_workflow/guide/testing/index.html)
 
 ## [6.12.0] - 2026-12-23
 

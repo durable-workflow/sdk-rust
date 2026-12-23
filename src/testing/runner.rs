@@ -1,25 +1,20 @@
+use super::run::{child_failure, End, Run, Step};
 use super::{TestingError, WorkflowEnvironment, WorkflowHistory};
 use crate::activity_error::ActivityFailureReport;
 use crate::{
     decode_task_avro_arguments, encode_typed_envelope, json, local_activity,
-    normalize_avro_arguments, ActivityContext, AvroValue, Error, HistoryEvent,
-    PreparedWorkflowTask, Result, Value, Worker, DEFAULT_CODEC,
+    normalize_avro_arguments, ActivityContext, AvroValue, Error, Result, Value, Worker,
+    DEFAULT_CODEC,
 };
 use serde::Serialize;
-use std::task::Poll;
 
-struct Turn {
-    commands: Vec<Value>,
-    result: Option<Result<AvroValue>>,
-}
-
-struct Budget {
+pub(super) struct Budget {
     remaining: usize,
     limit: usize,
 }
 
 impl Budget {
-    fn spend(&mut self) -> Result<()> {
+    pub(super) fn spend(&mut self) -> Result<()> {
         if self.remaining == 0 {
             return Err(TestingError::StepLimit(self.limit).into());
         }
@@ -52,14 +47,19 @@ impl WorkflowEnvironment {
         .await
     }
 
-    /// Run a new workflow without a Server, returning its result or original
-    /// typed failure. Each durable turn uses the worker's cold-replay engine.
-    /// Activity retry delays and durable timers are skipped. Registered activity
-    /// handlers run normally and may be replaced by test callbacks.
+    /// Run a workflow without a Server and return its result or its error.
     ///
-    /// External services, signals, child workflows, sessions, cancellation and
-    /// activity timeout simulation require a live integration test; unsupported
-    /// commands fail explicitly. Parallel activity handlers run in command order.
+    /// The workflow's code runs with the same engine as on a worker. Activities
+    /// call the registered handler or its mock, and are tried again as their
+    /// retry policy says. Child workflows need [`Self::mock_child_workflow`].
+    ///
+    /// The run has a clock of its own that jumps to the next timer, so a test
+    /// never waits. [`Self::signal_after`] and [`Self::cancel_after`] reach the
+    /// run at a time that you choose.
+    ///
+    /// These need a Server and return [`Error::Testing`]: cancelling a
+    /// cancellation scope, or a run that waits inside one, worker sessions, and
+    /// calls to a Nexus service. Timeouts of activities have no effect here.
     pub async fn run_workflow<T: Serialize>(&mut self, name: &str, input: T) -> Result<Value> {
         self.last_history = None;
         self.run_workflow_avro_value(name, AvroValue::from_serialize(&input)?)
@@ -73,157 +73,121 @@ impl WorkflowEnvironment {
         input: AvroValue,
     ) -> Result<AvroValue> {
         self.last_history = None;
+        self.sent_signals.clear();
+        let mut inputs = std::mem::take(&mut self.inputs);
         self.worker.validate_registration()?;
-        let input = encode_typed_envelope(&normalize_avro_arguments(input), DEFAULT_CODEC)?;
-        let mut history = WorkflowHistory::from_history(name, (), json!([]))?
-            .task_queue(self.worker.task_queue.clone());
-        history.task.arguments = Some(input.clone());
-        history.task.workflow_id = Some("offline-workflow".into());
-        history.task.run_id = Some("offline-run".into());
-        append(
-            &mut history,
-            "WorkflowStarted",
-            json!({
-                "workflow_type":name, "arguments":input, "task_queue":self.worker.task_queue,
-            }),
-        )?;
+        let mut arguments = encode_typed_envelope(&normalize_avro_arguments(input), DEFAULT_CODEC)?;
+        let mut name = name.to_owned();
+        let mut started = self.start_time.unwrap_or_else(jiff::Timestamp::now);
         let mut budget = Budget {
             remaining: self.max_steps,
             limit: self.max_steps,
         };
-        let result = self.drive(&mut history, &mut budget).await;
-        self.last_history = Some(history);
-        result
+        for number in 1.. {
+            let run_id = match number {
+                1 => "offline-run".to_owned(),
+                _ => format!("offline-run-{number}"),
+            };
+            let mut run = Run::new(self, &name, arguments, &run_id, started, inputs)?;
+            let end = run.drive(&mut budget).await;
+            let Run {
+                history,
+                sent_signals,
+                ..
+            } = run;
+            started = history.last_time().unwrap_or(started);
+            self.last_history = Some(history);
+            self.sent_signals.extend(sent_signals);
+            match end? {
+                End::Returned(result) => return result,
+                End::ContinuedAsNew(command, left) => {
+                    if let Some(next) = command["workflow_type"].as_str() {
+                        next.clone_into(&mut name);
+                    }
+                    arguments = command["arguments"].clone();
+                    inputs = left;
+                }
+            }
+        }
+        unreachable!("the step limit ends a chain of runs")
     }
 
-    async fn drive(&self, history: &mut WorkflowHistory, budget: &mut Budget) -> Result<AvroValue> {
-        let mut sequence = 1;
+    /// Complete the payload of an activity's `ActivityScheduled` event.
+    pub(super) fn describe_activity(
+        &self,
+        command: &Value,
+        payload: &mut Value,
+        sequence: u64,
+    ) -> Result<()> {
+        if command.get("worker_session").is_some() {
+            return Err(TestingError::UnsupportedCommand("worker session".into()).into());
+        }
+        let local = command["type"] == "record_local_activity";
+        payload["activity_execution_id"] = json!(format!("offline-activity-{sequence}"));
+        payload["activity"] = json!({
+            "queue":command.get("queue").cloned().unwrap_or_else(||json!(self.worker.task_queue)),
+            "retry_policy":{
+                "snapshot_version":1,"max_attempts":command["retry_policy"]["max_attempts"].as_u64().unwrap_or(1),
+                "backoff_seconds":command["retry_policy"].get("backoff_seconds").cloned().unwrap_or_else(||json!([])),
+                "non_retryable_error_types":command["retry_policy"].get("non_retryable_error_types").cloned().unwrap_or_else(||json!([])),
+                "start_to_close_timeout":command["start_to_close_timeout"],
+                "schedule_to_start_timeout":command["schedule_to_start_timeout"],
+                "schedule_to_close_timeout":command["schedule_to_close_timeout"],
+                "heartbeat_timeout":command["heartbeat_timeout"],
+            },
+            "execution_mode":if local {Some("local")} else {None},
+            "arguments":command["arguments"],
+        });
+        Ok(())
+    }
+
+    /// Run a mocked child workflow. `None` if it never finishes.
+    pub(super) async fn run_child(
+        &self,
+        step: &Step,
+        budget: &mut Budget,
+    ) -> Result<Option<(&'static str, Value)>> {
+        let name = step.command["workflow_type"].as_str().unwrap_or_default();
+        let Some(mock) = self.child_mocks.get(name) else {
+            return Err(TestingError::MissingChildMock(name.into()).into());
+        };
+        let Some(mock) = mock else { return Ok(None) };
+        let arguments = decode_task_avro_arguments(step.command.get("arguments"), DEFAULT_CODEC)?
+            .into_json()?;
+        let policy = &step.command["retry_policy"];
+        let mut attempts = policy["max_attempts"].as_u64().unwrap_or(1);
         loop {
             budget.spend()?;
-            let turn = self.workflow_turn(history)?;
-            if turn.commands.is_empty() && turn.result.is_none() {
-                return Err(TestingError::WorkflowBlocked.into());
-            }
-            for command in turn.commands {
-                if command["type"] == "complete_workflow" {
-                    append(
-                        history,
-                        "WorkflowCompleted",
-                        json!({"output":command["result"]}),
-                    )?;
-                } else {
-                    self.record(history, command, sequence, budget).await?;
-                    sequence += 1;
+            match mock(arguments.clone()).await {
+                Ok(result) => {
+                    let output =
+                        encode_typed_envelope(&AvroValue::from_serialize(&result)?, DEFAULT_CODEC)?;
+                    return Ok(Some(("ChildRunCompleted", json!({"output": output}))));
                 }
-            }
-            if let Some(result) = turn.result {
-                if let Err(error) = &result {
-                    append(
-                        history,
-                        "WorkflowFailed",
-                        json!({"message":error.to_string()}),
-                    )?;
+                Err(error) => {
+                    let failure = child_failure(&error);
+                    let kind = failure["exception_type"].as_str().unwrap_or_default();
+                    attempts = attempts.saturating_sub(1);
+                    if attempts == 0
+                        || failure["non_retryable"] == true
+                        || excluded_failure(policy, kind)
+                    {
+                        return Ok(Some(("ChildRunFailed", failure)));
+                    }
                 }
-                return result;
             }
         }
     }
 
-    fn workflow_turn(&self, history: &WorkflowHistory) -> Result<Turn> {
-        let prepared = self
-            .worker
-            .prepare_workflow_task_execution(history.task.clone(), None)?;
-        let PreparedWorkflowTask::Execution {
-            task,
-            context,
-            mut future,
-        } = prepared
-        else {
-            return Err(TestingError::UnsupportedCommand("workflow update".into()).into());
-        };
-        let outcome = Worker::poll_workflow_future(&context, &mut future)?;
-        // The live supervisor resolves local calls under its lease. Offline
-        // execution records the outcome and cold replays without that transport.
-        context
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .local_activity_requests
-            .clear();
-        if let Some(error) = context.take_payload_binding_fault()? {
-            return Err(error);
-        }
-        match outcome {
-            Poll::Ready(Err(error)) => {
-                if crate::workflow_task_integrity_error(&error) {
-                    return Err(error);
-                }
-                if matches!(error, Error::ContinueAsNew(_)) {
-                    return Err(TestingError::UnsupportedCommand("continue_as_new".into()).into());
-                }
-                context.ensure_history_consumed()?;
-                Ok(Turn {
-                    commands: context.take_commands()?,
-                    result: Some(Err(error)),
-                })
-            }
-            other => {
-                let result = match &other {
-                    Poll::Ready(Ok(value)) => Some(Ok(value.clone())),
-                    _ => None,
-                };
-                let decision = self
-                    .worker
-                    .finish_workflow_task_execution(&task, &context, other)?;
-                Ok(Turn {
-                    commands: decision.commands,
-                    result,
-                })
-            }
-        }
-    }
-
-    async fn record(
+    /// Run an activity's attempts. Returns the retries' events and the last one.
+    pub(super) async fn run_activity_step(
         &self,
-        history: &mut WorkflowHistory,
-        command: Value,
-        sequence: u64,
+        step: &Step,
         budget: &mut Budget,
-    ) -> Result<()> {
-        budget.spend()?;
-        let kind = command["type"].as_str().unwrap_or_default();
-        let mut payload = command.clone();
-        payload
-            .as_object_mut()
-            .expect("worker command object")
-            .remove("type");
-        payload["sequence"] = json!(sequence);
-        match kind {
-            "schedule_activity" | "record_local_activity" => {
-                self.record_activity(history, &command, payload, sequence, budget)
-                    .await
-            }
-            "start_timer" => {
-                payload["timer_id"] = json!(format!("offline-timer-{sequence}"));
-                append(history, "TimerScheduled", payload.clone())?;
-                append(history, "TimerFired", payload)
-            }
-            "record_side_effect" => append(history, "SideEffectRecorded", payload),
-            "record_version_marker" => append(history, "VersionMarkerRecorded", payload),
-            "upsert_memo" => record_memo(history, payload),
-            "upsert_search_attributes" => append(history, "SearchAttributesUpserted", payload),
-            _ => Err(TestingError::UnsupportedCommand(kind.into()).into()),
-        }
-    }
-    async fn record_activity(
-        &self,
-        history: &mut WorkflowHistory,
-        command: &Value,
-        mut payload: Value,
-        sequence: u64,
-        budget: &mut Budget,
-    ) -> Result<()> {
-        validate_activity_command(command)?;
+    ) -> Result<(Vec<Value>, &'static str, Value)> {
+        let (command, sequence) = (&step.command, step.sequence);
+        let mut payload = step.payload.clone();
+        let mut retries = Vec::new();
         let local = command["type"] == "record_local_activity";
         let fallback = if local {
             "RustActivityError"
@@ -232,20 +196,6 @@ impl WorkflowEnvironment {
         };
         let name = command["activity_type"].as_str().unwrap_or_default();
         let identity = format!("offline-activity-{sequence}");
-        payload["activity_execution_id"] = json!(identity);
-        payload["activity"] = json!({
-            "queue":command.get("queue").cloned().unwrap_or_else(||json!(self.worker.task_queue)),
-            "retry_policy":{
-                "snapshot_version":1,"max_attempts":command["retry_policy"]["max_attempts"].as_u64().unwrap_or(1),
-                "backoff_seconds":command["retry_policy"].get("backoff_seconds").cloned().unwrap_or_else(||json!([])),
-                "non_retryable_error_types":command["retry_policy"].get("non_retryable_error_types").cloned().unwrap_or_else(||json!([])),
-                "start_to_close_timeout":null,"schedule_to_start_timeout":null,
-                "schedule_to_close_timeout":null,"heartbeat_timeout":null,
-            },
-            "execution_mode":if local {Some("local")} else {None},
-            "arguments":command["arguments"],
-        });
-        append(history, "ActivityScheduled", payload.clone())?;
         let args = decode_task_avro_arguments(command.get("arguments"), DEFAULT_CODEC)?;
         let policy = &command["retry_policy"];
         let attempts = policy["max_attempts"].as_u64().unwrap_or(1);
@@ -274,7 +224,7 @@ impl WorkflowEnvironment {
             payload["activity_attempt_id"] = json!(format!("{identity}-attempt-{attempt}"));
             let Err(error) = result else {
                 payload["result"] = encode_typed_envelope(&result?, DEFAULT_CODEC)?;
-                return append(history, "ActivityCompleted", payload);
+                return Ok((retries, "ActivityCompleted", payload));
             };
             // The in-memory runner sends nothing to a Server.
             let report = ActivityFailureReport::from_error(&error, fallback, false);
@@ -288,6 +238,10 @@ impl WorkflowEnvironment {
             } else {
                 report.details_envelope()?
             };
+            let causes = crate::failure_causes::bounded(
+                &report.causes,
+                crate::failure_causes::Bounds::native_v1(),
+            );
             let mut failure = report.metadata;
             failure.non_retryable |= excluded_failure(policy, &failure.exception_type);
             if local {
@@ -298,14 +252,10 @@ impl WorkflowEnvironment {
                 local_attempts.push(json!({"message":failure.message}));
             }
             if attempt < attempts && !failure.non_retryable {
-                append(
-                    history,
-                    "ActivityRetryScheduled",
-                    json!({
-                        "sequence":sequence,"attempt_number":attempt,"activity_type":name,
-                        "activity_execution_id":identity,
-                    }),
-                )?;
+                retries.push(json!({
+                    "sequence":sequence,"attempt_number":attempt,"activity_type":name,
+                    "activity_execution_id":identity,
+                }));
                 continue;
             }
             if local {
@@ -346,13 +296,17 @@ impl WorkflowEnvironment {
                 payload["exception"] =
                     json!({"details": details, "details_payload_codec": DEFAULT_CODEC});
             }
-            return append(history, "ActivityFailed", payload);
+            if let Some(causes) = causes.filter(|_| !local) {
+                payload["exception"]["causes"] = causes;
+            }
+            return Ok((retries, "ActivityFailed", payload));
         }
         Err(TestingError::InvalidHistory("activity retry policy has zero attempts".into()).into())
     }
 }
 
-fn record_memo(history: &mut WorkflowHistory, mut payload: Value) -> Result<()> {
+/// The whole memo after an update.
+pub(super) fn merged_memo(history: &WorkflowHistory, payload: &Value) -> Result<Value> {
     let previous = history
         .events()
         .iter()
@@ -375,8 +329,7 @@ fn record_memo(history: &mut WorkflowHistory, mut payload: Value) -> Result<()> 
             values.insert(key, value);
         }
     }
-    payload["merged"] = encode_typed_envelope(&merged, DEFAULT_CODEC)?;
-    append(history, "MemoUpserted", payload)
+    encode_typed_envelope(&merged, DEFAULT_CODEC)
 }
 
 fn excluded_failure(policy: &Value, exception_type: &str) -> bool {
@@ -387,55 +340,6 @@ fn excluded_failure(policy: &Value, exception_type: &str) -> bool {
                 .iter()
                 .any(|value| value.as_str() == Some(exception_type))
         })
-}
-
-fn validate_activity_command(command: &Value) -> Result<()> {
-    if command.get("worker_session").is_some() || command.get("cancellation_policy").is_some() {
-        return Err(
-            TestingError::UnsupportedCommand("activity session/cancellation".into()).into(),
-        );
-    }
-    // A local activity without timeouts carries only the SDK's default
-    // start-to-close bound. It is never reached offline, so it needs no
-    // simulation; any timeout the author set still does.
-    let default_local_bound = command["type"] == "record_local_activity"
-        && command
-            .get("start_to_close_timeout")
-            .and_then(Value::as_u64)
-            == Some(crate::DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT.as_secs())
-        && [
-            "schedule_to_start_timeout",
-            "schedule_to_close_timeout",
-            "heartbeat_timeout",
-        ]
-        .iter()
-        .all(|field| command.get(*field).is_none());
-    if !default_local_bound
-        && [
-            "start_to_close_timeout",
-            "schedule_to_start_timeout",
-            "schedule_to_close_timeout",
-            "heartbeat_timeout",
-        ]
-        .iter()
-        .any(|field| command.get(*field).is_some())
-    {
-        return Err(TestingError::UnsupportedCommand("activity timeout simulation".into()).into());
-    }
-    if command["parallel_group_mode"] == "select"
-        || command["parallel_group_path"]
-            .as_array()
-            .is_some_and(|path| {
-                path.iter()
-                    .any(|entry| entry["parallel_group_mode"] == "select")
-            })
-    {
-        return Err(TestingError::UnsupportedCommand(
-            "select execution (use recorded replay)".into(),
-        )
-        .into());
-    }
-    Ok(())
 }
 
 async fn activity_attempt(
@@ -474,10 +378,4 @@ async fn activity_attempt(
     worker
         .activity_callback(handler, context, normalize_avro_arguments(args), local)
         .await
-}
-
-fn append(history: &mut WorkflowHistory, kind: &str, payload: Value) -> Result<()> {
-    let event: HistoryEvent = serde_json::from_value(json!({"event_type":kind,"payload":payload}))?;
-    history.task.history_events.push(event);
-    Ok(())
 }

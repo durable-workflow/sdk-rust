@@ -7,14 +7,20 @@ For traces, enable the feature `telemetry`.
 Workflow code runs again when it is replayed. [`ctx.logger()`](crate::WorkflowContext::logger)
 writes a line only when the code runs for the first time:
 
-```rust,no_run
+```rust
 use durable_workflow::{json, Worker};
-# fn configure(worker: &mut Worker) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 
 worker.register_workflow("order", |ctx, _input| async move {
     ctx.logger().info("order accepted");
     ctx.activity("charge", json!([42])).await
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# env.mock_activity("charge", |_, _| async { Ok(json!("charged")) });
+# assert_eq!(env.run_workflow("order", ()).await?, json!("charged"));
+# Ok(())
 # }
 ```
 

@@ -381,8 +381,8 @@ impl WorkflowHistory {
     /// [`crate::WorkflowContext::replay_now`] at entry sees the same instant.
     /// The carrier is validated now against this history's run ID: an
     /// invalid carrier, or one for another run, is refused. Without one,
-    /// entry stays unavailable. [`Self::export`] does not include it, and
-    /// [`crate::testing::WorkflowEnvironment::run_workflow`] supplies none.
+    /// entry stays unavailable. [`Self::export`] does not include it. The
+    /// history of a run in a test environment has one.
     pub fn replay_clock(mut self, carrier: Value) -> Result<Self> {
         if crate::replay_clock::entry_for(Some(&carrier), self.task.run_id.as_deref()).is_none() {
             return Err(invalid(
@@ -395,6 +395,17 @@ impl WorkflowHistory {
 
     pub(super) fn replay_entry(&self) -> Option<crate::replay_clock::Entry> {
         crate::replay_clock::entry_for(self.replay_clock.as_ref(), self.task.run_id.as_deref())
+    }
+
+    /// The time of the last event.
+    pub(super) fn last_time(&self) -> Option<jiff::Timestamp> {
+        self.events()
+            .last()?
+            .raw
+            .get("timestamp")?
+            .as_str()?
+            .parse()
+            .ok()
     }
 
     pub fn workflow_type(&self) -> &str {

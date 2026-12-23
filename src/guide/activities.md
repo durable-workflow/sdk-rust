@@ -27,9 +27,11 @@ type and the number of the attempt.
 
 An activity gets a list of arguments, which a Rust tuple matches:
 
-```rust,no_run
+```rust
 use durable_workflow::{json, Value, Worker};
-# fn configure(worker: &mut Worker) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 
 worker.register_typed_activity_args(
     "orders.charge",
@@ -39,6 +41,9 @@ worker.register_workflow("order", |ctx, _input: Value| async move {
     let receipt: String = ctx.activity_typed("orders.charge", ("order-42", 500_u64)).await?;
     Ok(json!(receipt))
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# assert_eq!(env.run_workflow("order", ()).await?, json!("order-42: 500"));
+# Ok(())
 # }
 ```
 

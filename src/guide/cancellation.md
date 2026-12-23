@@ -7,10 +7,12 @@ gives a run time to clean up, 10 minutes unless you set `cleanup_timeout_seconds
 that the workflow waits for returns an error for which
 [`Error::is_cancellation`](crate::Error::is_cancellation) is true:
 
-```rust,no_run
+```rust
 use durable_workflow::{json, Client, Worker};
 use std::time::Duration;
-# fn configure(client: Client) {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let client = Client::new("http://localhost:8080")?;
 
 let mut worker = Worker::new(client, "orders").cooperative_cancellation(true);
 worker.register_workflow("order", |ctx, _input| async move {
@@ -26,6 +28,17 @@ worker.register_workflow("order", |ctx, _input| async move {
     }
     ctx.activity("ship", json!([42])).await
 });
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# for activity in ["reserve", "release", "ship"] {
+#     env.mock_activity(activity, move |_, _| async move { Ok(json!(activity)) });
+# }
+# assert_eq!(env.run_workflow("order", ()).await?, json!("ship"));
+# env.cancel_after(Duration::from_secs(60), "customer withdrew");
+# assert!(env.run_workflow("order", ()).await.is_err());
+# assert!(env.last_history().unwrap().events().iter().any(|event| {
+#     event.event_type == "ActivityCompleted" && event.payload["activity_type"] == "release"
+# }));
+# Ok(())
 # }
 ```
 

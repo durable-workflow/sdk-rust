@@ -35,10 +35,12 @@ steps, for example an activity and a timer. The other one keeps running. `cancel
 handle stops it. The Server lists the
 [pairs that it supports](https://durable-workflow.com/docs/features/concurrency#selection-pairs).
 
-```rust,no_run
+```rust
 use durable_workflow::{json, ConditionWaitOptions, ParallelOperation, Worker};
 use std::time::Duration;
-# fn configure(worker: &mut Worker) -> durable_workflow::Result<()> {
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let mut worker = Worker::new(durable_workflow::Client::new("http://localhost:8080")?, "test");
 
 worker.register_workflow("payment", |ctx, _input| async move {
     let signals = ctx.clone();
@@ -57,6 +59,11 @@ worker.register_workflow("payment", |ctx, _input| async move {
     ctx.activity("charge", json!([42])).await
 });
 worker.declare_workflow_signals("payment", &["withdraw"])?;
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# env.mock_activity("charge", |_, _| async { Ok(json!("charged")) });
+# assert_eq!(env.run_workflow("payment", ()).await?, json!("charged"));
+# env.signal_after(Duration::from_secs(60), "withdraw", ())?;
+# assert_eq!(env.run_workflow("payment", ()).await?, json!("withdrawn"));
 # Ok(())
 # }
 ```

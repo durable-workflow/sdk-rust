@@ -87,6 +87,16 @@ pub(crate) struct Bounds {
 }
 
 impl Bounds {
+    /// What Native advertises.
+    pub(crate) const fn native_v1() -> Self {
+        Self {
+            max_causes: 8,
+            max_encoded_bytes: 16_384,
+            max_type_bytes: 128,
+            max_message_bytes: 2_048,
+        }
+    }
+
     /// The v1 descriptor in `server_capabilities`, or `None` when it is
     /// absent, names another version or is malformed.
     pub(crate) fn from_server_capabilities(capabilities: &Value) -> Option<Self> {

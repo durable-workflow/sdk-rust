@@ -661,11 +661,8 @@ fn offline_replay_resolves_recorded_signals_and_reports_new_ones_as_divergence()
 }
 
 #[tokio::test]
-async fn offline_execution_refuses_the_integration_only_command_explicitly() {
+async fn offline_execution_reports_a_delivered_signal() {
     let mut env = environment();
-    let error = env.run_workflow(WORKFLOW, json!([])).await.unwrap_err();
-    assert!(
-        matches!(&error, Error::Testing(crate::testing::TestingError::UnsupportedCommand(kind)) if kind == "signal_external_workflow"),
-        "{error:?}"
-    );
+    let sent = env.run_workflow(WORKFLOW, json!([])).await.unwrap();
+    assert_eq!(sent["outcome"], "delivered", "{sent}");
 }
