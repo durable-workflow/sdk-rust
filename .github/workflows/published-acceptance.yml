@@ -1,0 +1,79 @@
+name: Published Rust acceptance
+
+# The published crate, installed from crates.io, against a published Server.
+
+on:
+  workflow_dispatch:
+    inputs:
+      crate_version:
+        description: Exact crates.io SDK version
+        type: string
+        required: true
+      server_index:
+        description: Digest of the Server's image index (sha256:...)
+        type: string
+        required: true
+      server_version:
+        description: Server version and image tag
+        type: string
+        required: true
+      server_revision:
+        description: Full Server source commit from the image label
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: published-acceptance-${{ github.run_id }}
+
+jobs:
+  native:
+    name: Installed Native lifecycle and deadline
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CRATE_VERSION: ${{ inputs.crate_version }}
+      SERVER_INDEX: ${{ inputs.server_index }}
+      SERVER_VERSION: ${{ inputs.server_version }}
+      SERVER_REVISION: ${{ inputs.server_revision }}
+      CONTAINER_PREFIX: sdk-rust-native-ci
+      RUST_IMAGE: rust@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff
+      PYTHON_IMAGE: python@sha256:5f0cc9bc924d72614831d2b1575de5d7c4114609a0d42ca60dfc2f0abca10dd6
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Qualify the installed registry crate on Native Server
+        run: |
+          set -euo pipefail
+          [[ "$SERVER_INDEX" =~ ^sha256:[a-f0-9]{64}$ ]]
+          [[ "$SERVER_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          [[ "$SERVER_REVISION" =~ ^[a-f0-9]{40}$ ]]
+          python3 scripts/acceptance/installed-native/run.py \
+            --crate-version "$CRATE_VERSION" --server-index "$SERVER_INDEX" \
+            --expect-server-version "$SERVER_VERSION" --expect-release-tag "$SERVER_VERSION" \
+            --expect-revision "$SERVER_REVISION" --platform linux/amd64 \
+            --rust-image "$RUST_IMAGE" --python-image "$PYTHON_IMAGE" \
+            --baselines required --jobs 2 --container-prefix "$CONTAINER_PREFIX" \
+            --work-dir "$RUNNER_TEMP/installed-native"
+      - name: Recover owned resources if the harness was interrupted
+        if: always()
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/installed-native"
+          if [[ -f "$root/run.json" && ! -f "$root/summary.json" ]]; then
+            run_token=$(jq -er '.token' "$root/run.json")
+            python3 scripts/acceptance/installed-native/run.py cleanup \
+              --work-dir "$root" --container-prefix "$CONTAINER_PREFIX" --run-token "$run_token"
+          fi
+      - name: Retain the sanitized Native acceptance receipt
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
+        with:
+          name: published-rust-native-acceptance
+          path: ${{ runner.temp }}/installed-native/summary.json
+          retention-days: 30
+          if-no-files-found: warn

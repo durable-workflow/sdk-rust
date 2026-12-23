@@ -1,8 +1,0 @@
-{
-  "require": {
-    "durable-workflow/sdk": "3.39.0"
-  },
-  "config": {
-    "allow-plugins": false
-  }
-}

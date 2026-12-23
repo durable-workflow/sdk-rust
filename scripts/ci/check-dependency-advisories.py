@@ -21,7 +21,6 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 LOCKS = (
     "Cargo.lock",
     "integrations/laravel/Cargo.lock",
-    "scripts/acceptance/command-keys/consumer/Cargo.lock",
     "scripts/conformance/activity_failure_causes/Cargo.lock",
     "tests/fixtures/grouped-condition-worker-consumer/Cargo.lock",
 )
