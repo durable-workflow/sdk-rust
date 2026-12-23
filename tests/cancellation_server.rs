@@ -327,3 +327,131 @@ async fn a_cancelled_run_with_protected_payloads_cleans_up() {
         cancel(client.clone(), case).await;
     }
 }
+
+/// The run whose condition waits until its scope is cancelled.
+static HELD: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+static RELEASED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+fn late_scope_worker(client: Client, queue: &str) -> Worker {
+    const NAME: &str = "late-scope";
+    let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
+    worker.register_workflow(NAME, |ctx, input| async move {
+        let case = input[0].as_str().unwrap().to_owned();
+        let outer = ctx.open_cancellation_scope(false).await?;
+        if case != "during" {
+            let signals = ctx.clone();
+            ctx.wait_condition(ConditionWaitOptions::new("go", "v1"), move || {
+                Ok(!signals.signals("go")?.is_empty())
+            })
+            .await?;
+        }
+        if case == "signal" {
+            outer.cancel(Some("customer withdrew"))?;
+        }
+        let work = async {
+            let inner = outer.context().open_cancellation_scope(false).await?;
+            let inner = inner.context();
+            let run = input[1].as_str().unwrap().to_owned();
+            inner
+                .wait_condition(ConditionWaitOptions::new("true", "v1"), move || {
+                    if case == "during" && !RELEASED.load(Ordering::SeqCst) {
+                        *HELD.lock().unwrap() = Some(run.clone());
+                        tokio::task::block_in_place(|| {
+                            while !RELEASED.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(20));
+                            }
+                        });
+                    }
+                    Ok(true)
+                })
+                .await?;
+            inner.activity("charge", json!([])).await
+        };
+        let result = work.await;
+        assert!(
+            matches!(&result, Err(error) if error.is_cancellation()),
+            "{result:?}"
+        );
+        ctx.activity("release", json!([])).await?;
+        Ok(json!("released"))
+    });
+    worker.declare_workflow_signals(NAME, &["go"]).unwrap();
+    worker.register_update(NAME, "stop", |ctx, _| async move {
+        let mut events = ctx.history_events().iter();
+        let opened = events.find(|event| event.event_type == "CancellationScopeOpened");
+        let scope = opened.unwrap().payload["scope_id"].as_str().unwrap();
+        ctx.request_scope_cancellation(scope, Some("customer withdrew"))?;
+        Ok(Value::Null)
+    });
+    worker.register_activity("charge", |ctx, _| async move {
+        while ctx.heartbeat(json!({})).await.is_ok() {
+            sleep(Duration::from_millis(200)).await;
+        }
+        Ok(Value::Null)
+    });
+    worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+    worker
+}
+
+/// An outer scope is cancelled before the workflow opens a scope in it, whose
+/// first step is a condition that is already true. The next step takes the
+/// cancellation.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_scope_opened_in_a_cancelled_one_is_cancelled_after_a_true_condition() {
+    for case in ["update", "signal", "during"] {
+        let client = client();
+        let queue = format!("late-scope-{case}-{}", durable_workflow::Uuid::new_v4());
+        let running = late_scope_worker(client.clone(), &queue);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running =
+            tokio::spawn(async move { running.run_until(async { drop(stopped.await) }).await });
+        let handle = client
+            .start_workflow("late-scope", &queue, &queue, json!([case, queue]))
+            .await
+            .unwrap();
+        match case {
+            "during" => {
+                while HELD.lock().unwrap().as_deref() != Some(queue.as_str()) {
+                    sleep(Duration::from_millis(20)).await;
+                }
+                let updating = handle.clone();
+                let update =
+                    tokio::spawn(async move { updating.update("stop", json!([]), None).await });
+                sleep(Duration::from_secs(1)).await;
+                RELEASED.store(true, Ordering::SeqCst);
+                update.await.unwrap().unwrap();
+            }
+            _ => {
+                sleep(Duration::from_secs(1)).await;
+                if case == "update" {
+                    handle.update("stop", json!([]), None).await.unwrap();
+                }
+                handle.signal("go", json!([])).await.unwrap();
+            }
+        }
+        let ended = handle.result(WorkflowResultOptions::default());
+        let ended = tokio::time::timeout(Duration::from_secs(45), ended).await;
+        stop.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        let run = handle.describe().await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&queue, &run).await.unwrap();
+        let events = export["history_events"].as_array().unwrap().clone();
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        println!("{case}: {}", json!(kinds));
+        assert_eq!(ended.unwrap().unwrap(), json!("released"), "{case}");
+        assert!(first(&events, "ConditionWaitSatisfied").is_some(), "{case}");
+        assert!(
+            first(&events, "CancellationScopeDelivered").is_some(),
+            "{case}"
+        );
+        // An update that comes while a task runs takes effect in the next one.
+        let charged = done(&events, "ActivityScheduled", "charge").is_some();
+        assert_eq!(charged, case == "during", "{case}");
+        let offline = late_scope_worker(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap())
+            .unwrap_or_else(|error| panic!("{case}: {error}"));
+        assert!(report.completed, "{case}: {report:?}");
+    }
+}
