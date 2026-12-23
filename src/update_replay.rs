@@ -132,11 +132,14 @@ pub(super) fn task_failure(sequence: Option<u64>) -> Value {
     failure
 }
 
+/// What the handler of an update sees. `history` ends with the update's own
+/// `UpdateApplied`, which the handler doesn't see: it answers that update now.
 pub(super) fn context(
     task: &WorkflowTask,
     history: &[HistoryEvent],
     update_id: &str,
 ) -> Result<QueryContext> {
+    let before = &history[..history.len().saturating_sub(1)];
     let workflow_input_avro_value =
         decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
     let workflow_input = workflow_input_avro_value.clone().into_json()?;
@@ -159,7 +162,7 @@ pub(super) fn context(
         workflow_input,
         workflow_input_avro_value,
         replay_time: replay_clock::update_time(history, update_id),
-        history_events: Arc::new(history.to_vec()),
+        history_events: Arc::new(before.to_vec()),
         signal_events: Arc::new(signal_events),
         update_scopes: None,
         scope_read_failure: Arc::default(),

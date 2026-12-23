@@ -168,6 +168,63 @@ fn an_update_handler_sees_the_signals_applied_before_its_update() {
 }
 
 #[test]
+fn an_update_handler_sees_the_updates_before_its_own() {
+    let update = |kind: &str, sequence: u64, id: &str| {
+        let arguments = encode_typed_envelope(&AvroValue::Array(vec![]), DEFAULT_CODEC).unwrap();
+        let mut event = update_event(
+            kind,
+            sequence,
+            json!({"update_id":id, "update_name":"record", "arguments":arguments}),
+        );
+        let time = format!("2026-12-23T12:00:0{sequence}Z");
+        event.raw.insert("recorded_at".into(), json!(time));
+        event
+    };
+    let mut worker = test_worker();
+    worker.register_update(WORKFLOW, "record", |context, _| async move {
+        let applied: Vec<_> = context
+            .history_events()
+            .iter()
+            .filter(|event| event.event_type == "UpdateApplied")
+            .map(|event| event.payload["update_id"].clone())
+            .collect();
+        Ok(json!([applied, context.replay_now()?.to_string()]))
+    });
+    let answers = |events: Vec<HistoryEvent>| -> Vec<Value> {
+        worker
+            .execute_workflow_task(workflow_task(WORKFLOW, events, DEFAULT_CODEC))
+            .unwrap()
+            .iter()
+            .filter(|command| command["type"] == "complete_update")
+            .map(|command| {
+                let result = decode_wire_avro_value(&command["result"], DEFAULT_CODEC);
+                result.unwrap().into_json().unwrap()
+            })
+            .collect()
+    };
+
+    let one = vec![
+        update("UpdateAccepted", 1, "a"),
+        update("UpdateApplied", 2, "a"),
+    ];
+    assert_eq!(answers(one), [json!([[], "2026-12-23T12:00:01Z"])]);
+
+    let two = vec![
+        update("UpdateAccepted", 1, "a"),
+        update("UpdateAccepted", 2, "b"),
+        update("UpdateApplied", 3, "a"),
+        update("UpdateApplied", 4, "b"),
+    ];
+    assert_eq!(
+        answers(two),
+        [
+            json!([[], "2026-12-23T12:00:01Z"]),
+            json!([["a"], "2026-12-23T12:00:02Z"]),
+        ]
+    );
+}
+
+#[test]
 fn replay_reads_committed_update_payloads_without_calling_the_handler() {
     let fixture = fixture();
     let id = fixture["input"]["committed_update"].as_str().unwrap();
