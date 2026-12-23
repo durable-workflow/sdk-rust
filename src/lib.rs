@@ -69,6 +69,7 @@ mod runtime_uploads;
 mod schedules;
 mod sdk_behavior_flags;
 mod server_capabilities_digest;
+mod server_link;
 mod server_retry_after;
 mod signal_with_start;
 mod sticky_signal_sequence;
@@ -8487,9 +8488,7 @@ fn worker_operation_is_retryable(error: &Error) -> bool {
     }
 
     match error {
-        Error::Transport(error) => {
-            error.is_timeout() || error.is_connect() || error.is_request() || error.is_body()
-        }
+        Error::Transport(error) => error.unanswered(),
         Error::Http { status, .. } => {
             matches!(
                 *status,
@@ -8501,7 +8500,7 @@ fn worker_operation_is_retryable(error: &Error) -> bool {
 }
 
 /// A failure a running worker outlives (sdk-php#448, cloud#752): a connection
-/// refused, reset or timed out; a 500, 502, 503 or 504 without a typed reason
+/// refused, reset, broken off in the answer or timed out; a 500, 502, 503 or 504 without a typed reason
 /// (an upstream or framework error page, or an untyped JSON error) or with the
 /// generic reason `server_error` (the Server's answer when its database is
 /// unavailable during authentication, as in a failover); a 503 whose reason
@@ -8511,12 +8510,7 @@ fn worker_operation_is_retryable(error: &Error) -> bool {
 pub(crate) fn worker_error_is_transient(error: &Error) -> bool {
     let (status, body) = match error {
         Error::Timeout => return true,
-        Error::Transport(error) => {
-            return error.is_timeout()
-                || error.is_connect()
-                || error.is_request()
-                || error.is_body()
-        }
+        Error::Transport(error) => return error.unanswered(),
         Error::Http { status, body } => (status.as_u16(), serde_json::from_str::<Value>(body).ok()),
         Error::ActivityTaskRejected(rejection) => (rejection.status, Some(rejection.body.clone())),
         _ => return false,
@@ -8584,11 +8578,10 @@ impl OutageLog {
     }
 }
 
-/// Consecutive transient failures in one loop and their escalation state.
+/// Consecutive transient failures in one loop.
 #[derive(Debug, Default)]
 pub(crate) struct Outage {
     pub(crate) failures: u32,
-    log: OutageLog,
     /// The registration under which the lane sent its request.
     pub(crate) registration: u64,
     /// Why the Server refused to register the worker again.
@@ -8997,12 +8990,25 @@ const DEFAULT_MAX_RESPONSE_BYTES: usize = 128 * 1024 * 1024;
 
 /// Read a response body, decoding as it streams, and stop once it exceeds
 /// `limit` bytes, so a small compressed answer cannot expand without bound.
+///
+/// A refusal is certain once its status has arrived, so one whose text breaks
+/// off has an empty body. Any other answer that breaks off is no answer.
 pub(crate) async fn read_capped_body(
     mut response: reqwest::Response,
     limit: usize,
 ) -> Result<Vec<u8>> {
+    let status = response.status();
+    let refused = status.is_client_error()
+        && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+        && status != reqwest::StatusCode::REQUEST_TIMEOUT;
     let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(TransportError::error)? {
+    loop {
+        let chunk = match response.chunk().await {
+            Ok(Some(chunk)) => chunk,
+            Ok(None) => break,
+            Err(_) if refused => return Ok(Vec::new()),
+            Err(error) => return Err(TransportError::error(error)),
+        };
         if body.len().saturating_add(chunk.len()) > limit {
             return Err(Error::ResponseBodyTooLarge { limit_bytes: limit });
         }
@@ -10767,6 +10773,7 @@ pub struct Worker {
     run_stop: Option<Arc<AtomicBool>>,
     drain_deadline: Option<Arc<OnceLock<tokio::time::Instant>>>,
     registrations: Arc<register_again::Registrations>,
+    server_link: Arc<server_link::ServerLink>,
     /// Set before `run_stop` when the worker stops but the Server still takes
     /// the results of the activities it runs.
     finish_activities: Arc<AtomicBool>,
@@ -10848,6 +10855,7 @@ impl Worker {
             run_stop: None,
             drain_deadline: None,
             registrations: Default::default(),
+            server_link: Default::default(),
             finish_activities: Arc::default(),
             graceful_stop: Arc::default(),
             lane_activity: Default::default(),
@@ -12559,6 +12567,7 @@ impl Worker {
                 self.worker_id
             )));
         }
+        self.log_server_back();
         if let Some(refused) = &self.client.refused_token {
             refused.accept_registration();
         }
@@ -14074,7 +14083,10 @@ impl Worker {
                         return Err(outage.refused.take().unwrap_or(error));
                     }
                 }
-                _ => outage.reset(),
+                _ => {
+                    self.log_server_back();
+                    outage.reset();
+                }
             }
         }
 
@@ -14149,12 +14161,12 @@ impl Worker {
     /// `false` if the worker stops meanwhile.
     async fn wait_out(&self, error: &Error, outage: &mut Outage, stop: &AtomicBool) -> bool {
         outage.failures = outage.failures.saturating_add(1);
-        outage.log.report(&self.worker_id, &self.task_queue, error);
+        self.log_server_lost(error);
         let delay = self
             .client
             .retry_after
             .honor(worker_outage_delay(outage.failures));
-        tracing::warn!(
+        tracing::debug!(
             target: "durable_workflow::worker",
             worker_id = %self.worker_id,
             task_queue = %self.task_queue,
@@ -14162,9 +14174,6 @@ impl Worker {
             retry_in_ms = delay.as_millis() as u64,
             "transient Server failure; the worker keeps running"
         );
-        console::without_subscriber(|| {
-            format!("the Server doesn't answer; the worker keeps trying: {error}")
-        });
         tokio::select! {
             _ = server_retry_after::sleep(delay) => true,
             _ = wait_for_worker_stop(stop) => false,
@@ -14177,7 +14186,6 @@ impl Worker {
         Fut: Future<Output = Result<T>>,
     {
         let mut retries = 0;
-        let mut outage = OutageLog::default();
 
         loop {
             if self
@@ -14208,7 +14216,7 @@ impl Worker {
                                 && self.client.outlasts(&error))) =>
                 {
                     retries = retries.saturating_add(1);
-                    outage.report(&self.worker_id, &self.task_queue, &error);
+                    self.log_server_lost(&error);
                     // Within the budget the policy's capped exponential delay
                     // applies. Beyond it, every worker draws from the shared
                     // full-jitter schedule so a fleet does not retry in step
@@ -14227,7 +14235,12 @@ impl Worker {
                         server_retry_after::sleep(delay).await;
                     }
                 }
-                result => return result.map(Some),
+                result => {
+                    if result.is_ok() {
+                        self.log_server_back();
+                    }
+                    return result.map(Some);
+                }
             }
         }
     }

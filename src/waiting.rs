@@ -188,11 +188,7 @@ pub(crate) fn log_gave_up(workflow_id: &str, timeout: Duration) {
 fn unanswered(error: &Error) -> Option<Duration> {
     let (status, body) = match error {
         Error::Transport(error) => {
-            return (error.is_timeout()
-                || error.is_connect()
-                || error.is_request()
-                || error.is_body())
-            .then_some(Duration::ZERO);
+            return error.unanswered().then_some(Duration::ZERO);
         }
         Error::Http { status, body } => (status.as_u16(), serde_json::from_str(body).ok()),
         Error::Protocol(failure) => (failure.status, Some(failure.body.clone())),
