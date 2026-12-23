@@ -527,6 +527,104 @@ async fn a_true_condition_takes_a_cancellation_that_came_before_it() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// A cleanup may take these steps. The signal and the Nexus operation have no
+/// target here, so the workflow gets that as the answer.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cleanup_reaches_other_workflows_and_services() {
+    let client = client();
+    let queue = format!("cleanup-steps-{}", durable_workflow::Uuid::new_v4());
+    let worker = |client: Client, queue: &str| {
+        let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
+        worker.register_workflow(
+            "cleanup-steps",
+            |ctx: WorkflowContext, input: Value| async move {
+                let stopped = ctx.sleep(DAY).await.unwrap_err();
+                assert!(stopped.is_cancellation(), "{stopped}");
+                let part = || async {
+                    let scope = ctx.open_cancellation_scope(false).await?;
+                    Ok::<_, Error>(scope.context().clone())
+                };
+                fn done(value: impl std::fmt::Debug) -> String {
+                    format!("{value:?}")
+                }
+                let answer = match input[0].as_str().unwrap() {
+                    "signal" => ctx
+                        .signal_external_workflow("nobody", "stop", json!([]))
+                        .await
+                        .map(|sent| sent.outcome.as_str().to_owned()),
+                    "nexus" => ctx
+                        .call_nexus_service("nowhere", "service", "stop", json!([]))
+                        .await
+                        .map(done),
+                    "scoped-activity" => {
+                        part().await?.activity("release", json!([])).await.map(done)
+                    }
+                    "scoped-child" => {
+                        let options = ChildWorkflowOptions::new(input[1].as_str().unwrap());
+                        let child = part().await?;
+                        child
+                            .start_child_workflow("released", options, json!([]))
+                            .await
+                            .map(done)
+                    }
+                    _ => ctx
+                        .select(vec![
+                            ParallelOperation::activity("release", json!([])),
+                            ParallelOperation::timer(DAY),
+                        ])
+                        .await
+                        .map(|won| format!("member {}", won.index)),
+                };
+                match answer {
+                    Err(error) if error.is_cancellation() => Err(error),
+                    answer => Ok(json!([format!("{answer:?}")])),
+                }
+            },
+        );
+        worker.register_workflow("released", |_, _| async { Ok(json!("released")) });
+        worker.register_activity("release", |_, _| async { Ok(json!("released")) });
+        worker
+    };
+    let mut wrong = Vec::new();
+    for (step, wanted) in [
+        ("signal", "ExternalSignalRequested"),
+        ("nexus", "ServiceCallFailed"),
+        ("scoped-activity", "ActivityCompleted"),
+        ("scoped-child", "ChildRunCompleted"),
+        ("race", "SelectionResolved"),
+    ] {
+        let id = format!("{step}-{queue}");
+        let handle = client
+            .start_workflow("cleanup-steps", &queue, &id, json!([step, queue]))
+            .await
+            .unwrap();
+        let first = worker(client.clone(), &queue);
+        let stop = async {
+            sleep(Duration::from_secs(2)).await;
+            handle.cancel(CancelOptions::new()).await.unwrap();
+            sleep(Duration::from_secs(5)).await;
+        };
+        first.run_until(stop).await.unwrap();
+        let described = handle.describe().await.unwrap();
+        let export = client
+            .export_workflow_history(&id, &described.run_id.unwrap())
+            .await
+            .unwrap();
+        let events = export["history_events"].as_array().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        println!("{step}: {}", json!(kinds));
+        let offline = worker(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap());
+        println!("{step}: replay {report:?}");
+        if !kinds.contains(&json!(wanted)) || !report.is_ok_and(|report| report.completed) {
+            wrong.push(step);
+        }
+    }
+    assert_eq!(wrong, Vec::<&str>::new());
+}
+
 /// See `shielded` in `continued_runs/mod.rs`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated Server"]
