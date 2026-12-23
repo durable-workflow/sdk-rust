@@ -365,6 +365,8 @@ async fn stub_server_with_start_reply(
             }
             let body: Value = serde_json::from_slice(&raw[header_end..header_end + length])
                 .unwrap_or(Value::Null);
+            let namespace = headers.iter().find(|(key, _)| key == "x-namespace");
+            let namespace = namespace.map(|(_, value)| value.clone());
             let (status, reply) = match line.split_ascii_whitespace().nth(1) {
                 Some("/api/workflows") => match start_reply {
                     StubStart::RefuseAuth => (
@@ -396,6 +398,7 @@ async fn stub_server_with_start_reply(
                         }),
                     ),
                 },
+                Some("/api/cluster/info") => ("200 OK", json!({"version": "3.77.0"})),
                 Some("/api/worker/register") if matches!(start_reply, StubStart::RefuseAuth) => (
                     "403 Forbidden",
                     json!({"message":"untrusted response body"}),
@@ -403,7 +406,8 @@ async fn stub_server_with_start_reply(
                 Some("/api/worker/register") => (
                     "200 OK",
                     json!({
-                        "registered":true,"namespace":body["namespace"],"worker_id":body["worker_id"],
+                        "registered":true,"registration_token":"0123456789abcdef0123456789abcdef",
+                        "namespace":namespace,"worker_id":body["worker_id"],
                         "task_queue":body["task_queue"],"protocol_version":"1.20",
                         "capability_manifest":body["capability_manifest"],
                     }),

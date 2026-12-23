@@ -38486,20 +38486,27 @@ mod tests {
             Ok(Value::Null)
         });
 
-        worker
-            .run_until(tokio::time::sleep(Duration::from_millis(20)))
-            .await
-            .expect("normal shutdown");
+        let every_poller_has_polled = async {
+            for poll_path in [
+                "/api/worker/workflow-tasks/poll",
+                "/api/worker/activity-tasks/poll",
+                "/api/worker/query-tasks/poll",
+            ] {
+                while server.request_count(poll_path) == 0 {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+            }
+        };
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            worker.run_until(every_poller_has_polled),
+        )
+        .await
+        .expect("every poller polls")
+        .expect("normal shutdown");
 
         let deregistration_path = "/api/worker/registrations/joined-worker/deregister";
         assert_eq!(server.request_count(deregistration_path), 1);
-        for poll_path in [
-            "/api/worker/workflow-tasks/poll",
-            "/api/worker/activity-tasks/poll",
-            "/api/worker/query-tasks/poll",
-        ] {
-            assert!(server.request_count(poll_path) > 0, "missing {poll_path}");
-        }
         assert_eq!(
             server.captured_paths().last().map(String::as_str),
             Some(deregistration_path),
