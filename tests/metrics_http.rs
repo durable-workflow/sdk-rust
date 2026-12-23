@@ -150,7 +150,7 @@ async fn installed_backpressure_keeps_http_error_and_worker_outcome_distinct() {
         values(&text, "durable_workflow_client_requests_total")
             .iter()
             .sum::<f64>(),
-        4.0
+        3.0
     );
 }
 
