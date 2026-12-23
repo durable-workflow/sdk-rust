@@ -64,6 +64,7 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         ctx.activity("echo", json!(["release"])).await?;
         Ok(json!("released"))
     });
+    worker.declare_workflow_signals(CLEANUP, &["vote"]).unwrap();
     (worker, differences)
 }
 
@@ -149,8 +150,8 @@ async fn waits_go_on_across_workers_and_replay_the_same() {
 
     // One vote for each: too few for most conditions.
     let first = Running::start(&queue);
-    sleep(Duration::from_millis(1500)).await;
     for (case, _) in &cases {
+        first_wait(&client, &id(case)).await;
         vote(case).await;
     }
     sleep(Duration::from_millis(1500)).await;
@@ -294,6 +295,23 @@ async fn cancel(case: &str) {
         .filter(|event| event["type"] == "ActivityCompleted")
         .count();
     assert_eq!(released, 1, "{case}");
+}
+
+/// Wait until the workflow waits for a timer or a condition.
+async fn first_wait(client: &Client, id: &str) {
+    let run = client.workflow_handle(id.to_owned(), None);
+    let run = run.describe().await.unwrap().run_id.unwrap();
+    for _ in 0..100 {
+        let export = client.export_workflow_history(id, &run).await.unwrap();
+        let mut events = export["history_events"].as_array().unwrap().iter();
+        if events.any(|event| {
+            event["type"] == "TimerScheduled" || event["type"] == "ConditionWaitOpened"
+        }) {
+            return;
+        }
+        sleep(Duration::from_millis(100)).await;
+    }
+    panic!("{id} waits for nothing after 10 s");
 }
 
 async fn result(client: &Client, id: &str) -> Value {

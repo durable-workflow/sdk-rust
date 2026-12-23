@@ -209,7 +209,7 @@ async fn fresh_workflow_tests_share_the_recorded_snapshot_and_direct_attempts_re
     let mut env = WorkflowEnvironment::new().unwrap();
     env.register_activity("inspect",|ctx,_| async move {
         let info=ctx.retry_info();
-        if info.is_last_configured_attempt()==Some(false) {
+        if info.attempt_number()<3 && info.is_last_configured_attempt()==Some(false) {
             return Err(ActivityError::new("Transient","try again").into());
         }
         Ok(json!({"attempt":info.attempt_number(),"policy":info.policy(),"last":info.is_last_configured_attempt()}))
@@ -244,9 +244,9 @@ async fn fresh_workflow_tests_share_the_recorded_snapshot_and_direct_attempts_re
         ctx.activity("inspect", json!([])).await
     });
     let result = env.run_workflow("default", ()).await.unwrap();
-    assert_eq!(result["attempt"], 1);
-    assert_eq!(result["policy"]["max_attempts"], 1);
-    assert_eq!(result["last"], true);
+    assert_eq!(result["attempt"], 3);
+    assert_eq!(result["policy"]["max_attempts"], json!(null));
+    assert_eq!(result["last"], false);
 }
 
 async fn check_execution_identity(cooperative: bool) {

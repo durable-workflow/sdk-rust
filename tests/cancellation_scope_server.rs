@@ -18,8 +18,8 @@ mod support;
 
 use support::{
     abandoned_activity_worker, scope_worker, ABANDON, ABANDON_ELSEWHERE, ABANDON_UPDATED,
-    CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT, SIGNALLED,
-    UPDATED, WAIT_CONDITION, WAIT_GROUP, WAIT_KEPT, WAIT_RESOLVED, WAIT_SELECTED, WAIT_SIGNAL,
+    CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, RUN_CONFLICT, SIGNALLED, UPDATED,
+    WAIT_CONDITION, WAIT_GROUP, WAIT_KEPT, WAIT_RESOLVED, WAIT_SELECTED, WAIT_SIGNAL,
 };
 
 fn client() -> Client {
@@ -165,27 +165,6 @@ async fn server_scope_cancellation_reaches_nested_scopes_and_spares_shielded_one
     replays(
         scope_worker(&client, &queue, CancellationPolicy::TryCancel),
         export,
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires a Native Server before 3.67.0 that advertises cancellation_scopes"]
-async fn server_scope_refuses_abandoned_activities() {
-    let client = client();
-    let queue = queue();
-    let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
-    worker.register().await.unwrap();
-    let handle = client
-        .start_workflow(REFUSED, &queue, &queue, json!([]))
-        .await
-        .unwrap();
-    let result = tick_until_closed(&worker, &handle).await;
-    println!("refused result: {result}");
-    let abandon = result["abandon"]["error"].as_str().unwrap();
-    assert!(
-        abandon.starts_with("cancellation_scope_member_not_supported: a scoped activity")
-            && abandon.contains("activity_cancellation_policies"),
-        "{abandon}"
     );
 }
 
@@ -688,7 +667,7 @@ async fn server_scope_waits_resolved_before_the_cancellation_keep_their_results(
 
 #[tokio::test]
 #[ignore = "requires Native Server 3.63.1 or later (Server #1882)"]
-async fn server_scope_keeps_a_signal_received_before_the_fence_and_applies_it() {
+async fn server_scope_wait_ends_with_a_signal_that_arrived_beside_its_cancellation() {
     let client = client();
     let queue = queue();
     let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
@@ -713,7 +692,7 @@ async fn server_scope_keeps_a_signal_received_before_the_fence_and_applies_it() 
     .await
     .expect("the scoped wait opened");
     // With no Worker ticking, the update's task is open when the signal is
-    // received for the wait, so the signal waits for a task of its own.
+    // received. The Server applies both before it hands out that task.
     let update = {
         let client = client.clone();
         let workflow = handle.workflow_id.clone();
@@ -739,10 +718,7 @@ async fn server_scope_keeps_a_signal_received_before_the_fence_and_applies_it() 
     task.await.unwrap();
     println!("kept signal result: {result}");
     assert_eq!(scope, result["scope"], "{result}");
-    assert_eq!(
-        result["wait"]["scope_cancelled"], result["scope"],
-        "{result}"
-    );
+    assert_eq!(result["wait"], json!({"ok": ["kept"]}), "{result}");
     assert_eq!(result["received"], json!([["kept"]]), "{result}");
     let export = export(&client, &handle, "scope-wait-kept").await;
     let opened = events(&export, "SignalWaitOpened");
@@ -751,7 +727,6 @@ async fn server_scope_keeps_a_signal_received_before_the_fence_and_applies_it() 
         events(&export, "SignalWaitCancelled").is_empty(),
         "{export}"
     );
-    // The fence kept the signal on its wait, and a later task applied it.
     let applied = events(&export, "SignalApplied");
     assert_eq!(applied.len(), 1, "{export}");
     assert_eq!(wait_id(applied[0]), wait_id(opened[0]));

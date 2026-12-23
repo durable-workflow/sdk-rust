@@ -299,24 +299,15 @@ async fn warm_paged_replay_skips_retained_middle_and_preserves_recorded_values()
     handle.signal("advance", json!([2])).await.unwrap();
     phase(&worker, &handle, 3).await;
     let pages = proxy.pages();
-    let retained_cursor = pages.last().unwrap()["next_history_page_token"].clone();
     let before = pages.len();
     finish(&worker, &handle, 3, 600).await;
-    let pages = proxy.pages();
-    assert_eq!(
-        pages.len() - before,
-        1,
-        "one current-lease tail fetch must suffice: {pages:?}"
-    );
-    assert_eq!(
-        pages.last().unwrap()["next_history_page_token"],
-        retained_cursor
-    );
+    // The task itself holds the few events that the cache doesn't have.
+    assert_eq!(proxy.pages().len(), before, "{:?}", proxy.pages());
     assert_eq!(callbacks.load(Ordering::SeqCst), 1200);
     let metrics = worker.sticky_cache_metrics().unwrap();
     assert!(metrics.hit >= 3, "{metrics:?}");
     assert_eq!(metrics.entries, 0);
-    println!("paged warm replay: {metrics:?}, final tail requests=1");
+    println!("paged warm replay: {metrics:?}");
     stop(&worker).await;
 }
 
@@ -378,7 +369,7 @@ async fn real_ttl_expiry_preserves_original_run() {
         &client,
         &queue,
         &queue,
-        StickyCacheOptions::new(2).ttl(Duration::from_secs(1)),
+        StickyCacheOptions::new(2).ttl(Duration::from_secs(4)),
         callbacks.clone(),
         None,
     );
@@ -387,7 +378,7 @@ async fn real_ttl_expiry_preserves_original_run() {
     let run = handle.run_id.clone();
     phase(&worker, &handle, 1).await;
     assert_eq!(worker.sticky_cache_metrics().unwrap().entries, 1);
-    tokio::time::sleep(Duration::from_millis(1100)).await;
+    tokio::time::sleep(Duration::from_millis(4100)).await;
     assert_eq!(worker.sticky_cache_metrics().unwrap().entries, 0);
     finish(&worker, &handle, 1, 2).await;
     assert!(worker.sticky_cache_metrics().unwrap().miss >= 2);

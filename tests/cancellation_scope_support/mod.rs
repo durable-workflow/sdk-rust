@@ -12,7 +12,6 @@ use std::time::Duration;
 pub const PARENT: &str = "tests.rust-scope-parent";
 pub const CHILD: &str = "tests.rust-scope-child";
 pub const NESTED: &str = "tests.rust-scope-nested";
-pub const REFUSED: &str = "tests.rust-scope-refused";
 pub const STALLED: &str = "tests.rust-scope-unpolled-activity";
 pub const SIGNALLED: &str = "tests.rust-scope-signalled";
 pub const CONTINUED: &str = "tests.rust-scope-continued";
@@ -432,20 +431,6 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
             ctx.request_scope_cancellation(scope, Some("stopped while abandoned work ran"))?;
         }
         Ok(json!(scope))
-    });
-    worker.register_workflow(REFUSED, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
-        let scoped = scope.context();
-        let abandon = scoped
-            .activity_with_options(
-                STALLED,
-                ActivityOptions::new()
-                    .schedule_to_close_timeout(Duration::from_secs(60))
-                    .cancellation_policy(CancellationPolicy::Abandon),
-                json!([]),
-            )
-            .await;
-        Ok(json!({"abandon": outcome(abandon)}))
     });
     worker
 }
