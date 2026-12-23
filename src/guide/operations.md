@@ -74,6 +74,44 @@ use [`Client::list_workflows`](crate::Client::list_workflows).
 
 A list can contain several runs for one search attribute, because child workflows inherit them.
 
+## Keep a closed run
+
+The Server removes closed runs when the retention time of their namespace ends. It keeps a run
+that you archive:
+
+```rust,no_run
+# async fn keep(client: &durable_workflow::Client) -> durable_workflow::Result<()> {
+use durable_workflow::WorkflowCommandOptions;
+
+let mut options = WorkflowCommandOptions::default();
+options.reason = Some("audit 2026".into());
+client.archive_workflow("order-42", options).await?;
+# Ok(())
+# }
+```
+
+A run that is still open is refused with the reason `run_not_closed`.
+
+## See the workers and task queues
+
+```rust,no_run
+# async fn workers(client: &durable_workflow::Client) -> durable_workflow::Result<()> {
+use durable_workflow::WorkerListOptions;
+
+let queue = client.describe_task_queue("orders").await?;
+println!("workflow tasks waiting: {}", queue.stats["workflow_tasks"]["ready_count"]);
+
+let page = client.list_workers(WorkerListOptions::new().task_queue("orders")).await?;
+for worker in page.workers {
+    println!("{} runs {:?}", worker.worker_id, worker.supported_workflow_types);
+}
+# Ok(())
+# }
+```
+
+Workers whose heartbeats have stopped are only listed with `.status("stale")`. If a page has a
+`next_page_token`, pass it on to read the next one.
+
 ## Namespaces
 
 A client with an admin token can create, change and delete namespaces:

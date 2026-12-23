@@ -77,9 +77,13 @@ mod stop_signal;
 pub mod telemetry;
 pub mod testing;
 mod transport_error;
+mod worker_list;
 pub use pagination::{
     PaginationError, WorkflowHistoryIterator, WorkflowHistoryOptions, WorkflowHistoryPage,
     WorkflowIterator, WorkflowListOptions, WorkflowListPage, WorkflowSummary,
+};
+pub use worker_list::{
+    TaskQueueDescription, TaskQueueListPage, WorkerDescription, WorkerListOptions, WorkerListPage,
 };
 mod task_containment;
 mod terminal_failure_detail;
@@ -1551,6 +1555,8 @@ pub enum WorkflowCommandKind {
     /// Ask the Server to recover a run whose next workflow task is missing,
     /// overdue or blocked ([`Client::repair_workflow`]).
     Repair,
+    /// Keep a closed run past its retention ([`Client::archive_workflow`]).
+    Archive,
 }
 
 impl WorkflowCommandKind {
@@ -1559,11 +1565,12 @@ impl WorkflowCommandKind {
             Self::Cancel => "cancel",
             Self::Terminate => "terminate",
             Self::Repair => "repair",
+            Self::Archive => "archive",
         }
     }
 }
 
-/// Optional structured fields for a cancellation or termination request.
+/// Optional structured fields for a cancellation, termination or archive request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct WorkflowCommandOptions {
@@ -5139,6 +5146,38 @@ impl Client {
             Some(run_id),
             WorkflowCommandKind::Repair,
             WorkflowCommandOptions::default(),
+        )
+        .await
+    }
+
+    /// Archive a workflow's closed run: the Server then keeps it, also when the
+    /// namespace's retention removes other runs of its age.
+    ///
+    /// The result's `outcome` is `archived`, or `archive_not_needed` when the
+    /// run was archived before. The Server records `options.reason` with it.
+    /// A run that is still open is refused with
+    /// [`Error::WorkflowCommandRejected`], HTTP 409.
+    pub async fn archive_workflow(
+        &self,
+        workflow_id: &str,
+        options: WorkflowCommandOptions,
+    ) -> Result<WorkflowCommandResult> {
+        self.workflow_command(workflow_id, None, WorkflowCommandKind::Archive, options)
+            .await
+    }
+
+    /// Archive only if `run_id` is still the workflow's latest run.
+    pub async fn archive_workflow_run(
+        &self,
+        workflow_id: &str,
+        run_id: &str,
+        options: WorkflowCommandOptions,
+    ) -> Result<WorkflowCommandResult> {
+        self.workflow_command(
+            workflow_id,
+            Some(run_id),
+            WorkflowCommandKind::Archive,
+            options,
         )
         .await
     }
@@ -8995,6 +9034,13 @@ impl WorkflowHandle {
         })?;
         self.client
             .repair_workflow_run(&self.workflow_id, run_id)
+            .await
+    }
+
+    /// Archive the workflow's closed run. See [`Client::archive_workflow`].
+    pub async fn archive(&self, options: WorkflowCommandOptions) -> Result<WorkflowCommandResult> {
+        self.client
+            .archive_workflow(&self.workflow_id, options)
             .await
     }
 
@@ -15430,11 +15476,10 @@ impl WorkflowContext {
         arguments.bind(self)
     }
 
-    /// Return every committed signal argument list with the given name.
+    /// The arguments of every signal with this name that arrived before the
+    /// workflow's next recorded step, in order. A replay returns the same.
     ///
-    /// This history-backed view is deterministic and is intended for
-    /// condition predicates that must be re-evaluated after a signal while the
-    /// workflow is blocked on [`WorkflowContext::wait_condition`].
+    /// Use it in conditions: the worker checks them again after each signal.
     pub fn signals(&self, signal_name: &str) -> Result<Vec<Vec<Value>>> {
         self.signals_avro_value(signal_name)?
             .into_iter()
@@ -15535,11 +15580,9 @@ impl WorkflowContext {
             .ok_or_else(|| Error::WorkerLoop("an untimed next_signal timed out".to_string()))
     }
 
-    /// Return every committed update argument list with the given name.
-    ///
-    /// Accepted and applied records for the same update ID are de-duplicated.
-    /// A Server task created after an update therefore replays the workflow and
-    /// re-evaluates an open condition without application polling.
+    /// The arguments of every update with this name that arrived before the
+    /// workflow's next recorded step, in order. A replay returns the same.
+    /// An update that a validator refused isn't among them.
     pub fn updates(&self, update_name: &str) -> Result<Vec<Vec<Value>>> {
         self.updates_avro_value(update_name)?
             .into_iter()

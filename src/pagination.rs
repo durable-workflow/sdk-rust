@@ -236,7 +236,10 @@ impl Client {
 
 // Only the query is serialized with this static URL; caller paths never pass
 // through a second path parser or get percent-encoded twice here.
-fn query_path<const N: usize>(path: &str, fields: [(&str, Option<String>); N]) -> String {
+pub(crate) fn query_path<const N: usize>(
+    path: &str,
+    fields: [(&str, Option<String>); N],
+) -> String {
     let mut url =
         reqwest::Url::parse("http://sdk.invalid/").expect("static query serializer origin");
     {
@@ -253,7 +256,7 @@ fn query_path<const N: usize>(path: &str, fields: [(&str, Option<String>); N]) -
     }
 }
 
-async fn read_page<T: DeserializeOwned>(client: &Client, path: &str) -> Result<T> {
+pub(crate) async fn read_page<T: DeserializeOwned>(client: &Client, path: &str) -> Result<T> {
     let response: Value = client
         .request_json(
             reqwest::Method::GET,

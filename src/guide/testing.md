@@ -36,7 +36,9 @@ fails and names the error.
 Say before the run what arrives, and when:
 
 ```rust
-use durable_workflow::{json, testing::WorkflowEnvironment, Client, ParallelOperation, Worker};
+use durable_workflow::{
+    json, testing::WorkflowEnvironment, Client, ConditionWaitOptions, ParallelOperation, Worker,
+};
 use std::time::Duration;
 # #[tokio::main]
 # async fn main() -> durable_workflow::Result<()> {
@@ -45,9 +47,12 @@ let worker = Worker::new(Client::new("http://localhost:8080")?, "orders")
     .cooperative_cancellation(true); // As in your application.
 let mut env = WorkflowEnvironment::from_worker(worker);
 env.register_workflow("approval", |ctx, _| async move {
+    let signals = ctx.clone();
+    let approved = move || Ok(!signals.signals("approve")?.is_empty());
     let race = ctx
         .select_keyed(vec![
-            ("approved", ParallelOperation::signal("approve")),
+            ("approved", ParallelOperation::condition(
+                ConditionWaitOptions::new("approved", "v1"), approved)),
             ("expired", ParallelOperation::timer(Duration::from_secs(3600))),
         ])
         .await?;

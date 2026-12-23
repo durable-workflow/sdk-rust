@@ -3,7 +3,7 @@
 
 use durable_workflow::jiff::Timestamp;
 use durable_workflow::{
-    json, ActivityContext, ActivityOptions, CancellationPolicy, Client, ConditionWaitOptions,
+    json, ActivityContext, ActivityOptions, CancellationPolicy, Client,
     CooperativeCancellationOptions, Error, ParallelOperation, ParallelResult,
     ScopedCancellationContext, SelectionKey, Value, Worker, WorkflowCommandOptions,
     WorkflowContext, WorkflowHandle, WorkflowResultOptions,
@@ -2268,171 +2268,28 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
         .unwrap();
 }
 
-fn replay_worker(client: &Client, queue: &str, mode: &'static str) -> Worker {
+fn replay_worker(client: &Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{}", durable_workflow::Uuid::new_v4()))
         .cooperative_cancellation(true)
         .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(REPLAY, move |ctx, _| async move {
-        let predicate_ctx = ctx.clone();
-        let condition = || ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1");
-        match mode {
-            "condition" => {
-                ctx.wait_condition(condition(), move || {
-                    Ok(predicate_ctx.signals("vote")?.len() >= 2)
-                })
-                .await?;
-            }
-            "parallel" => {
-                ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(300)),
-                    ParallelOperation::group(vec![
-                        ParallelOperation::signal("never"),
-                        ParallelOperation::condition(condition(), move || {
-                            Ok(predicate_ctx.signals("vote")?.len() >= 2)
-                        }),
-                    ]),
-                ])
-                .await?;
-            }
-            "selection" => {
-                ctx.select_keyed(vec![
-                    ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-                    (
-                        "votes",
-                        ParallelOperation::condition(condition(), move || {
-                            Ok(predicate_ctx.signals("vote")?.len() >= 2)
-                        }),
-                    ),
-                ])
-                .await?;
-            }
-            "winner" => {
-                let selected = ctx
-                    .select_keyed(vec![
-                        ("slow", ParallelOperation::signal("never")),
-                        ("fast", ParallelOperation::timer(Duration::from_secs(1))),
-                    ])
-                    .await?;
-                assert_eq!(selected.key, SelectionKey::Name("fast".into()));
-                let slow = selected
-                    .handle(&SelectionKey::Name("slow".into()))
-                    .unwrap()
-                    .clone();
-                assert_eq!(selected.into_result()?, ParallelResult::Timer);
-                slow.await_result().await?;
-            }
-            _ => panic!("unknown fixture mode"),
-        }
+        let selected = ctx
+            .select_keyed(vec![
+                ("slow", ParallelOperation::activity(BLOCKED, json!([]))),
+                ("fast", ParallelOperation::timer(Duration::from_secs(1))),
+            ])
+            .await?;
+        assert_eq!(selected.key, SelectionKey::Name("fast".into()));
+        let slow = selected
+            .handle(&SelectionKey::Name("slow".into()))
+            .unwrap()
+            .clone();
+        assert_eq!(selected.into_result()?, ParallelResult::Timer);
+        slow.await_result().await?;
         Ok(Value::Null)
     });
     worker
-}
-
-async fn reopened_condition_cancellation(mode: &'static str, span: u64) {
-    let client = client();
-    let queue = queue();
-    let original = replay_worker(&client, &queue, mode);
-    original.register().await.unwrap();
-    let handle = client
-        .start_workflow(REPLAY, &queue, &queue, json!([]))
-        .await
-        .unwrap();
-    let first = tick_until(&original, &handle, "ConditionWaitOpened").await;
-    assert_eq!(count(&first, "ConditionWaitOpened"), 1);
-    handle
-        .signal_selected_run("vote", json!(["first"]))
-        .await
-        .unwrap();
-    let reopened = tick_until_count(&original, &handle, "ConditionWaitOpened", 2).await;
-    assert_eq!(count(&reopened, "ConditionWaitOpened"), 2);
-    assert_eq!(count(&reopened, "ConditionWaitSatisfied"), 1);
-    assert_eq!(count(&reopened, "SelectionResolved"), 0);
-    let opens = reopened["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|event| event["event_type"] == "ConditionWaitOpened")
-        .collect::<Vec<_>>();
-    assert_eq!(
-        opens[0]["payload"]["condition_wait_occurrence_id"],
-        opens[1]["payload"]["condition_wait_occurrence_id"]
-    );
-    assert_ne!(
-        opens[0]["payload"]["sequence"],
-        opens[1]["payload"]["sequence"]
-    );
-    let pending_sequence = opens[1]["payload"]["sequence"].as_u64().unwrap();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
-    drop(original);
-    let successor = replay_worker(&client, &queue, mode);
-    successor.register().await.unwrap();
-    tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
-    let events = snapshot["events"].as_array().unwrap();
-    let delivery_index = events
-        .iter()
-        .position(|event| event["event_type"] == "CooperativeCancellationDelivered")
-        .unwrap();
-    // Delivery consumes the latest physical wait under the original authored
-    // identity. It must not create another opening at either side of delivery.
-    assert_eq!(count(&snapshot, "ConditionWaitOpened"), 2);
-    for event in events
-        .iter()
-        .filter(|event| event["event_type"] == "ConditionWaitOpened")
-    {
-        assert_eq!(
-            event["payload"]["condition_wait_occurrence_id"],
-            opens[0]["payload"]["condition_wait_occurrence_id"],
-            "physical prefix reopen changed authored identity: {snapshot}"
-        );
-    }
-    assert!(
-        events[delivery_index + 1..]
-            .iter()
-            .all(|event| event["event_type"] != "ConditionWaitOpened"),
-        "condition reopened after cancellation delivery: {snapshot}"
-    );
-    eprintln!("cooperative reopened condition {mode}: {snapshot}");
-    assert_eq!(count(&snapshot, "SelectionResolved"), 0);
-    let delivery = snapshot["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["event_type"] == "CooperativeCancellationDelivered")
-        .unwrap();
-    assert_eq!(
-        delivery["payload"]["sequence_span"].as_u64().unwrap_or(1),
-        span
-    );
-    if mode == "condition" {
-        assert_eq!(delivery["payload"]["call_kind"], "condition");
-        assert_eq!(delivery["payload"]["sequence"], pending_sequence);
-    } else {
-        assert_eq!(delivery["payload"]["call_kind"], "parallel");
-        assert_eq!(delivery["payload"]["sequence"], 1);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_cold_condition_delivery_uses_the_pending_physical_reopen() {
-    reopened_condition_cancellation("condition", 1).await;
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_cold_nested_parallel_cancellation_replays_reopened_condition() {
-    reopened_condition_cancellation("parallel", 3).await;
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_cold_selection_cancellation_replays_reopened_condition() {
-    reopened_condition_cancellation("selection", 2).await;
 }
 
 #[tokio::test]
@@ -2440,7 +2297,7 @@ async fn server_cold_selection_cancellation_replays_reopened_condition() {
 async fn server_cold_selection_preserves_committed_winner_before_loser_cancellation() {
     let client = client();
     let queue = queue();
-    let original = replay_worker(&client, &queue, "winner");
+    let original = replay_worker(&client, &queue);
     original.register().await.unwrap();
     let handle = client
         .start_workflow(REPLAY, &queue, &queue, json!([]))
@@ -2454,7 +2311,7 @@ async fn server_cold_selection_preserves_committed_winner_before_loser_cancellat
         .await
         .unwrap();
     drop(original);
-    let successor = replay_worker(&client, &queue, "winner");
+    let successor = replay_worker(&client, &queue);
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
     let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;

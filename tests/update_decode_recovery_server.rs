@@ -170,5 +170,19 @@ async fn published_native_settles_bad_input_and_replays_committed_update_history
         .iter()
         .map(|event| event["type"].clone())
         .collect();
-    assert_eq!(json!(observed), fixture["expected"]["recovery"]["history"]);
+    // The Server applies every update before the task that answers it.
+    let update = [
+        "UpdateAccepted",
+        "UpdateApplied",
+        "MessageCursorAdvanced",
+        "UpdateCompleted",
+    ];
+    let expected = [
+        &["StartAccepted", "WorkflowStarted", "TimerScheduled"][..],
+        &update,
+        &update,
+        &["TimerFired", "WorkflowCompleted"],
+    ]
+    .concat();
+    assert_eq!(observed, expected);
 }

@@ -2,22 +2,57 @@
 
 ## [Unreleased]
 
-**Update the Server to 3.77.0 first, then the workers.** A worker of this release doesn't
-start with an older Server and says which version it found:
+**This release needs Durable Workflow Server 3.77.0. Update the Server first, then the workers**,
+and all workers of a task queue together. A worker doesn't start with an older Server and says
+which version it found:
 
 ```text
 This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
 ```
 
+**These public names are gone:**
+
+| Gone | Use instead |
+| --- | --- |
+| `Error::WorkflowVersionUsageUnavailable`, `WorkflowMemoUpdatesUnavailable`, `SignalExternalWorkflowUnavailable`, `ChildWorkflowExplicitIdUnavailable`, `ServiceOperationsUnavailable`, `UpdateOutcomeReadsUnavailable`, `SignalWithStartUnavailable`, `ContinueAsNewTargetUnsupported`, `WorkflowStreamDirectivesUnavailable` | Nothing: Server 3.77.0 has all of these features. A worker reports an older Server with `Error::UnsupportedServer` when it starts |
+| `WorkerProtocolVersion` and `ClientBuilder::worker_protocol_version` | Nothing: a worker always speaks the current protocol |
+| `Worker::require_query_task_authority` | Nothing: a worker always checks that a query is still wanted |
+| `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported` | Nothing: both are always on |
+| The fields `workflow_signal_id`, `signal_name`, `signal_arguments`, `workflow_update_id` and `update_name` of `WorkflowTask` | The events `SignalReceived`, `SignalApplied` and `UpdateApplied` in `WorkflowTask::history_events` |
+| `ActivityOptionsErrorKind::EmptyRetryPolicy` | Nothing: an empty policy means `ActivityRetryPolicy::unlimited()` |
+| The constants `WORKFLOW_VERSION_USAGE_CAPABILITY`, `CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY` and `CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION` | Nothing: the worker asks for the Server's version |
+
+**Runs that 6.16.0 worked on go on with this release**, with the same decisions and the same
+time. A run whose last task was done by 6.15.0 or earlier can differ. Let such runs end first, or
+upgrade to 6.16.0 before.
+
+### Added
+
+- `ActivityRetryPolicy::unlimited()`: no limit on the attempts, with your own waits or error types.
+  Waits no longer need a number of attempts. Server 3.77.0 also retries an activity without a
+  policy, after 1 second, then twice as long each time up to 100 seconds. For a step that must not
+  run twice, use `ActivityRetryPolicy::new(1)`.
+- The worker's log says when a failed activity runs again: "attempt 3 follows in 2 s". If it
+  doesn't, the log says why.
+- `Client::archive_workflow`, `archive_workflow_run` and `WorkflowHandle::archive` keep a closed
+  run when the retention time of its namespace ends.
+- `Client::list_workers`, `describe_worker`, `list_task_queues` and `describe_task_queue` show
+  which workers are registered and how many tasks wait
+  ([#635](https://github.com/durable-workflow/sdk-rust/issues/635)).
+
 ### Changed
 
-- A worker checks the Server's version once, when it starts, and ends with
-  `Error::UnsupportedServer` if the Server is too old. Before, it asked for each feature
-  separately, and a workflow could fail in the middle of a run because the Server lacked one.
-  A Server built from source, version `0.0.0`, passes the check.
-- The client no longer asks the Server for its features before a call. Signal-with-start,
-  requests to cancel a workflow, version usage and an update's outcome each save a request.
-- `ctx.replay_now()` follows one rule: it is the start of the run, then the time of the last
+- **Conditions:** a wait for a condition is one step in history, however many signals arrive
+  before it is met. When it is met, the workflow goes on in the same task. A condition that is
+  already true is recorded too.
+- **Signals and updates:** `ctx.signals`, `ctx.updates` and the typed forms return what arrived
+  before the workflow's next recorded step, in the run itself and in every replay. Before, a
+  replay could see a signal earlier than the run had.
+- **Updates:** a task first answers the open updates in their order, then the workflow goes on in
+  the same task. An update whose handler cancels a scope is answered before the cleanup runs.
+- **Cancellation** ends every open wait, also a race or a group with conditions, signals or child
+  workflows ([server#2049](https://github.com/durable-workflow/server/issues/2049)).
+- **`ctx.replay_now()`** follows one rule: it is the start of the run, then the time of the last
   recorded step that the workflow has waited for. The table in the
   [versioning guide](https://docs.rs/durable-workflow/latest/durable_workflow/guide/versioning/index.html)
   shows the time after each kind of step.
@@ -26,23 +61,13 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
   - After a condition it shows when the condition was met.
   - It never goes back.
   - `CancellationContext::remaining()` counts from the same time.
-- Runs that 6.16.0 worked on go on with this release. A run whose last task was done by 6.15.0
-  or earlier can read another time when it is replayed. Let such runs end first, or upgrade to
-  6.16.0 before.
-
-### Removed
-
-- The errors for Servers that lack a feature: `WorkflowVersionUsageUnavailable`,
-  `WorkflowMemoUpdatesUnavailable`, `SignalExternalWorkflowUnavailable`,
-  `ChildWorkflowExplicitIdUnavailable`, `ServiceOperationsUnavailable`,
-  `UpdateOutcomeReadsUnavailable`, `SignalWithStartUnavailable`,
-  `ContinueAsNewTargetUnsupported` and `WorkflowStreamDirectivesUnavailable`. Remove the code
-  that handles them.
-- `WorkerProtocolVersion`, `ClientBuilder::worker_protocol_version` and
-  `Worker::require_query_task_authority`. A worker always speaks the current protocol, and
-  always checks that a query is still wanted before it answers.
-- `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported`.
-- The constant `WORKFLOW_VERSION_USAGE_CAPABILITY`.
+- **`WorkflowEnvironment` retries activities like the Server:** without a policy again and again,
+  and the waits move the test's clock. If an activity fails 100 times in a row and nothing else
+  can end the wait, the test fails with `TestingError::ActivityKeepsFailing`. A test that expects
+  a failure needs `.non_retryable(true)` on its error, or a policy with a number.
+- The client no longer asks the Server for its features before a call. Signal-with-start,
+  requests to cancel a workflow, version usage and an update's outcome each save a request.
+- A Server built from source has version `0.0.0` and passes the worker's check.
 
 ### Fixed
 

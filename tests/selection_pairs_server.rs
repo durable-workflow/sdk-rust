@@ -2,9 +2,7 @@
 //! Server: a timer racing a child, a group of children or a condition wait.
 //! Ordinary cargo tests leave these ignored: they need
 //! `DURABLE_WORKFLOW_SERVER_URL` and `DURABLE_WORKFLOW_AUTH_TOKEN` for an
-//! isolated Server. The receipt-ordered condition cases also need the Server
-//! to let workers author ordered conditions
-//! (`DW_ORDERED_CONDITION_WAIT_AUTHORING=1`).
+//! isolated Server.
 //! `DURABLE_WORKFLOW_SELECTION_FIXTURE_DIR`, when set, receives each run's
 //! history export for the replay corpus.
 
@@ -217,63 +215,4 @@ async fn server_condition_beats_a_timer_and_cancels_it() {
     assert_eq!(result["timer_losers"], json!(["timer"]), "{result}");
     let export = finish(&client, &queue, &handle, pair, "condition").await;
     assert_timer_cancelled(&export, 1);
-}
-
-/// A timer that fires while a receipt-ordered condition is open is only a
-/// `SelectionCandidateReady`: the condition decides first, over the inputs
-/// received before the fire. `approve` arrived first, so the condition wins.
-#[tokio::test]
-#[ignore = "requires Native Server 3.67.0 or later with DW_ORDERED_CONDITION_WAIT_AUTHORING=1"]
-async fn server_ordered_condition_decides_before_a_timer_and_wins() {
-    let pair = "ordered-condition-beats-timer";
-    let (client, queue, worker, handle) = start(pair).await;
-    let opened = until_recorded(Some(&worker), &client, &handle, "ConditionWaitOpened").await;
-    assert_eq!(
-        events(&opened, "ConditionWaitOpened")[0]["payload"]["condition_wait_input_order"],
-        "durable_receipt_order",
-        "{opened}"
-    );
-    // With no Worker ticking, the signal is received and then the timer fires.
-    client
-        .signal_workflow(&handle.workflow_id, "approve", json!([]))
-        .await
-        .unwrap();
-    until_recorded(None, &client, &handle, "TimerFired").await;
-    let result = tick_until_closed(&worker, &handle).await;
-    println!("{pair} result: {result}");
-    assert_eq!(result["kind"], "condition", "{result}");
-    let export = finish(&client, &queue, &handle, pair, "condition").await;
-    let candidate = events(&export, "SelectionCandidateReady");
-    assert_eq!(candidate.len(), 1, "{export}");
-    assert_eq!(candidate[0]["payload"]["operation_kind"], "timer");
-    let satisfied = events(&export, "ConditionWaitSatisfied");
-    assert_eq!(satisfied.len(), 1, "{export}");
-    assert!(
-        satisfied[0]["payload"]["input_receipt_sequence"].is_u64(),
-        "{export}"
-    );
-}
-
-/// No input satisfied the receipt-ordered condition before the timer fired,
-/// so the condition resolves unsatisfied, naming the timer's fire, and the
-/// timer wins.
-#[tokio::test]
-#[ignore = "requires Native Server 3.67.0 or later with DW_ORDERED_CONDITION_WAIT_AUTHORING=1"]
-async fn server_timer_beats_an_ordered_condition_after_it_decides() {
-    let pair = "timer-beats-ordered-condition";
-    let (client, queue, worker, handle) = start(pair).await;
-    until_recorded(Some(&worker), &client, &handle, "ConditionWaitOpened").await;
-    until_recorded(None, &client, &handle, "TimerFired").await;
-    let result = tick_until_closed(&worker, &handle).await;
-    println!("{pair} result: {result}");
-    assert_eq!(result["kind"], "timer", "{result}");
-    let export = finish(&client, &queue, &handle, pair, "timer").await;
-    let candidate = events(&export, "SelectionCandidateReady");
-    assert_eq!(candidate.len(), 1, "{export}");
-    assert_eq!(candidate[0]["payload"]["operation_kind"], "timer");
-    let resolved = events(&export, "SelectionResolved");
-    assert_eq!(
-        resolved[0]["payload"]["resolution_event_type"],
-        "TimerFired"
-    );
 }
