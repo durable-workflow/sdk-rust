@@ -1,5 +1,3 @@
-//! Run unchanged in a registry-only consumer. Transport loss and legacy
-//! readback run through `scripts/acceptance/command-keys/run_open.py`.
 use durable_workflow::{json, Client, Error, RawRequest, UpdateWaitStage, Value, Worker};
 use std::time::Duration;
 
