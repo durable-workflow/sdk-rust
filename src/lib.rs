@@ -24,6 +24,7 @@ mod cooperative_cancellation;
 mod decided_selection;
 mod deliver_on_stop;
 mod early_signal;
+mod error_debug;
 mod external_signal;
 mod failure_causes;
 mod failure_reporting;
@@ -427,7 +428,12 @@ pub use nexus::{
     NexusServiceOptions, NexusWaitFor,
 };
 
-#[derive(Debug, Error)]
+/// An error of the SDK.
+///
+/// For [`Http`](Self::Http) and [`Transport`](Self::Transport), `{:?}` prints
+/// the same text as `{}`, because that is what Rust shows when `main` returns an
+/// error. `{:#?}` prints their fields.
+#[derive(Error)]
 #[non_exhaustive]
 pub enum Error {
     #[error("replay time is unavailable without a supported authoritative consumed boundary")]

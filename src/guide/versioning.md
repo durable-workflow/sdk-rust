@@ -69,3 +69,23 @@ After some steps the time isn't known, for example after a side effect, a local 
 version marker. You then get
 [`Error::ReplayClockUnavailable`](crate::Error::ReplayClockUnavailable). Read the time before
 such a step.
+
+A wait for a signal doesn't move this time. If the last step was on Monday and the signal comes
+on Friday, `ctx.replay_now()` shows Monday after
+[`wait_signal`](crate::WorkflowContext::wait_signal). After `wait_condition!` it shows when the
+wait ended. To know when the workflow went on after a signal, record the time yourself:
+
+```rust,no_run
+# use durable_workflow::{Result, WorkflowContext};
+# use std::time::{SystemTime, UNIX_EPOCH};
+# async fn run(ctx: WorkflowContext) -> Result<()> {
+ctx.wait_signal("approve").await?;
+let approved_at: u64 = ctx.side_effect(|| {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+})?;
+# let _ = approved_at;
+# Ok(())
+# }
+```

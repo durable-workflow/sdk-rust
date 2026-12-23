@@ -344,11 +344,15 @@ struct FailureView {
 impl WorkflowTaskFailure {
     fn describe(error: &Error) -> Self {
         let debug = format!("{error:?}");
-        let kind = debug
-            .split(|c: char| !(c.is_alphanumeric() || c == '_'))
-            .next()
-            .unwrap_or_default()
-            .to_owned();
+        let kind = match error {
+            Error::Http { .. } => "Http",
+            Error::Transport(_) => "Transport",
+            _ => debug
+                .split(|c: char| !(c.is_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or_default(),
+        }
+        .to_owned();
         Self(Arc::new(FailureView {
             kind,
             message: error.to_string(),
