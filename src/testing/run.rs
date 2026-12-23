@@ -379,6 +379,10 @@ impl<'a> Run<'a> {
                 let id = child.remove("workflow_id");
                 child.insert("child_workflow_type".into(), name);
                 child.insert(
+                    "child_call_id".into(),
+                    json!(format!("offline-child-call-{sequence}")),
+                );
+                child.insert(
                     "child_workflow_instance_id".into(),
                     id.clone()
                         .unwrap_or_else(|| json!(format!("offline-child-{sequence}"))),

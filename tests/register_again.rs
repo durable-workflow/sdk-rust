@@ -21,6 +21,10 @@ struct State {
     offer: bool,
     results: usize,
     requested: Vec<String>,
+    /// Offer a workflow task, and forget the worker at its request that ends so.
+    forget_at: Option<&'static str>,
+    offered: bool,
+    task_requests: Vec<String>,
 }
 
 struct Server {
@@ -74,6 +78,21 @@ fn answer(state: &mut State, path: &str) -> (u16, Value) {
                 "task_queue": "orders", "protocol_version": "1.20", "server_capabilities": {}}),
         );
     }
+    if path.contains("/workflow-tasks/") && !path.ends_with("/poll") {
+        // As Servers since 3.76.0 answer.
+        let request = path.rsplit('/').next().unwrap();
+        state.task_requests.push(request.to_owned());
+        state.known &= state.forget_at != Some(request);
+        if !state.known {
+            return (409, json!({"reason": "worker_not_registered"}));
+        }
+        return (
+            200,
+            json!({"task_id": "task-1", "workflow_task_attempt": 1, "lease_owner": "forgotten",
+                "renewed": true, "reason": null, "task_status": "leased", "run_status": "waiting",
+                "lease_expires_at": "2099-01-01T00:00:00Z", "cancellation_request": null}),
+        );
+    }
     if path.ends_with("/complete") || path.ends_with("/fail") {
         state.results += 1;
         return (404, json!({"reason": "task_not_found"}));
@@ -91,6 +110,18 @@ fn answer(state: &mut State, path: &str) -> (u16, Value) {
             return (409, json!({"reason": "worker_not_registered"}));
         }
         state.polls += 1;
+        if let (true, Some(at), true) = (path.contains("workflow"), state.forget_at, !state.offered)
+        {
+            state.offered = true;
+            let more = ["heartbeat", "history"].contains(&at).then_some("more");
+            return (
+                200,
+                json!({"task": {"task_id": "task-1", "workflow_id": "order-1", "run_id": "run-1",
+                    "workflow_type": "order", "payload_codec": "avro", "workflow_task_attempt": 1,
+                    "lease_owner": "forgotten", "next_history_page_token": more,
+                    "history_events": [{"sequence": 1, "event_type": "WorkflowStarted", "payload": {}}]}}),
+            );
+        }
         if path.contains("activity") && std::mem::take(&mut state.offer) {
             return (
                 200,
@@ -255,4 +286,43 @@ async fn a_refused_registration_ends_the_worker() {
         "{error}"
     );
     assert!(matches!(error, Error::Http { .. }), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_worker_that_is_forgotten_during_a_workflow_task_drops_the_task() {
+    for (at, requests) in [
+        ("complete", vec!["complete"]),
+        ("fail", vec!["fail"]),
+        ("heartbeat", vec!["heartbeat"]),
+        ("history", vec!["heartbeat", "history"]),
+    ] {
+        let server = Server::start(false).await;
+        server.state.lock().unwrap().forget_at = Some(at);
+        let mut worker = server.worker();
+        worker.register_workflow("order", move |_ctx, _input| async move {
+            assert!(at != "fail", "a fault in the workflow's code");
+            Ok(json!("done"))
+        });
+        let stop = Arc::new(Notify::new());
+        let stopped = stop.clone();
+        let run = tokio::spawn(async move {
+            worker
+                .run_until(async move { stopped.notified().await })
+                .await
+        });
+        server
+            .until("the workflow task", |state| !state.task_requests.is_empty())
+            .await;
+        let polls = server.state.lock().unwrap().polls;
+        server
+            .until("polls of the new registration", |state| {
+                state.registrations == 2 && state.polls > polls + 3
+            })
+            .await;
+        stop.notify_one();
+        run.await.unwrap().unwrap();
+        let state = server.state.lock().unwrap();
+        assert_eq!(state.registrations, 2);
+        assert_eq!(state.task_requests, requests);
+    }
 }
