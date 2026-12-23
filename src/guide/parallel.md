@@ -63,6 +63,5 @@ worker.declare_workflow_signals("payment", &["withdraw"])?;
 
 If one of them is already decided when the race begins, it wins at once, and the race
 starts nothing: a signal that has arrived, or a condition that is true. If there are
-several, the first one in the list wins. So a payment that races with a cancellation
-doesn't start when the cancellation is already there. Awaiting the handle of the other one
-starts it then.
+several, the first one in the list wins. So when the signal has already arrived, an
+activity in the race doesn't start. If it has to run in any case, call it after the race.

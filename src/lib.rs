@@ -16345,8 +16345,8 @@ impl WorkflowContext {
     /// If a member is already decided when the selection begins, because its
     /// signal has arrived or its condition holds, it wins at once, the first one
     /// in the list, and the selection starts nothing. Awaiting the handle of
-    /// another member then starts it, and cancelling it does nothing. To have a
-    /// step run in any case, start it with [`start`](Self::start) before.
+    /// another member then starts it, and cancelling it does nothing. If a step
+    /// has to run in any case, call it after the selection.
     pub fn select(&self, operations: Vec<ParallelOperation>) -> SelectCall {
         let operations = operations
             .into_iter()
