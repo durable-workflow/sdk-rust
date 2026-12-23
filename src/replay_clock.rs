@@ -1,8 +1,9 @@
 //! Additive business time, independent of cancellation's monotonic budget clock.
 
 use super::{
-    durable_event_sequence, is_internal_timer_event, is_recorded_signal_wait_event,
-    recorded_commands, DurableOperationHandle, Error, HistoryEvent, ParallelGroupMetadata,
+    durable_event_sequence, ensure_version_supported, invalid_recorded_history,
+    is_internal_timer_event, is_recorded_signal_wait_event, recorded_commands,
+    recorded_history_sequence, DurableOperationHandle, Error, HistoryEvent, ParallelGroupMetadata,
     QueryContext, RecordedCommand, Result, Value, WorkflowContext, WorkflowIdentity, WorkflowState,
 };
 use crate::wire_time::{self, Timestamp};
@@ -11,6 +12,15 @@ use std::{
     collections::HashMap,
     sync::{Arc, Mutex, Weak},
 };
+
+/// The version marker of a run whose clock follows its signals: after a signal
+/// wait it shows when the signal arrived, and never an earlier time than
+/// before the wait (.github#957). The first read that this changes looks for
+/// the marker. A run without it there keeps the time before the wait.
+///
+/// This release reads the marker and doesn't record it, so that a worker of
+/// the release before can continue its runs.
+const SIGNAL_CLOCK: &str = "durable-workflow:signal-clock";
 
 mod condition;
 mod condition_timeout;
@@ -37,6 +47,12 @@ impl GroupFailure {
 thread_local! {
     static ACTIVE: RefCell<Option<Weak<Mutex<WorkflowState>>>> = const { RefCell::new(None) };
     static QUERY_REPLAY: Cell<bool> = const { Cell::new(false) };
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Whether this test's runs record the marker, as a later release does.
+    pub(super) static RECORDS_SIGNAL_CLOCK: Cell<bool> = const { Cell::new(false) };
 }
 
 pub(super) struct Guard(Option<Weak<Mutex<WorkflowState>>>, bool);
@@ -251,6 +267,12 @@ fn declares_redrive(history: &[HistoryEvent]) -> bool {
 #[derive(Debug)]
 pub(super) struct Clock {
     time: Option<Timestamp>,
+    /// When the last signal since `time` arrived, if that's later than `time`.
+    signal_time: Option<Timestamp>,
+    /// Whether the run's clock follows its signals, once that is decided.
+    follows_signals: Option<bool>,
+    /// Record the marker for a new decision. Only tests do that.
+    records_signal_clock: bool,
     boundaries: HashMap<u64, usize>,
     /// The workflow clock after a consumed scalar condition timeout:
     /// `Some(index)` reads that event, `None` keeps the prior value, and a
@@ -604,6 +626,12 @@ impl Clock {
         // is actually consumed, never by scanning ahead from the accessor.
         Self {
             time,
+            signal_time: None,
+            follows_signals: None,
+            #[cfg(not(test))]
+            records_signal_clock: false,
+            #[cfg(test)]
+            records_signal_clock: RECORDS_SIGNAL_CLOCK.with(Cell::get),
             boundaries,
             condition_timeouts,
             resolution_clocks: resolution::index(history),
@@ -619,8 +647,19 @@ impl Clock {
     }
 
     pub(super) fn unavailable(&mut self) {
-        self.time = None;
+        self.set(None);
+    }
+
+    fn set(&mut self, time: Option<Timestamp>) {
+        self.time = time;
+        self.signal_time = None;
         self.at_entry = false;
+    }
+
+    fn now(&self) -> Option<Timestamp> {
+        self.signal_time
+            .filter(|_| self.follows_signals == Some(true))
+            .or(self.time)
     }
 
     fn selection_time(
@@ -727,19 +766,18 @@ impl WorkflowState {
         self.observation_pending = false;
         if satisfied {
             if let Some(time) = self.replay_clock.resolution_clocks.get(&sequence).copied() {
-                self.replay_clock.at_entry = false;
-                self.replay_clock.time = time;
+                self.replay_clock.set(time);
             }
             return;
         }
         match self.replay_clock.condition_timeouts.get(&sequence).copied() {
             Some(None) => {}
             Some(Some(index)) => {
-                self.replay_clock.at_entry = false;
-                self.replay_clock.time = self
+                let time = self
                     .history_events
                     .get(index)
                     .and_then(|event| boundary_time(event, QUERY_REPLAY.with(Cell::get)));
+                self.replay_clock.set(time);
             }
             None => self.replay_clock.unavailable(),
         }
@@ -794,8 +832,7 @@ impl WorkflowState {
             return;
         }
         if let Some(time) = resolution::first_execution(&self.condition_resolution_claim, opening) {
-            self.replay_clock.at_entry = false;
-            self.replay_clock.time = time;
+            self.replay_clock.set(time);
         }
     }
 
@@ -812,18 +849,22 @@ impl WorkflowState {
 
     /// The clock after a scalar signal wait returns its delivery (.github#215).
     /// The Server records `SignalApplied` when the resuming task completes,
-    /// after the code following the wait has run. So the clock keeps the value
-    /// readable before the wait, whether the delivery came with this task or
-    /// is replayed from its recorded `SignalApplied` (`sequence`). Grouped
+    /// after the code following the wait has run. So that time is never read,
+    /// whether the delivery came with this task or is replayed from its
+    /// recorded `SignalApplied` (`sequence`). The clock keeps the value
+    /// readable before the wait, unless the run's clock follows its signals:
+    /// then it reads the `SignalReceived` with the number `received`. Grouped
     /// waits keep their unavailable clock. The cancellation budget clock
     /// advances as before.
     pub(super) fn consume_signal_delivery(
         &mut self,
         sequence: Option<u64>,
+        received: Option<u64>,
         path: &[ParallelGroupMetadata],
     ) {
         if path.is_empty() {
             self.observation_pending = false;
+            self.remember_signal_time(received);
         } else {
             self.replay_clock.unavailable();
         }
@@ -833,12 +874,32 @@ impl WorkflowState {
         }
     }
 
+    fn remember_signal_time(&mut self, received: Option<u64>) {
+        let Some(received) = received else {
+            return;
+        };
+        let arrived = self
+            .history_events
+            .iter()
+            .find(|event| {
+                event.event_type == "SignalReceived"
+                    && recorded_history_sequence(event) == Some(received)
+            })
+            .and_then(|event| recorded_time(event, true));
+        let clock = &mut self.replay_clock;
+        let shown = clock.signal_time.or(clock.time);
+        if let (Some(shown), Some(arrived)) = (shown, arrived) {
+            if arrived > shown {
+                clock.signal_time = Some(arrived);
+            }
+        }
+    }
+
     pub(super) fn consume_replay_group(&mut self, sequences: &[u64], failed: Option<GroupFailure>) {
         self.observation_pending = false;
         // Core's query group-send branch supplies no aggregate time. Do not
         // transfer executor authority into reconstructed query execution.
-        self.replay_clock.at_entry = false;
-        self.replay_clock.time = if QUERY_REPLAY.with(Cell::get) {
+        let time = if QUERY_REPLAY.with(Cell::get) {
             None
         } else {
             parallel::Members::consumed_time(
@@ -852,6 +913,7 @@ impl WorkflowState {
                 failed,
             )
         };
+        self.replay_clock.set(time);
         self.advance_cancellation_sequences(sequences, failed.map(GroupFailure::sequence));
     }
 
@@ -862,13 +924,13 @@ impl WorkflowState {
         resolution_index: usize,
     ) {
         self.observation_pending = false;
-        self.replay_clock.at_entry = false;
-        self.replay_clock.time = self.replay_clock.selection_time(
+        let time = self.replay_clock.selection_time(
             &self.history_events,
             group,
             base_sequence,
             resolution_index,
         );
+        self.replay_clock.set(time);
         self.advance_cancellation_selection(group);
     }
 
@@ -885,11 +947,66 @@ impl WorkflowState {
     }
 
     pub(super) fn replay_time(&self) -> Result<Timestamp> {
-        self.replay_clock.time.ok_or_else(unavailable)
+        self.replay_clock.now().ok_or_else(unavailable)
+    }
+
+    /// Decides at the first read that a signal's time would change.
+    fn decide_signal_clock(&mut self) -> Result<()> {
+        if self.replay_clock.follows_signals.is_some() || self.replay_clock.signal_time.is_none() {
+            return Ok(());
+        }
+        let follows = match self.recorded_commands.get(self.command_cursor) {
+            Some(RecordedCommand::VersionMarker {
+                sequence,
+                change_id,
+                version,
+            }) if change_id == SIGNAL_CLOCK => {
+                let (sequence, version) = (*sequence, *version);
+                if self
+                    .turn_replay
+                    .as_ref()
+                    .is_some_and(|turn| !turn.marker_is_in_current_turn(sequence))
+                {
+                    return Err(invalid_recorded_history(
+                        "workflow_turn_mismatch",
+                        sequence,
+                        "a marker from the active replay turn",
+                        "a marker from another turn",
+                        "the version marker was reached in a different logical turn",
+                    ));
+                }
+                ensure_version_supported(SIGNAL_CLOCK, version, -1, 1, sequence)?;
+                self.command_cursor += 1;
+                version == 1
+            }
+            Some(_) => false,
+            // A query sees the run as its last task left it.
+            None if QUERY_REPLAY.with(Cell::get) => return Ok(()),
+            None => {
+                let open = !self
+                    .history_events
+                    .iter()
+                    .any(|event| event.event_type == "WorkflowCompleted");
+                let records = self.replay_clock.records_signal_clock && open;
+                if records {
+                    self.commands.push(crate::json!({
+                        "type": "record_version_marker",
+                        "change_id": SIGNAL_CLOCK,
+                        "version": 1,
+                        "min_supported": -1,
+                        "max_supported": 1,
+                    }));
+                }
+                records
+            }
+        };
+        self.replay_clock.follows_signals = Some(follows);
+        Ok(())
     }
 
     /// Workflow code's read, which records an unattested entry read.
     fn read_replay_time(&mut self) -> Result<Timestamp> {
+        self.decide_signal_clock()?;
         let time = self.replay_time();
         if time.is_err() && self.replay_clock.at_entry && self.replay_clock.entry_unattested {
             self.replay_clock.unattested_entry_read = true;
@@ -899,13 +1016,13 @@ impl WorkflowState {
 
     pub(super) fn observe_replay_sequence(&mut self, sequence: u64) {
         self.observation_pending = false;
-        self.replay_clock.at_entry = false;
-        self.replay_clock.time = self
+        let time = self
             .replay_clock
             .boundaries
             .get(&sequence)
             .and_then(|index| self.history_events.get(*index))
             .and_then(|event| boundary_time(event, QUERY_REPLAY.with(Cell::get)));
+        self.replay_clock.set(time);
     }
 }
 

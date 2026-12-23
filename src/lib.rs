@@ -23962,7 +23962,11 @@ impl SignalCall {
                         {
                             return Poll::Ready(Err(error));
                         }
-                        state.consume_signal_delivery(Some(sequence), &self.parallel_group_path);
+                        state.consume_signal_delivery(
+                            Some(sequence),
+                            value.history_sequence,
+                            &self.parallel_group_path,
+                        );
                         state.signal_taken(&self.signal_name, &value);
                         return Poll::Ready(Ok(value));
                     }
@@ -23982,7 +23986,11 @@ impl SignalCall {
                         ) {
                             return Poll::Ready(Err(error));
                         }
-                        state.consume_signal_delivery(None, &self.parallel_group_path);
+                        state.consume_signal_delivery(
+                            None,
+                            signal.arguments.history_sequence,
+                            &self.parallel_group_path,
+                        );
                         state.signal_taken(&self.signal_name, &signal.arguments);
                         return Poll::Ready(Ok(signal.arguments));
                     }
@@ -24088,7 +24096,11 @@ impl SignalCall {
             {
                 return Poll::Ready(Err(error));
             }
-            state.consume_signal_delivery(None, &self.parallel_group_path);
+            state.consume_signal_delivery(
+                None,
+                signal.arguments.history_sequence,
+                &self.parallel_group_path,
+            );
             return Poll::Ready(Ok(signal.arguments));
         }
 
@@ -27337,6 +27349,7 @@ mod tests {
     mod scope_cancelled_before_a_nested_step;
     mod sdk_behavior_flags;
     mod server_history_events;
+    mod signal_clock;
     mod static_credentials;
     mod task_containment;
     mod timeout_cleanup_start;
