@@ -20,6 +20,9 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 | `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported` | Nothing: both are always on |
 | The fields `workflow_signal_id`, `signal_name`, `signal_arguments`, `workflow_update_id` and `update_name` of `WorkflowTask` | The events `SignalReceived`, `SignalApplied` and `UpdateApplied` in `WorkflowTask::history_events` |
 | `Worker::cooperative_cancellation`, `Worker::nexus_cooperative_cancellation`, `Error::CooperativeCancellationUnavailable` and `TestingError::CooperativeCancellationRequired` | Nothing: every worker lets a cancelled workflow clean up. Remove the calls |
+| `Client::request_workflow_cancellation` and `request_workflow_run_cancellation`, `WorkflowHandle::request_cancellation`, `request_selected_run_cancellation` and `cancel_selected_run` | `Client::cancel_workflow` and `cancel_workflow_run`, `WorkflowHandle::cancel` |
+| `CooperativeCancellationOptions` and its `cleanup_timeout_seconds` | `CancelOptions` and its `cleanup_timeout`, a `Duration` |
+| `ParentClosePolicy::RequestCancel` | `ParentClosePolicy::RequestCancellation`: the child gets time to clean up |
 | `ActivityOptionsErrorKind::EmptyRetryPolicy` | Nothing: an empty policy means `ActivityRetryPolicy::unlimited()` |
 | The constants `WORKFLOW_VERSION_USAGE_CAPABILITY`, `CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY` and `CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION` | Nothing: the worker asks for the Server's version |
 
@@ -66,6 +69,20 @@ upgrade to 6.16.0 before.
     `WaitCancellationCompleted` it waits until the activity has ended.
   - It also works with `Worker::local_activities(true)` and with payload protection. Neither could
     be combined with it before.
+- **`cancel` gives the workflow time to clean up, `terminate` ends it at once.** Before, `cancel`
+  ended it at once too.
+  - `Client::cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take
+    `CancelOptions`, with a reason and the time for the cleanup. They return when the request is
+    recorded, not when the run has ended.
+  - `WorkflowHandle::cancel` cancels the run that the handle names. If the workflow has gone on
+    in a later run, the Server refuses with `selected_run_not_current`. Before, it cancelled the
+    current run. For that, use `Client::cancel_workflow`.
+  - `cancellation_request` in their answer is an `Option` now. It is `None` if no worker had
+    picked up the run yet. Then there was nothing to clean up, and the run is closed.
+  - If the time for the cleanup is over, the run is cancelled too. `closed_reason` says
+    `cleanup_timed_out`.
+  - **What to do:** where a run has to stop at once, call `terminate_workflow` instead of
+    `cancel_workflow`.
 - `Worker::run_once` registers the worker if it isn't registered yet.
 - `ActivityContext::heartbeat` no longer fails while the Server can't be reached. It returns
   `heartbeat_recorded: false`, and the activity goes on.

@@ -154,10 +154,10 @@ pub use run_activities::{
 use waiting::RESULT_WAIT_TIMEOUT;
 
 pub use cooperative_cancellation::{
-    CancellationCallKind, CancellationDelivery, CancellationDeliveryReceipt,
+    CancelOptions, CancellationCallKind, CancellationDelivery, CancellationDeliveryReceipt,
     CancellationDeliveryReply, CancellationHistory, CancellationRequest, CancellationShield,
-    CooperativeCancellationOptions, CooperativeCancellationRequested, CooperativeWorkflowTask,
-    CooperativeWorkflowTaskPoll, WorkflowCancellationRequest, WorkflowTaskHeartbeat,
+    CooperativeCancellationRequested, CooperativeWorkflowTask, CooperativeWorkflowTaskPoll,
+    WorkflowCancellationRequest, WorkflowTaskHeartbeat,
 };
 
 use std::{
@@ -1565,7 +1565,7 @@ impl WorkflowCommandKind {
     }
 }
 
-/// Optional structured fields for a cancellation, termination or archive request.
+/// Optional structured fields for a termination or archive request.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 #[non_exhaustive]
 pub struct WorkflowCommandOptions {
@@ -2530,9 +2530,7 @@ pub struct SagaCompensationFailure {
 pub enum ParentClosePolicy {
     #[default]
     Abandon,
-    /// Legacy terminal cancellation without cooperative cleanup.
-    RequestCancel,
-    /// Request cooperative cleanup with the original lineage and deadline.
+    /// Cancel the child, and give it time to clean up.
     RequestCancellation,
     Terminate,
 }
@@ -2541,7 +2539,6 @@ impl ParentClosePolicy {
     fn as_str(self) -> &'static str {
         match self {
             Self::Abandon => "abandon",
-            Self::RequestCancel => "request_cancel",
             Self::RequestCancellation => "request_cancellation",
             Self::Terminate => "terminate",
         }
@@ -5033,36 +5030,6 @@ impl Client {
         Ok(receipt)
     }
 
-    /// Close the current run as cancelled immediately.
-    ///
-    /// Server revokes open tasks and timers without resuming workflow code for
-    /// cleanup. Use [`Client::request_workflow_cancellation`] for a separate cooperative
-    /// request on a supporting runtime and opted-in worker.
-    pub async fn cancel_workflow(
-        &self,
-        workflow_id: &str,
-        options: WorkflowCommandOptions,
-    ) -> Result<WorkflowCommandResult> {
-        self.workflow_command(workflow_id, None, WorkflowCommandKind::Cancel, options)
-            .await
-    }
-
-    /// Close the selected run as cancelled, only if `run_id` is still current.
-    pub async fn cancel_workflow_run(
-        &self,
-        workflow_id: &str,
-        run_id: &str,
-        options: WorkflowCommandOptions,
-    ) -> Result<WorkflowCommandResult> {
-        self.workflow_command(
-            workflow_id,
-            Some(run_id),
-            WorkflowCommandKind::Cancel,
-            options,
-        )
-        .await
-    }
-
     /// Forcefully terminate the current run for an instance.
     pub async fn terminate_workflow(
         &self,
@@ -5242,14 +5209,6 @@ impl Client {
         command: WorkflowCommandKind,
         options: WorkflowCommandOptions,
     ) -> Result<WorkflowCommandResult> {
-        #[cfg(feature = "telemetry")]
-        let body = if command == WorkflowCommandKind::Cancel {
-            self.with_observability_context(serde_json::to_value(&options)?)
-        } else {
-            serde_json::to_value(&options)?
-        };
-        #[cfg(not(feature = "telemetry"))]
-        let body = &options;
         let path = match run_id {
             Some(run_id) => format!(
                 "/workflows/{}/runs/{}/{}",
@@ -5263,23 +5222,15 @@ impl Client {
                 command.as_str(),
             ),
         };
-        let data = match self
+        let data = self
             .request_json(
                 reqwest::Method::POST,
                 &path,
                 RequestProtocol::ControlPlane,
-                Some(&body),
+                Some(&options),
             )
             .await
-        {
-            Ok(data) => data,
-            Err(Error::Http { status, body }) => {
-                return Err(Error::WorkflowCommandRejected(Box::new(
-                    workflow_command_rejection(command, status, body, workflow_id, run_id),
-                )));
-            }
-            Err(error) => return Err(error),
-        };
+            .map_err(|error| command_error(command, error, workflow_id, run_id))?;
 
         Ok(workflow_command_result(command, data, workflow_id, run_id))
     }
@@ -7706,6 +7657,20 @@ fn workflow_command_result(
     }
 }
 
+fn command_error(
+    command: WorkflowCommandKind,
+    error: Error,
+    workflow_id: &str,
+    run_id: Option<&str>,
+) -> Error {
+    match error {
+        Error::Http { status, body } => Error::WorkflowCommandRejected(Box::new(
+            workflow_command_rejection(command, status, body, workflow_id, run_id),
+        )),
+        error => error,
+    }
+}
+
 fn workflow_command_rejection(
     command: WorkflowCommandKind,
     status: reqwest::StatusCode,
@@ -8968,26 +8933,6 @@ impl WorkflowHandle {
             .await
     }
 
-    /// Close whichever run is current as cancelled, without workflow cleanup.
-    pub async fn cancel(&self, options: WorkflowCommandOptions) -> Result<WorkflowCommandResult> {
-        self.client
-            .cancel_workflow(&self.workflow_id, options)
-            .await
-    }
-
-    /// Request cancellation only if this handle's selected run is still current.
-    pub async fn cancel_selected_run(
-        &self,
-        options: WorkflowCommandOptions,
-    ) -> Result<WorkflowCommandResult> {
-        let run_id = self.run_id.as_deref().ok_or_else(|| {
-            Error::Codec("run_id is required for selected-run cancellation".to_string())
-        })?;
-        self.client
-            .cancel_workflow_run(&self.workflow_id, run_id, options)
-            .await
-    }
-
     /// Forcefully terminate whichever run is current.
     pub async fn terminate(
         &self,
@@ -9589,7 +9534,8 @@ fn workflow_terminal_outcome(
         .unwrap_or("failed")
         .to_ascii_lowercase();
     let kind = match terminal_kind.as_str() {
-        "cancelled" | "canceled" => WorkflowTerminalKind::Cancelled,
+        // The second: the time for the cleanup was over.
+        "cancelled" | "canceled" | "cleanup_timed_out" => WorkflowTerminalKind::Cancelled,
         "terminated" => WorkflowTerminalKind::Terminated,
         "timed_out" | "timedout" => WorkflowTerminalKind::TimedOut,
         _ => WorkflowTerminalKind::Failed,
@@ -16074,7 +16020,7 @@ impl WorkflowContext {
     ///         .start_child_workflow(
     ///             "fulfil-order",
     ///             ChildWorkflowOptions::new("fulfilment-workers")
-    ///                 .parent_close_policy(ParentClosePolicy::RequestCancel),
+    ///                 .parent_close_policy(ParentClosePolicy::RequestCancellation),
     ///             json!([{"order_id": "order-42"}]),
     ///         )
     ///         .await?;
@@ -17342,6 +17288,7 @@ fn recorded_child_policy_value<'a>(
         (field, value.as_str()),
         (
             "parent_close_policy",
+            // Servers up to 3.76.0 also took `request_cancel`.
             Some("abandon" | "request_cancel" | "request_cancellation" | "terminate"),
         ) | (
             "cancellation_policy",
@@ -32062,7 +32009,7 @@ mod tests {
             )),
         };
         let options = ChildWorkflowOptions::new("python-workers")
-            .parent_close_policy(ParentClosePolicy::RequestCancel)
+            .parent_close_policy(ParentClosePolicy::RequestCancellation)
             .retry_policy(ChildWorkflowRetryPolicy {
                 max_attempts: Some(3),
                 backoff_seconds: vec![1, 5],
@@ -32087,7 +32034,7 @@ mod tests {
         assert_eq!(command["type"], "start_child_workflow");
         assert_eq!(command["workflow_type"], "python.fulfil-order");
         assert_eq!(command["queue"], "python-workers");
-        assert_eq!(command["parent_close_policy"], "request_cancel");
+        assert_eq!(command["parent_close_policy"], "request_cancellation");
         assert_eq!(command["retry_policy"]["max_attempts"], 3);
         assert_eq!(command["execution_timeout_seconds"], 600);
         assert_eq!(command["run_timeout_seconds"], 120);
@@ -33211,7 +33158,7 @@ mod tests {
                 .await
                 .unwrap();
             client
-                .cancel_workflow("order", WorkflowCommandOptions::default())
+                .cancel_workflow("order", CancelOptions::default())
                 .await
                 .unwrap();
             for path in [
@@ -34661,19 +34608,17 @@ mod tests {
             .build()
             .expect("client");
 
-        let options = WorkflowCommandOptions::new()
-            .reason("cleanup requested")
-            .request_id("cancel-17");
+        let options = CancelOptions::new().reason("customer withdrew");
         let cancelled = client
             .cancel_workflow("wf-lifecycle", options)
             .await
             .expect("instance cancellation");
-        assert_eq!(cancelled.command, WorkflowCommandKind::Cancel);
-        assert_eq!(cancelled.run_id.as_deref(), Some("run-current"));
-        assert_eq!(cancelled.outcome.as_deref(), Some("cancelled"));
+        assert_eq!(cancelled.run_id, "run-current");
+        // No worker had picked it up, so there was nothing to clean up.
+        assert_eq!(cancelled.cancellation_request, None);
         assert_eq!(
             server.request_body("/api/workflows/wf-lifecycle/cancel"),
-            json!({"reason":"cleanup requested","request_id":"cancel-17"})
+            json!({"reason":"customer withdrew"})
         );
 
         let terminated = client
@@ -34687,11 +34632,7 @@ mod tests {
         assert_eq!(terminated.outcome.as_deref(), Some("terminated"));
 
         client
-            .cancel_workflow_run(
-                "wf-lifecycle",
-                "run-current",
-                WorkflowCommandOptions::default(),
-            )
+            .cancel_workflow_run("wf-lifecycle", "run-current", CancelOptions::default())
             .await
             .expect("selected run cancellation");
         client
@@ -34707,11 +34648,7 @@ mod tests {
             (
                 WorkflowCommandKind::Cancel,
                 client
-                    .cancel_workflow_run(
-                        "wf-lifecycle",
-                        "run-stale",
-                        WorkflowCommandOptions::default(),
-                    )
+                    .cancel_workflow_run("wf-lifecycle", "run-stale", CancelOptions::default())
                     .await
                     .expect_err("stale cancellation must be rejected"),
             ),
@@ -35331,6 +35268,11 @@ mod tests {
                 "cleanup requested",
             ),
             (
+                "wf-cleanup-timed-out",
+                WorkflowTerminalKind::Cancelled,
+                "cleanup_timed_out",
+            ),
+            (
                 "wf-terminated",
                 WorkflowTerminalKind::Terminated,
                 "forced stop",
@@ -35468,10 +35410,10 @@ mod tests {
 
         let cancelled = client
             .workflow_handle("wf-lifecycle", None)
-            .cancel(WorkflowCommandOptions::new().reason("cleanup requested"))
+            .cancel(CancelOptions::new().reason("cleanup requested"))
             .await
             .expect("a handle built by ID sends commands to the current run");
-        assert_eq!(cancelled.run_id.as_deref(), Some("run-current"));
+        assert_eq!(cancelled.run_id, "run-current");
         assert_eq!(
             server.request_count("/api/workflows/wf-lifecycle/cancel"),
             1
@@ -40206,9 +40148,13 @@ mod tests {
                 "404 Not Found",
                 r#"{"workflow_id":"counter-1","query_name":"missing","reason":"rejected_unknown_query","message":"unknown query"}"#,
             ),
+            "/api/workflows/order/cancel" => (
+                "200 OK",
+                r#"{"workflow_id":"order","run_id":"run-order","accepted":true,"duplicate":false,"outcome":"cancelled","run_status":"cancelled","cancellation_request":null}"#,
+            ),
             "/api/workflows/wf-lifecycle/cancel" => (
                 "200 OK",
-                r#"{"workflow_id":"wf-lifecycle","run_id":"run-current","outcome":"cancelled","reason":"cleanup requested","command_status":"accepted"}"#,
+                r#"{"workflow_id":"wf-lifecycle","run_id":"run-current","accepted":true,"duplicate":false,"outcome":"cancelled","run_status":"cancelled","cancellation_request":null}"#,
             ),
             "/api/workflows/wf-lifecycle/terminate" => (
                 "200 OK",
@@ -40216,7 +40162,7 @@ mod tests {
             ),
             "/api/workflows/wf-lifecycle/runs/run-current/cancel" => (
                 "200 OK",
-                r#"{"workflow_id":"wf-lifecycle","run_id":"run-current","outcome":"cancelled","command_status":"accepted"}"#,
+                r#"{"workflow_id":"wf-lifecycle","run_id":"run-current","accepted":true,"duplicate":false,"outcome":"cancelled","run_status":"cancelled","cancellation_request":null}"#,
             ),
             "/api/workflows/wf-lifecycle/runs/run-current/terminate" => (
                 "200 OK",
@@ -40255,6 +40201,10 @@ mod tests {
             "/api/workflows/wf-failed" | "/api/workflows/wf-failed/runs/run-failed" => (
                 "200 OK",
                 r#"{"workflow_id":"wf-failed","run_id":"run-failed","status":"failed","closed_reason":"failed","error":"payment failed","failure":{"message":"payment failed","failure_category":"application","exception_type":"PaymentError","exception_class":"billing::PaymentError","non_retryable":true,"exception":{"type":"PaymentError","class":"billing::PaymentError","message":"payment failed"},"failures":[{"id":"failure-17","failure_category":"application"}]}}"#,
+            ),
+            "/api/workflows/wf-cleanup-timed-out" => (
+                "200 OK",
+                r#"{"workflow_id":"wf-cleanup-timed-out","run_id":"run-cancelled","status":"cancelled","closed_reason":"cleanup_timed_out"}"#,
             ),
             "/api/workflows/wf-cancelled" => (
                 "200 OK",

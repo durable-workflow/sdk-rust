@@ -116,7 +116,7 @@ async fn grandchild_body(
                 "original-child"
             },
             ChildWorkflowOptions::new("queue")
-                .parent_close_policy(ParentClosePolicy::RequestCancel)
+                .parent_close_policy(ParentClosePolicy::RequestCancellation)
                 .cancellation_policy(if changed == "child-policy" {
                     CancellationPolicy::Abandon
                 } else {

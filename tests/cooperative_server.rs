@@ -3,10 +3,9 @@
 
 use durable_workflow::jiff::Timestamp;
 use durable_workflow::{
-    json, ActivityContext, ActivityOptions, CancellationPolicy, Client,
-    CooperativeCancellationOptions, Error, ParallelOperation, ParallelResult,
-    ScopedCancellationContext, SelectionKey, Value, Worker, WorkflowCommandOptions,
-    WorkflowContext, WorkflowHandle, WorkflowResultOptions,
+    json, ActivityContext, ActivityOptions, CancelOptions, CancellationPolicy, Client, Error,
+    ParallelOperation, ParallelResult, ScopedCancellationContext, SelectionKey, Value, Worker,
+    WorkflowCommandOptions, WorkflowContext, WorkflowHandle, WorkflowResultOptions,
 };
 use std::{
     sync::{
@@ -294,10 +293,7 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         "dead attempt changed canonical history"
     );
 
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     let result = handle
         .result_selected_run(
             WorkflowResultOptions::new()
@@ -309,7 +305,12 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         matches!(result, Err(Error::WorkflowCancelled(_))),
         "reclaimed result: {result:?}"
     );
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(count(&snapshot, "ActivityCancelled"), 1);
     eprintln!(
@@ -352,12 +353,12 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
         .await
         .unwrap();
     let request = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new().cleanup_timeout_seconds(if terminate {
+        .cancel(
+            CancelOptions::new().cleanup_timeout(Duration::from_secs(if terminate {
                 60
             } else {
                 5
-            }),
+            })),
         )
         .await
         .unwrap();
@@ -437,15 +438,19 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
         let receipt = &status["cancellation_acknowledgement"];
         assert_eq!(
             receipt["request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["root_request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["cleanup_deadline_at"],
-            request.cancellation_request.cleanup_deadline_at
+            request
+                .cancellation_request
+                .as_ref()
+                .unwrap()
+                .cleanup_deadline_at
         );
         assert_eq!(receipt["received_after_deadline"], true);
         assert_eq!(status["heartbeat_recorded"], false);
@@ -470,7 +475,7 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
             .unwrap();
         assert_eq!(
             event["payload"]["workflow_command_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
     }
     assert_eq!(
@@ -1460,10 +1465,10 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     };
     observe(1).await;
     let accepted = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
+        .cancel(
+            CancelOptions::new()
                 .reason("bounded scope cleanup")
-                .cleanup_timeout_seconds(30),
+                .cleanup_timeout(Duration::from_secs(30)),
         )
         .await
         .unwrap();
@@ -1484,39 +1489,57 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     assert_ne!(snapshot["scope_id"], snapshot["operation_scope_id"]);
     assert_eq!(
         snapshot["root_request_id"],
-        accepted.cancellation_request.request_id
+        accepted.cancellation_request.as_ref().unwrap().request_id
     );
     assert_eq!(
         snapshot["cleanup_deadline_at"],
-        accepted.cancellation_request.cleanup_deadline_at
+        accepted
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at
     );
     original.0.kill().unwrap();
     assert_eq!(original.0.wait().unwrap().signal(), Some(9));
     let duplicate = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
+        .cancel(
+            CancelOptions::new()
                 .reason("duplicate request")
-                .cleanup_timeout_seconds(90),
+                .cleanup_timeout(Duration::from_secs(90)),
         )
         .await
         .unwrap();
     assert!(duplicate.duplicate);
     assert_eq!(
-        duplicate.cancellation_request.request_id,
-        accepted.cancellation_request.request_id
+        duplicate.cancellation_request.as_ref().unwrap().request_id,
+        accepted.cancellation_request.as_ref().unwrap().request_id
     );
     assert_eq!(
-        duplicate.cancellation_request.requested_at,
-        accepted.cancellation_request.requested_at
+        duplicate
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .requested_at,
+        accepted.cancellation_request.as_ref().unwrap().requested_at
     );
     assert_eq!(
-        duplicate.cancellation_request.cleanup_deadline_at,
-        accepted.cancellation_request.cleanup_deadline_at
+        duplicate
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at,
+        accepted
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at
     );
     let replacement = run_scope_worker(&client, &queue, &format!("{queue}-replacement"));
     replacement.register().await.unwrap();
     let deadline = accepted
         .cancellation_request
+        .as_ref()
+        .unwrap()
         .cleanup_deadline_at
         .parse::<Timestamp>()
         .unwrap();
@@ -1578,12 +1601,14 @@ async fn server_request_before_claim_replays_canonical_typed_cancellation() {
         .start_workflow(WORKFLOW, &queue, &queue, json!([]))
         .await
         .unwrap();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     tick_until(&worker, &handle, "WorkflowCancelled").await;
-    assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1598,12 +1623,14 @@ async fn server_waiting_timer_observes_the_original_request_and_delivery() {
         .await
         .unwrap();
     tick_until(&worker, &handle, "TimerScheduled").await;
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     tick_until(&worker, &handle, "WorkflowCancelled").await;
-    assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1618,17 +1645,17 @@ async fn server_duplicate_request_preserves_identity_and_cleanup_deadline() {
         .await
         .unwrap();
     let first = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
-                .cleanup_timeout_seconds(60)
+        .cancel(
+            CancelOptions::new()
+                .cleanup_timeout(Duration::from_secs(60))
                 .reason("first"),
         )
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
-                .cleanup_timeout_seconds(120)
+        .cancel(
+            CancelOptions::new()
+                .cleanup_timeout(Duration::from_secs(120))
                 .reason("duplicate"),
         )
         .await
@@ -1636,7 +1663,12 @@ async fn server_duplicate_request_preserves_identity_and_cleanup_deadline() {
     assert!(duplicate.duplicate);
     assert_eq!(first.cancellation_request, duplicate.cancellation_request);
     tick_until(&worker, &handle, "WorkflowCancelled").await;
-    assert_cancelled(&handle, &first.cancellation_request.request_id, false).await;
+    assert_cancelled(
+        &handle,
+        &first.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1650,17 +1682,19 @@ async fn server_commits_earlier_side_effect_before_cancellation_delivery() {
         .start_workflow(WORKFLOW, &queue, &queue, json!([]))
         .await
         .unwrap();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     let prefix = tick_until(&original, &handle, "SideEffectRecorded").await;
     assert_eq!(count(&prefix, "CooperativeCancellationDelivered"), 0);
     drop(original);
     let successor = worker(&client, &queue, false, true);
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
     assert_eq!(count(&snapshot, "SideEffectRecorded"), 1);
     let delivery = snapshot["events"]
         .as_array()
@@ -1685,7 +1719,7 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
         .await
         .unwrap();
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let pending = tick_until(&original, &handle, "ActivityScheduled").await;
@@ -1706,7 +1740,12 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
     });
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(completed.load(Ordering::SeqCst), 1);
     let events = snapshot["events"].as_array().unwrap();
     let event_time = |kind| {
@@ -1721,6 +1760,8 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
     };
     let deadline = request
         .cancellation_request
+        .as_ref()
+        .unwrap()
         .cleanup_deadline_at
         .parse::<Timestamp>()
         .unwrap();
@@ -1871,7 +1912,7 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         .unwrap()
         .expect("actual blocked callback entered");
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let result = handle
@@ -1885,8 +1926,12 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         matches!(result, Err(Error::WorkflowCancelled(_))),
         "managed result: {result:?}"
     );
-    let mut snapshot =
-        assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let mut snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         1,
@@ -1941,15 +1986,19 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         let receipt = &status["cancellation_acknowledgement"];
         assert_eq!(
             receipt["request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["root_request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["cleanup_deadline_at"],
-            request.cancellation_request.cleanup_deadline_at
+            request
+                .cancellation_request
+                .as_ref()
+                .unwrap()
+                .cleanup_deadline_at
         );
         assert_eq!(receipt["received_after_deadline"], false);
         assert_eq!(status["heartbeat_recorded"], false);
@@ -1959,7 +2008,7 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
                 &original.task_id,
                 &original.activity_attempt_id,
                 &original.lease_owner,
-                &request.cancellation_request.request_id,
+                &request.cancellation_request.as_ref().unwrap().request_id,
             )
             .await
             .unwrap();
@@ -2144,16 +2193,21 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
         .unwrap()
         .unwrap();
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(300))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(300)))
         .await
         .unwrap();
     assert!(duplicate.duplicate);
     assert_eq!(request.cancellation_request, duplicate.cancellation_request);
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         0,
@@ -2250,7 +2304,9 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
     assert_eq!(snapshot, history(&handle).await);
     eprintln!(
         "Bounded remote Abandon: root={}, total_deadline={}, completed={}",
-        request.cancellation_request.request_id, total_deadline, completed[0]
+        request.cancellation_request.as_ref().unwrap().request_id,
+        total_deadline,
+        completed[0]
     );
     shutdown_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), run)
@@ -2297,15 +2353,17 @@ async fn server_cold_selection_preserves_committed_winner_before_loser_cancellat
     let winner = tick_until(&original, &handle, "SelectionResolved").await;
     assert_eq!(count(&winner, "SelectionResolved"), 1);
     assert_eq!(count(&winner, "WorkflowCompleted"), 0);
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     drop(original);
     let successor = replay_worker(&client, &queue);
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
     assert_eq!(count(&snapshot, "SelectionResolved"), 1);
     let delivery = snapshot["events"]
         .as_array()

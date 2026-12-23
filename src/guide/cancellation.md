@@ -2,10 +2,9 @@
 
 ## Clean up when the run is cancelled
 
-[`Client::request_workflow_cancellation`](crate::Client::request_workflow_cancellation)
-gives a run time to clean up, 10 minutes unless you set `cleanup_timeout_seconds`. The step
-that the workflow waits for returns an error for which
-[`Error::is_cancellation`](crate::Error::is_cancellation) is true:
+[`Client::cancel_workflow`](crate::Client::cancel_workflow) cancels a run and gives it time to
+clean up, 10 minutes unless you set a `cleanup_timeout`. The step that the workflow waits
+for returns an error for which [`Error::is_cancellation`](crate::Error::is_cancellation) is true:
 
 ```rust
 use durable_workflow::{json, Client, Worker};
@@ -42,9 +41,11 @@ worker.register_workflow("order", |ctx, _input| async move {
 # }
 ```
 
-Return the error after the cleanup. The run then ends as cancelled.
-[`Client::cancel_workflow`](crate::Client::cancel_workflow) is something else: it ends the
-run at once, without cleanup.
+Return the error after the cleanup. The run then ends as cancelled. When the time for the
+cleanup is over, the Server closes the run, also as cancelled.
+
+[`Client::terminate_workflow`](crate::Client::terminate_workflow) ends a run at once, without
+cleanup.
 
 What had ended before the cancellation keeps its result, and the next step returns the error.
 That also goes for a condition that the worker found true, and for a local activity that ended

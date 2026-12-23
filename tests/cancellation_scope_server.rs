@@ -6,8 +6,8 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, CancellationPolicy, Client, CooperativeCancellationOptions, Value, Worker,
-    WorkflowHandle, WorkflowResultOptions,
+    json, CancelOptions, CancellationPolicy, Client, Value, Worker, WorkflowHandle,
+    WorkflowResultOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -384,9 +384,7 @@ async fn server_run_cancellation_reaches_a_scope_that_already_holds_a_request() 
     // that Native keeps offering this worker the run's tasks.
     worker.register().await.unwrap();
     let asked = std::time::Instant::now();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await;
+    let request = handle.cancel(CancelOptions::default()).await;
     println!(
         "run cancellation answered in {:?}: {request:?}",
         asked.elapsed()

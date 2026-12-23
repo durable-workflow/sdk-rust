@@ -3,8 +3,8 @@
 //! the time that the first run saw.
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, ChildWorkflowOptions, Client, ConditionWaitOptions, CooperativeCancellationOptions,
-    Error, ParallelOperation, Value, Worker, WorkflowResultOptions,
+    json, CancelOptions, ChildWorkflowOptions, Client, ConditionWaitOptions, Error,
+    ParallelOperation, Value, Worker, WorkflowResultOptions,
 };
 use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::sleep};
@@ -416,7 +416,7 @@ async fn cancel(case: &str) {
         sleep(Duration::from_millis(2500)).await;
     }
     client
-        .request_workflow_cancellation(&queue, CooperativeCancellationOptions::new())
+        .cancel_workflow(&queue, CancelOptions::new())
         .await
         .unwrap();
     CANCELLED.lock().unwrap().insert(queue.clone());

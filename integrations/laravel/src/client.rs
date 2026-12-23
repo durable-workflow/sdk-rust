@@ -2,8 +2,8 @@ use std::fmt;
 use std::sync::Arc;
 
 use durable_workflow::{
-    Client, OpenRunPolicy, Uuid, Value, WorkflowCommandOptions, WorkflowHandle,
-    WorkflowResultOptions, WorkflowStartOptions, WorkflowStartOutcome,
+    CancelOptions, Client, OpenRunPolicy, Uuid, Value, WorkflowHandle, WorkflowResultOptions,
+    WorkflowStartOptions, WorkflowStartOutcome,
 };
 use serde::Serialize;
 use serde::de::DeserializeOwned;
@@ -535,13 +535,14 @@ impl WorkflowInstance {
         }
     }
 
-    /// Request cancellation of the workflow's current run, with an optional reason.
+    /// Cancel the workflow's current run, with an optional reason. The workflow gets
+    /// time to clean up.
     ///
     /// # Errors
     ///
     /// Returns the SDK's error, such as a closed run.
     pub async fn cancel(&self, reason: Option<&str>) -> Result<()> {
-        let mut options = WorkflowCommandOptions::new();
+        let mut options = CancelOptions::new();
         if let Some(reason) = reason {
             options = options.reason(reason);
         }

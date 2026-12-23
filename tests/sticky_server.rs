@@ -2,8 +2,8 @@
 //! Ordinary cargo tests leave connected cases ignored.
 
 use durable_workflow::{
-    json, Client, ConditionWaitOptions, CooperativeCancellationOptions, StickyCacheOptions, Value,
-    Worker, WorkflowHandle, WorkflowResultOptions,
+    json, CancelOptions, Client, ConditionWaitOptions, StickyCacheOptions, Value, Worker,
+    WorkflowHandle, WorkflowResultOptions,
 };
 use std::{
     io::{Read, Write},
@@ -343,7 +343,7 @@ async fn bounded(max_bytes: usize) {
     }
     assert_eq!(callbacks.load(Ordering::SeqCst), 6);
     second
-        .cancel(durable_workflow::WorkflowCommandOptions::default())
+        .terminate(durable_workflow::WorkflowCommandOptions::default())
         .await
         .unwrap();
     stop(&worker).await;
@@ -484,17 +484,17 @@ async fn cached_cancellation_keeps_canonical_delivery_and_resumes_cold_cleanup()
     }
     assert_eq!(original.sticky_cache_metrics().unwrap().entries, 1);
     let request = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
-                .cleanup_timeout_seconds(30)
+        .cancel(
+            CancelOptions::new()
+                .cleanup_timeout(Duration::from_secs(30))
                 .reason("cache qualification"),
         )
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
-                .cleanup_timeout_seconds(60)
+        .cancel(
+            CancelOptions::new()
+                .cleanup_timeout(Duration::from_secs(60))
                 .reason("duplicate"),
         )
         .await
@@ -568,7 +568,7 @@ async fn cached_cancellation_keeps_canonical_delivery_and_resumes_cold_cleanup()
         .unwrap();
     assert_eq!(
         delivery["payload"]["workflow_command_id"],
-        request.cancellation_request.request_id
+        request.cancellation_request.as_ref().unwrap().request_id
     );
     stop(&replacement).await;
 }

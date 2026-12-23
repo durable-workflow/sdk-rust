@@ -1,6 +1,6 @@
 //! A race whose condition a signal left false goes on: its time limit stays
 //! (sdk-rust#702), and a cancellation still gets through (sdk-rust#701).
-use durable_workflow::{json, Client, CooperativeCancellationOptions, Value, Worker};
+use durable_workflow::{json, CancelOptions, Client, Value, Worker};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -58,9 +58,9 @@ async fn a_signal_that_leaves_a_condition_false_changes_nothing() {
                     "{id}"
                 );
                 client
-                    .request_workflow_cancellation(
+                    .cancel_workflow(
                         &id,
-                        CooperativeCancellationOptions::new().cleanup_timeout_seconds(20),
+                        CancelOptions::new().cleanup_timeout(Duration::from_secs(20)),
                     )
                     .await
                     .unwrap();

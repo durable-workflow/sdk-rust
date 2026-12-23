@@ -418,6 +418,7 @@ impl Worker {
                 std::mem::take(&mut state.local_activity_requests)
             };
             if requests.is_empty() {
+                #[cfg_attr(not(feature = "telemetry"), allow(unused_mut))]
                 let mut decision = self.finish_workflow_task_execution(&task, &context, outcome)?;
                 #[cfg(feature = "telemetry")]
                 self.stamp_observability_commands(&mut decision.commands);

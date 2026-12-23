@@ -491,32 +491,51 @@ pub struct CooperativeWorkflowTaskPoll {
     pub server_capabilities: Option<Value>,
 }
 
-/// Optional reason and runtime-owned cleanup limit for a cooperative request.
-#[derive(Clone, Debug, Default, Serialize)]
+/// The reason of a cancellation, and the time for the cleanup.
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
-pub struct CooperativeCancellationOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
+pub struct CancelOptions {
     pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cleanup_timeout_seconds: Option<u64>,
+    pub cleanup_timeout: Option<Duration>,
 }
 
-impl CooperativeCancellationOptions {
-    /// No reason, and the Server's default cleanup limit.
+impl CancelOptions {
+    /// No reason, and 10 minutes for the cleanup.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The reason recorded with the request.
+    /// The reason recorded with the cancellation, at most 1000 characters.
     pub fn reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
     }
 
-    /// How long, in seconds, the cancelled work may run its cleanup.
-    pub fn cleanup_timeout_seconds(mut self, seconds: u64) -> Self {
-        self.cleanup_timeout_seconds = Some(seconds);
+    /// How long the workflow may clean up: whole seconds, from 1 second to 1 hour.
+    pub fn cleanup_timeout(mut self, timeout: Duration) -> Self {
+        self.cleanup_timeout = Some(timeout);
         self
+    }
+
+    fn body(&self) -> Result<Value> {
+        let mut body = json!({});
+        if let Some(reason) = &self.reason {
+            if reason.chars().count() > 1000 {
+                return Err(invalid(
+                    "a cancellation's reason has at most 1000 characters",
+                ));
+            }
+            body["reason"] = json!(reason);
+        }
+        if let Some(timeout) = self.cleanup_timeout {
+            if timeout.subsec_nanos() > 0 || !(1..=3600).contains(&timeout.as_secs()) {
+                return Err(invalid(
+                    "the time for the cleanup is in whole seconds, from 1 second to 1 hour",
+                ));
+            }
+            body["cleanup_timeout_seconds"] = json!(timeout.as_secs());
+        }
+        Ok(body)
     }
 }
 
@@ -531,14 +550,19 @@ pub struct CancellationRequest {
     pub context: Option<CancellationContext>,
 }
 
-/// Acknowledgment of a request targeting the current durable run.
+/// The Server's answer to [`Client::cancel_workflow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkflowCancellationRequest {
     pub workflow_id: String,
     pub run_id: String,
+    /// Whether the run had been cancelled before. The first request and its
+    /// time limit stay.
     pub duplicate: bool,
-    pub cancellation_request: CancellationRequest,
+    /// The request, with the time at which the cleanup has to be over. `None` if
+    /// there was nothing to clean up, because no worker has picked up the run
+    /// yet. It is closed then.
+    pub cancellation_request: Option<CancellationRequest>,
 }
 
 /// Cancellation delivered at its committed authored call, with original identity.
@@ -1610,9 +1634,10 @@ fn acknowledgment(
         duplicate: value["duplicate"]
             .as_bool()
             .ok_or_else(|| invalid("duplicate must be a boolean"))?,
-        cancellation_request: CancellationRequest::from_observation(
-            &value["cancellation_request"],
-        )?,
+        cancellation_request: match (&value["outcome"], &value["cancellation_request"]) {
+            (Value::String(outcome), Value::Null) if outcome == "cancelled" => None,
+            (_, request) => Some(CancellationRequest::from_observation(request)?),
+        },
     })
 }
 
@@ -2210,60 +2235,57 @@ impl Client {
         }).await.map_err(|_| Error::Timeout)?
     }
 
-    /// Request bounded workflow-authored cleanup on a capable runtime.
+    /// Cancel the workflow's current run, and give it time to clean up.
     ///
-    /// This is separate from terminal cancellation. Discovery must advertise
-    /// cooperative support and compatible protocol 1.20. The Server also
-    /// refuses an active workflow claim that cannot deliver cooperation.
-    /// Repeated requests retain its original request identity and deadline.
-    pub async fn request_workflow_cancellation(
+    /// The step that the workflow waits for returns an error for which
+    /// [`Error::is_cancellation`] is true. The cleanup has 10 minutes, unless
+    /// [`CancelOptions::cleanup_timeout`] says
+    /// otherwise. When that time is over, the Server closes the run as cancelled.
+    /// Cancelling it again changes nothing.
+    ///
+    /// To end a run at once, use [`Client::terminate_workflow`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WorkflowCommandRejected`] if the Server refuses, for example with
+    /// the reason `run_not_active` for a closed run.
+    pub async fn cancel_workflow(
         &self,
         workflow_id: &str,
-        options: CooperativeCancellationOptions,
+        options: CancelOptions,
     ) -> Result<WorkflowCancellationRequest> {
-        self.request_workflow_cancellation_target(workflow_id, None, options)
+        self.cancel_workflow_target(workflow_id, None, options)
             .await
     }
 
-    /// Request cleanup only if the selected run remains current.
-    pub async fn request_workflow_run_cancellation(
+    /// [`Client::cancel_workflow`], only if `run_id` is still the current run.
+    pub async fn cancel_workflow_run(
         &self,
         workflow_id: &str,
         run_id: &str,
-        options: CooperativeCancellationOptions,
+        options: CancelOptions,
     ) -> Result<WorkflowCancellationRequest> {
-        self.request_workflow_cancellation_target(workflow_id, Some(run_id), options)
+        self.cancel_workflow_target(workflow_id, Some(run_id), options)
             .await
     }
 
-    async fn request_workflow_cancellation_target(
+    async fn cancel_workflow_target(
         &self,
         workflow_id: &str,
         run_id: Option<&str>,
-        options: CooperativeCancellationOptions,
+        options: CancelOptions,
     ) -> Result<WorkflowCancellationRequest> {
         let mut path = format!("/workflows/{}", path_segment("workflow_id", workflow_id)?);
         if let Some(run_id) = run_id {
             path.push_str(&format!("/runs/{}", path_segment("run_id", run_id)?));
         }
-        path.push_str("/request-cancellation");
+        path.push_str("/cancel");
         if workflow_id.trim().is_empty() || run_id.is_some_and(|id| id.trim().is_empty()) {
             return Err(invalid(
                 "workflow and selected run identities must be non-empty",
             ));
         }
-        if options
-            .cleanup_timeout_seconds
-            .is_some_and(|seconds| !(1..=3600).contains(&seconds))
-            || options
-                .reason
-                .as_ref()
-                .is_some_and(|reason| reason.chars().count() > 1000)
-        {
-            return Err(invalid(
-                "cleanup timeout must be 1..3600 seconds and reason at most 1000 characters",
-            ));
-        }
+        let body = self.with_observability_context(options.body()?);
 
         // Bound the mutation and any storage retry by one total budget.
         tokio::time::timeout(CONTROL_BUDGET, async {
@@ -2272,9 +2294,12 @@ impl Client {
                     reqwest::Method::POST,
                     &path,
                     RequestProtocol::ControlPlane,
-                    Some(&options),
+                    Some(&body),
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    command_error(WorkflowCommandKind::Cancel, error, workflow_id, run_id)
+                })?;
             acknowledgment(&response, workflow_id, run_id)
         })
         .await
@@ -2790,27 +2815,11 @@ pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {
 }
 
 impl WorkflowHandle {
-    /// Request bounded cleanup for whichever run is current.
-    pub async fn request_cancellation(
-        &self,
-        options: CooperativeCancellationOptions,
-    ) -> Result<WorkflowCancellationRequest> {
+    /// Cancel this handle's run, or the current run if the handle names none. See
+    /// [`Client::cancel_workflow`].
+    pub async fn cancel(&self, options: CancelOptions) -> Result<WorkflowCancellationRequest> {
         self.client
-            .request_workflow_cancellation(&self.workflow_id, options)
-            .await
-    }
-
-    /// Request bounded cleanup only while this handle's selected run is current.
-    pub async fn request_selected_run_cancellation(
-        &self,
-        options: CooperativeCancellationOptions,
-    ) -> Result<WorkflowCancellationRequest> {
-        let run_id = self
-            .run_id
-            .as_deref()
-            .ok_or_else(|| invalid("selected run_id is required"))?;
-        self.client
-            .request_workflow_run_cancellation(&self.workflow_id, run_id, options)
+            .cancel_workflow_target(&self.workflow_id, self.run_id.as_deref(), options)
             .await
     }
 }

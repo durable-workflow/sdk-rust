@@ -2,8 +2,8 @@
 //! cleanup on. Each run is then replayed from its history.
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions, Client,
-    ConditionWaitOptions, CooperativeCancellationOptions, Error, LocalActivityOptions,
+    json, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
+    ChildWorkflowOptions, Client, ConditionWaitOptions, Error, LocalActivityOptions,
     ParallelOperation, Value, Worker, WorkflowContext, WorkflowResultOptions,
 };
 use std::sync::{
@@ -146,9 +146,7 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
         let control = control.clone();
         async move {
             let run = ctx.workflow_id().unwrap().to_owned();
-            control
-                .request_workflow_cancellation(&run, CooperativeCancellationOptions::new())
-                .await?;
+            control.cancel_workflow(&run, CancelOptions::new()).await?;
             match case {
                 "local-fails" | "local-retries" => Err(Error::activity_handler("no")),
                 "local-heeds" => loop {
@@ -189,7 +187,7 @@ async fn cancel(client: Client, case: &'static str) -> Value {
     if !case.starts_with("local-") {
         sleep(Duration::from_millis(2500)).await;
         client
-            .request_workflow_cancellation(&queue, CooperativeCancellationOptions::new())
+            .cancel_workflow(&queue, CancelOptions::new())
             .await
             .unwrap();
     }

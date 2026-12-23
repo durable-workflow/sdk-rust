@@ -2674,20 +2674,20 @@ fn responses(path: &str, _body: &str, number: usize) -> Option<(&'static str, St
         }});
         return Some(("200 OK", discovery.to_string()));
     }
-    if !path.ends_with("/request-cancellation") {
+    if !path.ends_with("/cancel") {
         return None;
     }
     if case == "refused" {
         return Some((
             "409 Conflict",
-            r#"{"reason":"active_claim_cancellation_not_supported"}"#.into(),
+            r#"{"reason":"run_not_active","message":"The workflow is already closed."}"#.into(),
         ));
     }
     if case == "budget" {
         thread::sleep(Duration::from_secs(6));
     }
     let mut response = json!({
-        "accepted": true, "duplicate": number > 1,
+        "accepted": true, "duplicate": number > 1, "outcome": "cancellation_requested",
         "workflow_id": "workflow", "run_id": "run",
         "cancellation_request": request_observation()
     });
@@ -5242,20 +5242,17 @@ async fn cooperative_transport_preserves_claim_refusals_and_bounds_the_total_exc
 async fn cooperative_request_uses_control_role_namespace_and_preserves_server_identity() {
     let server = server();
     let client = client(&server, "valid");
-    let options = CooperativeCancellationOptions {
+    let options = CancelOptions {
         reason: Some("caller stopped".into()),
-        cleanup_timeout_seconds: Some(60),
+        cleanup_timeout: Some(Duration::from_secs(60)),
     };
-    let first = client
-        .request_workflow_cancellation("workflow", options)
-        .await
-        .unwrap();
+    let first = client.cancel_workflow("workflow", options).await.unwrap();
     let repeated = client
-        .request_workflow_cancellation(
+        .cancel_workflow(
             "workflow",
-            CooperativeCancellationOptions {
+            CancelOptions {
                 reason: Some("changed reason".into()),
-                cleanup_timeout_seconds: Some(120),
+                cleanup_timeout: Some(Duration::from_secs(120)),
             },
         )
         .await
@@ -5263,9 +5260,16 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
     assert!(!first.duplicate);
     assert!(repeated.duplicate);
     assert_eq!(first.cancellation_request, repeated.cancellation_request);
-    assert_eq!(first.cancellation_request.request_id, "original-request");
     assert_eq!(
-        first.cancellation_request.cleanup_deadline_at,
+        first.cancellation_request.as_ref().unwrap().request_id,
+        "original-request"
+    );
+    assert_eq!(
+        first
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at,
         "2026-10-01T08:10:00Z"
     );
     let requests = server.requests.lock().unwrap();
@@ -5292,11 +5296,16 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
 async fn cooperative_request_validates_selected_run_and_encodes_path_segments() {
     let server = server();
     let result = client(&server, "escaped")
-        .request_workflow_run_cancellation("workflow/with?path", "run/selected", Default::default())
+        .cancel_workflow_run("workflow/with?path", "run/selected", Default::default())
         .await
         .unwrap();
     assert_eq!(result.run_id, "run/selected");
-    assert_eq!(server.request_count("/escaped/api/workflows/workflow%2Fwith%3Fpath/runs/run%2Fselected/request-cancellation"), 1);
+    assert_eq!(
+        server.request_count(
+            "/escaped/api/workflows/workflow%2Fwith%3Fpath/runs/run%2Fselected/cancel"
+        ),
+        1
+    );
 }
 
 #[tokio::test]
@@ -5318,7 +5327,7 @@ async fn cooperative_request_rejects_malformed_or_mismatched_acknowledgments() {
     ] {
         let server = server();
         let result = client(&server, case)
-            .request_workflow_run_cancellation("workflow", "run", Default::default())
+            .cancel_workflow_run("workflow", "run", Default::default())
             .await;
         assert!(
             matches!(result, Err(Error::InvalidCooperativeCancellation(_))),
@@ -5332,35 +5341,35 @@ async fn cooperative_request_rejects_invalid_inputs_without_network_activity() {
     let server = server();
     let client = client(&server, "valid");
     for options in [
-        CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(0),
+        CancelOptions {
+            cleanup_timeout: Some(Duration::from_millis(1500)),
             ..Default::default()
         },
-        CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(3601),
+        CancelOptions {
+            cleanup_timeout: Some(Duration::from_secs(0)),
             ..Default::default()
         },
-        CooperativeCancellationOptions {
+        CancelOptions {
+            cleanup_timeout: Some(Duration::from_secs(3601)),
+            ..Default::default()
+        },
+        CancelOptions {
             reason: Some("x".repeat(1001)),
             ..Default::default()
         },
     ] {
         assert!(matches!(
-            client
-                .request_workflow_cancellation("workflow", options)
-                .await,
+            client.cancel_workflow("workflow", options).await,
             Err(Error::InvalidCooperativeCancellation(_))
         ));
     }
     assert!(matches!(
-        client
-            .request_workflow_cancellation(" ", Default::default())
-            .await,
+        client.cancel_workflow(" ", Default::default()).await,
         Err(Error::InvalidCooperativeCancellation(_))
     ));
     assert!(matches!(
         client
-            .request_workflow_run_cancellation("workflow", " ", Default::default())
+            .cancel_workflow_run("workflow", " ", Default::default())
             .await,
         Err(Error::InvalidCooperativeCancellation(_))
     ));
@@ -5375,9 +5384,7 @@ async fn cooperative_request_does_not_substitute_worker_credentials() {
         .build()
         .unwrap();
     assert!(matches!(
-        client
-            .request_workflow_cancellation("workflow", Default::default())
-            .await,
+        client.cancel_workflow("workflow", Default::default()).await,
         Err(Error::MissingRoleCredentials {
             role: "control",
             ..
@@ -5390,10 +5397,17 @@ async fn cooperative_request_does_not_substitute_worker_credentials() {
 async fn cooperative_request_preserves_a_refusal() {
     let server = server();
     let error = client(&server, "refused")
-        .request_workflow_cancellation("workflow", Default::default())
+        .cancel_workflow("workflow", Default::default())
         .await
         .unwrap_err();
-    assert!(matches!(error, Error::Http {status, ..} if status == reqwest::StatusCode::CONFLICT));
+    let Error::WorkflowCommandRejected(rejection) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(rejection.command, WorkflowCommandKind::Cancel);
+    assert_eq!(
+        (rejection.status, rejection.reason.as_str()),
+        (409, "run_not_active")
+    );
     assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
@@ -5406,33 +5420,20 @@ async fn cooperative_request_handles_keep_current_and_selected_run_routing_separ
         run_id: Some("run".into()),
         workflow_type: "example".into(),
     };
-    handle
-        .request_cancellation(Default::default())
-        .await
-        .unwrap();
-    handle
-        .request_selected_run_cancellation(Default::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        server.request_count("/valid/api/workflows/workflow/request-cancellation"),
-        1
-    );
-    assert_eq!(
-        server.request_count("/valid/api/workflows/workflow/runs/run/request-cancellation"),
-        1
-    );
-    let missing = WorkflowHandle {
+    handle.cancel(Default::default()).await.unwrap();
+    let current = WorkflowHandle {
         run_id: None,
         ..handle
     };
-    assert!(matches!(
-        missing
-            .request_selected_run_cancellation(Default::default())
-            .await,
-        Err(Error::InvalidCooperativeCancellation(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    current.cancel(Default::default()).await.unwrap();
+    assert_eq!(
+        server.request_count("/valid/api/workflows/workflow/cancel"),
+        1
+    );
+    assert_eq!(
+        server.request_count("/valid/api/workflows/workflow/runs/run/cancel"),
+        1
+    );
 }
 
 #[tokio::test]
@@ -5440,7 +5441,7 @@ async fn cooperative_request_ends_after_its_budget() {
     let server = server();
     let started = Instant::now();
     let result = client(&server, "budget")
-        .request_workflow_cancellation("workflow", Default::default())
+        .cancel_workflow("workflow", Default::default())
         .await;
     assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
     assert!(started.elapsed() >= Duration::from_secs(4));

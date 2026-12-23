@@ -6,7 +6,7 @@
 //! write their observations to /state for the independent history checker.
 
 use durable_workflow::{
-    json, ActivityError, Client, Error, Value, Worker, WorkflowCommandOptions, WorkflowHandle,
+    json, ActivityError, Client, CancelOptions, Error, Value, Worker, WorkflowHandle,
     WorkflowResultOptions, WorkflowStartOptions,
 };
 use std::{
@@ -165,8 +165,7 @@ async fn lifecycle_case(mode: &str) -> Outcome<Value> {
         return expect_continued(&handle).await;
     }
     if mode == "cancel" {
-        let mut cancel = WorkflowCommandOptions::default();
-        cancel.reason = Some("qualification cancellation".into());
+        let cancel = CancelOptions::new().reason("qualification cancellation");
         handle.cancel(cancel).await?;
     }
     let error = handle.result(result_options()).await.expect_err("workflow must not complete");

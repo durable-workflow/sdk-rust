@@ -43,7 +43,7 @@ fn group_worker(cleanup: Arc<AtomicUsize>, nested: bool, changed: &'static str) 
                                 ChildWorkflowOptions::new("queue")
                                     .parent_close_policy(if changed == "parent_policy" {
                                         ParentClosePolicy::Abandon
-                                    } else { ParentClosePolicy::RequestCancel })
+                                    } else { ParentClosePolicy::RequestCancellation })
                                     .cancellation_policy(if changed == "child_policy" {
                                         CancellationPolicy::Abandon
                                     } else {

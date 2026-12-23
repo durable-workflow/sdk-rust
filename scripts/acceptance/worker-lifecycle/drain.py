@@ -193,7 +193,7 @@ def observed_runtime(origin, reports, *, hold_failure=False, hold_claim=False, l
                     release = json.loads(body)
                     reports.record(kind="release", status=reply.status, outcome=release.get("outcome"),
                                    attempt_id=release.get("activity_attempt_id"), owner=release.get("lease_owner"))
-                if path.endswith("/request-cancellation") and 200 <= reply.status < 300:
+                if path.endswith("/cancel") and 200 <= reply.status < 300:
                     reports.record(kind="request_accepted")
                 if path.endswith("/deliver-cancellation") and 200 <= reply.status < 300:
                     delivery = json.loads(body)

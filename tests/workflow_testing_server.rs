@@ -2,9 +2,9 @@
 use durable_workflow::{
     json,
     testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
-    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, ChildWorkflowFailureKind,
-    ChildWorkflowOptions, Client, Error, ParallelOperation, UpdateRejection, Worker,
-    WorkflowCommandOptions, WorkflowResultOptions,
+    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, CancelOptions,
+    ChildWorkflowFailureKind, ChildWorkflowOptions, Client, Error, ParallelOperation,
+    UpdateRejection, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
 
@@ -606,7 +606,7 @@ async fn native_worker_replays_a_child_cancellation_coalesced_with_an_activity_g
         client
             .cancel_workflow(
                 child["child_workflow_instance_id"].as_str().unwrap(),
-                WorkflowCommandOptions::default(),
+                CancelOptions::default(),
             )
             .await
             .unwrap();
