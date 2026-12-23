@@ -629,7 +629,7 @@ impl Future for ScopeOpeningCall {
         // A recorded scope stays shielded, or not, as it began.
         let shield_parent = match state.recorded_commands.get(state.command_cursor) {
             Some(RecordedCommand::CancellationScope { shield_parent, .. }) => *shield_parent,
-            _ => self.shield_parent,
+            _ => self.shield_parent || self.ctx.opens_shielded(&state),
         };
         let parent = self.ctx.opening_parent(&state, shield_parent);
         if parent == self.ctx.cancellation_scope_id {
@@ -658,6 +658,7 @@ impl Future for ScopeOpeningCall {
                     ..
                 } if parent_scope_id == parent => {
                     state.command_cursor += 1;
+                    state.scope_opened(&scope_id, &parent, shield_parent);
                     Poll::Ready(Ok(scope_id))
                 }
                 recorded => Poll::Ready(Err(invalid_recorded_history(
@@ -690,7 +691,7 @@ impl Future for ScopeOpeningCall {
         state.cancellation_scope_opening = Some(CancellationScopeOpening {
             sequence,
             parent_scope_id: parent,
-            shield_parent: self.shield_parent,
+            shield_parent,
             command_count: state.commands.len(),
         });
         Poll::Pending

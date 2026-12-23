@@ -217,7 +217,7 @@ fn next_step_is_earlier(state: &WorkflowState) -> bool {
 /// Whether the next recorded step belongs to code after the condition with this
 /// number, which was true when the workflow reached it.
 pub(super) fn follows_true_condition(state: &WorkflowState, number: u64) -> bool {
-    fn follows(command: &RecordedCommand, number: u64) -> bool {
+    fn follows(state: &WorkflowState, command: &RecordedCommand, number: u64) -> bool {
         match command {
             RecordedCommand::ConditionWait { occurrence, .. } => {
                 occurrence.is_some_and(|recorded| recorded > number)
@@ -225,11 +225,16 @@ pub(super) fn follows_true_condition(state: &WorkflowState, number: u64) -> bool
             RecordedCommand::CancellationBoundary {
                 original: Some(original),
                 ..
-            } => follows(original, number),
+            } => follows(state, original, number),
             // Without its operation, a boundary names only the kind of call
-            // that took the cancellation.
-            RecordedCommand::CancellationBoundary { call_kind, .. } => {
+            // that took the cancellation. A shielded call didn't.
+            RecordedCommand::CancellationBoundary {
+                sequence,
+                call_kind,
+                ..
+            } => {
                 *call_kind != CancellationCallKind::Condition
+                    || state.shield_holds_delivery_at(*sequence)
             }
             _ => true,
         }
@@ -238,7 +243,37 @@ pub(super) fn follows_true_condition(state: &WorkflowState, number: u64) -> bool
         && state
             .recorded_commands
             .get(state.command_cursor)
-            .is_none_or(|command| follows(command, number))
+            .is_none_or(|command| follows(state, command, number))
+}
+
+/// Whether the workflow went on past the call at `base` while a shield stood.
+/// SDK 6.16.0 held every cancellation back there, also that of a scope opened in
+/// the shield, so the call isn't where this one is delivered.
+pub(super) fn went_on_in_shield(state: &WorkflowState, base: u64, span: u64) -> bool {
+    if state.cancellation_shield_depth == 0 {
+        return false;
+    }
+    let mut ended = BTreeMap::new();
+    let mut won = None;
+    for (index, event) in state.history_events.iter().enumerate() {
+        if event.event_type == "SelectionResolved"
+            && event.payload["selection_group_base_sequence"].as_u64() == Some(base)
+        {
+            won = Some(index);
+        }
+        let sequence = durable_event_sequence(event)
+            .filter(|sequence| (base..base + span).contains(sequence))
+            .filter(|_| {
+                event.payload.get("cancellation_scope").is_none()
+                    && cancellation_scope_replay::scope_operation_terminal(&event.event_type)
+            });
+        if let Some(sequence) = sequence {
+            ended.entry(sequence).or_insert(index);
+        }
+    }
+    let all = (ended.len() as u64 == span).then(|| ended.values().copied().max());
+    won.or(all.flatten())
+        .is_some_and(|passed| state.messages.has_step_after(passed))
 }
 
 /// The failure of a wait that history doesn't record and that is false now.
@@ -359,9 +394,9 @@ fn unrecorded_conditions(
         _ if !next_step_is_earlier(state) => return HashSet::new(),
         // The group was cancelled where it would have opened, so none of its
         // conditions was evaluated.
-        Some(RecordedCommand::CancellationGroup { original, .. })
-            if original.is_empty() && state.cancellation_shield_depth == 0 =>
-        {
+        Some(RecordedCommand::CancellationGroup {
+            sequence, original, ..
+        }) if original.is_empty() && !state.shield_holds_delivery_at(*sequence) => {
             return HashSet::new();
         }
         _ => {}

@@ -143,6 +143,16 @@ upgrade to 6.16.0 before.
     stops because of the cancellation records nothing.
   - when a race or a group was open in a shielded scope. It now goes on, and the first step
     outside of the scope gets the cancellation.
+  - when its cleanup opened a cancellation scope. The task failed with "cancellation scope
+    execution is unavailable" on every retry, until the time for the cleanup was over.
+- In a cancellation shield, `cancel` on a scope that was opened in that shield had no effect, and
+  the wait in the scope went on until it ended by itself
+  ([#658](https://github.com/durable-workflow/sdk-rust/issues/658)). A shield now holds back only
+  a cancellation that comes from outside it: of the run, or of a scope around the shield. Scopes
+  that a run opened in a shield before the upgrade stay as they are.
+- A run that was cancelled between two steps in a scope could stand still with
+  `cooperative_cancellation_call_mismatch`, for example after a shield in that scope. Its cleanup
+  didn't run.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
   reads the clock before its first step sees the same time as in the run itself. It could be a
   millisecond off.

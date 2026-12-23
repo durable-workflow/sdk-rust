@@ -51,6 +51,11 @@ fn is_message(event: &HistoryEvent) -> bool {
 }
 
 impl Messages {
+    /// Whether history records a new step after the event at `index`.
+    pub(super) fn has_step_after(&self, index: usize) -> bool {
+        self.steps.values().any(|step| *step > index)
+    }
+
     pub(super) fn read(
         history: &[HistoryEvent],
         commands: &[RecordedCommand],

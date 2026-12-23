@@ -806,29 +806,32 @@ pub struct CancellationHistory {
 impl CancellationHistory {
     pub(super) fn bind_commands(
         &self,
-        mut commands: Vec<RecordedCommand>,
-    ) -> Result<Vec<RecordedCommand>> {
+        commands: &mut Vec<RecordedCommand>,
+        requested_by_update: impl Fn(u64) -> bool,
+    ) -> Result<()> {
         let Some(delivery) = &self.delivery else {
-            return Ok(commands);
+            return Ok(());
         };
         if delivery.call_kind == CancellationCallKind::Parallel {
             let index = commands.partition_point(|command| command.sequence() < delivery.sequence);
             let end = commands.partition_point(|command| {
                 command.sequence() < delivery.sequence + delivery.sequence_span
             });
-            if commands.get(index).map(RecordedCommand::sequence) != Some(delivery.sequence) {
-                let previous = index
-                    .checked_sub(1)
-                    .map_or(0, |index| commands[index].sequence());
-                if previous.checked_add(1) != Some(delivery.sequence) {
-                    return Err(invalid_recorded_history(
-                        "cooperative_cancellation_call_mismatch",
-                        delivery.sequence,
-                        "next authored parallel group",
-                        "missing earlier call",
-                        "parallel cancellation marker skips an unrecorded authored command",
-                    ));
-                }
+            if commands.get(index).map(RecordedCommand::sequence) != Some(delivery.sequence)
+                && !RecordedCommand::follows(
+                    commands,
+                    index,
+                    delivery.sequence,
+                    requested_by_update,
+                )
+            {
+                return Err(invalid_recorded_history(
+                    "cooperative_cancellation_call_mismatch",
+                    delivery.sequence,
+                    "next authored parallel group",
+                    "missing earlier call",
+                    "parallel cancellation marker skips an unrecorded authored command",
+                ));
             }
             let original = commands.drain(index..end).collect();
             commands.insert(
@@ -839,7 +842,7 @@ impl CancellationHistory {
                     original,
                 },
             );
-            return Ok(commands);
+            return Ok(());
         }
         let index = commands.partition_point(|command| command.sequence() < delivery.sequence);
         let original = if commands
@@ -848,10 +851,7 @@ impl CancellationHistory {
         {
             Some(Box::new(commands.remove(index)))
         } else {
-            let previous = index
-                .checked_sub(1)
-                .map_or(0, |index| commands[index].sequence());
-            if previous.checked_add(1) != Some(delivery.sequence) {
+            if !RecordedCommand::follows(commands, index, delivery.sequence, requested_by_update) {
                 return Err(invalid_recorded_history(
                     "cooperative_cancellation_call_mismatch",
                     delivery.sequence,
@@ -870,7 +870,7 @@ impl CancellationHistory {
                 original,
             },
         );
-        Ok(commands)
+        Ok(())
     }
 
     /// Read canonical markers without replacing original request identity.
@@ -1596,7 +1596,10 @@ impl WorkflowContext {
         )
     }
 
-    /// Shield explicit cleanup from repeated cancellation checks.
+    /// Hold back every cancellation that comes from outside the shield: of the
+    /// run, or of a scope around it. The first step after the shield gets it.
+    /// A scope opened in the shield can still be cancelled by itself, with
+    /// [`CancellationScope::cancel`].
     ///
     /// Keep the returned guard alive across cleanup awaits. Scopes can nest.
     /// The Server retains and enforces the original immutable cleanup deadline.

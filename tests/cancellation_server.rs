@@ -527,6 +527,79 @@ async fn a_true_condition_takes_a_cancellation_that_came_before_it() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// See `shielded` in `continued_runs/mod.rs`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_shield_keeps_out_only_what_comes_from_outside() {
+    let mut runs = Vec::new();
+    for (place, expected) in [
+        ("body", json!([true, false, true])),
+        ("cleanup", json!([true, true, false])),
+        ("around", json!([false, true, true])),
+    ] {
+        for step in [
+            "timer",
+            "activity",
+            "child",
+            "condition",
+            "signal",
+            "race",
+            "group",
+        ] {
+            runs.push((place, step, expected.clone()));
+        }
+    }
+    let client = client();
+    let queue = format!("shielded-{}", durable_workflow::Uuid::new_v4());
+    let worker = {
+        let (client, queue) = (client.clone(), queue.clone());
+        tokio::spawn(async move {
+            true_next_worker(client, &queue)
+                .run_until(sleep(Duration::from_secs(40)))
+                .await
+        })
+    };
+    let id = |place: &str, step: &str| format!("shielded-{place}-{step}-{}", &queue[9..]);
+    let mut handles = Vec::new();
+    for (place, step, _) in &runs {
+        let handle = client
+            .start_workflow("shielded", &queue, &id(place, step), json!([place, step]))
+            .await
+            .unwrap();
+        handles.push(handle);
+    }
+    sleep(Duration::from_secs(4)).await;
+    for handle in &handles {
+        handle.cancel(CancelOptions::new()).await.unwrap();
+    }
+    worker.await.unwrap().unwrap();
+    let mut wrong = Vec::new();
+    for ((place, step, expected), handle) in runs.iter().zip(&handles) {
+        let described = handle.describe().await.unwrap();
+        let export = client
+            .export_workflow_history(&id(place, step), &described.run_id.unwrap())
+            .await
+            .unwrap();
+        let events = export["history_events"].as_array().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        println!("{place} {step}: {}", json!(kinds));
+        let offline = true_next_worker(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap());
+        println!("{place} {step}: replay {report:?}");
+        let right = report.is_ok_and(|report| {
+            let result = &report.commands.last().unwrap()["result"];
+            let codec = result["codec"].as_str().unwrap_or_default();
+            durable_workflow::encode_payload(expected, codec)
+                .is_ok_and(|wanted| result["blob"] == json!(wanted.blob))
+        });
+        if !right {
+            wrong.push(format!("{place} {step}"));
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
 /// What the Server answers when no worker has picked up the run, when the
 /// workflow has gone on in a later run, and when the cleanup takes too long.
 #[tokio::test(flavor = "multi_thread")]

@@ -214,6 +214,107 @@ async fn true_next(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!(seen))
 }
 
+async fn long_step(ctx: &WorkflowContext, step: &str) -> Result<()> {
+    let long = seconds(600);
+    let nowhere = || ActivityOptions::new().task_queue("no-worker");
+    let race = || {
+        vec![
+            ParallelOperation::activity_with_options("release", nowhere(), json!([])),
+            ParallelOperation::timer(long),
+        ]
+    };
+    match step {
+        "timer" => ctx.sleep(long).await,
+        "activity" => ctx
+            .activity_with_options("release", nowhere(), json!([]))
+            .await
+            .map(|_| ()),
+        "child" => ctx
+            .start_child_workflow(
+                "true-next",
+                ChildWorkflowOptions::new("no-worker"),
+                json!([]),
+            )
+            .await
+            .map(|_| ()),
+        "condition" => ctx
+            .wait_condition(ConditionWaitOptions::new("never", "v1"), || Ok(false))
+            .await
+            .map(|_| ()),
+        "signal" => ctx.wait_signal("never").await.map(|_| ()),
+        "race" => ctx.select(race()).await.map(|_| ()),
+        "group" => ctx.parallel(race()).await.map(|_| ()),
+        other => panic!("{other}"),
+    }
+}
+
+/// A shield keeps out a cancellation that comes from outside it. In `body` and
+/// `cleanup`, the workflow cancels a scope that it opened in the shield. In
+/// `around`, the shield stands in a scope. The run is cancelled from outside
+/// meanwhile, or, for `cleanup`, before.
+async fn shielded(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let (place, step) = (
+        input[0].as_str().unwrap().to_owned(),
+        input[1].as_str().unwrap().to_owned(),
+    );
+    let cancelled = |result: Result<()>| match result {
+        Err(error) if error.is_cancellation() => Ok(true),
+        other => other.map(|()| false),
+    };
+    let mut seen = Vec::new();
+    let mut around = ctx.clone();
+    match place.as_str() {
+        "cleanup" => seen.push(cancelled(ctx.sleep(seconds(600)).await)?),
+        "around" => {
+            around = ctx.open_cancellation_scope(false).await?.context().clone();
+        }
+        _ => {}
+    }
+    {
+        let _shield = around.cancellation_shield()?;
+        if place != "around" {
+            let scope = around.open_cancellation_scope(false).await?;
+            scope.cancel(Some("too slow"))?;
+            seen.push(cancelled(long_step(scope.context(), &step).await)?);
+        }
+        seen.push(cancelled(around.sleep(seconds(5)).await)?);
+        around.activity("release", json!(["held"])).await?;
+    }
+    if place == "around" {
+        seen.push(cancelled(long_step(&around, &step).await)?);
+    }
+    if place != "cleanup" {
+        seen.push(cancelled(long_step(&ctx, &step).await)?);
+    }
+    let _shield = ctx.cancellation_shield()?;
+    ctx.activity("release", json!([seen])).await?;
+    Ok(json!(seen))
+}
+
+/// With SDK 6.16.0, a shield also held back the cancellation of a scope that
+/// was opened in it. Such a run keeps what it did.
+async fn went_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let mut seen = Vec::new();
+    {
+        let _shield = ctx.cancellation_shield()?;
+        let scope = ctx.open_cancellation_scope(input[0] == true).await?;
+        scope.cancel(Some("too slow"))?;
+        let first = scope
+            .context()
+            .sleep(Duration::from_secs(input[1].as_u64().unwrap_or(4)))
+            .await;
+        seen.push(first.is_err());
+        let race = vec![
+            ParallelOperation::condition(ConditionWaitOptions::new("never", "v1"), || Ok(false)),
+            ParallelOperation::timer(Duration::from_secs(4)),
+        ];
+        seen.push(scope.context().select(race).await.is_err());
+        ctx.activity("release", json!([seen])).await?;
+    }
+    ctx.activity("release", json!(["after"])).await?;
+    Ok(json!(seen))
+}
+
 pub fn register(worker: Worker, changed: bool) -> Worker {
     let mut worker = worker.parallel_group_policies([
         ParallelFailurePolicy::Propagate,
@@ -231,5 +332,7 @@ pub fn register(worker: Worker, changed: bool) -> Worker {
     });
     worker.register_workflow("reopened", |ctx, input| cancelled(ctx, input, true));
     worker.register_workflow("true-next", true_next);
+    worker.register_workflow("shielded", shielded);
+    worker.register_workflow("went-on-in-a-shield", went_on);
     worker
 }

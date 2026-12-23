@@ -79,6 +79,11 @@ fn cancelled_runs_clean_up_again() {
         "reopened-scope-race-update",
         "run-cancelled-before-a-true-condition",
         "true-condition-in-a-cancelled-scope",
+        "scope-cancelled-in-a-shield",
+        "scope-cancelled-in-a-shielded-cleanup",
+        "run-cancelled-in-a-shielded-scope",
+        "scope-in-a-shield-6.16.0",
+        "scope-in-a-shield-without-flag-6.16.0",
     ] {
         let last = replay(name, usize::MAX, false);
         assert!(last.completed, "{name}");

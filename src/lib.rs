@@ -15074,9 +15074,13 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if state.cancellation_shield_depth == 0 {
+        {
             if let Some(replay) = &state.scope_delivery {
-                if let Some((context, _)) = replay.contexts.get(&self.cancellation_scope_id) {
+                if let Some((context, _)) = replay
+                    .contexts
+                    .get(&self.cancellation_scope_id)
+                    .filter(|(context, _)| !state.shield_holds(context))
+                {
                     let delivered = replay
                         .consumed_delivery_for_scope(&self.cancellation_scope_id)
                         .ok_or_else(|| {
@@ -16335,6 +16339,8 @@ struct WorkflowState {
     cancellation_consumed: bool,
     replay_clock: replay_clock::Clock,
     cancellation_shield_depth: u64,
+    /// How many shields stood when a scope opened, if any did.
+    scope_shields: HashMap<String, u64>,
     cancellation_delivery_enabled: bool,
     cancellation_delivery_intent: Option<CancellationDelivery>,
     cancellation_delivery_command_count: usize,
@@ -16584,19 +16590,25 @@ impl WorkflowState {
         if let Some((replay, left_out)) = scope_delivery.as_mut().zip(left_out.as_ref()) {
             replay.leave_out(left_out);
         }
-        let mut recorded_commands = cancellation_history.bind_commands(recorded_commands(
+        let mut recorded_commands = recorded_commands(
             &history,
             &payload_codec,
             WorkflowIdentity {
                 workflow_id: workflow_id.clone(),
                 run_id: run_id.clone(),
             },
-        )?)?;
-        for (sequence, opening) in &scopes.openings {
-            if recorded_commands
+        )?;
+        let taken = |commands: &[RecordedCommand], sequence: u64| {
+            commands
                 .iter()
-                .any(|command| command.sequence() == *sequence)
-            {
+                .any(|command| command.sequence() == sequence)
+                || cancellation_history
+                    .delivery
+                    .as_ref()
+                    .is_some_and(|delivery| delivery.sequence == sequence)
+        };
+        for (sequence, opening) in &scopes.openings {
+            if taken(&recorded_commands, *sequence) {
                 return Err(invalid_recorded_history(
                     "invalid_cancellation_scope_history",
                     *sequence,
@@ -16617,10 +16629,7 @@ impl WorkflowState {
             &scopes,
             run_id.as_deref().unwrap_or_default(),
         )? {
-            if recorded_commands
-                .iter()
-                .any(|command| command.sequence() == request.sequence())
-            {
+            if taken(&recorded_commands, request.sequence()) {
                 return Err(invalid_recorded_history(
                     "invalid_cancellation_scope_history",
                     request.sequence(),
@@ -16633,7 +16642,14 @@ impl WorkflowState {
         }
         recorded_commands.sort_by_key(RecordedCommand::sequence);
         if let Some(replay) = &scope_delivery {
-            replay.bind_commands(&mut recorded_commands)?;
+            // In the order of history, because one can directly follow another.
+            let run = cancellation_history.delivery.as_ref();
+            let end = run.map_or(u64::MAX, |delivery| delivery.sequence);
+            replay.bind_commands(&mut recorded_commands, 0..end)?;
+            cancellation_history.bind_commands(&mut recorded_commands, |sequence| {
+                replay.requested_by_update(sequence)
+            })?;
+            replay.bind_commands(&mut recorded_commands, end..u64::MAX)?;
         }
         let selection_markers = recorded_selection_markers(&history)?;
         let recorded_parallel_policies = parallel_policy::Recorded::read(&history)?;
@@ -16729,6 +16745,7 @@ impl WorkflowState {
             cancellation_history,
             cancellation_consumed: false,
             cancellation_shield_depth: 0,
+            scope_shields: HashMap::new(),
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
             cancellation_delivery_command_count: 0,
@@ -17451,6 +17468,25 @@ fn recorded_activity_execution_mode(
 }
 
 impl RecordedCommand {
+    /// Whether every step between the command before `index` and `sequence` is
+    /// an update handler's request, which isn't a command of the workflow.
+    fn follows(
+        commands: &[Self],
+        index: usize,
+        sequence: u64,
+        requested_by_update: impl Fn(u64) -> bool,
+    ) -> bool {
+        let next = index.checked_sub(1).map_or(1, |previous| {
+            let previous = &commands[previous];
+            let span = match previous {
+                Self::CancellationGroup { span, .. } => *span,
+                _ => 1,
+            };
+            previous.sequence().saturating_add(span)
+        });
+        next <= sequence && (next..sequence).all(requested_by_update)
+    }
+
     fn sequence(&self) -> u64 {
         match self {
             Self::CancellationGroup { sequence, .. }
@@ -20766,9 +20802,7 @@ impl Future for ConditionWaitCall {
             return Poll::Pending;
         }
         state.matched_recorded_pending = true;
-        let requested = state.cancellation_shield_depth == 0
-            && alone
-            && state.scope_request_pending(&ctx.cancellation_scope_id)?;
+        let requested = alone && state.scope_request_pending(&ctx.cancellation_scope_id)?;
         let lost = self.lost || self.selection_resolved(&state);
         if !lost {
             state.observation_pending = true;
