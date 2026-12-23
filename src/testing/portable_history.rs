@@ -98,15 +98,53 @@ pub(super) fn verified_envelope<'a>(
 
     let mut canonical = String::new();
     canonical_object(&mut canonical, outer, true)?;
-    verify_integrity(&export["integrity"], canonical.as_bytes(), signing_key)?;
+    if !has_checksum(&export["integrity"], &canonical) {
+        let earlier: Map<String, Value> = outer
+            .iter()
+            .map(|(key, value)| (key.clone(), as_php_array(value)))
+            .collect();
+        canonical.clear();
+        canonical_object(&mut canonical, &earlier, true)?;
+    }
+    verify_integrity(&export["integrity"], &canonical, signing_key)?;
     Ok(body)
 }
 
-fn verify_integrity(integrity: &Value, canonical: &[u8], signing_key: Option<&str>) -> Result<()> {
-    let checksum = format!("{:x}", Sha256::digest(canonical));
+fn has_checksum(integrity: &Value, canonical: &str) -> bool {
+    integrity["checksum"] == format!("{:x}", Sha256::digest(canonical))
+}
+
+/// What Servers 3.0 to 3.76.0 compute the checksum over, wrongly. An empty map
+/// is a list there, and so is a map with the keys "0", "1" and so on, although
+/// the file shows maps.
+///
+/// Delete this in the first release after the one for Server 3.77.0. Then no
+/// supported Server writes such files.
+fn as_php_array(value: &Value) -> Value {
+    match value {
+        Value::Array(items) => items.iter().map(as_php_array).collect(),
+        Value::Object(fields) => {
+            let list: Option<Vec<Value>> = (0..fields.len())
+                .map(|index| fields.get(&index.to_string()).map(as_php_array))
+                .collect();
+            list.map_or_else(
+                || {
+                    fields
+                        .iter()
+                        .map(|(key, value)| (key.clone(), as_php_array(value)))
+                        .collect()
+                },
+                Value::Array,
+            )
+        }
+        other => other.clone(),
+    }
+}
+
+fn verify_integrity(integrity: &Value, canonical: &str, signing_key: Option<&str>) -> Result<()> {
     if integrity["canonicalization"] != "json-recursive-ksort-v1"
         || integrity["checksum_algorithm"] != "sha256"
-        || integrity["checksum"] != checksum
+        || !has_checksum(integrity, canonical)
     {
         return Err(invalid("portable history checksum verification failed"));
     }
@@ -132,7 +170,7 @@ fn verify_integrity(integrity: &Value, canonical: &[u8], signing_key: Option<&st
         .and_then(lower_hex_signature)
         .ok_or_else(|| invalid("portable history contains an invalid HMAC-SHA256 signature"))?;
     let key = hmac::Key::new(hmac::HMAC_SHA256, key.as_bytes());
-    hmac::verify(&key, canonical, &signature)
+    hmac::verify(&key, canonical.as_bytes(), &signature)
         .map_err(|_| invalid("portable history signature verification failed"))
 }
 
