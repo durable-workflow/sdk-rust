@@ -430,6 +430,7 @@ impl WorkflowContext {
 }
 
 /// Future returned by [`WorkflowContext::signal_external_workflow`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct ExternalSignalCall {
     ctx: WorkflowContext,
     workflow_id: String,

@@ -369,6 +369,7 @@ pub(super) fn recorded_call(
 }
 
 /// Future returned by [`WorkflowContext::call_nexus_service`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct NexusServiceCall {
     ctx: WorkflowContext,
     endpoint_name: String,

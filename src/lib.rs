@@ -19916,6 +19916,7 @@ struct ParallelLeaf {
 }
 
 /// Future returned by [`WorkflowContext::parallel`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct ParallelCall {
     ctx: WorkflowContext,
     operations: Option<Vec<ParallelOperation>>,
@@ -20366,6 +20367,7 @@ impl ParallelSettledResult<ParallelAvroResult> {
 }
 
 /// Future returned by [`WorkflowContext::parallel_settled`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct SettledParallelCall(ParallelCall);
 
 impl SettledParallelCall {
@@ -20737,6 +20739,7 @@ impl SelectionResult {
 }
 
 /// Future returned by [`WorkflowContext::select`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct SelectCall {
     ctx: WorkflowContext,
     operations: Option<Vec<(SelectionKey, ParallelOperation)>>,
@@ -21565,6 +21568,7 @@ fn validate_selection_cancellation_marker(
 }
 
 /// Future returned by [`DurableOperationHandle::await_result`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct DurableOperationAwaitCall {
     handle: DurableOperationHandle,
 }
@@ -21686,6 +21690,7 @@ fn validate_selection_delivery_handle(
 }
 
 /// Future returned by [`DurableOperationHandle::cancel`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct CancelDurableOperationCall {
     handle: DurableOperationHandle,
     emitted: bool,
@@ -21852,6 +21857,7 @@ impl Saga {
     }
 }
 
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct ActivityCall {
     source: Option<&'static Location<'static>>,
     ctx: WorkflowContext,
@@ -22340,6 +22346,7 @@ impl Future for ActivityCall {
 }
 
 /// Future returned by [`WorkflowContext::sleep`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct TimerCall {
     source: Option<&'static Location<'static>>,
     ctx: WorkflowContext,
@@ -22503,6 +22510,7 @@ impl TimerCall {
 }
 
 /// Future returned by [`WorkflowContext::wait_condition`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct ConditionWaitCall {
     ctx: WorkflowContext,
     options: ConditionWaitOptions,
@@ -22860,6 +22868,7 @@ const MAX_CONDITION_KEY_CHARACTERS: usize = 191;
 /// Future returned by [`WorkflowContext::next_signal`].
 ///
 /// Resolves to the signal's argument list.
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct NextSignalCall {
     ctx: WorkflowContext,
     signal_name: String,
@@ -22871,6 +22880,7 @@ pub struct NextSignalCall {
 /// Future returned by [`NextSignalCall::timeout`].
 ///
 /// Resolves to `None` when the deadline passes before a signal arrives.
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct NextSignalTimeoutCall {
     call: NextSignalCall,
 }
@@ -23515,6 +23525,7 @@ fn validate_recorded_condition_wait(
 }
 
 /// Future returned by [`WorkflowContext::start_child_workflow`].
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct ChildWorkflowCall {
     ctx: WorkflowContext,
     workflow_type: String,
@@ -23811,6 +23822,7 @@ fn command_mismatch(recorded: &RecordedCommand, actual: impl Into<String>) -> Er
     ))
 }
 
+#[must_use = "a step does nothing unless you `.await` it"]
 pub struct SignalCall {
     ctx: WorkflowContext,
     signal_name: String,
