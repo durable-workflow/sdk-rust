@@ -62,7 +62,7 @@ def main() -> None:
         build / "assets/logo.svg",
         build / "analytics/analytics.js",
         build / "assets/favicon.svg",
-        build / "assets/social-card.png",
+        build / "assets/share-rust.png",
     ):
         require(path.is_file() and path.stat().st_size > 0, f"missing documentation asset: {path}")
 
@@ -101,7 +101,7 @@ def main() -> None:
     for marker in (
         '<link rel="canonical" href="https://rust.durable-workflow.com/">',
         '<link rel="icon" type="image/svg+xml" href="/assets/favicon.svg">',
-        '<meta property="og:image" content="https://rust.durable-workflow.com/assets/social-card.png">',
+        '<meta property="og:image" content="https://rust.durable-workflow.com/assets/share-rust.png">',
         '<meta name="twitter:card" content="summary_large_image">',
         'href="durable_workflow/"',
         'href="https://github.com/durable-workflow/sdk-rust#run-your-first-workflow"',
@@ -116,7 +116,7 @@ def main() -> None:
         if path is not None:
             require(path.exists(), f"landing references missing local asset: {value}")
 
-    with (build / "assets/social-card.png").open("rb") as image:
+    with (build / "assets/share-rust.png").open("rb") as image:
         require(image.read(8) == b"\x89PNG\r\n\x1a\n", "social card must be a PNG")
         length = struct.unpack(">I", image.read(4))[0]
         require(image.read(4) == b"IHDR" and length == 13, "social card has an invalid PNG header")

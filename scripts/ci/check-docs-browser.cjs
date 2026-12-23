@@ -127,8 +127,8 @@ async function run() {
   await page.waitForFunction(() => document.querySelector('#search')?.textContent.includes('WorkflowContext'));
   check(true, 'generated API search returns WorkflowContext');
   await page.setViewportSize({width:1200,height:630});
-  await visit('assets/social-card.svg');
-  await capture('social-card.png', false);
+  await visit('assets/share-rust.png');
+  await capture('share-rust.png', false);
   check(errors.length === 0, `no page/local resource errors: ${errors.join('; ')}`);
   return {outcome:'pass', checks:checks.length, screenshots, browser:context.browser().version()};
 }

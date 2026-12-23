@@ -52,3 +52,14 @@ recorded the patch is replayed any more.
 the condition's code. If you move or change the condition while a run waits for it, that run no
 longer fits. With [`ConditionWaitOptions::new`](crate::ConditionWaitOptions::new) you choose the
 identity yourself. Change it when the condition means something else.
+
+## The time in a workflow
+
+[`ctx.replay_now()`](crate::WorkflowContext::replay_now) returns the time of the last recorded
+step, or the start of the run if there is none. It stays the same until the next step, and on
+every replay. It isn't the time at which the code runs.
+
+After some steps the time isn't known, for example after a side effect, a local activity or a
+version marker. You then get
+[`Error::ReplayClockUnavailable`](crate::Error::ReplayClockUnavailable). Read the time before
+such a step.

@@ -24,6 +24,10 @@ retries take no time. Signals, child workflows, `select`, sessions, continue-as-
 cancellation need a Server; they return
 [`Error::Testing`](crate::Error::Testing) here.
 
+A test stops after 10,000 steps. Change that with
+[`max_steps`](crate::testing::WorkflowEnvironment::max_steps). Steps in `ctx.parallel` run one
+after the other here, so a test doesn't show which one is faster.
+
 ## Replay histories before you deploy
 
 Changed workflow code must still fit the runs that are open. Export a history with

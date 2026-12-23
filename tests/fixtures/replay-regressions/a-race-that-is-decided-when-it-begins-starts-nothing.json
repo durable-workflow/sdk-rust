@@ -1,0 +1,292 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-a-race-that-is-decided-when-it-begins-starts-nothing",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.decided-race",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "StartAccepted",
+      "payload": {
+        "workflow_type": "corpus.decided-race"
+      },
+      "recorded_at": "2026-12-23T01:33:48.719000Z",
+      "sequence": 1
+    },
+    {
+      "event_type": "WorkflowStarted",
+      "payload": {
+        "workflow_type": "corpus.decided-race"
+      },
+      "recorded_at": "2026-12-23T01:33:48.721000Z",
+      "sequence": 2
+    },
+    {
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "activity_execution_id": "01MAG8GYTZRF6VB1GM3T1HR0EJ",
+        "activity_type": "corpus.decided-race.work",
+        "sequence": 1,
+        "task": {
+          "id": "01MAG8GYSH91QDVESHC1C8B83T"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.768000Z",
+      "sequence": 3
+    },
+    {
+      "event_type": "ActivityStarted",
+      "payload": {
+        "activity_execution_id": "01MAG8GYTZRF6VB1GM3T1HR0EJ",
+        "activity_type": "corpus.decided-race.work",
+        "sequence": 1,
+        "task": {
+          "id": "01MAG8GYV09GD4ERTTW4JXG4EK"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.790000Z",
+      "sequence": 4
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "01MAG8GYXJ99AMBSJXQB3XJJPS",
+        "signal_name": "stop",
+        "signal_wait_id": "signal-command:01MAG8GYXJ99AMBSJXQB3XJJPR",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgICdgoCcwAA"
+        },
+        "payload_codec": "avro"
+      },
+      "recorded_at": "2026-12-23T01:33:48.851000Z",
+      "sequence": 5
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "01MAG8GYY2A8SQ4J1NMNXX61PM",
+        "signal_name": "go",
+        "signal_wait_id": "signal-command:01MAG8GYY2A8SQ4J1NMNXX61PK",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgICdgoCeAAA"
+        },
+        "payload_codec": "avro"
+      },
+      "recorded_at": "2026-12-23T01:33:48.867000Z",
+      "sequence": 6
+    },
+    {
+      "event_type": "MessageCursorAdvanced",
+      "payload": {
+        "task": {
+          "id": "01MAG8GYXMZGEAJ7XDJH1GZG92"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.879000Z",
+      "sequence": 7
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_id": "01MAG8GYXJ99AMBSJXQB3XJJPS",
+        "signal_name": "stop",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4CAnYKAnMA"
+        },
+        "signal_wait_id": "signal-command:01MAG8GYXJ99AMBSJXQB3XJJPR",
+        "task": {
+          "id": "01MAG8GYXMZGEAJ7XDJH1GZG92"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.880000Z",
+      "sequence": 8
+    },
+    {
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "01MAG8GYYTK457ZN7GY0PJWCNC",
+        "signal_name": "stop",
+        "signal_wait_id": "signal-command:01MAG8GYYTK457ZN7GY0PJWCNB",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgICdgoCcwAA"
+        },
+        "payload_codec": "avro"
+      },
+      "recorded_at": "2026-12-23T01:33:48.892000Z",
+      "sequence": 9
+    },
+    {
+      "event_type": "MessageCursorAdvanced",
+      "payload": {
+        "task": {
+          "id": "01MAG8GYYMJSDHFF92J8DBQX8G"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.927000Z",
+      "sequence": 10
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_id": "01MAG8GYY2A8SQ4J1NMNXX61PM",
+        "signal_name": "go",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4CAnYKAngA"
+        },
+        "signal_wait_id": "signal-command:01MAG8GYY2A8SQ4J1NMNXX61PK",
+        "task": {
+          "id": "01MAG8GYYMJSDHFF92J8DBQX8G"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.928000Z",
+      "sequence": 11
+    },
+    {
+      "event_type": "MessageCursorAdvanced",
+      "payload": {
+        "task": {
+          "id": "01MAG8GZ04A01P11K4K82TGEDS"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.974000Z",
+      "sequence": 12
+    },
+    {
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_id": "01MAG8GYYTK457ZN7GY0PJWCNC",
+        "signal_name": "stop",
+        "value": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4CAnYKAnMA"
+        },
+        "signal_wait_id": "signal-command:01MAG8GYYTK457ZN7GY0PJWCNB",
+        "task": {
+          "id": "01MAG8GZ04A01P11K4K82TGEDS"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:48.975000Z",
+      "sequence": 13
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "activity_execution_id": "01MAG8GYTZRF6VB1GM3T1HR0EJ",
+        "activity_type": "corpus.decided-race.work",
+        "sequence": 1,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoEb2s="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAG8GYV09GD4ERTTW4JXG4EK"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:55.994000Z",
+      "sequence": 14
+    },
+    {
+      "event_type": "SideEffectRecorded",
+      "payload": {
+        "sequence": 2,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4EQmR1cmFibGVfd29ya2Zsb3cuc2VsZWN0aW9uX3dpbm5lcgQCEnNpZ25hbF9pZAo0MDFNQUc4R1lZMkE4U1E0SjFOTU5YWDYxUE0A"
+        },
+        "task": {
+          "id": "01MAG8H5WWFQJQFYTKVS3AN2BQ"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:56.038000Z",
+      "sequence": 15
+    },
+    {
+      "event_type": "SideEffectRecorded",
+      "payload": {
+        "sequence": 3,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4CQmR1cmFibGVfd29ya2Zsb3cuc2VsZWN0aW9uX3dpbm5lcgQEAA=="
+        },
+        "task": {
+          "id": "01MAG8H5WWFQJQFYTKVS3AN2BQ"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:56.038000Z",
+      "sequence": 16
+    },
+    {
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "activity_execution_id": "01MAG8H5Y6Q824018BPGGSXNFC",
+        "activity_type": "corpus.decided-race.work",
+        "sequence": 4,
+        "task": {
+          "id": "01MAG8H5WWFQJQFYTKVS3AN2BQ"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:56.038000Z",
+      "sequence": 17
+    },
+    {
+      "event_type": "ActivityStarted",
+      "payload": {
+        "activity_execution_id": "01MAG8H5Y6Q824018BPGGSXNFC",
+        "activity_type": "corpus.decided-race.work",
+        "sequence": 4,
+        "task": {
+          "id": "01MAG8H5Y6Q824018BPGGSXNFE"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:56.056000Z",
+      "sequence": 18
+    },
+    {
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "activity_execution_id": "01MAG8H5Y6Q824018BPGGSXNFC",
+        "activity_type": "corpus.decided-race.work",
+        "sequence": 4,
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoEb2s="
+        },
+        "payload_codec": "avro",
+        "task": {
+          "id": "01MAG8H5Y6Q824018BPGGSXNFE"
+        }
+      },
+      "recorded_at": "2026-12-23T01:33:56.469000Z",
+      "sequence": 19
+    }
+  ],
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": [
+        "signal",
+        "condition"
+      ]
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": [
+      "signal",
+      "condition"
+    ]
+  }
+}

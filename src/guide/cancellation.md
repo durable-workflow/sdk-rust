@@ -1,4 +1,40 @@
-# Cancel part of a workflow
+# Cancellation
+
+## Clean up when the run is cancelled
+
+[`Client::request_workflow_cancellation`](crate::Client::request_workflow_cancellation)
+gives a run time to clean up, 10 minutes unless you set `cleanup_timeout_seconds`. The step
+that the workflow waits for returns an error for which
+[`Error::is_cancellation`](crate::Error::is_cancellation) is true:
+
+```rust,no_run
+use durable_workflow::{json, Client, Worker};
+use std::time::Duration;
+# fn configure(client: Client) {
+
+let mut worker = Worker::new(client, "orders").cooperative_cancellation(true);
+worker.register_workflow("order", |ctx, _input| async move {
+    ctx.activity("reserve", json!([42])).await?;
+    match ctx.sleep(Duration::from_secs(3600)).await {
+        Err(error) if error.is_cancellation() => {
+            // No cancellation reaches the steps while the guard lives.
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("release", json!([42])).await?;
+            return Err(error);
+        }
+        other => other?,
+    }
+    ctx.activity("ship", json!([42])).await
+});
+# }
+```
+
+Return the error after the cleanup. The run then ends as cancelled. The worker needs
+`cooperative_cancellation(true)`, as here.
+[`Client::cancel_workflow`](crate::Client::cancel_workflow) is something else: it ends the
+run at once, without cleanup.
+
+## Cancel part of a workflow
 
 A cancellation scope groups steps, so that you can cancel them together while the
 workflow goes on. It needs a worker with
@@ -50,13 +86,13 @@ worker.register_workflow("order", |ctx, _input| async move {
 - Scopes can be nested. Cancelling the run also cancels its scopes, except those that you
   opened with `open_cancellation_scope(true)`.
 
-## Clean up
+### Clean up a scope
 
 A cancelled scope starts no new steps. Clean up after the scope, or inside it while you
 hold the guard that
 [`ctx.cancellation_shield()`](crate::WorkflowContext::cancellation_shield) returns.
 
-## Wait for a signal or a condition in a scope
+### Wait for a signal or a condition in a scope
 
 These waits belong to a scope as well:
 
@@ -88,7 +124,7 @@ worker.register_workflow("approval", |ctx, _input| async move {
 A signal that arrives after the cancellation isn't lost.
 [`next_signal`](crate::WorkflowContext::next_signal) returns it.
 
-## Cancel a scope from an update
+### Cancel a scope from an update
 
 ```rust,no_run
 use durable_workflow::{json, Worker};

@@ -2,7 +2,7 @@
 
 use super::*;
 
-fn event(position: u64, kind: &str, task: &str, payload: Value) -> HistoryEvent {
+pub(super) fn event(position: u64, kind: &str, task: &str, payload: Value) -> HistoryEvent {
     let mut payload = payload;
     if !task.is_empty() {
         payload["task"] = json!({"id": task});
@@ -12,7 +12,7 @@ fn event(position: u64, kind: &str, task: &str, payload: Value) -> HistoryEvent 
     event
 }
 
-fn received(position: u64, id: &str) -> HistoryEvent {
+pub(super) fn received(position: u64, id: &str) -> HistoryEvent {
     let arguments = fixture_envelope(json!([id]));
     event(
         position,
@@ -22,7 +22,7 @@ fn received(position: u64, id: &str) -> HistoryEvent {
     )
 }
 
-fn applied(position: u64, id: &str, task: &str) -> HistoryEvent {
+pub(super) fn applied(position: u64, id: &str, task: &str) -> HistoryEvent {
     let wait = format!("signal-command:{id}");
     event(
         position,
@@ -32,7 +32,7 @@ fn applied(position: u64, id: &str, task: &str) -> HistoryEvent {
     )
 }
 
-fn step(position: u64, sequence: u64, task: &str) -> HistoryEvent {
+pub(super) fn step(position: u64, sequence: u64, task: &str) -> HistoryEvent {
     event(
         position,
         "ActivityScheduled",
@@ -60,7 +60,7 @@ fn taken(position: u64, sequence: u64, id: &str) -> HistoryEvent {
     )
 }
 
-fn encode_fixture(value: AvroValue) -> String {
+pub(super) fn encode_fixture(value: AvroValue) -> String {
     encode_typed_envelope(&value, DEFAULT_CODEC).unwrap()["blob"]
         .as_str()
         .unwrap()
@@ -79,7 +79,7 @@ fn returns(ctx: &WorkflowContext, id: &str) {
     }
 }
 
-fn resumed_by(ctx: &WorkflowContext, id: &str, position: u64) {
+pub(super) fn resumed_by(ctx: &WorkflowContext, id: &str, position: u64) {
     ctx.state.lock().unwrap().resume_signal = Some(ResumeSignal {
         signal_name: "go".into(),
         arguments: SignalArguments {

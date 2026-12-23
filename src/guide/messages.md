@@ -1,5 +1,47 @@
 # Signals and updates
 
+## Read signals in order
+
+[`ctx.next_signal(name)`](crate::WorkflowContext::next_signal) returns the earliest signal
+that no earlier call has returned, also one that came while the workflow did something
+else. If there is none, it waits:
+
+```rust,no_run
+use durable_workflow::{json, Worker};
+use std::time::Duration;
+# fn register(worker: &mut Worker) -> durable_workflow::Result<()> {
+
+worker.register_workflow("expense", |ctx, _input| async move {
+    let mut approvals = 0;
+    while approvals < 2 {
+        match ctx.next_signal("vote").timeout(Duration::from_secs(5 * 86_400)).await? {
+            Some(vote) if vote.first() == Some(&json!(true)) => approvals += 1,
+            Some(_) => return Ok(json!("rejected")),
+            None => return Ok(json!("expired")),
+        }
+    }
+    Ok(json!("approved"))
+});
+worker.declare_workflow_signals("expense", &["vote"])
+# }
+```
+
+A call that times out returns `None` and takes no signal. Wait for one `next_signal` per name
+at a time, and don't mix it with `wait_signal` for the same name.
+[`ctx.signals(name)`](crate::WorkflowContext::signals) returns all signals of that name so
+far. Use it in conditions.
+
+## Signals with types
+
+[`ctx.wait_signal_as::<T>(name)`](crate::WorkflowContext::wait_signal_as) and
+[`ctx.signals_as::<T>(name)`](crate::WorkflowContext::signals_as) read the whole argument list
+as `T`. For a single boolean, that's `(bool,)`.
+
+A signal stays in the history of the run. If you change the type, the new one must still read
+the old arguments. Otherwise the workflow task fails with `payload_type_mismatch`, and the run
+waits for a worker that can read them. If you convert the arguments yourself and return the
+error, the workflow fails, or in a replay the run gets stuck.
+
 ## Send again after a lost answer
 
 The SDK never sends a signal or an update a second time by itself. If you may have to
@@ -114,3 +156,12 @@ match client
 # Ok(())
 # }
 ```
+
+## When an update's arguments don't fit
+
+An accepted update whose arguments the worker can't read fails with
+`update_argument_decode_failed`. The workflow goes on. The caller finds the IDs of the workflow,
+the run, the update and the failure in
+[`Error::update_execution_failure()`](crate::Error::update_execution_failure). A handler that
+reads its arguments itself can return
+[`Error::UpdateArgumentDecode`](crate::Error::UpdateArgumentDecode).

@@ -23,6 +23,53 @@ lists in
 Workflow code gets [`Error::ActivityFailed`](crate::Error::ActivityFailed) with the
 type and the number of the attempt.
 
+## More than one argument
+
+An activity gets a list of arguments, which a Rust tuple matches:
+
+```rust,no_run
+use durable_workflow::{json, Value, Worker};
+# fn configure(worker: &mut Worker) {
+
+worker.register_typed_activity_args(
+    "orders.charge",
+    |_ctx, (order, cents): (String, u64)| async move { Ok(format!("{order}: {cents}")) },
+);
+worker.register_workflow("order", |ctx, _input: Value| async move {
+    let receipt: String = ctx.activity_typed("orders.charge", ("order-42", 500_u64)).await?;
+    Ok(json!(receipt))
+});
+# }
+```
+
+In PHP the same call is `$context->activity('orders.charge', ['order-42', 500])`. To pass one
+argument that is a list, write `(vec![12_u64, 34],)`.
+
+## Retries and their delays
+
+Without a retry policy, an activity gets one attempt. `max_attempts` counts the first one:
+
+```rust
+use durable_workflow::ActivityRetryPolicy;
+use std::time::Duration;
+
+// 9 attempts, with 1, 2, 4, 8, 16, 32, 60 and 60 seconds between them.
+let policy = ActivityRetryPolicy::new(9).exponential_backoff(
+    Duration::from_secs(1),
+    2,
+    Some(Duration::from_secs(60)),
+);
+# let _ = policy;
+```
+
+The delays are recorded in the history. If you change them, an open run that is past this step
+no longer fits and fails its task with `activity_retry_policy_mismatch`. Use a
+[patch](crate::guide::versioning).
+
+Inside the activity, [`ctx.retry_info()`](crate::ActivityContext::retry_info) tells which
+attempt it is, and `is_last_configured_attempt()` whether another one can follow. It returns
+`None` if the worker doesn't know the policy, as in a local activity.
+
 ## Go on where the last attempt stopped
 
 A long activity records its progress with
