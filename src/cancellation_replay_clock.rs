@@ -173,6 +173,7 @@ impl ReplayClock {
 
 impl WorkflowState {
     pub(super) fn observe_scope_cancellation_delivery(&mut self, event: &HistoryEvent) {
+        self.replay_clock.unavailable();
         if let Some(clock) = &mut self.cancellation_clock {
             clock.started = true;
             clock.observe(Some(event));
@@ -180,6 +181,7 @@ impl WorkflowState {
     }
 
     pub(super) fn start_cancellation_clock(&mut self) {
+        self.replay_clock.unavailable();
         if let Some(clock) = &mut self.cancellation_clock {
             clock.started = true;
             clock.observe(
