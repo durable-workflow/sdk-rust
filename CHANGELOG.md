@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+### Fixed
+
+- `ctx.replay_now()` returned `ReplayClockUnavailable` in every workflow of a worker with
+  `cooperative_cancellation(true)`, also in runs that nobody cancelled. It now returns the
+  time of the last recorded step there too. Only right after a cancellation arrives is it
+  unavailable, until the next step of the cleanup ends. Before you upgrade: if your
+  workflow handles that error and goes on with another value, its open runs now read the
+  recorded time. Let them finish first, or keep the old value behind a
+  [patch](https://rust.durable-workflow.com/durable_workflow/guide/versioning/index.html).
+
 ## [6.12.0] - 2026-12-23
 
 **A race that is already decided when it begins ends at once.**

@@ -284,19 +284,22 @@ fn entry_carrier_never_replaces_a_redrive_anchor_proved_from_history() {
     }
 }
 
+/// A worker that can cancel scopes has a cancellation clock in every run. It
+/// must not hide the time of a run that nobody cancelled.
 #[test]
-fn entry_carrier_does_not_open_cancellation_callbacks() {
+fn only_a_delivered_cancellation_makes_the_clock_unavailable() {
     let ctx = entry_context(
         vec![ordinary_start()],
         Some(carrier("run_started_at", ENTRY)),
     );
     let mut state = ctx.state.lock().unwrap();
-    assert_eq!(state.replay_time().unwrap().to_rfc3339_micros(), ENTRY);
     state.cancellation_clock = Some(crate::cancellation_replay_clock::ReplayClock::new(
         &[],
         &[],
         None,
     ));
+    assert_eq!(state.replay_time().unwrap().to_rfc3339_micros(), ENTRY);
+    state.start_cancellation_clock();
     assert!(matches!(
         state.replay_time(),
         Err(Error::ReplayClockUnavailable)

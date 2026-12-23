@@ -885,22 +885,13 @@ impl WorkflowState {
     }
 
     pub(super) fn replay_time(&self) -> Result<Timestamp> {
-        // Cancellation keeps its existing separate semantics. This first
-        // cohort does not claim business-clock correlation for its callbacks.
-        if self.cancellation_clock.is_some() {
-            return Err(unavailable());
-        }
         self.replay_clock.time.ok_or_else(unavailable)
     }
 
     /// Workflow code's read, which records an unattested entry read.
     fn read_replay_time(&mut self) -> Result<Timestamp> {
         let time = self.replay_time();
-        if time.is_err()
-            && self.cancellation_clock.is_none()
-            && self.replay_clock.at_entry
-            && self.replay_clock.entry_unattested
-        {
+        if time.is_err() && self.replay_clock.at_entry && self.replay_clock.entry_unattested {
             self.replay_clock.unattested_entry_read = true;
         }
         time
@@ -975,7 +966,8 @@ impl WorkflowContext {
     /// leaves the clock unchanged, whether the delivery arrived with this task
     /// or is replayed from its recorded `SignalApplied`. The Server writes that
     /// record when the resuming task completes, so its time is never read.
-    /// Cancellation's existing budget clock is unchanged.
+    /// After a delivered cancellation the clock is unavailable until the next
+    /// step of the cleanup ends.
     /// Migrate business decisions through normal workflow versioning. Event
     /// timestamps do not provide a total order; retain stream/counter identity.
     pub fn replay_now(&self) -> Result<jiff::Timestamp> {
