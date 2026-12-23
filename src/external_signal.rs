@@ -8,9 +8,9 @@
 //! signal again.
 
 use super::{
-    command_mismatch, decode_wire_avro_value, encode_typed_envelope, invalid_recorded_history,
-    normalize_avro_arguments, AvroValue, Error, HistoryEvent, RecordedCommand, ReplayFailure,
-    Result, Value, WorkflowContext,
+    cancelled_scope::UncoveredStep, command_mismatch, decode_wire_avro_value,
+    encode_typed_envelope, invalid_recorded_history, normalize_avro_arguments, AvroValue, Error,
+    HistoryEvent, RecordedCommand, ReplayFailure, Result, Value, WorkflowContext,
 };
 use serde::Serialize;
 use std::{
@@ -525,6 +525,9 @@ impl Future for ExternalSignalCall {
 
         if let Err(error) = validate(&self.workflow_id, &self.signal_name, self.run_id.as_deref()) {
             return Poll::Ready(Err(error));
+        }
+        if state.end_at_uncovered_step(UncoveredStep::ExternalSignal) {
+            return Poll::Pending;
         }
         let arguments = match encode_typed_envelope(&args, &state.payload_codec) {
             Ok(arguments) => arguments,

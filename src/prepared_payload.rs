@@ -302,6 +302,14 @@ impl Client {
             })?;
         self.assert_protected_response_namespace(receipt.get("namespace"))?;
         if matches!(command.operation, Operation::Update { .. }) {
+            self.assert_protected_answer_for(
+                &receipt,
+                &[
+                    ("workflow_id", Some(&command.workflow_id)),
+                    ("run_id", command.run_id.as_deref()),
+                    ("update_name", Some(&command.name)),
+                ],
+            )?;
             self.assert_protected_result_receipt(
                 &receipt,
                 receipt.get("update_status").and_then(Value::as_str) == Some("completed"),

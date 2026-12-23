@@ -8,9 +8,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    command_mismatch, decode_wire_avro_value, encode_typed_envelope, invalid_recorded_history,
-    payload_string, AvroValue, CancellationCallKind, Error, HistoryEvent, RecordedCommand, Result,
-    WorkflowContext, WorkflowIdentity,
+    cancelled_scope::UncoveredStep, command_mismatch, decode_wire_avro_value,
+    encode_typed_envelope, invalid_recorded_history, payload_string, AvroValue,
+    CancellationCallKind, Error, HistoryEvent, RecordedCommand, Result, WorkflowContext,
+    WorkflowIdentity,
 };
 
 /// The workflow-task command an authored Nexus call sends.
@@ -472,6 +473,9 @@ impl Future for NexusServiceCall {
             if let Err(error) = ctx.end_step_after_delivery(&mut state) {
                 return state.end_step(error);
             }
+            if state.end_at_uncovered_step(UncoveredStep::NexusOperation) {
+                return Poll::Pending;
+            }
             state.refuse_step(Error::CancellationScopeMemberRefused(
                 "a Nexus operation can't run in a cancellation scope; call it outside the scope"
                     .into(),
@@ -564,6 +568,9 @@ impl Future for NexusServiceCall {
                 Ok(false) => {}
                 Err(error) => return Poll::Ready(Err(error)),
             }
+        }
+        if state.end_at_uncovered_step(UncoveredStep::NexusOperation) {
+            return Poll::Pending;
         }
         let arguments = match self.arguments.take().unwrap_or(Ok(AvroValue::Null)) {
             Ok(arguments) => arguments,

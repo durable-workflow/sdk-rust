@@ -5367,6 +5367,14 @@ impl Client {
             }
             Err(error) => return Err(error),
         };
+        self.assert_protected_answer_for(
+            &response,
+            &[
+                ("workflow_id", Some(workflow_id)),
+                ("run_id", run_id),
+                ("query_name", Some(query_name)),
+            ],
+        )?;
         self.assert_protected_result_receipt(&response, true)?;
         Ok(response)
     }
@@ -5467,6 +5475,13 @@ impl Client {
         let receipt = self
             .send_payload_command(&path, &body, &request_id, JsonPayloads::DEFAULT)
             .await?;
+        self.assert_protected_answer_for(
+            &receipt,
+            &[
+                ("workflow_id", Some(workflow_id)),
+                ("update_name", Some(update_name)),
+            ],
+        )?;
         self.assert_protected_result_receipt(
             &receipt,
             receipt.get("update_status").and_then(Value::as_str) == Some("completed"),
@@ -5505,7 +5520,7 @@ impl Client {
                 Option::<&Value>::None,
             )
             .await?;
-        self.decode_workflow_description(&mut data)?;
+        self.decode_workflow_description(&mut data, workflow_id, None)?;
         Ok(data)
     }
 
@@ -5528,7 +5543,7 @@ impl Client {
                 Option::<&Value>::None,
             )
             .await?;
-        self.decode_workflow_description(&mut data)?;
+        self.decode_workflow_description(&mut data, workflow_id, Some(run_id))?;
         Ok(data)
     }
 
@@ -6433,9 +6448,7 @@ impl Client {
         validate_workflow_task_commands(&commands)?;
         let has_message_stream_metadata =
             !message_stream_cursors.is_empty() || !message_stream_waits.is_empty();
-        if has_message_stream_metadata {
-            self.refuse_unsupported_protected_boundary()?;
-        }
+        self.assert_protected_stream_positions(&message_stream_cursors, &message_stream_waits)?;
         if has_message_stream_metadata
             && !worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION)
         {
@@ -13754,6 +13767,7 @@ impl Worker {
         workflow_state.task_started_at = self.task_times.started_at;
         workflow_state.update_answers = update_answers;
         workflow_state.observation_namespace = Some(self.client.namespace.clone());
+        workflow_state.payloads_protected = self.client.protection_enabled();
         workflow_state
             .argument_check
             .clone_from(&self.argument_check);
@@ -13805,6 +13819,14 @@ impl Worker {
         // published, even when workflow code handled the binding error.
         if let Some(error) = ctx.take_payload_binding_fault()? {
             return Err(error);
+        }
+        if let Some(ended) = ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .end_of_uncovered_run()
+        {
+            return Ok(ended);
         }
         if !ctx
             .state
@@ -14408,6 +14430,9 @@ impl MessageStream {
                 return Ok(batch);
             }
 
+            if self.ctx.message_stream_ends_run(&self.name)? {
+                return std::future::pending().await;
+            }
             self.ctx.record_message_stream_wait(&self.name)?;
             let replay_wait_sequence = self.ctx.next_message_stream_wait_sequence()?;
             let arguments = self.ctx.wait_runtime_signal(MESSAGE_STREAM_SIGNAL).await?;
@@ -14527,6 +14552,17 @@ impl WorkflowContext {
             ctx: self.clone(),
             name,
         })
+    }
+
+    /// With payload protection on, a workflow goes on with a stream that its
+    /// history already names, and starts reading no other.
+    fn message_stream_ends_run(&self, name: &str) -> Result<bool> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(!state.message_stream_names.contains(name)
+            && state.end_at_uncovered_step(cancelled_scope::UncoveredStep::MessageStream))
     }
 
     fn record_message_stream_wait(&self, name: &str) -> Result<()> {
@@ -15570,6 +15606,9 @@ impl WorkflowContext {
             };
         }
 
+        if state.end_at_uncovered_step(cancelled_scope::UncoveredStep::WorkflowStream) {
+            return Ok(());
+        }
         let identity = Self::workflow_stream_command_identity(&state)?.to_string();
         state.workflow_stream_command_counter += 1;
         let wire_items = items
@@ -15655,6 +15694,9 @@ impl WorkflowContext {
                 }
                 other => Err(command_mismatch(&other, "workflow stream close")),
             };
+        }
+        if state.end_at_uncovered_step(cancelled_scope::UncoveredStep::WorkflowStream) {
+            return Ok(());
         }
         let identity = Self::workflow_stream_command_identity(&state)?.to_string();
         state.workflow_stream_command_counter += 1;
@@ -16349,6 +16391,9 @@ struct WorkflowState {
     cancellation_scope_memberships: BTreeMap<u64, String>,
     /// A step that this worker can't run. The task fails with it.
     step_fault: Option<Error>,
+    payloads_protected: bool,
+    /// How many commands came before the step that ends the run, and the step.
+    uncovered_step: Option<(usize, cancelled_scope::UncoveredStep)>,
     steps_after_delivery: cancelled_scope::StepsAfterDelivery,
     scope_delivery: Option<cancellation_scope_replay::ScopeReplay>,
     recorded_commands: Vec<RecordedCommand>,
@@ -16380,6 +16425,8 @@ struct WorkflowState {
     local_activity_requests: Vec<local_activity::Request>,
     message_stream_messages: HashMap<String, Vec<MessageStreamMessage>>,
     message_stream_cursors: HashMap<String, u64>,
+    /// The message streams that history names.
+    message_stream_names: HashSet<String>,
     message_stream_waits: HashMap<String, u64>,
     argument_check: Option<argument_comparison::Check>,
     parallel_policies: parallel_policy::Policies,
@@ -16678,6 +16725,7 @@ impl WorkflowState {
             .map(|event| RecordedContinueAsNew::from_event(event))
             .transpose()?;
         let mut message_stream_cursors = HashMap::new();
+        let mut message_stream_names = HashSet::new();
         for event in &history {
             if event.event_type != "SignalReceived"
                 || event.payload.get("signal_name").and_then(Value::as_str)
@@ -16693,13 +16741,14 @@ impl WorkflowState {
             let Some(envelope) = envelope.as_object() else {
                 continue;
             };
+            let Some(stream_name) = envelope.get("stream_name").and_then(Value::as_str) else {
+                continue;
+            };
+            message_stream_names.insert(stream_name.to_string());
             if envelope.get("schema").and_then(Value::as_str) != Some(MESSAGE_STREAM_CURSOR_SCHEMA)
             {
                 continue;
             }
-            let Some(stream_name) = envelope.get("stream_name").and_then(Value::as_str) else {
-                continue;
-            };
             let Some(through_position) = envelope.get("through_position").and_then(Value::as_u64)
             else {
                 continue;
@@ -16752,6 +16801,8 @@ impl WorkflowState {
             cancellation_scope_opening: None,
             cancellation_scope_memberships: scopes.memberships,
             step_fault: None,
+            payloads_protected: false,
+            uncovered_step: None,
             steps_after_delivery: Default::default(),
             scope_delivery,
             messages: applied_messages::Messages::read(
@@ -16780,6 +16831,7 @@ impl WorkflowState {
             local_activity_requests: Vec::new(),
             message_stream_messages: HashMap::new(),
             message_stream_cursors,
+            message_stream_names,
             message_stream_waits: HashMap::new(),
             argument_check: None,
             parallel_policies: parallel_policy::Policies::default(),
@@ -20494,6 +20546,9 @@ impl ActivityCall {
                 Err(error) => return Poll::Ready(Err(error)),
             }
             if self.local {
+                if state.end_at_uncovered_step(cancelled_scope::UncoveredStep::LocalActivity) {
+                    return Poll::Pending;
+                }
                 command.remove("queue");
                 command.insert("execution_mode".into(), json!("local"));
                 let result = Arc::new(Mutex::new(None));
@@ -23868,7 +23923,7 @@ fn workflow_failure_command(
         Error::WorkflowTaskCompletionTooLarge(_) | Error::WorkflowTaskHistoryLimitExceeded(_) => {
             true
         }
-        _ => false,
+        error => workflow_error_non_retryable(error),
     };
 
     let mut command = json!({
@@ -23928,6 +23983,8 @@ fn workflow_error_non_retryable(error: &Error) -> bool {
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_)
         | Error::NonDeterministicReplay(_) => true,
+        #[cfg(feature = "payload-protection")]
+        Error::PayloadProtection(payload_protection::ProtectionError::NotCovered(_)) => true,
         _ => false,
     }
 }
@@ -24431,8 +24488,11 @@ mod tests {
     mod protected_client;
     #[cfg(feature = "payload-protection")]
     mod protected_diagnostics;
+    #[cfg(feature = "payload-protection")]
+    mod protected_steps;
     mod query_failed_run;
     mod query_unfinished_steps;
+    mod refused_registration;
     mod replayed_query_scopes;
     mod run_closed_settlement;
     mod runtime_payloads;

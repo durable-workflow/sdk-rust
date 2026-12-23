@@ -69,7 +69,7 @@ pub struct CooperativeWorkflowTask {
 }
 
 #[derive(Clone, Debug)]
-struct CooperativeTrackedClaim {
+pub(super) struct CooperativeTrackedClaim {
     snapshot: tracked_history::ClaimSnapshot,
     history: tracked_history::TrackedWorkflowTaskHistory,
 }
@@ -79,14 +79,14 @@ struct CooperativeTrackedClaim {
 /// before the opening or delivery. Without it, the turn would complete
 /// without the opening, and a prefix that wakes nothing (a side effect, a
 /// marker, a memo) would leave the run waiting.
-struct ScopePrefix<'a> {
+pub(super) struct ScopePrefix<'a> {
     start: u64,
     boundary: u64,
     commands: &'a [Value],
 }
 
 impl<'a> ScopePrefix<'a> {
-    fn before_boundary(decision: &'a WorkflowTaskDecision) -> Option<Self> {
+    pub(super) fn before_boundary(decision: &'a WorkflowTaskDecision) -> Option<Self> {
         let boundary = decision
             .cancellation_scope_opening
             .as_ref()
@@ -117,7 +117,7 @@ impl<'a> ScopePrefix<'a> {
     }
 
     /// Checkpoint the prefix, then read the claim's history with it.
-    async fn checkpoint(
+    pub(super) async fn checkpoint(
         &self,
         client: &Client,
         task: &mut WorkflowTask,
@@ -126,10 +126,12 @@ impl<'a> ScopePrefix<'a> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
         let checkpoint_id = format!("rust-scope-prefix-{}", self.start);
+        let mut commands = self.commands.to_vec();
+        client.seal_workflow_commands(&mut commands)?;
         let body = json!({
             "checkpoint_id":checkpoint_id, "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
-            "commands":self.commands, "checkpoint_local_activities":true,
+            "commands":commands, "checkpoint_local_activities":true,
         });
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",

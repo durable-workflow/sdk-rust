@@ -27,8 +27,11 @@ impl Worker {
             if !protection.can_write() {
                 return Err(ProtectionError::KeyUnavailable.into());
             }
-            if self.client.local_activities_enabled || self.client.worker_sessions_enabled {
-                return Err(ProtectionError::BoundaryUnsupported.into());
+            if self.client.local_activities_enabled {
+                return Err(ProtectionError::NotCovered("Payload protection doesn't cover local activities, so this worker can't start with both. Remove `local_activities(true)`.").into());
+            }
+            if self.client.worker_sessions_enabled {
+                return Err(ProtectionError::NotCovered("Payload protection doesn't cover worker sessions, so this worker can't start with both. Remove `worker_sessions(true)`.").into());
             }
         }
         Ok(())
@@ -277,6 +280,22 @@ impl Client {
                 | "signal_external_workflow"
                 | "start_service_operation" => {
                     self.refuse_unsupported_protected_boundary()?;
+                    None
+                }
+                crate::cancellation_scope::REQUEST_COMMAND => {
+                    let reason = command
+                        .as_object_mut()
+                        .and_then(|command| command.remove("reason"));
+                    #[cfg(feature = "payload-protection")]
+                    if let Some(protection) = self
+                        .payload_protection
+                        .as_ref()
+                        .filter(|_| reason.is_some())
+                    {
+                        protection.report_left_out_reason();
+                    }
+                    #[cfg(not(feature = "payload-protection"))]
+                    drop(reason);
                     None
                 }
                 "fail_update" => {

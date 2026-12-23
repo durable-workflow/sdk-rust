@@ -20,7 +20,7 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 | `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported` | Nothing: both are always on |
 | The fields `workflow_signal_id`, `signal_name`, `signal_arguments`, `workflow_update_id` and `update_name` of `WorkflowTask` | The events `SignalReceived`, `SignalApplied` and `UpdateApplied` in `WorkflowTask::history_events` |
 | `Worker::cooperative_cancellation`, `Worker::nexus_cooperative_cancellation`, `Error::CooperativeCancellationUnavailable` and `TestingError::CooperativeCancellationRequired` | Nothing: every worker lets a cancelled workflow clean up. Remove the calls |
-| `Client::request_workflow_cancellation` and `request_workflow_run_cancellation`, `WorkflowHandle::request_cancellation`, `request_selected_run_cancellation` and `cancel_selected_run` | `Client::cancel_workflow` and `cancel_workflow_run`, `WorkflowHandle::cancel` |
+| `Client::request_workflow_cancellation` and `request_workflow_run_cancellation`, `WorkflowHandle::request_cancellation`, `request_selected_run_cancellation` and `cancel_selected_run` | `Client::cancel_workflow` and `cancel_workflow_run`, `WorkflowHandle::cancel`. A refusal is now `Error::WorkflowCommandRejected` with `status` and `reason`, not `Error::Http`. The same goes for `cancel` of the Laravel integration, which passes the error on |
 | `CooperativeCancellationOptions` and its `cleanup_timeout_seconds` | `CancelOptions` and its `cleanup_timeout`, a `Duration` |
 | `ParentClosePolicy::RequestCancel` | `ParentClosePolicy::RequestCancellation`: the child gets time to clean up |
 | `ActivityOptionsErrorKind::EmptyRetryPolicy` | Nothing: an empty policy means `ActivityRetryPolicy::unlimited()` |
@@ -153,6 +153,26 @@ upgrade to 6.16.0 before.
 - A run that was cancelled between two steps in a scope could stand still with
   `cooperative_cancellation_call_mismatch`, for example after a shield in that scope. Its cleanup
   didn't run.
+- **With payload protection on, the reason of a scope's cancellation left the worker unencrypted.**
+  It's now left out, so the workflow sees no reason, and the worker's log says so once.
+  - **Who is affected:** workflows with payload protection that call `cancel` on a scope with a
+    reason, or `request_scope_cancellation` in an update handler.
+  - **What to do:** update. A reason that is already in the history of a run stays there until the
+    run is deleted.
+- **With payload protection on, steps right before a cancellation scope left the worker
+  unencrypted:** the arguments of activities and child workflows, the results of side effects and
+  the items of workflow streams.
+  - **Who is affected:** workflows with payload protection that take such a step in the same task in
+    which a scope opens or gets its cancellation.
+  - **What to do:** update. What is already in the history of a run stays readable for operators
+    until the run is deleted.
+- With payload protection on, a run stood still at a local activity, a signal to another workflow,
+  a Nexus call, a write to a workflow stream or a read from a message stream, and its task was tried
+  again without end. The run now ends at that step, with an error that names it. Compensation for
+  earlier steps doesn't run. A run that read a message stream before protection was turned on goes
+  on with that stream.
+- With payload protection on, a client refuses the answer to a query or an update, or the result of
+  a workflow, that names another workflow, run, query or update than the one it asked for.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
   reads the clock before its first step sees the same time as in the run itself. It could be a
   millisecond off.

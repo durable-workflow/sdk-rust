@@ -1,0 +1,271 @@
+//! Payload protection against a live Server.
+#![cfg(feature = "payload-protection")]
+use base64::{engine::general_purpose::STANDARD, Engine as _};
+use durable_workflow::payload_protection::PayloadProtection;
+use durable_workflow::{
+    json, Client, ConditionWaitOptions, Error, Value, Worker, WorkflowContext,
+    WorkflowResultOptions, WorkflowStreamAppendItem,
+};
+use std::{sync::Arc, time::Duration};
+use tokio::time::{sleep, timeout};
+
+const NAME: &str = "Ada Lovelace";
+
+fn client() -> Client {
+    let protection = PayloadProtection::new([("v1".into(), [7; 32])], Some("v1".into()))
+        .unwrap()
+        .allow_plaintext_reads();
+    Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
+        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+        .payload_protection(Arc::new(protection))
+        .build()
+        .unwrap()
+}
+
+/// Handles every error, so it would go on if it saw one.
+async fn uncovered(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
+    ctx.activity("work", json!([NAME])).await?;
+    let place = if input[1] == true {
+        ctx.open_cancellation_scope(false).await?.context().clone()
+    } else {
+        ctx.clone()
+    };
+    let went_on = match input[0].as_str().unwrap() {
+        "local" => place.local_activity("work", json!([NAME])).await.is_ok(),
+        "stream" => {
+            let item = WorkflowStreamAppendItem::new(NAME)?;
+            place.append_workflow_stream("log", &[item], None).is_ok()
+        }
+        "read" => place.message_stream("inbox")?.receive(1).await.is_ok(),
+        "signal" => place
+            .signal_external_workflow("nobody", "stop", json!([NAME]))
+            .await
+            .is_ok(),
+        _ => place
+            .call_nexus_service("nowhere", "service", "stop", json!([NAME]))
+            .await
+            .is_ok(),
+    };
+    Ok(json!([went_on]))
+}
+
+/// What a worker without protection did stays as it is when it's turned on.
+async fn before(ctx: WorkflowContext, _: Value) -> durable_workflow::Result<Value> {
+    ctx.side_effect(|| 1)?;
+    ctx.local_activity("work", json!([1])).await?;
+    ctx.signal_external_workflow("nobody", "stop", json!([1]))
+        .await?;
+    let _missing = ctx
+        .call_nexus_service("nowhere", "service", "stop", json!([1]))
+        .await;
+    ctx.append_workflow_stream("log", &[WorkflowStreamAppendItem::new(1)?], None)?;
+    let inbox = ctx.message_stream("inbox")?;
+    inbox.receive_one().await?;
+    let scope = ctx.open_cancellation_scope(false).await?;
+    scope.cancel(Some("too slow"))?;
+    let stopped = scope.context().sleep(Duration::from_secs(600)).await;
+    ctx.close_workflow_stream("log", None)?;
+    let sent = ctx.wait_signal("go").await?;
+    let last = inbox.receive_one().await?;
+    ctx.activity("work", json!([1])).await?;
+    Ok(json!([stopped.is_err(), sent, last.position]))
+}
+
+/// Whether the text stands in `value`, also inside an encoded payload.
+fn holds(value: &Value, text: &str) -> bool {
+    match value {
+        Value::String(string) => {
+            let bytes = STANDARD.decode(string).unwrap_or_default();
+            let within = |bytes: &[u8]| {
+                bytes
+                    .windows(text.len())
+                    .any(|part| part == text.as_bytes())
+            };
+            within(string.as_bytes()) || within(&bytes)
+        }
+        Value::Array(values) => values.iter().any(|value| holds(value, text)),
+        Value::Object(fields) => fields.values().any(|value| holds(value, text)),
+        _ => false,
+    }
+}
+
+/// Cancels its own scope with a reason, then waits for two updates. The side
+/// effect and the activity leave the worker before the scope opens.
+async fn named(ctx: WorkflowContext, _: Value) -> durable_workflow::Result<Value> {
+    ctx.side_effect(|| NAME.to_owned())?;
+    let _open = ctx.start(ctx.activity("work", json!([NAME])));
+    let scope = ctx.open_cancellation_scope(false).await?;
+    scope.cancel(Some(NAME))?;
+    let stopped = scope.context().sleep(Duration::from_secs(600)).await;
+    let reads = ctx.clone();
+    ctx.wait_condition(ConditionWaitOptions::new("changed", "v1"), move || {
+        Ok(reads.updates("change")?.len() == 2)
+    })
+    .await?;
+    Ok(json!({"stopped": stopped.is_err(), "name": NAME}))
+}
+
+fn worker(client: Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
+    worker.register_activity("work", |_, _| async { Ok(json!(NAME)) });
+    worker.register_workflow("uncovered", uncovered);
+    worker.register_workflow("before", before);
+    worker.register_workflow("named", named);
+    worker.register_query("named", "state", |_, input| async move {
+        Ok(json!({"asked": input, "name": NAME}))
+    });
+    worker.register_update("named", "change", |_, input| async move {
+        Ok(json!({"changed": input, "name": NAME}))
+    });
+    worker
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn values_come_back_only_encrypted_and_uncovered_steps_end_the_run() {
+    let client = client();
+    let queue = format!("protected-{}", durable_workflow::Uuid::new_v4());
+    let result = |handle: durable_workflow::WorkflowHandle| async move {
+        timeout(
+            Duration::from_secs(15),
+            handle.result(WorkflowResultOptions::default()),
+        )
+        .await
+        .expect("the run stands still")
+    };
+
+    // The first run starts before its queue has a worker, so the Server doesn't
+    // know the workflow's queries and updates then.
+    let mut ids: Vec<_> = ["early", "late"]
+        .map(|name| format!("{name}-{queue}"))
+        .into();
+    let start = |id: String| {
+        let (client, queue) = (client.clone(), queue.clone());
+        async move {
+            client
+                .start_workflow("named", &queue, &id, json!([NAME]))
+                .await
+        }
+    };
+    let early = start(ids[0].clone()).await.unwrap();
+    let running = {
+        let worker = worker(client.clone(), &queue);
+        tokio::spawn(async move { worker.run_until(sleep(Duration::from_secs(48))).await })
+    };
+    sleep(Duration::from_secs(1)).await;
+    let late = start(ids[1].clone()).await.unwrap();
+    for run in [early, late] {
+        sleep(Duration::from_secs(3)).await;
+        let answer = run.query("state", json!([1])).await.unwrap();
+        assert_eq!(answer, json!({"asked": [1], "name": NAME}));
+        let changed = json!({"changed": [2], "name": NAME});
+        let receipt = run
+            .update_receipt("change", json!([2]), Some("change-one"))
+            .await
+            .unwrap();
+        println!("receipt {receipt}");
+        assert_eq!(
+            receipt["result"],
+            json!({"$type": "protected", "version": 1})
+        );
+        let waited = run.update("change", json!([2]), Some("change-two")).await;
+        assert_eq!(waited.unwrap(), changed);
+        let update = receipt["update_id"].as_str().unwrap();
+        assert_eq!(run.update_outcome(update, None).await.unwrap(), changed);
+        let ended = result(run).await.unwrap();
+        assert_eq!(ended, json!({"stopped": true, "name": NAME}));
+    }
+
+    for (step, steps) in [
+        ("local", "local activities"),
+        ("signal", "signals to other workflows"),
+        ("nexus", "Nexus operations"),
+        ("stream", "workflow streams"),
+        ("read", "message streams"),
+    ] {
+        for in_scope in [false, true] {
+            let id = format!("{step}-{in_scope}-{queue}");
+            let run = client
+                .start_workflow("uncovered", &queue, &id, json!([step, in_scope]))
+                .await
+                .unwrap();
+            let Err(Error::WorkflowFailed(failed)) = result(run).await else {
+                panic!("{step} {in_scope}: the run has to fail");
+            };
+            let message = failed.message.unwrap();
+            println!("{step} {in_scope}: {message}");
+            let wanted = format!("Payload protection doesn't cover {steps}, so this workflow");
+            assert!(message.starts_with(&wanted), "{message}");
+            ids.push(id);
+        }
+    }
+    running.await.unwrap().unwrap();
+
+    for id in ids {
+        let run = client.describe_workflow(&id).await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&id, &run).await.unwrap();
+        let kinds: Vec<_> = export["history_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|event| event["type"].clone())
+            .collect();
+        println!("{id}: {}", json!(kinds));
+        assert!(!holds(&export, NAME), "{id}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_run_goes_on_when_protection_is_turned_on() {
+    let queue = format!("before-{}", durable_workflow::Uuid::new_v4());
+    let plain = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
+        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+        .build()
+        .unwrap();
+    let id = format!("run-{queue}");
+    plain
+        .start_workflow("before", &queue, &id, json!([1]))
+        .await
+        .unwrap();
+    let append = |key: &'static str| plain.append_message_stream(&id, "inbox", key, json!([key]));
+    append("one").await.unwrap();
+    worker(plain.clone(), &queue)
+        .local_activities(true)
+        .run_until(sleep(Duration::from_secs(6)))
+        .await
+        .unwrap();
+    let run = plain.describe_workflow(&id).await.unwrap().run_id.unwrap();
+    let kinds = |export: &Value| -> Vec<Value> {
+        let events = export["history_events"].as_array().unwrap();
+        events.iter().map(|event| event["type"].clone()).collect()
+    };
+    let export = plain.export_workflow_history(&id, &run).await.unwrap();
+    println!("before: {}", json!(kinds(&export)));
+    assert_eq!(kinds(&export).last().unwrap(), "SignalWaitOpened");
+    let recorded = kinds(&export).len();
+
+    let client = client();
+    client
+        .signal_workflow(&id, "go", json!([NAME]))
+        .await
+        .unwrap();
+    // Reads on in the stream, and is replaced while it waits there.
+    for message in [None, Some("two")] {
+        if let Some(message) = message {
+            append(message).await.unwrap();
+        }
+        worker(client.clone(), &queue)
+            .run_until(sleep(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
+    let export = plain.export_workflow_history(&id, &run).await.unwrap();
+    println!("after: {}", json!(kinds(&export)));
+    assert_eq!(kinds(&export).last().unwrap(), "WorkflowCompleted");
+    let later = json!(export["history_events"].as_array().unwrap()[recorded..]);
+    assert!(!holds(&later, NAME));
+    let ended = client.workflow_handle(&id, None);
+    let ended = ended.result(WorkflowResultOptions::default()).await;
+    println!("result {}", ended.unwrap());
+}

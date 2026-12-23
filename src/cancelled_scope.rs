@@ -15,7 +15,52 @@ pub(super) struct StepsAfterDelivery {
     at: usize,
 }
 
+/// A step whose values payload protection doesn't cover.
+#[derive(Clone, Copy, Debug)]
+pub(super) enum UncoveredStep {
+    LocalActivity,
+    ExternalSignal,
+    NexusOperation,
+    WorkflowStream,
+    MessageStream,
+}
+
+impl UncoveredStep {
+    #[cfg(feature = "payload-protection")]
+    fn error(self) -> Error {
+        Error::PayloadProtection(payload_protection::ProtectionError::NotCovered(match self {
+            Self::LocalActivity => "Payload protection doesn't cover local activities, so this workflow can't run one while protection is on.",
+            Self::ExternalSignal => "Payload protection doesn't cover signals to other workflows, so this workflow can't send one while protection is on.",
+            Self::NexusOperation => "Payload protection doesn't cover Nexus operations, so this workflow can't start one while protection is on.",
+            Self::WorkflowStream => "Payload protection doesn't cover workflow streams, so this workflow can't write to one while protection is on.",
+            Self::MessageStream => "Payload protection doesn't cover message streams, so this workflow can't read from one while protection is on.",
+        }))
+    }
+
+    /// Protection is never on without its feature.
+    #[cfg(not(feature = "payload-protection"))]
+    fn error(self) -> Error {
+        Error::Codec(format!("{self:?} isn't covered by payload protection"))
+    }
+}
+
 impl WorkflowState {
+    /// What the task sends if it ends the run at an uncovered step: what the
+    /// workflow did before it, and the failure.
+    pub(super) fn end_of_uncovered_run(&mut self) -> Option<WorkflowTaskDecision> {
+        let (before, step) = self.uncovered_step.take()?;
+        let mut commands = std::mem::take(&mut self.update_answers);
+        self.commands.truncate(before);
+        // The Server takes no group without all its members.
+        commands.extend(
+            std::mem::take(&mut self.commands)
+                .into_iter()
+                .take_while(|command| command.get("parallel_group_path").is_none()),
+        );
+        commands.push(workflow_failure_command(&step.error(), None, true));
+        Some(WorkflowTaskDecision::without_message_streams(commands))
+    }
+
     /// Note how many shields a scope that opens stands in. One that isn't
     /// shielded from its parent stands where the parent does.
     pub(super) fn scope_opened(&mut self, scope: &str, parent: &str, shield_parent: bool) {
@@ -100,10 +145,23 @@ impl WorkflowState {
         self.step_fault.get_or_insert(error);
     }
 
+    /// End the run at a new step that payload protection doesn't cover, if it's
+    /// on. The step stays pending, so that no code of the workflow runs after
+    /// it: code that handles every error would go on without the step. Writing
+    /// to a stream doesn't wait, so there the task drops what follows.
+    pub(super) fn end_at_uncovered_step(&mut self, step: UncoveredStep) -> bool {
+        if self.payloads_protected {
+            self.uncovered_step
+                .get_or_insert((self.commands.len(), step));
+            self.observation_frontier = true;
+        }
+        self.payloads_protected
+    }
+
     /// How a step ends that couldn't start: it stays pending once the task has
     /// to fail, so that no code of the workflow runs after it.
     pub(super) fn end_step<T>(&mut self, error: Error) -> Poll<Result<T>> {
-        if self.step_fault.is_some() {
+        if self.step_fault.is_some() || self.uncovered_step.is_some() {
             // A query sees the state that the failed task leaves behind.
             self.observation_frontier = true;
             Poll::Pending

@@ -317,6 +317,11 @@ impl WorkflowContext {
             return Ok(());
         }
         self.end_step_after_delivery(state)?;
+        if member == ScopeMember::LocalActivity
+            && state.end_at_uncovered_step(cancelled_scope::UncoveredStep::LocalActivity)
+        {
+            return Err(Error::CancellationScopeExecutionUnavailable);
+        }
         if let Err(error) = admit_member(member) {
             state.refuse_step(error);
             return Err(Error::CancellationScopeExecutionUnavailable);
