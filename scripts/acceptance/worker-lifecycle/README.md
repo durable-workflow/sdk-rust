@@ -6,7 +6,7 @@ held poll reply, lease expiry, a worker's fenced release, a late report refusal,
 and canonical cancellation. The runner uses the shared receipt
 validator at durable-workflow/.github commit
 `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` and starts a disposable published
-Native 3.76.0 container by its image index. It reads the release from
+Native 3.77.0 container by its image index. It reads the release from
 `/api/cluster/info`, and records original attempt identity, callback count,
 durable outcomes and elapsed time.
 
@@ -17,19 +17,10 @@ fresh worker loads that history. The receipt includes all four observations and
 requires one accepted activity report with no scheduled retry.
 
 The credential-free Worker lifecycle workflow calls `check-drain.sh`. It
-builds the source candidate and the newest published crate (6.16.0), checks the
-published crate against its lockfile, then retains the results with the run. The candidate and the published crate
-both run with `--provisional-matrix`: `drain.py` refuses unless the worker
-negotiates provisional delivery, and `check-drain.sh` checks each receipt again
-with the shared validator's `check_receipts.py --provisional-matrix`.
-
-The published crate moves to each new release after it is published, in the
-same pull request as the replay corpus pin in `release.yml`: update
-`release_version` and `release_checksum` (the `crate_sha256` of
-`release/approved-packages/<version>.json`) in `check-drain.sh` and the
-retained receipt name in `.github/workflows/worker-lifecycle.yml`.
-`test_release_pin.py`, which CI runs on every pull request, fails a release
-prep that would leave it behind the newest earlier release.
+builds the source candidate and retains the result with the run. It runs with
+`--provisional-matrix`: `drain.py` refuses unless the worker negotiates
+provisional delivery, and `check-drain.sh` checks the receipt again with the
+shared validator's `check_receipts.py --provisional-matrix`.
 
 Build the fixture consumer with Rust 1.89. Copy `fixture/` to a scratch
 directory and replace its registry dependency with the release to test, or
@@ -39,7 +30,7 @@ with a path to the SDK checkout. Use separate target directories for the two exe
 cargo +1.89.0 build --manifest-path fixture/Cargo.toml --jobs 2
 python3 drain.py --binary fixture/target/debug/worker-lifecycle-fixture \
   --corpus "$CORPUS_CHECKOUT" --sdk-artifact "$SDK_ARCHIVE" \
-  --sdk-version 6.16.0 --case sigterm_drain --receipt worker-lifecycle.json
+  --sdk-version "$SDK_VERSION" --case sigterm_drain --receipt worker-lifecycle.json
 ```
 
 For the source candidate, pass the candidate executable as `--sdk-artifact`
