@@ -249,7 +249,7 @@ async fn heartbeats_do_not_change_the_received_checkpoint() {
         async move {
             let checkpoint = ctx.last_heartbeat_checkpoint()?.unwrap().clone();
             assert!(ctx.heartbeat(json!({"cursor":8})).await?.heartbeat_recorded);
-            assert!(ctx.heartbeat(json!({"cursor":9})).await.is_err());
+            assert!(!ctx.heartbeat(json!({"cursor":9})).await?.heartbeat_recorded);
             assert_eq!(ctx.last_heartbeat_checkpoint()?.unwrap(), &checkpoint);
             *completed.lock().unwrap() = true;
             Ok(Value::Null)
