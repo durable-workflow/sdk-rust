@@ -52,11 +52,15 @@ argument that is a list, write `(vec![12_u64, 34],)`.
 
 ## Retries and their delays
 
-Without a retry policy, an activity gets one attempt. `max_attempts` counts the first one:
+Without a retry policy, a failed activity runs again without a limit, after 1, 2, 4, 8, 16, 32
+and 64 seconds, and then every 100 seconds. The worker's log names the error, the attempt and
+the time to the next one. A step that must not run twice needs a policy with one attempt:
 
 ```rust
 use durable_workflow::ActivityRetryPolicy;
 use std::time::Duration;
+
+let once = ActivityRetryPolicy::new(1);
 
 // 9 attempts, with 1, 2, 4, 8, 16, 32, 60 and 60 seconds between them.
 let policy = ActivityRetryPolicy::new(9).exponential_backoff(
@@ -64,8 +68,15 @@ let policy = ActivityRetryPolicy::new(9).exponential_backoff(
     2,
     Some(Duration::from_secs(60)),
 );
-# let _ = policy;
+
+// No limit, with 5 seconds between the attempts.
+let steady = ActivityRetryPolicy::unlimited().backoff_intervals([Duration::from_secs(5)]);
+# let _ = (once, policy, steady);
 ```
+
+The number counts the first attempt. What a policy doesn't name is as without a policy. A
+[local activity](crate::WorkflowContext::local_activity) runs inside the workflow's task and
+has one attempt, unless its policy names a number.
 
 You can change the policy and the timeouts while runs are open. The change applies to
 activities that start afterwards.

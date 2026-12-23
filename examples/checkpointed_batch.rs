@@ -228,10 +228,8 @@ async fn main() -> Result<()> {
                 let ctx = ctx.clone();
                 async move {
                     let response = ctx.heartbeat(checkpoint).await?;
-                    if !response.heartbeat_recorded || response.should_stop() {
-                        return Err(invalid(
-                            "checkpoint was not acknowledged or the attempt must stop",
-                        ));
+                    if !response.heartbeat_recorded {
+                        return Err(invalid("checkpoint was not acknowledged"));
                     }
                     Ok(())
                 }

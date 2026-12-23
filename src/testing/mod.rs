@@ -23,6 +23,12 @@ pub enum TestingError {
     WorkflowBlocked,
     #[error("the workflow waits for {0}, and nothing in this test ends the wait; send a signal with `signal` or `signal_after` before `run_workflow`")]
     Waiting(String),
+    #[error("the activity {activity:?} failed {failures} times in a row, and nothing else ends the wait; its retry policy has no limit: name one with `ActivityRetryPolicy::new`, or mark the error with `non_retryable(true)`: {message}")]
+    ActivityKeepsFailing {
+        activity: String,
+        failures: usize,
+        message: String,
+    },
     #[error("the cleanup did not end in time: it still waits for {0}")]
     CleanupTimedOut(String),
     #[error("no mock for the child workflow {0:?}; add one with `mock_child_workflow`")]

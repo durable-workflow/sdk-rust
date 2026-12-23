@@ -257,6 +257,10 @@ fn check_recorded_payload_binding(fixture: &Value) {
             "event_type": "SignalReceived",
             "sequence": sequence,
             "payload": {"signal_id": "codec-proof", "signal_name": SIGNAL, "arguments": envelope},
+        }, {
+            "event_type": "SignalApplied",
+            "sequence": sequence + 1,
+            "payload": {"signal_id": "codec-proof", "signal_name": SIGNAL},
         }])).unwrap();
         let error = environment
             .replay(&history)

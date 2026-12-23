@@ -545,3 +545,83 @@ async fn steps_keep_their_cancellation_policies() {
     env.mock_child_workflow("kid", |_| async { Ok(Value::Null) });
     assert_eq!(run(&mut env).await.unwrap(), Value::Null);
 }
+
+/// An activity that fails `failures` times, and then the run's time in seconds.
+async fn retried(
+    failures: usize,
+    options: ActivityOptions,
+    race: Option<Duration>,
+) -> durable_workflow::Result<Value> {
+    let mut env = env(move |ctx| {
+        let options = options.clone();
+        async move {
+            let started = ctx.replay_now()?;
+            let charge = ParallelOperation::activity_with_options("charge", options, json!([]));
+            let mut members = vec![("charge", charge)];
+            members.extend(race.map(|limit| ("limit", ParallelOperation::timer(limit))));
+            let won = ctx.select_keyed(members).await?;
+            Ok(json!([won.key, seconds(&ctx, started)?]))
+        }
+    });
+    let calls = Arc::new(Mutex::new(0));
+    env.mock_activity("charge", move |_, _| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        let fails = *calls <= failures;
+        async move {
+            if fails {
+                return Err(ActivityError::new("Busy", "try later").into());
+            }
+            Ok(json!("done"))
+        }
+    });
+    run(&mut env).await
+}
+
+#[tokio::test]
+async fn an_activity_without_a_policy_is_retried_like_on_a_server() {
+    let plain = ActivityOptions::new;
+    let policy = |policy| plain().retry_policy(policy);
+    for (failures, options, race, expected) in [
+        (2, plain(), None, json!(["charge", 3])),
+        (
+            9,
+            plain(),
+            None,
+            json!(["charge", 1 + 2 + 4 + 8 + 16 + 32 + 64 + 100 + 100]),
+        ),
+        (200, plain(), Some(HOUR), json!(["limit", 3600])),
+        (
+            2,
+            policy(ActivityRetryPolicy::new(3)),
+            None,
+            json!(["charge", 3]),
+        ),
+        (
+            3,
+            policy(ActivityRetryPolicy::unlimited().backoff_intervals([MINUTE])),
+            None,
+            json!(["charge", 180]),
+        ),
+        (
+            3,
+            policy(ActivityRetryPolicy::new(4).backoff_intervals([])),
+            None,
+            json!(["charge", 0]),
+        ),
+    ] {
+        assert_eq!(retried(failures, options, race).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_activity_that_only_fails_ends_the_test() {
+    let error = retried(usize::MAX, ActivityOptions::new(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Testing(TestingError::ActivityKeepsFailing { activity, failures: 100, message })
+            if activity == "charge" && message.contains("try later")),
+        "{error}"
+    );
+}

@@ -1,4 +1,5 @@
 use super::*;
+use crate::activity_retry::wait_after;
 
 mod failure_details;
 
@@ -671,7 +672,7 @@ impl Worker {
                     && !non_retryable
                     && timeout_kind != Some("schedule_to_close");
                 if retry {
-                    let backoff = local_retry_backoff_seconds(policy, number);
+                    let backoff = policy.map_or(0, |policy| wait_after(policy, number));
                     report["retry_reason"] = json!(if timeout_kind.is_some() {
                         "timeout"
                     } else {
@@ -828,23 +829,9 @@ fn heartbeat_extended(reports: &Arc<Mutex<Heartbeats>>, timeout: Option<u64>) ->
 /// outnumber the backoff list, the final entry repeats, as it does for
 /// Server-scheduled activities (durable-workflow/.github#219). No list means
 /// no delay.
-fn local_retry_backoff_seconds(policy: Option<&Value>, number: u64) -> u64 {
-    policy
-        .and_then(|p| p["backoff_seconds"].as_array())
-        .and_then(|list| {
-            let index = usize::try_from(number)
-                .ok()?
-                .min(list.len())
-                .checked_sub(1)?;
-            list.get(index)
-        })
-        .and_then(Value::as_u64)
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod local_retry_backoff_tests {
-    use super::{local_retry_backoff_seconds, LocalActivityOptions};
+    use super::{wait_after, LocalActivityOptions};
     use crate::ActivityRetryPolicy;
     use serde_json::json;
     use std::time::Duration;
@@ -900,7 +887,7 @@ mod local_retry_backoff_tests {
         let policy = validated.retry_policy.expect("encoded retry policy");
         let attempts = policy["max_attempts"].as_u64().unwrap();
         let delays = (1..attempts)
-            .map(|number| local_retry_backoff_seconds(Some(&policy), number))
+            .map(|number| wait_after(&policy, number))
             .collect();
         (policy, delays)
     }
@@ -933,9 +920,7 @@ mod local_retry_backoff_tests {
     #[test]
     fn repeats_the_final_entry_once_the_list_runs_out() {
         let policy = json!({"max_attempts": 5, "backoff_seconds": [1, 2]});
-        let delays: Vec<u64> = (1..=4)
-            .map(|number| local_retry_backoff_seconds(Some(&policy), number))
-            .collect();
+        let delays: Vec<u64> = (1..=4).map(|number| wait_after(&policy, number)).collect();
         assert_eq!(delays, vec![1, 2, 2, 2]);
     }
 
@@ -943,8 +928,7 @@ mod local_retry_backoff_tests {
     fn no_list_or_no_policy_means_no_delay() {
         let empty = json!({"max_attempts": 3, "backoff_seconds": []});
         let missing = json!({"max_attempts": 3});
-        assert_eq!(local_retry_backoff_seconds(Some(&empty), 2), 0);
-        assert_eq!(local_retry_backoff_seconds(Some(&missing), 2), 0);
-        assert_eq!(local_retry_backoff_seconds(None, 1), 0);
+        assert_eq!(wait_after(&empty, 2), 0);
+        assert_eq!(wait_after(&missing, 2), 0);
     }
 }

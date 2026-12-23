@@ -167,7 +167,9 @@ async fn activity_failures_reach_workflow_as_live_typed_outcomes_in_both_modes()
 async fn direct_activity_and_uncaught_workflow_failures_keep_their_types() {
     let mut env = WorkflowEnvironment::new().unwrap();
     env.register_activity("fail", |_, _| async {
-        Err(ActivityError::new("Declined", "no").into())
+        Err(ActivityError::new("Declined", "no")
+            .non_retryable(true)
+            .into())
     });
     assert!(
         matches!(env.run_activity("fail",()).await,Err(Error::ActivityError(e)) if e.exception_type=="Declined")

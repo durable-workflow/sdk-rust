@@ -2086,7 +2086,6 @@ pub struct ActivityTaskRejection {
 #[non_exhaustive]
 pub enum ActivityOptionsErrorKind {
     EmptyTaskQueue,
-    EmptyRetryPolicy,
     InvalidMaxAttempts,
     BackoffWithoutRetryBudget,
     TooManyBackoffIntervals,
@@ -2713,7 +2712,18 @@ pub struct ActivityRetryPolicy {
 }
 
 impl ActivityRetryPolicy {
-    /// Start a policy with a finite attempt budget, including the first attempt.
+    /// A policy without a limit on the attempts, like an activity without a
+    /// policy. Add waits or non-retryable error types to it.
+    ///
+    /// Without waits of its own, the Server waits 1, 2, 4, 8, 16, 32 and 64
+    /// seconds, then 100 seconds each time. A local activity runs inside the
+    /// workflow's task and has one attempt, unless its policy names a number.
+    pub fn unlimited() -> Self {
+        Self::default()
+    }
+
+    /// A policy with at most `max_attempts` attempts. One means that the activity
+    /// never runs again.
     pub fn new(max_attempts: u32) -> Self {
         Self {
             max_attempts: Some(max_attempts),
@@ -2721,9 +2731,8 @@ impl ActivityRetryPolicy {
         }
     }
 
-    /// Preserve the complete explicit list independently of the attempt budget.
-    /// Unused entries remain part of the policy compared during replay.
-    /// Set explicit durable retry intervals. Each positive fractional second
+    /// Set the waits after each failed attempt. The last one repeats, and an
+    /// empty list means no wait. Each positive fractional second
     /// is rounded up when encoded: `Duration::from_millis(100)` becomes one
     /// second. Zero stays zero. Queue latency can delay the next attempt further.
     pub fn backoff_intervals(mut self, intervals: impl IntoIterator<Item = Duration>) -> Self {
@@ -2734,8 +2743,8 @@ impl ActivityRetryPolicy {
     /// Generate durable retry intervals from `initial_interval` and `coefficient`.
     /// Each interval is capped by `maximum_interval`, when present, then rounded
     /// up to whole seconds. A 100 ms interval or cap therefore encodes one second.
-    /// Passing `None` selects no interval cap. The generated list still has a
-    /// finite attempt budget. Arithmetic or protocol overflow returns
+    /// Passing `None` selects no interval cap, which needs a number of attempts
+    /// if the intervals grow. Arithmetic or protocol overflow returns
     /// [`ActivityOptionsErrorKind::BackoffOverflow`] during validation.
     /// Zero stays zero. This policy is separate from HTTP transport retries.
     pub fn exponential_backoff(
@@ -3043,16 +3052,6 @@ fn activity_protocol_seconds(value: Duration) -> Option<u64> {
 fn validate_activity_retry_policy(
     policy: &ActivityRetryPolicy,
 ) -> std::result::Result<Value, ActivityOptionsError> {
-    if policy.max_attempts.is_none()
-        && policy.backoff.is_none()
-        && policy.non_retryable_error_types.is_empty()
-    {
-        return Err(ActivityOptionsError::new(
-            ActivityOptionsErrorKind::EmptyRetryPolicy,
-            Some("retry_policy"),
-            "retry_policy must configure at least one field",
-        ));
-    }
     if policy.max_attempts == Some(0) {
         return Err(ActivityOptionsError::new(
             ActivityOptionsErrorKind::InvalidMaxAttempts,
@@ -3075,14 +3074,6 @@ fn validate_activity_retry_policy(
     let backoff_seconds = match &policy.backoff {
         None => None,
         Some(backoff) => {
-            let max_attempts = policy.max_attempts.ok_or_else(|| {
-                ActivityOptionsError::new(
-                    ActivityOptionsErrorKind::BackoffWithoutRetryBudget,
-                    Some("retry_policy.backoff"),
-                    "backoff requires max_attempts",
-                )
-            })?;
-            let retry_count = max_attempts.saturating_sub(1) as usize;
             let intervals = match backoff {
                 ActivityBackoff::Explicit(intervals) => intervals.clone(),
                 ActivityBackoff::Exponential {
@@ -3097,6 +3088,19 @@ fn validate_activity_retry_policy(
                             "backoff coefficient must be >= 1",
                         ));
                     }
+                    let retry_count = match policy.max_attempts {
+                        Some(attempts) => attempts.saturating_sub(1) as usize,
+                        // One interval is enough if it stays the same.
+                        None if *coefficient == 1 || initial_interval.is_zero() => 1,
+                        None if maximum_interval.is_some() => 10_000,
+                        None => {
+                            return Err(ActivityOptionsError::new(
+                                ActivityOptionsErrorKind::BackoffWithoutRetryBudget,
+                                Some("retry_policy.backoff"),
+                                "a growing backoff requires a maximum_interval or max_attempts",
+                            ))
+                        }
+                    };
                     if retry_count > 10_000 {
                         return Err(ActivityOptionsError::new(
                             ActivityOptionsErrorKind::BackoffGenerationTooLarge,
@@ -3143,9 +3147,7 @@ fn validate_activity_retry_policy(
     };
 
     let mut encoded = serde_json::Map::new();
-    if let Some(max_attempts) = policy.max_attempts {
-        encoded.insert("max_attempts".to_string(), json!(max_attempts));
-    }
+    encoded.insert("max_attempts".to_string(), json!(policy.max_attempts));
     if let Some(backoff_seconds) = backoff_seconds {
         encoded.insert("backoff_seconds".to_string(), json!(backoff_seconds));
     }
@@ -29826,6 +29828,34 @@ mod tests {
     }
 
     #[test]
+    fn a_policy_without_a_limit_says_so() {
+        let encoded =
+            |policy: ActivityRetryPolicy| validate_activity_retry_policy(&policy).unwrap();
+        let second = Duration::from_secs(1);
+        assert_eq!(
+            encoded(ActivityRetryPolicy::unlimited()),
+            json!({"max_attempts": null})
+        );
+        assert_eq!(
+            encoded(ActivityRetryPolicy::unlimited().backoff_intervals([second])),
+            json!({"max_attempts": null, "backoff_seconds": [1]})
+        );
+        for (coefficient, cap, waits) in [
+            (2, Some(second * 5), json!([1, 2, 4, 5])),
+            (1, None, json!([1])),
+        ] {
+            assert_eq!(
+                encoded(ActivityRetryPolicy::unlimited().exponential_backoff(
+                    second,
+                    coefficient,
+                    cap
+                ))["backoff_seconds"],
+                waits
+            );
+        }
+    }
+
+    #[test]
     fn invalid_activity_options_return_typed_errors_before_emitting_commands() {
         let cases = [
             (
@@ -29833,19 +29863,17 @@ mod tests {
                 ActivityOptionsErrorKind::EmptyTaskQueue,
             ),
             (
-                ActivityOptions::new().retry_policy(ActivityRetryPolicy::default()),
-                ActivityOptionsErrorKind::EmptyRetryPolicy,
-            ),
-            (
                 ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(0)),
                 ActivityOptionsErrorKind::InvalidMaxAttempts,
             ),
             (
-                ActivityOptions::new().retry_policy(ActivityRetryPolicy {
-                    max_attempts: None,
-                    backoff: Some(ActivityBackoff::Explicit(vec![Duration::from_secs(1)])),
-                    non_retryable_error_types: Vec::new(),
-                }),
+                ActivityOptions::new().retry_policy(
+                    ActivityRetryPolicy::unlimited().exponential_backoff(
+                        Duration::from_secs(1),
+                        2,
+                        None,
+                    ),
+                ),
                 ActivityOptionsErrorKind::BackoffWithoutRetryBudget,
             ),
             (

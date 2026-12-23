@@ -5,7 +5,10 @@
 //! the test planned. Everything is recorded as history events in the form that
 //! a Server gives them, and each turn replays them from the beginning.
 
-use super::{runner::Budget, TestingError, WorkflowEnvironment, WorkflowHistory};
+use super::{
+    runner::{Attempt, Budget},
+    TestingError, WorkflowEnvironment, WorkflowHistory,
+};
 use crate::cancellation_scope::CancellationScopeOpening;
 use crate::{
     json, workflow_failure_command, AvroValue, CancellationDelivery, CancellationRequest, Error,
@@ -21,6 +24,10 @@ use std::{
 /// The time that a run has for its cleanup, as on a Server.
 const CLEANUP: Duration = Duration::from_secs(600);
 
+/// After so many failures of an activity without a limit on its attempts, a
+/// test fails, unless something else can end the wait.
+const KEEPS_FAILING: usize = 100;
+
 /// What a test sends to the run.
 #[derive(Clone, Debug)]
 pub(super) enum Input {
@@ -34,8 +41,10 @@ pub(super) struct Step {
     pub(super) command: Value,
     /// The payload of the event that began it.
     pub(super) payload: Value,
-    /// When it ends by itself.
+    /// When it ends by itself, or is tried again.
     due: Option<Duration>,
+    /// The messages of an activity's failed attempts.
+    pub(super) failures: Vec<String>,
 }
 
 impl Step {
@@ -193,15 +202,6 @@ impl<'a> Run<'a> {
         loop {
             budget.spend()?;
             let turn = self.turn()?;
-            let held = self.held_conditions(&turn);
-            let mut decides = false;
-            for sequence in &held {
-                // The winner of a selection leaves its other members open.
-                if self.is_pending(*sequence) {
-                    decides |= !self.open[sequence].path().is_empty();
-                    self.end(*sequence, "ConditionWaitSatisfied", json!({}))?;
-                }
-            }
             let mut waits = true;
             for command in turn.commands {
                 budget.spend()?;
@@ -220,6 +220,11 @@ impl<'a> Run<'a> {
                             .map(|(at, input)| (at.saturating_sub(now), input))
                             .collect();
                         return Ok(End::ContinuedAsNew(command, left));
+                    }
+                    "resolve_condition_wait" => {
+                        let resolved_at = json!({"resolved_at": timestamp(self.time())});
+                        let sequence = command["sequence"].as_u64().unwrap_or_default();
+                        self.end(sequence, "ConditionWaitSatisfied", resolved_at)?;
                     }
                     _ => waits &= self.begin(command)?,
                 }
@@ -241,14 +246,15 @@ impl<'a> Run<'a> {
                 self.open_scope(&opening)?;
             } else if let Some(delivery) = turn.delivery {
                 self.deliver_cancellation(&delivery)?;
-            } else if waits && !decides && !self.go_on(budget).await? && !self.satisfy_losers()? {
+            } else if waits && !self.go_on(budget).await? {
                 return Err(TestingError::Waiting(self.waiting_for()).into());
             }
         }
     }
 
     /// Replay the history and run the workflow's code until it waits.
-    fn turn(&self) -> Result<Turn> {
+    fn turn(&mut self) -> Result<Turn> {
+        self.worker.task_times.started_at = Some(self.time());
         let observation = self.cancellation.as_ref().map(|it| &it.request);
         let prepared = self
             .worker
@@ -314,9 +320,6 @@ impl<'a> Run<'a> {
     /// Record a command. False if the workflow does not wait for it.
     fn begin(&mut self, command: Value) -> Result<bool> {
         let kind = command["type"].as_str().unwrap_or_default().to_owned();
-        if kind == "open_condition_wait" && self.open_condition(&command).is_some() {
-            return Ok(true); // Replay opens a condition again as long as it doesn't hold.
-        }
         let mut payload = event_payload(&command);
         if kind == "cancel_selection_operation" {
             let base = command["member_base_sequence"].as_u64().unwrap_or_default();
@@ -409,6 +412,7 @@ impl<'a> Run<'a> {
             command,
             payload,
             due,
+            failures: Vec::new(),
         };
         self.time_limit("TimerScheduled", &step)?;
         if let Some(group) = step
@@ -568,15 +572,56 @@ impl<'a> Run<'a> {
                 if self.env.open_activities.contains(name) {
                     return self.leave_open(sequence);
                 }
-                let (retries, event, payload) = self.env.run_activity_step(step, budget).await?;
-                for retry in retries {
-                    self.append("ActivityRetryScheduled", retry)?;
+                budget.spend()?;
+                match self.env.run_activity_step(step).await? {
+                    Attempt::Ended(event, payload) => (event, payload),
+                    Attempt::Failed {
+                        message,
+                        retry,
+                        wait,
+                    } => {
+                        self.append("ActivityRetryScheduled", retry)?;
+                        return self.try_again(sequence, message, wait);
+                    }
                 }
-                (event, payload)
             }
         };
         self.end(sequence, event, payload)?;
         Ok(true)
+    }
+
+    /// Plan an activity's next attempt.
+    fn try_again(&mut self, sequence: u64, message: String, wait: Duration) -> Result<bool> {
+        let endless = |step: &Step| {
+            step.payload["activity"]["retry_policy"]["max_attempts"].is_null()
+                && !step.failures.is_empty()
+        };
+        let due = self.now + wait;
+        let step = self.open.get_mut(&sequence).expect("open step");
+        step.due = Some(due);
+        step.failures.push(message.clone());
+        let (step, failures) = (&self.open[&sequence], self.open[&sequence].failures.len());
+        let alone = self.inputs.is_empty()
+            && !self
+                .open
+                .values()
+                .any(|other| other.due.is_some() && !endless(other));
+        if failures < KEEPS_FAILING || !endless(step) || !alone {
+            return Ok(false);
+        }
+        if !self.is_pending(sequence) {
+            // It lost its race, so the workflow waits for something else.
+            return self.leave_open(sequence);
+        }
+        Err(TestingError::ActivityKeepsFailing {
+            activity: step.command["activity_type"]
+                .as_str()
+                .unwrap_or_default()
+                .into(),
+            failures,
+            message,
+        }
+        .into())
     }
 
     fn leave_open(&mut self, sequence: u64) -> Result<bool> {
@@ -641,41 +686,6 @@ impl<'a> Run<'a> {
         Ok(())
     }
 
-    // -- Conditions --------------------------------------------------------
-
-    fn open_condition(&self, command: &Value) -> Option<u64> {
-        let occurrence = &command["condition_wait_occurrence_id"];
-        self.open
-            .values()
-            .find(|step| {
-                step.is_condition() && step.command["condition_wait_occurrence_id"] == *occurrence
-            })
-            .map(|step| step.sequence)
-    }
-
-    /// The open conditions that hold now: replay did not open them again.
-    fn held_conditions(&self, turn: &Turn) -> Vec<u64> {
-        let again: BTreeSet<u64> = turn
-            .commands
-            .iter()
-            .filter(|command| command["type"] == "open_condition_wait")
-            .filter_map(|command| self.open_condition(command))
-            .collect();
-        self.open
-            .values()
-            .filter(|step| {
-                step.is_condition()
-                    && !again.contains(&step.sequence)
-                    && self.is_pending(step.sequence)
-                    && !turn
-                        .delivery
-                        .as_ref()
-                        .is_some_and(|delivery| delivery.interrupts(step.sequence))
-            })
-            .map(|step| step.sequence)
-            .collect()
-    }
-
     /// Whether the step is open, and not a member of a decided selection.
     fn is_pending(&self, sequence: u64) -> bool {
         self.open.get(&sequence).is_some_and(|step| {
@@ -687,27 +697,6 @@ impl<'a> Run<'a> {
                         .any(|selection| selection.contains(sequence))
             })
         })
-    }
-
-    /// A workflow that awaits the losing condition of a selection goes on once
-    /// it holds. Replay opens it again before that.
-    fn satisfy_losers(&mut self) -> Result<bool> {
-        let turn = self.turn()?;
-        let again: BTreeSet<u64> = turn
-            .commands
-            .iter()
-            .filter_map(|command| self.open_condition(command))
-            .collect();
-        let held: Vec<u64> = self
-            .open
-            .values()
-            .filter(|step| step.is_condition() && !again.contains(&step.sequence))
-            .map(|step| step.sequence)
-            .collect();
-        for sequence in &held {
-            self.end(*sequence, "ConditionWaitSatisfied", json!({}))?;
-        }
-        Ok(!held.is_empty())
     }
 
     // -- Signals and cancellation ------------------------------------------
@@ -729,6 +718,8 @@ impl<'a> Run<'a> {
             "arguments": arguments, "payload_codec": crate::DEFAULT_CODEC,
         });
         self.append("SignalReceived", payload.clone())?;
+        // Only `SignalReceived` has the arguments.
+        payload = json!({"signal_id": payload["signal_id"], "signal_name": name});
         let wait = self
             .open
             .values()

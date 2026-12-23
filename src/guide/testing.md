@@ -27,6 +27,10 @@ and the delays between retries take no time, and
 finishes at once, unless you say that it
 [never finishes](crate::testing::WorkflowEnvironment::activity_never_finishes).
 
+A failed activity is tried again as on a Server: as its policy says, or without a limit. If an
+activity without a limit fails 100 times in a row and nothing else can end the wait, the test
+fails and names the error.
+
 ### Signals and cancellation
 
 Say before the run what arrives, and when:
