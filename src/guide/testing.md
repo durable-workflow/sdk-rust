@@ -73,7 +73,8 @@ assert!(env.run_workflow("approval", ()).await.unwrap_err().is_cancellation());
 # }
 ```
 
-Signals and cancellations are for the next run only. If nothing ends a wait, the test fails
+A race of two steps that the Server doesn't support, such as a signal and a timer, fails the
+test and names the two. Signals and cancellations are for the next run only. If nothing ends a wait, the test fails
 and says what the workflow waits for.
 
 ### Child workflows

@@ -62,18 +62,84 @@ impl Step {
     fn is_condition(&self) -> bool {
         self.kind() == "open_condition_wait"
     }
+}
 
-    /// The step in the words of a message.
-    fn name(&self) -> String {
-        let text = |field: &str| self.command[field].as_str().unwrap_or_default();
-        match self.kind() {
-            "start_timer" => format!("a timer of {} s", self.command["delay_seconds"]),
-            "open_signal_wait" => format!("the signal {:?}", text("signal_name")),
-            "open_condition_wait" => format!("the condition {:?}", text("condition_key")),
-            "start_child_workflow" => format!("the child workflow {:?}", text("workflow_type")),
-            _ => format!("the activity {:?}", text("activity_type")),
+/// A command in the words of a message.
+fn name(command: &Value) -> String {
+    let text = |field: &str| command[field].as_str().unwrap_or_default();
+    match command["type"].as_str().unwrap_or_default() {
+        "start_timer" => format!("a timer of {} s", command["delay_seconds"]),
+        "open_signal_wait" => format!("the signal {:?}", text("signal_name")),
+        "open_condition_wait" => format!("the condition {:?}", text("condition_key")),
+        "start_child_workflow" => format!("the child workflow {:?}", text("workflow_type")),
+        "record_local_activity" => format!("the local activity {:?}", text("activity_type")),
+        _ => format!("the activity {:?}", text("activity_type")),
+    }
+}
+
+/// The members that a race can have on a Server, in either order. A group can
+/// only hold child workflows.
+const PAIRS: [(&str, &str); 9] = [
+    ("activity", "timer"),
+    ("child", "signal"),
+    ("child", "condition"),
+    ("group", "signal"),
+    ("group", "condition"),
+    ("signal", "signal"),
+    ("child", "timer"),
+    ("group", "timer"),
+    ("timer", "condition"),
+];
+
+/// Refuse a new race that a Server refuses, so that a test doesn't pass where
+/// the real run stands still.
+fn check_races(commands: &[Value]) -> Result<()> {
+    type Members = BTreeMap<u64, (&'static str, String)>;
+    let mut races: BTreeMap<&str, Members> = BTreeMap::new();
+    for command in commands {
+        let race = &command["parallel_group_path"][0];
+        if race["parallel_group_mode"] != "select" {
+            continue;
+        }
+        let kind = match command["type"].as_str().unwrap_or_default() {
+            "schedule_activity" => "activity",
+            "start_child_workflow" => "child",
+            "start_timer" => "timer",
+            "open_signal_wait" => "signal",
+            "open_condition_wait" => "condition",
+            _ => "other",
+        };
+        let group = race["selection_member_kind"] == "group";
+        let member = match (group, kind) {
+            (true, "child") => ("group", format!("a group with {}", name(command))),
+            (true, _) => ("other", format!("a group with {}", name(command))),
+            _ => (kind, name(command)),
+        };
+        races
+            .entry(race["parallel_group_id"].as_str().unwrap_or_default())
+            .or_default()
+            .entry(
+                race["selection_member_base_sequence"]
+                    .as_u64()
+                    .unwrap_or_default(),
+            )
+            .and_modify(|(found, _)| {
+                if member.0 == "other" {
+                    *found = "other";
+                }
+            })
+            .or_insert(member);
+    }
+    for members in races.into_values() {
+        let kinds: Vec<_> = members.values().map(|(kind, _)| *kind).collect();
+        let supported = matches!(kinds[..], [one, two]
+            if PAIRS.contains(&(one, two)) || PAIRS.contains(&(two, one)));
+        if !supported {
+            let names: Vec<_> = members.into_values().map(|(_, name)| name).collect();
+            return Err(TestingError::UnsupportedRace(names.join(" and ")).into());
         }
     }
+    Ok(())
 }
 
 /// A selection that no member has won yet.
@@ -202,6 +268,7 @@ impl<'a> Run<'a> {
         loop {
             budget.spend()?;
             let turn = self.turn()?;
+            check_races(&turn.commands)?;
             let mut waits = true;
             for command in turn.commands {
                 budget.spend()?;
@@ -814,7 +881,7 @@ impl<'a> Run<'a> {
     }
 
     fn waiting_for(&self) -> String {
-        let names: Vec<String> = self.open.values().map(Step::name).collect();
+        let names: Vec<String> = self.open.values().map(|step| name(&step.command)).collect();
         if names.is_empty() {
             "something".into()
         } else {

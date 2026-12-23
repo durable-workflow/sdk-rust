@@ -55,9 +55,14 @@ fn start() -> durable_workflow::jiff::Timestamp {
 }
 
 fn race(ctx: &WorkflowContext) -> impl Future<Output = Result<durable_workflow::SelectionResult>> {
+    let signals = ctx.clone();
+    let approved =
+        ParallelOperation::condition(ConditionWaitOptions::new("approved", "v1"), move || {
+            Ok(!signals.signals("approve")?.is_empty())
+        });
     ctx.select_keyed(vec![
         ("late", ParallelOperation::timer(HOUR)),
-        ("approved", ParallelOperation::signal("approve")),
+        ("approved", approved),
     ])
 }
 
@@ -191,15 +196,15 @@ async fn the_loser_of_a_race_can_be_awaited() {
         let won = ctx
             .select_keyed(vec![
                 ("paid", ParallelOperation::activity("charge", json!([]))),
-                ("shipped", ParallelOperation::activity("ship", json!([]))),
+                ("late", ParallelOperation::timer(MINUTE)),
             ])
             .await?;
         let other = won
-            .handle(&SelectionKey::Name("shipped".into()))
+            .handle(&SelectionKey::Name("late".into()))
             .unwrap()
             .await_result()
             .await?;
-        assert_eq!(other, ParallelResult::Activity(json!("ship done")));
+        assert_eq!(other, ParallelResult::Timer);
         Ok(json!(won.key))
     });
     assert_eq!(run(&mut env).await.unwrap(), json!("paid"));
@@ -556,11 +561,21 @@ async fn retried(
         let options = options.clone();
         async move {
             let started = ctx.replay_now()?;
-            let charge = ParallelOperation::activity_with_options("charge", options, json!([]));
-            let mut members = vec![("charge", charge)];
-            members.extend(race.map(|limit| ("limit", ParallelOperation::timer(limit))));
-            let won = ctx.select_keyed(members).await?;
-            Ok(json!([won.key, seconds(&ctx, started)?]))
+            let key = match race {
+                Some(limit) => {
+                    let charge =
+                        ParallelOperation::activity_with_options("charge", options, json!([]));
+                    let limit = ParallelOperation::timer(limit);
+                    let won = ctx.select_keyed(vec![("charge", charge), ("limit", limit)]);
+                    json!(won.await?.key)
+                }
+                None => {
+                    ctx.activity_with_options("charge", options, json!([]))
+                        .await?;
+                    json!("charge")
+                }
+            };
+            Ok(json!([key, seconds(&ctx, started)?]))
         }
     });
     let calls = Arc::new(Mutex::new(0));
@@ -624,4 +639,54 @@ async fn an_activity_that_only_fails_ends_the_test() {
             if activity == "charge" && message.contains("try later")),
         "{error}"
     );
+}
+
+#[tokio::test]
+async fn a_race_that_the_server_refuses_fails_the_test() {
+    type Member = fn() -> ParallelOperation;
+    let timer: Member = || ParallelOperation::timer(HOUR);
+    let signal: Member = || ParallelOperation::signal("approve");
+    let charge: Member = || ParallelOperation::activity("charge", json!([]));
+    let child: Member = || {
+        ParallelOperation::child_workflow("invoice", ChildWorkflowOptions::new("test"), json!([]))
+    };
+    let children: Member = || {
+        ParallelOperation::group(vec![ParallelOperation::child_workflow(
+            "invoice",
+            ChildWorkflowOptions::new("test"),
+            json!([]),
+        )])
+    };
+    let charges: Member =
+        || ParallelOperation::group(vec![ParallelOperation::activity("charge", json!([]))]);
+    for (members, refused) in [
+        (
+            [signal, timer],
+            Some("the signal \"approve\" and a timer of 3600 s"),
+        ),
+        (
+            [charge, charge],
+            Some("the activity \"charge\" and the activity \"charge\""),
+        ),
+        (
+            [timer, charges],
+            Some("a timer of 3600 s and a group with the activity \"charge\""),
+        ),
+        ([timer, charge], None),
+        ([child, signal], None),
+        ([children, timer], None),
+    ] {
+        let mut env = env(move |ctx| async move {
+            ctx.select(members.map(|member| member()).into()).await?;
+            Ok(Value::Null)
+        });
+        env.mock_child_workflow("invoice", |_| async { Ok(json!("sent")) });
+        match (run(&mut env).await, refused) {
+            (Ok(_), None) => {}
+            (Err(Error::Testing(TestingError::UnsupportedRace(names))), Some(expected)) => {
+                assert_eq!(names, expected);
+            }
+            (other, _) => panic!("{refused:?}: {other:?}"),
+        }
+    }
 }

@@ -73,6 +73,7 @@ worker.register_workflow("booking", |ctx, _input| async move {
 # let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
 # env.mock_activity("ledger.post", |_, _| async {
 #     Err(durable_workflow::ActivityError::new("ledger.unavailable", "not posted")
+#         .non_retryable(true)
 #         .with_source(durable_workflow::FailureCause::new("ledger.busy", "Storage busy"))
 #         .into())
 # });

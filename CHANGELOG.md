@@ -65,6 +65,9 @@ upgrade to 6.16.0 before.
   and the waits move the test's clock. If an activity fails 100 times in a row and nothing else
   can end the wait, the test fails with `TestingError::ActivityKeepsFailing`. A test that expects
   a failure needs `.non_retryable(true)` on its error, or a policy with a number.
+- `WorkflowEnvironment` refuses a race of two steps that the Server refuses, such as a signal and a
+  timer, with `TestingError::UnsupportedRace`. Before, such a test passed and the real run stood
+  still. Wait for the signal with a condition instead.
 - The client no longer asks the Server for its features before a call. Signal-with-start,
   requests to cancel a workflow, version usage and an update's outcome each save a request.
 - A Server built from source has version `0.0.0` and passes the worker's check.

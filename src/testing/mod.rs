@@ -29,6 +29,8 @@ pub enum TestingError {
         failures: usize,
         message: String,
     },
+    #[error("the Server can't race {0}; see the pairs that it supports: https://durable-workflow.com/docs/features/concurrency#selection-pairs")]
+    UnsupportedRace(String),
     #[error("the cleanup did not end in time: it still waits for {0}")]
     CleanupTimedOut(String),
     #[error("no mock for the child workflow {0:?}; add one with `mock_child_workflow`")]
