@@ -141,7 +141,7 @@ class AdvisoryCheckTest(unittest.TestCase):
             CHECKER.check({"Cargo.lock": CLEAN_LOCK}, post)
 
     def test_previously_accepted_chrono_advisory_fails(self) -> None:
-        pinned = "scripts/acceptance/command-keys/consumer/Cargo.lock"
+        pinned = "integrations/laravel/Cargo.lock"
         locks = {pinned: lock(("chrono", "0.4.45"))}
         failures = CHECKER.check(locks, osv({("chrono", "0.4.45"): ["RUSTSEC-2026-0543"]}))
         self.assertEqual(

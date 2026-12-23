@@ -24,10 +24,9 @@ must still match it. See `scripts/acceptance/installed-native/README.md`
 checks directly from `.github/workflows/ci.yml`.
 
 To qualify a published crate on a hosted runner, dispatch `Published Rust
-acceptance` with `crate_version`, the Native Server `server_index` digest,
+acceptance` with `crate_version`, the Server's `server_index` digest,
 `server_version` and `server_revision`. The workflow runs the same installed
-lifecycle and deadline harness and retains its sanitized summary. Leave the
-inputs blank to run the published command-key cohort.
+lifecycle and deadline harness and retains its sanitized summary.
 
 GitHub release notes come from the exact versioned CHANGELOG section selected by
 `release_package.py --release-notes VERSION`. The existing CommonMark validator
