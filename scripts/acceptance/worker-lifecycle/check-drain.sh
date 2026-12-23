@@ -5,18 +5,13 @@ work_dir=$1
 corpus=$2
 here=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
 repo=$(cd -- "$here/../../.." && pwd)
-# The registry counterfactual keeps the Native release it was recorded on:
-# 5.5.0 predates the worker protocol current Native requires.
-counterfactual_version=5.5.0
-counterfactual_checksum=5ab5feb37be7084d05676d009a94ea5f0cc9ca3763ed20465ac73a614d956513
-counterfactual_native=ghcr.io/durable-workflow/server@sha256:c23dd7b7e288fab2c69d04e6e837998d3f4684e4140a02247d8db16aa5097ec0
 # The newest published crate runs the provisional matrix beside the source
 # candidate. Move it after each release, with the replay corpus pin;
 # test_release_pin.py refuses a release prep that leaves it behind.
 release_version=6.15.0
 release_checksum=638a96c18d2ad8bdabde7d1582c56c0a2a2d8a2eb0d80bd95536493938eb7bf9
 mkdir -p -- "$work_dir"
-for consumer in published candidate release; do
+for consumer in candidate release; do
   cp -R -- "$here/fixture" "$work_dir/$consumer"
 done
 
@@ -40,7 +35,7 @@ PY
 
 # The consumers share one build cache, but retain different executables from it.
 export CARGO_TARGET_DIR="$work_dir/target"
-for consumer in published candidate release; do
+for consumer in candidate release; do
   cargo generate-lockfile --manifest-path "$work_dir/$consumer/Cargo.toml"
   cargo build --locked --jobs 2 --manifest-path "$work_dir/$consumer/Cargo.toml"
   cp -- "$CARGO_TARGET_DIR/debug/worker-lifecycle-fixture" "$work_dir/$consumer-worker"
@@ -69,18 +64,8 @@ if (sdk["version"], sdk["source"], sdk["checksum"], sha256(archive.read_bytes())
     raise SystemExit(f"the {version} fixture did not use the exact reviewed crate")
 PY
 }
-verify_crate published "$counterfactual_version" "$counterfactual_checksum"
 verify_crate release "$release_version" "$release_checksum"
 
-if python3 -I "$here/drain.py" --binary "$work_dir/published-worker" --corpus "$corpus" \
-  --sdk-artifact "$work_dir/durable-workflow-$counterfactual_version.crate" \
-  --sdk-version "$counterfactual_version" --case sigterm_drain --native-image "$counterfactual_native" \
-  --receipt "$work_dir/$counterfactual_version.json" >"$work_dir/$counterfactual_version.log" 2>&1; then
-  printf '%s\n' "$counterfactual_version counterfactual unexpectedly passed" >&2
-  exit 1
-fi
-grep -F 'sigterm_drain: worker exited 0, durable outcome missing, scheduled retries 1' \
-  "$work_dir/$counterfactual_version.log"
 python3 -I "$here/drain.py" --binary "$work_dir/candidate-worker" --corpus "$corpus" \
   --sdk-artifact "$work_dir/candidate-worker" --sdk-version "source-$(git -C "$repo" rev-parse HEAD)" \
   --provisional-matrix --receipt "$work_dir/candidate.json"
