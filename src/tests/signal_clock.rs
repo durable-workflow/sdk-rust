@@ -1,8 +1,7 @@
-//! The clock after a signal wait shows when the signal arrived, in a run that
-//! carries the marker (.github#957). A run without it keeps its old clock.
+//! The clock after a signal wait shows when the signal arrived (.github#957).
+//! A run that went on without the marker keeps its clock.
 
 use super::*;
-use crate::replay_clock::RECORDS_SIGNAL_CLOCK;
 use crate::testing::{WorkflowEnvironment, WorkflowHistory};
 
 const HOUR: u64 = 3600;
@@ -57,19 +56,6 @@ fn environment(steps: &'static [Step], signals: &[u64]) -> WorkflowEnvironment {
     environment
 }
 
-struct Recording;
-impl Recording {
-    fn set(on: bool) -> Self {
-        RECORDS_SIGNAL_CLOCK.with(|records| records.set(on));
-        Self
-    }
-}
-impl Drop for Recording {
-    fn drop(&mut self) {
-        RECORDS_SIGNAL_CLOCK.with(|records| records.set(false));
-    }
-}
-
 fn markers(history: &WorkflowHistory) -> usize {
     let is_marker = |event: &&HistoryEvent| event.payload["change_id"] == MARKER;
     history.events().iter().filter(is_marker).count()
@@ -78,9 +64,7 @@ fn markers(history: &WorkflowHistory) -> usize {
 async fn run(
     steps: &'static [Step],
     signals: &[u64],
-    records: bool,
 ) -> (Value, WorkflowHistory, WorkflowEnvironment) {
-    let _recording = Recording::set(records);
     let mut environment = environment(steps, signals);
     let result = environment.run_workflow("clock", json!({})).await.unwrap();
     let history = environment.last_history().unwrap().clone();
@@ -88,13 +72,12 @@ async fn run(
 }
 
 #[tokio::test]
-async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
+async fn the_clock_shows_when_the_signal_arrived() {
     let h = |hours: i64| hours * HOUR as i64;
     type Case = (
         &'static str,
         &'static [Step],
         &'static [u64],
-        Vec<i64>,
         Vec<i64>,
         usize,
     );
@@ -103,7 +86,6 @@ async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
             "one signal",
             &[Sleep(HOUR), Signal, Read],
             &[3 * HOUR],
-            vec![h(1)],
             vec![h(3)],
             1,
         ),
@@ -111,7 +93,6 @@ async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
             "no step before",
             &[Signal, Read],
             &[3 * HOUR],
-            vec![0],
             vec![h(3)],
             1,
         ),
@@ -120,14 +101,12 @@ async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
             &[Sleep(HOUR), Signal, Read],
             &[60],
             vec![h(1)],
-            vec![h(1)],
             0,
         ),
         (
             "the last of two waits",
             &[Sleep(HOUR), Signal, Signal, Read],
             &[2 * HOUR, 4 * HOUR],
-            vec![h(1)],
             vec![h(4)],
             1,
         ),
@@ -136,7 +115,6 @@ async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
             &[Sleep(HOUR), Signal, Read, Signal, Read],
             &[3 * HOUR, 9 * HOUR],
             // The first read sleeps, so the second wait starts later.
-            vec![h(1), h(4)],
             vec![h(3), h(9)],
             1,
         ),
@@ -145,7 +123,6 @@ async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
             &[Sleep(HOUR), Signal, Sleep(60), Read],
             &[3 * HOUR],
             vec![h(3) + 60],
-            vec![h(3) + 60],
             0,
         ),
         (
@@ -153,39 +130,17 @@ async fn a_run_with_the_marker_reads_when_its_signal_arrived() {
             &[Sleep(HOUR), SideEffect, Signal, Read],
             &[3 * HOUR],
             vec![-1],
-            vec![-1],
             0,
         ),
-        (
-            "no read",
-            &[Sleep(HOUR), Signal],
-            &[3 * HOUR],
-            vec![],
-            vec![],
-            0,
-        ),
+        ("no read", &[Sleep(HOUR), Signal], &[3 * HOUR], vec![], 0),
     ];
-    for (name, steps, signals, old, new, marked) in cases {
-        let (result, history, environment) = run(steps, signals, false).await;
+    for (name, steps, signals, reads, marked) in cases {
+        let (result, history, environment) = run(steps, signals).await;
         assert_eq!(
             (result, markers(&history)),
-            (json!(old), 0),
-            "{name}: this release"
+            (json!(reads), marked),
+            "{name}"
         );
-        environment.replay(&history).expect(name);
-        {
-            // A release that records the marker replays the run as it was.
-            let _recording = Recording::set(true);
-            environment.replay(&history).expect(name);
-        }
-
-        let (result, history, environment) = run(steps, signals, true).await;
-        assert_eq!(
-            (result, markers(&history)),
-            (json!(new), marked),
-            "{name}: a later release"
-        );
-        // This release goes on with that run.
         environment.replay(&history).expect(name);
     }
 }

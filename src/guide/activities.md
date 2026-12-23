@@ -67,9 +67,8 @@ let policy = ActivityRetryPolicy::new(9).exponential_backoff(
 # let _ = policy;
 ```
 
-The delays are recorded in the history. If you change them, an open run that is past this step
-no longer fits and fails its task with `activity_retry_policy_mismatch`. Use a
-[patch](crate::guide::versioning).
+You can change the policy and the timeouts while runs are open. The change applies to
+activities that start afterwards.
 
 Inside the activity, [`ctx.retry_info()`](crate::ActivityContext::retry_info) tells which
 attempt it is, and `is_last_configured_attempt()` whether another one can follow. It returns
