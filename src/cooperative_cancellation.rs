@@ -807,6 +807,9 @@ pub struct CancellationHistory {
     resolved_before_request: BTreeSet<u64>,
     failed_before_request: BTreeSet<u64>,
     selected_before_request: BTreeSet<(u64, u64)>,
+    /// What the workflow passed in a task that it had when the request came.
+    passed_since_request: BTreeSet<u64>,
+    selected_since_request: BTreeSet<(u64, u64)>,
 }
 
 impl CancellationHistory {
@@ -941,6 +944,8 @@ impl CancellationHistory {
             resolved_before_request: BTreeSet::new(),
             failed_before_request: BTreeSet::new(),
             selected_before_request: BTreeSet::new(),
+            passed_since_request: BTreeSet::new(),
+            selected_since_request: BTreeSet::new(),
         };
         let mut saw_request = false;
         for (index, event) in events.iter().enumerate() {
@@ -1145,7 +1150,23 @@ impl CancellationHistory {
                 }
             }
         }
+        for event in &events[state.request_index..] {
+            if ended_in_a_task(event) {
+                state
+                    .passed_since_request
+                    .extend(event.payload["sequence"].as_u64());
+            } else if race_won_by_condition(event) {
+                state.selected_since_request.extend(
+                    event.payload["selection_group_base_sequence"]
+                        .as_u64()
+                        .zip(event.payload["selection_group_size"].as_u64()),
+                );
+            }
+        }
         for (member, last) in last_openings {
+            if state.passed_since_request.contains(&last) {
+                state.passed_since_request.insert(member);
+            }
             if !state.resolved_before_request.contains(&last) {
                 state.resolved_before_request.remove(&member);
             }
@@ -1174,8 +1195,38 @@ impl CancellationHistory {
 
     /// Whether an unresolved authored call may deliver the pending request.
     pub fn eligible(&self, sequence: u64, span: u64) -> bool {
-        self.request.is_some() && self.delivery.is_none() && self.range_eligible(sequence, span)
+        self.request.is_some()
+            && self.delivery.is_none()
+            && self.range_eligible(sequence, span)
+            && !self.selected_since_request.contains(&(sequence, span))
+            && !(sequence..sequence + span).all(|sequence| {
+                self.resolved_before_request.contains(&sequence)
+                    || self.passed_since_request.contains(&sequence)
+            })
     }
+}
+
+/// Whether a step ended inside a workflow task: a condition that became true, or
+/// a local activity. The workflow had passed it when the task's commands were
+/// recorded, so a cancellation recorded before it belongs to the next call.
+pub(super) fn ended_in_a_task(event: &HistoryEvent) -> bool {
+    let outcome = matches!(
+        event.event_type.as_str(),
+        "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut"
+    );
+    event.event_type == "ConditionWaitSatisfied" || outcome && is_local_activity(event)
+}
+
+pub(super) fn is_local_activity(event: &HistoryEvent) -> bool {
+    [&event.payload, &event.payload["activity"]]
+        .iter()
+        .any(|activity| activity["local_activity"] == true || activity["execution_mode"] == "local")
+}
+
+/// The same for a race, which a condition won.
+pub(super) fn race_won_by_condition(event: &HistoryEvent) -> bool {
+    event.event_type == "SelectionResolved"
+        && event.payload["resolution_event_type"] == "ConditionWaitSatisfied"
 }
 
 impl WorkflowState {
@@ -1197,7 +1248,9 @@ impl WorkflowState {
         if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
             return Ok(false);
         }
-        self.assert_root_cancellation_membership()?;
+        if !self.outside_every_scope() {
+            return Ok(false);
+        }
         if self.cancellation_delivery_intent.is_some() {
             self.matched_recorded_pending = true;
             return Ok(true);
@@ -1219,15 +1272,18 @@ impl WorkflowState {
         Ok(true)
     }
 
-    fn assert_root_cancellation_membership(&self) -> Result<()> {
-        if self
-            .scope_delivery
+    fn outside_every_scope(&self) -> bool {
+        self.scope_delivery
             .as_ref()
-            .is_some_and(|replay| replay.active_scope != "root")
-        {
-            return Err(Error::CancellationScopeExecutionUnavailable);
+            .is_none_or(|replay| replay.active_scope == "root")
+    }
+
+    fn assert_root_cancellation_membership(&self) -> Result<()> {
+        if self.outside_every_scope() {
+            Ok(())
+        } else {
+            Err(Error::CancellationScopeExecutionUnavailable)
         }
-        Ok(())
     }
 
     /// Whether a call already chose where this task delivers a cancellation.
@@ -1255,11 +1311,7 @@ impl WorkflowState {
         // carries the run's cancellation into each unshielded scope as a
         // scope request (or records the scope's competing root), and the
         // run's own reaches the next call outside every scope.
-        if self
-            .scope_delivery
-            .as_ref()
-            .is_some_and(|replay| replay.active_scope != "root")
-        {
+        if !self.outside_every_scope() {
             return Ok(false);
         }
         // Group leaves validate their recorded calls before the enclosing

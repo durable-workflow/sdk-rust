@@ -100,6 +100,12 @@ upgrade to 6.16.0 before.
   - Another workflow ID of a child, or another key or predicate identity of a condition, still
     stops the run: that is another child or another condition. Put such a change behind
     `ctx.patched`.
+- A cancelled run could stand still instead of cleaning up:
+  - when the cancellation arrived while a worker had the task in which a condition became true.
+    The condition now counts as passed, also as the winner of a race, and the next step gets the
+    cancellation. The same goes for a local activity.
+  - when a race or a group was open in a shielded scope. It now goes on, and the first step
+    outside of the scope gets the cancellation.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
   reads the clock before its first step sees the same time as in the run itself. It could be a
   millisecond off.

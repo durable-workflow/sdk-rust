@@ -1,0 +1,97 @@
+//! Where the worker delivers a cancellation that arrived while it held the task
+//! in which a condition became true, and what its cleanup sends then. The
+//! histories were recorded live. `tests/continued_runs.rs` replays them whole.
+
+use super::*;
+use crate::testing::WorkflowHistory;
+
+#[path = "../../tests/continued_runs/mod.rs"]
+mod workflows;
+
+fn decide(name: &str, end: impl Fn(&[HistoryEvent]) -> usize) -> WorkflowTaskDecision {
+    let path = format!(
+        "{}/tests/fixtures/continued-runs/{name}.json",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let export: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+    let mut task = WorkflowHistory::from_export(export).unwrap().into_task();
+    for event in &mut task.history_events {
+        // The worker API names each event's namespace; an export doesn't.
+        event.raw.insert("namespace".into(), json!("default"));
+    }
+    task.lease_owner = Some("worker".into());
+    task.workflow_task_attempt = 1;
+    task.history_events.truncate(end(&task.history_events));
+    let request = task
+        .history_events
+        .iter()
+        .find(|event| event.event_type == "CooperativeCancellationRequested")
+        .unwrap();
+    let mut observation = request.payload["cancellation"].clone();
+    observation["history_refresh_page_token"] = json!("page");
+    let observation = CancellationRequest::from_observation(&observation).unwrap();
+    let worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+    workflows::register(worker, false)
+        .execute_workflow_task_decision_with_cancellation(task, Some(&observation))
+        .unwrap()
+}
+
+/// The end of the task before the delivery, which also cancels the timers.
+fn undelivered(events: &[HistoryEvent]) -> usize {
+    let delivery = events.iter().position(|event| {
+        matches!(
+            event.event_type.as_str(),
+            "CooperativeCancellationDelivered" | "CancellationScopeDeliveryPrepared"
+        )
+    });
+    let before = &events[..delivery.unwrap()];
+    let last = before
+        .iter()
+        .rposition(|event| event.event_type != "TimerCancelled");
+    last.unwrap() + 1
+}
+
+#[test]
+fn the_step_after_a_true_condition_takes_the_cancellation() {
+    use CancellationCallKind::{Parallel, Timer};
+    for (name, sequence, kind) in [
+        ("held-alone", 2, Timer),
+        ("held-race", 3, Timer),
+        ("held-scope", 3, Timer),
+        ("held-scope-race", 4, Timer),
+        ("reopened-race-held", 4, Timer),
+        ("reopened-group-held", 4, Timer),
+        ("reopened-scope-race-held", 5, Timer),
+        ("reopened-race", 1, Parallel),
+        ("reopened-scope-race", 2, Parallel),
+        ("shielded-race", 5, Timer),
+    ] {
+        let decision = decide(name, undelivered);
+        let delivery = decision.cancellation_delivery.or(decision
+            .cancellation_scope_delivery
+            .map(|scope| scope.boundary));
+        let delivery = delivery.unwrap_or_else(|| panic!("{name}: no delivery"));
+        assert_eq!(
+            (delivery.sequence, delivery.call_kind),
+            (sequence, kind),
+            "{name}"
+        );
+    }
+}
+
+/// The race took three sequences, because Server 3.76.0 opened its condition
+/// again. The cleanup counts on from there.
+#[test]
+fn the_cleanup_counts_on_after_a_condition_that_opened_again() {
+    let decision = decide("reopened-race", |events| {
+        let delivered = "CooperativeCancellationDelivered";
+        let position = events
+            .iter()
+            .position(|event| event.event_type == delivered);
+        position.unwrap() + 1
+    });
+    assert_eq!(
+        decision.commands[1],
+        json!({"type":"resolve_condition_wait","sequence":4})
+    );
+}

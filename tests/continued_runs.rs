@@ -1,5 +1,5 @@
-//! Runs that Server 3.76.0 recorded in part, continued by this SDK. The first
-//! two are shared with the other SDKs: `conformance/continued-runs` in
+//! Runs that go on after an upgrade or with changed code, and cancelled ones.
+//! `scope-after-signal` and `changed-options` are shared with the other SDKs: `conformance/continued-runs` in
 //! `durable-workflow/.github` describes them.
 //!
 //! Delete a file here once the Server that recorded it is older than the
@@ -59,5 +59,31 @@ fn changed_options_of_activities_children_timers_and_scopes() {
 fn changed_options_of_conditions_races_and_groups() {
     for changed in [false, true] {
         continues("changed-waits", &[4, 8, 13, 18, 21, 22], 24, changed);
+    }
+}
+
+#[test]
+fn cancelled_runs_clean_up_again() {
+    for name in [
+        "held-alone",
+        "held-race",
+        "held-scope",
+        "held-scope-race",
+        "shielded-race",
+        "shielded-group",
+        "reopened-race",
+        "reopened-race-held",
+        "reopened-group-held",
+        "reopened-scope-race",
+        "reopened-scope-race-held",
+    ] {
+        let last = replay(name, usize::MAX, false);
+        assert!(last.completed, "{name}");
+        let commands: Vec<_> = last
+            .commands
+            .iter()
+            .map(|command| &command["type"])
+            .collect();
+        assert_eq!(commands, ["complete_workflow"], "{name}");
     }
 }

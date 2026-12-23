@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::cancellation_scope_history::{
-    boundary_scope_states, CommittedCancellationScopeHistory, ScopeBoundary,
+    boundary_scope_states, CommittedCancellationScopeHistory, ScopeBoundary, ScopeRequest,
 };
+use crate::cooperative_cancellation::{ended_in_a_task, is_local_activity, race_won_by_condition};
 use crate::wire_time::Timestamp;
 
 /// A cancellation scope's cancellation, raised at the scope call the workflow
@@ -252,12 +253,7 @@ impl ScopeReplay {
                             .is_some_and(|sequence| boundary.interrupts(sequence))
                     })
                     .all(|event| match event.event_type.as_str() {
-                        "ActivityScheduled" => {
-                            event.payload["local_activity"] != true
-                                && event.payload["execution_mode"] != "local"
-                                && event.payload["activity"]["local_activity"] != true
-                                && event.payload["activity"]["execution_mode"] != "local"
-                        }
+                        "ActivityScheduled" => !is_local_activity(event),
                         _ => true,
                     })
             } else if boundary.call_kind == CancellationCallKind::SelectionHandle {
@@ -281,10 +277,7 @@ impl ScopeReplay {
                     && durable_event_sequence(event)
                         .and_then(|sequence| tree.memberships.get(&sequence))
                         .is_some_and(|scope| states.contains_key(scope))
-                    && (event.payload["local_activity"] == true
-                        || event.payload["execution_mode"] == "local"
-                        || event.payload["activity"]["local_activity"] == true
-                        || event.payload["activity"]["execution_mode"] == "local")
+                    && is_local_activity(event)
                 {
                     return Err(Error::CancellationScopeExecutionUnavailable);
                 }
@@ -507,19 +500,13 @@ impl WorkflowState {
         }
         let span = descriptors.len() as u64;
         let resolved = |sequence| {
-            self.history_events
-                .iter()
-                .take(request.history_index)
-                .any(|event| {
-                    durable_event_sequence(event) == Some(sequence)
-                        && scope_operation_terminal(&event.event_type)
-                })
+            self.ended_before(sequence, &request) || self.passed_since(sequence, &request)
         };
         if (sequence..sequence + span).all(resolved)
             || descriptors[0]
                 .group_path
                 .first()
-                .is_some_and(|group| self.group_ended_before(group, request.history_index))
+                .is_some_and(|group| self.group_ended_before(group, &request))
         {
             return Ok(false);
         }
@@ -565,33 +552,68 @@ impl WorkflowState {
         Ok(true)
     }
 
-    /// Whether the workflow left this group before history's entry `index`,
+    fn ended_before(&self, sequence: u64, request: &ScopeRequest) -> bool {
+        self.history_events
+            .iter()
+            .take(request.history_index)
+            .any(|event| {
+                durable_event_sequence(event) == Some(sequence)
+                    && scope_operation_terminal(&event.event_type)
+            })
+    }
+
+    /// Whether the task that the worker had when the request came went on past
+    /// this step. A delivery that is already prepared keeps its place.
+    fn passed_since(&self, sequence: u64, request: &ScopeRequest) -> bool {
+        !self.scope_is_prepared(request)
+            && self.history_events.iter().any(|event| {
+                durable_event_sequence(event) == Some(sequence) && ended_in_a_task(event)
+            })
+    }
+
+    fn scope_is_prepared(&self, request: &ScopeRequest) -> bool {
+        self.scope_delivery.as_ref().is_some_and(|replay| {
+            replay
+                .canonical
+                .preparations
+                .contains_key(request.context.scope_id())
+        })
+    }
+
+    /// Whether the workflow left this group before the scope was cancelled,
     /// although some members were still open: a selection had its winner, or a
     /// failed member had ended an ordinary group. A later cancellation is then
     /// delivered at the call the workflow waits for now.
-    fn group_ended_before(&self, group: &ParallelGroupMetadata, index: usize) -> bool {
+    fn group_ended_before(&self, group: &ParallelGroupMetadata, request: &ScopeRequest) -> bool {
         let base = group.parallel_group_base_sequence;
         let selection = group.parallel_group_id.starts_with("select-calls:");
         let size = group.parallel_group_size as u64;
         let settles = !selection && self.recorded_parallel_policies.settles_within(base, size);
-        self.history_events.iter().take(index).any(|event| {
-            if selection {
-                return event.event_type == "SelectionResolved"
-                    && event.payload["selection_group_base_sequence"].as_u64() == Some(base);
-            }
-            !settles
-                && matches!(
-                    event.event_type.as_str(),
-                    "ActivityFailed"
-                        | "ActivityCancelled"
-                        | "ActivityTimedOut"
-                        | "ChildRunFailed"
-                        | "ChildRunCancelled"
-                        | "ChildRunTerminated"
-                )
-                && durable_event_sequence(event)
-                    .is_some_and(|sequence| sequence >= base && sequence - base < size)
-        })
+        let prepared = self.scope_is_prepared(request);
+        self.history_events
+            .iter()
+            .enumerate()
+            .any(|(index, event)| {
+                let earlier = index < request.history_index;
+                if selection {
+                    return event.event_type == "SelectionResolved"
+                        && (earlier || !prepared && race_won_by_condition(event))
+                        && event.payload["selection_group_base_sequence"].as_u64() == Some(base);
+                }
+                earlier
+                    && !settles
+                    && matches!(
+                        event.event_type.as_str(),
+                        "ActivityFailed"
+                            | "ActivityCancelled"
+                            | "ActivityTimedOut"
+                            | "ChildRunFailed"
+                            | "ChildRunCancelled"
+                            | "ChildRunTerminated"
+                    )
+                    && durable_event_sequence(event)
+                        .is_some_and(|sequence| sequence >= base && sequence - base < size)
+            })
     }
 
     /// Leave the selection at `base` behind. A winner that was recorded while
@@ -719,35 +741,11 @@ impl WorkflowState {
             }
             return Ok(prepared_here);
         }
-        if self
-            .history_events
-            .iter()
-            .take(request.history_index)
-            .any(|event| {
-                durable_event_sequence(event) == Some(sequence)
-                    && matches!(
-                        event.event_type.as_str(),
-                        "ActivityCompleted"
-                            | "ActivityFailed"
-                            | "ActivityCancelled"
-                            | "ActivityTimedOut"
-                            | "TimerFired"
-                            | "TimerCancelled"
-                            | "ConditionWaitSatisfied"
-                            | "ConditionWaitTimedOut"
-                            | "SignalApplied"
-                            | "ChildRunCompleted"
-                            | "ChildRunFailed"
-                            | "ChildRunCancelled"
-                            | "ChildRunTerminated"
-                    )
-            })
-        {
-            return Ok(false);
-        }
-        if path
-            .first()
-            .is_some_and(|group| self.group_ended_before(group, request.history_index))
+        if self.ended_before(sequence, request)
+            || self.passed_since(sequence, request)
+            || path
+                .first()
+                .is_some_and(|group| self.group_ended_before(group, request))
         {
             return Ok(false);
         }

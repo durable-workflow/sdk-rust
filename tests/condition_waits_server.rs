@@ -15,8 +15,10 @@ use condition_waits::{register, Differences, WORKFLOW_TYPE};
 const CLEANUP: &str = "corpus.condition-cleanup";
 const LOSERS: &str = "corpus.ended-losers";
 
-/// The runs whose task a worker has held once while their condition was true.
+/// The runs whose task a worker holds, because their condition is true, and
+/// those whose cancellation is in, so that the worker goes on.
 static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
+static CANCELLED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 fn client() -> Client {
     Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
@@ -32,16 +34,20 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
     let differences = register(&mut worker);
     worker.register_workflow(CLEANUP, |ctx, input| async move {
         let kind = input[0].as_str().unwrap().to_owned();
-        let held = kind.starts_with("held").then(|| input[1].to_string());
+        let held = kind
+            .starts_with("held")
+            .then(|| input[1].as_str().unwrap().to_owned());
         let votes = || {
             let (ctx, held) = (ctx.clone(), held.clone());
             let voted = move || {
                 let voted = !ctx.signals("vote")?.is_empty();
                 if let Some(run) = held.clone().filter(|_| voted) {
-                    if HELD.lock().unwrap().insert(run) {
-                        // The cancellation arrives while the worker has the task.
-                        std::thread::sleep(Duration::from_secs(3));
-                    }
+                    HELD.lock().unwrap().insert(run.clone());
+                    tokio::task::block_in_place(|| {
+                        while !CANCELLED.lock().unwrap().contains(&run) {
+                            std::thread::sleep(Duration::from_millis(50));
+                        }
+                    });
                 }
                 Ok(voted)
             };
@@ -49,8 +55,13 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         };
         let day = Duration::from_secs(86_400);
         let members = || vec![votes(), ParallelOperation::timer(day)];
-        let scope = match kind.contains("scope") {
-            true => ctx.open_cancellation_scope(false).await?.context().clone(),
+        let shielded = kind.starts_with("shielded");
+        let scope = match shielded || kind.contains("scope") {
+            true => ctx
+                .open_cancellation_scope(shielded)
+                .await?
+                .context()
+                .clone(),
             false => ctx.clone(),
         };
         let stopped = match kind.as_str() {
@@ -85,6 +96,19 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
                 assert_eq!(won.index, 0);
                 scope.sleep(day).await
             }
+            // The shielded scope goes on. The cancellation ends the next step
+            // outside.
+            "shielded-race" | "shielded-group" => {
+                let last = ParallelOperation::timer(Duration::from_secs(5));
+                if kind == "shielded-race" {
+                    scope.select(vec![votes(), last]).await?;
+                } else {
+                    let first = ParallelOperation::timer(Duration::from_secs(1));
+                    scope.parallel(vec![first, last]).await?;
+                }
+                scope.activity("slow", json!([])).await?;
+                ctx.sleep(day).await
+            }
             _ => ctx.sleep(day).await,
         };
         assert!(
@@ -112,7 +136,7 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         let child = ChildWorkflowOptions::new(&task_queue);
         async move {
             let timer = |seconds| ParallelOperation::timer(Duration::from_secs(seconds));
-            let members = match input.as_str().unwrap() {
+            let members = match input[0].as_str().unwrap() {
                 "activity" => vec![timer(1), ParallelOperation::activity("slow", json!([]))],
                 "child" => vec![
                     timer(1),
@@ -325,6 +349,14 @@ async fn a_condition_that_became_true_counts_before_a_cancellation() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated Server 3.77.0 or later"]
+async fn a_race_or_group_in_a_shielded_scope_goes_on_after_a_cancellation() {
+    for case in ["shielded-race", "shielded-group"] {
+        cancel(case).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server 3.77.0 or later"]
 async fn cancelling_a_loser_that_has_ended_sends_nothing() {
     let client = client();
     let queue = format!("ended-losers-{}", durable_workflow::Uuid::new_v4());
@@ -333,7 +365,7 @@ async fn cancelling_a_loser_that_has_ended_sends_nothing() {
     let cases = ["activity", "child", "timer"];
     for case in cases {
         client
-            .start_workflow(LOSERS, &queue, &id(case), json!(case))
+            .start_workflow(LOSERS, &queue, &id(case), json!([case]))
             .await
             .unwrap();
     }
@@ -378,11 +410,18 @@ async fn cancel(case: &str) {
     if held || case.starts_with("after") {
         handle.signal("vote", json!([])).await.unwrap();
     }
-    sleep(Duration::from_millis(if held { 1500 } else { 2500 })).await;
+    if held {
+        while !HELD.lock().unwrap().contains(&queue) {
+            sleep(Duration::from_millis(50)).await;
+        }
+    } else {
+        sleep(Duration::from_millis(2500)).await;
+    }
     client
         .request_workflow_cancellation(&queue, CooperativeCancellationOptions::new())
         .await
         .unwrap();
+    CANCELLED.lock().unwrap().insert(queue.clone());
     let ended = handle.result(WorkflowResultOptions::default()).await;
     assert!(
         matches!(ended, Err(Error::WorkflowCancelled(_))),
@@ -395,6 +434,7 @@ async fn cancel(case: &str) {
         .unwrap()
         .iter()
         .filter(|event| event["type"] == "ActivityCompleted")
+        .filter(|event| event["payload"]["activity_type"] == "echo")
         .count();
     assert_eq!(released, 1, "{case}");
     if held {

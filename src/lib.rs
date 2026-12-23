@@ -23502,13 +23502,7 @@ impl WorkflowState {
     fn max_recorded_sequence(&self) -> u64 {
         self.recorded_commands
             .iter()
-            .map(|command| match command {
-                RecordedCommand::ConditionWait {
-                    sequence_to_resolve,
-                    ..
-                } => *sequence_to_resolve,
-                command => command.sequence(),
-            })
+            .map(last_sequence)
             // An update handler's scope request isn't a step of the workflow
             // code, but it took a sequence all the same.
             .chain(update_scope::update_request_sequences(&self.history_events))
@@ -23521,6 +23515,22 @@ impl WorkflowState {
         self.max_recorded_sequence()
             .checked_add(steps(&self.commands))?
             .checked_add(1)
+    }
+}
+
+/// The last sequence that a step took. A condition that Server 3.76.0 opened
+/// again took more than one, also if a cancellation ended it then.
+fn last_sequence(command: &RecordedCommand) -> u64 {
+    match command {
+        RecordedCommand::ConditionWait {
+            sequence_to_resolve,
+            ..
+        } => *sequence_to_resolve,
+        RecordedCommand::CancellationBoundary {
+            original: Some(original),
+            ..
+        } => last_sequence(original),
+        command => command.sequence(),
     }
 }
 
@@ -24712,6 +24722,10 @@ fn value_as_u64(value: &Value) -> Option<u64> {
         .or_else(|| value.as_str().and_then(|value| value.parse().ok()))
 }
 
+// Tests in here share workflows with the integration tests.
+#[cfg(test)]
+extern crate self as durable_workflow;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -24750,6 +24764,7 @@ mod tests {
     mod namespaces;
     mod nexus;
     mod observation_side_effect;
+    mod passed_before_a_cancellation;
     mod path_segments;
     mod payload_decode_recovery;
     #[cfg(feature = "payload-protection")]
