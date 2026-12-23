@@ -6,7 +6,7 @@ held poll reply, lease expiry, a worker's fenced release, a late report refusal,
 and canonical cancellation. The runner uses the shared receipt
 validator at durable-workflow/.github commit
 `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` and starts a disposable published
-Native 3.57.0 container by its image index. It reads the release from
+Native 3.76.0 container by its image index. It reads the release from
 `/api/cluster/info`, and records original attempt identity, callback count,
 durable outcomes and elapsed time.
 
@@ -17,9 +17,8 @@ fresh worker loads that history. The receipt includes all four observations and
 requires one accepted activity report with no scheduled retry.
 
 The credential-free Worker lifecycle workflow calls `check-drain.sh`. It
-builds the exact registry counterfactual, the source candidate and the newest
-published crate (6.15.0), checks both registry crates against their lockfiles,
-then retains the results with the run. The candidate and the published crate
+builds the source candidate and the newest published crate (6.15.0), checks the
+published crate against its lockfile, then retains the results with the run. The candidate and the published crate
 both run with `--provisional-matrix`: `drain.py` refuses unless the worker
 negotiates provisional delivery, and `check-drain.sh` checks each receipt again
 with the shared validator's `check_receipts.py --provisional-matrix`.
@@ -32,21 +31,17 @@ retained receipt name in `.github/workflows/worker-lifecycle.yml`.
 `test_release_pin.py`, which CI runs on every pull request, fails a release
 prep that would leave it behind the newest earlier release.
 
-Build the fixture consumer with Rust 1.89. The fixture manifest pins 5.5.0
-for the published counterfactual. To test the candidate, copy `fixture/`
-to a scratch directory and replace the registry dependency with a path to
-the SDK checkout. Use separate target directories for the two executables.
+Build the fixture consumer with Rust 1.89. Copy `fixture/` to a scratch
+directory and replace its registry dependency with the release to test, or
+with a path to the SDK checkout. Use separate target directories for the two executables.
 
 ```sh
 cargo +1.89.0 build --manifest-path fixture/Cargo.toml --jobs 2
 python3 drain.py --binary fixture/target/debug/worker-lifecycle-fixture \
   --corpus "$CORPUS_CHECKOUT" --sdk-artifact "$SDK_ARCHIVE" \
-  --sdk-version 5.5.0 --case sigterm_drain --receipt worker-lifecycle.json
+  --sdk-version 6.15.0 --case sigterm_drain --receipt worker-lifecycle.json
 ```
 
-On 5.5.0 the held activity is retried after SIGTERM and the command fails.
-5.5.0 predates the worker protocol current Native requires, so `check-drain.sh`
-runs it on the Native 3.35.0 index it was recorded on (`--native-image`).
 For the source candidate, pass the candidate executable as `--sdk-artifact`
 and append `-source` to its version. The default runs the two drain cells.
 Use `--full-matrix` to run all seven against a disposable Native configured
