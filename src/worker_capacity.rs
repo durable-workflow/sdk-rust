@@ -223,6 +223,7 @@ impl Worker {
             lanes.push(async move {
                 let mut outage = crate::Outage::default();
                 while !stop.load(Ordering::SeqCst) {
+                    outage.registration = worker.registrations.current();
                     // Boxed like `run_once`: a lane's poll and settlement
                     // state stays off the stack of every lane's poll.
                     let poll = async {
@@ -266,7 +267,7 @@ impl Worker {
                             // running worker; anything else does.
                             if !worker.outlive_transient(&error, &mut outage, &stop).await {
                                 stop.store(true, Ordering::SeqCst);
-                                return Err(error);
+                                return Err(outage.refused.take().unwrap_or(error));
                             }
                         }
                         _ => outage.reset(),

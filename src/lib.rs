@@ -61,6 +61,7 @@ mod constructors;
 mod query_authority;
 mod raw_request;
 mod refused_token;
+mod register_again;
 mod replay_clock;
 mod run_activities;
 mod runtime_payloads;
@@ -8588,6 +8589,10 @@ impl OutageLog {
 pub(crate) struct Outage {
     pub(crate) failures: u32,
     log: OutageLog,
+    /// The registration under which the lane sent its request.
+    pub(crate) registration: u64,
+    /// Why the Server refused to register the worker again.
+    pub(crate) refused: Option<Error>,
 }
 
 impl Outage {
@@ -10761,6 +10766,7 @@ pub struct Worker {
     argument_check: Option<argument_comparison::Check>,
     run_stop: Option<Arc<AtomicBool>>,
     drain_deadline: Option<Arc<OnceLock<tokio::time::Instant>>>,
+    registrations: Arc<register_again::Registrations>,
     /// Set before `run_stop` when the worker stops but the Server still takes
     /// the results of the activities it runs.
     finish_activities: Arc<AtomicBool>,
@@ -10841,6 +10847,7 @@ impl Worker {
             argument_check: None,
             run_stop: None,
             drain_deadline: None,
+            registrations: Default::default(),
             finish_activities: Arc::default(),
             graceful_stop: Arc::default(),
             lane_activity: Default::default(),
@@ -12033,17 +12040,11 @@ impl Worker {
     pub async fn register(&self) -> Result<RegisterWorkerResponse> {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
-        self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
-        *self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
+        if !self.registrations.renewing() {
+            self.forget_registration()?;
+        }
         let staged_offer = self.discover_staged_workflow_patches().await?;
         let group_policies = self.discover_parallel_group_policies().await?;
-        self.nexus_registration_confirmed
-            .store(false, Ordering::SeqCst);
-        self.query_authority_confirmed
-            .store(false, Ordering::SeqCst);
         if self.nexus_cooperative_cancellation_enabled {
             let info: Value = self
                 .client
@@ -12088,20 +12089,12 @@ impl Worker {
                 ));
             }
         }
-        self.update_validation_confirmed
-            .store(false, Ordering::SeqCst);
         if self.worker_needs_update_validation() {
             self.require_update_validation_support().await?;
         }
-        self.sticky_registration_confirmed
-            .store(false, Ordering::SeqCst);
-        self.session_registration_confirmed
-            .store(false, Ordering::SeqCst);
         for capability in &self.resource_capabilities {
             worker_session::validate_resource_capability(capability)?;
         }
-        self.local_registration_confirmed
-            .store(false, Ordering::SeqCst);
         if self.client.local_activities_enabled && self.cooperative_cancellation_enabled {
             return Err(Error::CooperativeCancellationUnavailable(
                 "inline local activities cannot advertise prepared local supervision; use a separate ordinary worker for inline local callbacks".into(),
@@ -12142,12 +12135,6 @@ impl Worker {
             );
         }
 
-        self.cooperative_registration_confirmed
-            .store(false, Ordering::SeqCst);
-        *self
-            .cancellation_scopes
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
         #[cfg(feature = "telemetry")]
         if self
             .telemetry
@@ -12318,6 +12305,33 @@ impl Worker {
             Ordering::SeqCst,
         );
         Ok(response)
+    }
+
+    /// Until the Server confirms a registration, the worker uses nothing that
+    /// has to be negotiated. A running worker that registers again keeps what
+    /// was confirmed before, because its other lanes go on meanwhile.
+    fn forget_registration(&self) -> Result<()> {
+        self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
+        for confirmed in [
+            &self.nexus_registration_confirmed,
+            &self.query_authority_confirmed,
+            &self.update_validation_confirmed,
+            &self.sticky_registration_confirmed,
+            &self.session_registration_confirmed,
+            &self.local_registration_confirmed,
+            &self.cooperative_registration_confirmed,
+        ] {
+            confirmed.store(false, Ordering::SeqCst);
+        }
+        *self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
+        *self
+            .cancellation_scopes
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
+        Ok(())
     }
 
     async fn discover_staged_workflow_patches(
@@ -12549,11 +12563,6 @@ impl Worker {
             refused.accept_registration();
         }
         let registered_worker_id = registration.worker_id.clone();
-        let staged_registration = self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .clone();
         let primary = self
             .run_registered_until(stop, registration, on_registered)
             .await;
@@ -12574,6 +12583,17 @@ impl Worker {
         if let Ok(mut registration) = self.activity_delivery_registration.lock() {
             *registration = None;
         }
+        if self.registrations.refused() {
+            // There is no registration to end.
+            self.client.clear_sticky_cache()?;
+            return primary;
+        }
+        // The worker can have registered again since it started.
+        let staged_registration = self
+            .staged_registration
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .clone();
         let deregistration = self
             .client
             .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref());
@@ -12674,6 +12694,7 @@ impl Worker {
                     break;
                 }
                 _ = &mut heartbeat => {
+                    let seen = self.registrations.current();
                     let result = self.retry_worker_operation(|| {
                         self.client.heartbeat_worker_with_sessions(
                             &self.worker_id,
@@ -12703,6 +12724,15 @@ impl Worker {
                         }
                         Ok(None) => break,
                         Err(error) => {
+                            let error = if register_again::unknown(&error) {
+                                match self.register_again(seen, &stop).await {
+                                    // A stop, or a refusal that a lane reports.
+                                    Ok(_) => continue,
+                                    Err(refusal) => refusal,
+                                }
+                            } else {
+                                error
+                            };
                             self.log_fatal_failure(
                                 &error,
                                 "worker stopping: heartbeat failed with a non-retryable failure",
@@ -13594,6 +13624,11 @@ impl Worker {
                     self.lane_activity.settled();
                     return Ok(ActivitySettlement::Recorded);
                 }
+                Err(error) if register_again::activity_unknown(&error) => {
+                    self.log_unknown_activity(task_id);
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Closed);
+                }
                 Err(error) if activity_task_rejection_is_final(&error) => {
                     self.lane_activity.settled();
                     return Ok(ActivitySettlement::Closed);
@@ -13835,6 +13870,9 @@ impl Worker {
             return Ok(ManagedPollOutcome::Stop);
         }
         let Some(task) = response.task else {
+            if response.poll_status.as_deref() == Some("stale_worker_registration") {
+                register_again::wait_after_stale_query_poll(self.run_stop.as_deref()).await;
+            }
             return Ok(ManagedPollOutcome::Idle);
         };
 
@@ -14018,6 +14056,7 @@ impl Worker {
     async fn poll_queries_until_stopped(self, stop: Arc<AtomicBool>) -> Result<()> {
         let mut outage = Outage::default();
         while !stop.load(Ordering::SeqCst) {
+            outage.registration = self.registrations.current();
             let outcome = tokio::select! {
                 biased;
                 _ = self.wait_for_poller_drain_end(&stop, false) => break,
@@ -14032,7 +14071,7 @@ impl Worker {
                 Err(error) => {
                     if !self.outlive_transient(&error, &mut outage, &stop).await {
                         stop.store(true, Ordering::SeqCst);
-                        return Err(error);
+                        return Err(outage.refused.take().unwrap_or(error));
                     }
                 }
                 _ => outage.reset(),
@@ -14046,9 +14085,10 @@ impl Worker {
     /// recovery or retries are disabled.
     pub(crate) fn outlives(&self, error: &Error) -> bool {
         self.run_stop.is_some()
-            && self.recover_transient_outages
-            && self.retry_policy.max_retries > 0
-            && self.client.outlasts(error)
+            && (register_again::unknown(error)
+                || self.recover_transient_outages
+                    && self.retry_policy.max_retries > 0
+                    && self.client.outlasts(error))
     }
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {
@@ -14089,6 +14129,25 @@ impl Worker {
             self.log_fatal_failure(error, "worker stopping on a non-retryable failure");
             return false;
         }
+        if register_again::unknown(error) {
+            return match self.register_again(outage.registration, stop).await {
+                Ok(registered) => registered,
+                Err(refusal) => {
+                    self.log_fatal_failure(
+                        &refusal,
+                        "worker stopping: the Server refused to register it again",
+                    );
+                    outage.refused = Some(refusal);
+                    false
+                }
+            };
+        }
+        self.wait_out(error, outage, stop).await
+    }
+
+    /// Waits before the next attempt after a transient failure. Returns
+    /// `false` if the worker stops meanwhile.
+    async fn wait_out(&self, error: &Error, outage: &mut Outage, stop: &AtomicBool) -> bool {
         outage.failures = outage.failures.saturating_add(1);
         outage.log.report(&self.worker_id, &self.task_queue, error);
         let delay = self

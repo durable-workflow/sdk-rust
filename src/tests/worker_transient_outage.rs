@@ -539,7 +539,11 @@ fn a_continuing_outage_escalates_to_error_at_one_minute_then_every_five() {
     assert_eq!(log.failed(at(600)), None);
     assert_eq!(log.failed(at(660)), Some(Duration::from_secs(660)));
     // A success resets it: the next outage waits a full minute again.
-    let mut outage = Outage { failures: 7, log };
+    let mut outage = Outage {
+        failures: 7,
+        log,
+        ..Outage::default()
+    };
     outage.reset();
     assert_eq!(outage.failures, 0);
     assert_eq!(outage.log.failed(at(700)), None);
