@@ -281,7 +281,7 @@ async fn a_workflow_continues_as_new_and_a_late_signal_reaches_the_next_run() {
         .unwrap();
     assert_eq!(
         env.run_workflow("chain", json!([1])).await.unwrap(),
-        json!([["now"], 100]) // A signal leaves `replay_now` as it was.
+        json!([["now"], 130])
     );
 }
 

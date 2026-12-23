@@ -1,6 +1,41 @@
 # Changelog
 
-## Unreleased
+## [6.16.0] - 2026-12-23
+
+**A signal that leaves a condition false no longer breaks its race, and the clock moves on with
+a signal.** Upgrade all workers of a task queue together.
+
+### Fixed
+
+- A race in a cancellation scope couldn't be cancelled after a signal
+  ([#701](https://github.com/durable-workflow/sdk-rust/issues/701)).
+  - **Who is affected:** workflows, since 6.4.0, that use `select` or `join` in a scope with a
+    condition, and get a signal that leaves the condition false. After that, a cancellation
+    failed the workflow task, and the cleanup didn't run.
+  - **How to recognize it:** the run stays open after the request to cancel it, and the worker
+    logs `cancellation_scope_membership_changed`.
+  - **What to do:** upgrade, then run `dw workflow:repair <workflow-id>` before the time for the
+    cleanup is over. The workflow then gets its cancellation and cleans up.
+- In `select` and `join`, the time limit of a condition started again with every signal that left
+  it false, so it could go on for ever
+  ([#702](https://github.com/durable-workflow/sdk-rust/issues/702)). In waits that begin with
+  this release it keeps its time. A wait that is already open goes on as it began. It needs no
+  repair.
+
+### Changed
+
+- After `wait_signal`, `ctx.replay_now()` shows when the signal arrived. Before, it showed the
+  time of the step before the wait, so a deadline check after an approval could use a time from
+  days ago ([.github#957](https://github.com/durable-workflow/.github/issues/957)). A run that is
+  already past such a read keeps its time.
+- You can change the retry policy and the timeouts of an activity while runs are open. The
+  change applies to activities that start afterwards. Before, a run that was past the activity
+  failed its task with `activity_retry_policy_mismatch`. Such a run needs
+  `dw workflow:repair <workflow-id>` after the upgrade.
+
+If you go back, go back to 6.15.0. It can't continue a race with a time limit that began with this
+release and has had a signal: the Server refuses its tasks with `condition_wait_occurrence_mismatch`
+until a worker with this release takes them.
 
 ### Removed
 

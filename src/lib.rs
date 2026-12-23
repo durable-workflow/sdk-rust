@@ -10814,6 +10814,7 @@ pub struct Worker {
     /// `start_service_operation` command (sdk-rust#522).
     service_operations_supported: Arc<AtomicBool>,
     condition_input_order_supported: Arc<AtomicBool>,
+    condition_deadlines_supported: Arc<AtomicBool>,
     ordered_condition_claim: condition_input_order::Claim,
     staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     staged_registration: Arc<Mutex<Option<workflow_turn_replay::Registration>>>,
@@ -10885,6 +10886,7 @@ impl Worker {
             child_workflow_explicit_id_supported: Arc::new(AtomicBool::new(false)),
             service_operations_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
+            condition_deadlines_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
             staged_patch_ids: None,
             staged_registration: Arc::new(Mutex::new(None)),
@@ -10908,6 +10910,12 @@ impl Worker {
             .store(nexus::runtime_supports(capabilities), Ordering::SeqCst);
         self.condition_input_order_supported.store(
             capabilities.is_some_and(condition_input_order::marked),
+            Ordering::SeqCst,
+        );
+        self.condition_deadlines_supported.store(
+            capabilities.is_some_and(|capabilities| {
+                capabilities["condition_wait_occurrence_deadline"] == true
+            }),
             Ordering::SeqCst,
         );
         // A poll that carries capabilities refreshes the scope block, so a
@@ -14999,6 +15007,8 @@ impl Worker {
             self.service_operations_supported.load(Ordering::SeqCst);
         workflow_state.condition_input_order_supported =
             self.condition_input_order_supported.load(Ordering::SeqCst);
+        workflow_state.condition_deadlines_supported =
+            self.condition_deadlines_supported.load(Ordering::SeqCst);
         workflow_state.condition_wait_pending_input_sequence =
             self.ordered_condition_claim.pending_input;
         workflow_state.condition_wait_input_order_authoring =
@@ -17843,6 +17853,8 @@ struct WorkflowState {
     /// `start_service_operation` command.
     service_operations_supported: bool,
     condition_input_order_supported: bool,
+    /// The Server keeps the deadline of a condition's first opening.
+    condition_deadlines_supported: bool,
     condition_wait_input_order_authoring: bool,
     parallel_policies: parallel_policy::Policies,
     recorded_parallel_policies: parallel_policy::Recorded,
@@ -18345,6 +18357,7 @@ impl WorkflowState {
             child_workflow_explicit_id_supported: false,
             service_operations_supported: false,
             condition_input_order_supported: false,
+            condition_deadlines_supported: false,
             condition_wait_input_order_authoring: false,
             parallel_policies: parallel_policy::Policies::default(),
             recorded_parallel_policies,
@@ -18815,7 +18828,6 @@ fn required_selection_usize_allow_zero(payload: &Value, field: &str) -> Result<u
 struct RecordedActivityOptions {
     task_queue: RecordedSnapshotValue<Option<String>>,
     execution_mode: RecordedSnapshotValue<Option<String>>,
-    retry_policy: ActivityRetrySnapshot,
     /// Native before durable-workflow/server#1655 recorded no worker-session
     /// routing, so a history without the field cannot constrain replay
     /// (sdk-rust#496). A recorded session, or an explicit null, still must match.
@@ -19023,133 +19035,6 @@ impl<T: PartialEq> RecordedSnapshotValue<T> {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct ActivityRetrySnapshot {
-    snapshot_version: RecordedSnapshotValue<Option<u64>>,
-    max_attempts: RecordedSnapshotValue<Option<u64>>,
-    backoff_seconds: RecordedSnapshotValue<Vec<u64>>,
-    start_to_close_timeout: RecordedSnapshotValue<Option<u64>>,
-    schedule_to_start_timeout: RecordedSnapshotValue<Option<u64>>,
-    schedule_to_close_timeout: RecordedSnapshotValue<Option<u64>>,
-    heartbeat_timeout: RecordedSnapshotValue<Option<u64>>,
-    non_retryable_error_types: RecordedSnapshotValue<Vec<String>>,
-}
-
-impl ActivityRetrySnapshot {
-    /// A local activity recorded before the SDK applied
-    /// [`DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT`] has no timeouts. When
-    /// the current command differs from it only by that default, replay
-    /// compares as if the default were absent, so older histories replay.
-    fn without_default_local_bound(&self, recorded: &Self) -> Self {
-        let unset = |value: &RecordedSnapshotValue<Option<u64>>| {
-            matches!(
-                value,
-                RecordedSnapshotValue::Known(None) | RecordedSnapshotValue::Unknown
-            )
-        };
-        let default = DEFAULT_LOCAL_ACTIVITY_START_TO_CLOSE_TIMEOUT.as_secs();
-        let legacy = matches!(
-            recorded.start_to_close_timeout,
-            RecordedSnapshotValue::Known(None)
-        ) && unset(&recorded.schedule_to_close_timeout)
-            && unset(&recorded.heartbeat_timeout);
-        let defaulted = matches!(self.start_to_close_timeout, RecordedSnapshotValue::Known(Some(seconds)) if seconds == default)
-            && matches!(
-                self.schedule_to_close_timeout,
-                RecordedSnapshotValue::Known(None)
-            )
-            && matches!(self.heartbeat_timeout, RecordedSnapshotValue::Known(None));
-        let mut current = self.clone();
-        if legacy && defaulted {
-            current.start_to_close_timeout = RecordedSnapshotValue::Known(None);
-        }
-        current
-    }
-
-    fn matches_current(&self, current: &Self) -> bool {
-        self.snapshot_version
-            .matches_current(&current.snapshot_version)
-            && self.max_attempts.matches_current(&current.max_attempts)
-            && self
-                .backoff_seconds
-                .matches_current(&current.backoff_seconds)
-            && self
-                .start_to_close_timeout
-                .matches_current(&current.start_to_close_timeout)
-            && self
-                .schedule_to_start_timeout
-                .matches_current(&current.schedule_to_start_timeout)
-            && self
-                .schedule_to_close_timeout
-                .matches_current(&current.schedule_to_close_timeout)
-            && self
-                .heartbeat_timeout
-                .matches_current(&current.heartbeat_timeout)
-            && self
-                .non_retryable_error_types
-                .matches_current(&current.non_retryable_error_types)
-    }
-}
-
-#[cfg(test)]
-mod default_local_bound_replay_tests {
-    use super::*;
-
-    fn snapshot(
-        start: Option<u64>,
-        close: Option<u64>,
-        heartbeat: Option<u64>,
-    ) -> ActivityRetrySnapshot {
-        ActivityRetrySnapshot {
-            snapshot_version: RecordedSnapshotValue::Known(Some(1)),
-            max_attempts: RecordedSnapshotValue::Known(Some(1)),
-            backoff_seconds: RecordedSnapshotValue::Known(vec![]),
-            start_to_close_timeout: RecordedSnapshotValue::Known(start),
-            schedule_to_start_timeout: RecordedSnapshotValue::Known(None),
-            schedule_to_close_timeout: RecordedSnapshotValue::Known(close),
-            heartbeat_timeout: RecordedSnapshotValue::Known(heartbeat),
-            non_retryable_error_types: RecordedSnapshotValue::Known(vec![]),
-        }
-    }
-
-    #[test]
-    fn a_legacy_untimed_local_record_replays_with_the_default_bound() {
-        let recorded = snapshot(None, None, None);
-        let current = snapshot(Some(3600), None, None);
-        assert!(!recorded.matches_current(&current));
-        assert!(recorded.matches_current(&current.without_default_local_bound(&recorded)));
-    }
-
-    #[test]
-    fn real_timeout_changes_still_fail_replay() {
-        let current_default = snapshot(Some(3600), None, None);
-        // A recorded explicit bound other than the default is not legacy.
-        let recorded = snapshot(Some(5), None, None);
-        assert!(!recorded.matches_current(&current_default.without_default_local_bound(&recorded)));
-        // A recorded untimed call now given an explicit non-default bound.
-        let untimed = snapshot(None, None, None);
-        let explicit = snapshot(Some(5), None, None);
-        assert!(!untimed.matches_current(&explicit.without_default_local_bound(&untimed)));
-        // The default plus another timeout is not the bare default.
-        let with_heartbeat = snapshot(Some(3600), None, Some(2));
-        assert!(!untimed.matches_current(&with_heartbeat.without_default_local_bound(&untimed)));
-        // New histories record the default and match it directly.
-        assert!(current_default
-            .matches_current(&current_default.without_default_local_bound(&current_default)));
-    }
-}
-
-fn recorded_optional_u64(
-    object: Option<&serde_json::Map<String, Value>>,
-    field: &str,
-) -> RecordedSnapshotValue<Option<u64>> {
-    match object.and_then(|object| object.get(field)) {
-        None => RecordedSnapshotValue::Unknown,
-        Some(Value::Null) => RecordedSnapshotValue::Known(None),
-        Some(value) => RecordedSnapshotValue::Known(value_as_u64(value)),
-    }
-}
-
 fn recorded_optional_string(
     object: &serde_json::Map<String, Value>,
     field: &str,
@@ -19214,82 +19099,6 @@ fn recorded_activity_execution_mode(
         }
     }
     Ok(recorded)
-}
-
-fn recorded_activity_retry_snapshot(policy: Option<&Value>) -> ActivityRetrySnapshot {
-    let policy = policy.and_then(Value::as_object);
-    let backoff_seconds = policy
-        .and_then(|policy| policy.get("backoff_seconds"))
-        .and_then(Value::as_array)
-        .map(|intervals| intervals.iter().filter_map(value_as_u64).collect())
-        .map_or(RecordedSnapshotValue::Unknown, RecordedSnapshotValue::Known);
-    let mut non_retryable_error_types = Vec::new();
-    for error_type in policy
-        .and_then(|policy| policy.get("non_retryable_error_types"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::trim)
-        .filter(|error_type| !error_type.is_empty())
-    {
-        if !non_retryable_error_types
-            .iter()
-            .any(|recorded| recorded == error_type)
-        {
-            non_retryable_error_types.push(error_type.to_string());
-        }
-    }
-
-    ActivityRetrySnapshot {
-        snapshot_version: recorded_optional_u64(policy, "snapshot_version"),
-        max_attempts: recorded_optional_u64(policy, "max_attempts"),
-        backoff_seconds,
-        start_to_close_timeout: recorded_optional_u64(policy, "start_to_close_timeout"),
-        schedule_to_start_timeout: recorded_optional_u64(policy, "schedule_to_start_timeout"),
-        schedule_to_close_timeout: recorded_optional_u64(policy, "schedule_to_close_timeout"),
-        heartbeat_timeout: recorded_optional_u64(policy, "heartbeat_timeout"),
-        non_retryable_error_types: if policy
-            .is_some_and(|policy| policy.contains_key("non_retryable_error_types"))
-        {
-            RecordedSnapshotValue::Known(non_retryable_error_types)
-        } else {
-            RecordedSnapshotValue::Unknown
-        },
-    }
-}
-
-fn current_activity_retry_snapshot(options: &ValidatedActivityOptions) -> ActivityRetrySnapshot {
-    let policy = options.retry_policy.as_ref();
-    let max_attempts = match policy.and_then(|policy| policy.get("max_attempts")) {
-        Some(Value::Null) => None,
-        Some(value) => value_as_u64(value),
-        None => Some(1),
-    };
-    let backoff_seconds = policy
-        .and_then(|policy| policy.get("backoff_seconds"))
-        .and_then(Value::as_array)
-        .map(|intervals| intervals.iter().filter_map(value_as_u64).collect())
-        .unwrap_or_default();
-    let non_retryable_error_types = policy
-        .and_then(|policy| policy.get("non_retryable_error_types"))
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(Value::as_str)
-        .map(str::to_string)
-        .collect();
-
-    ActivityRetrySnapshot {
-        snapshot_version: RecordedSnapshotValue::Known(Some(1)),
-        max_attempts: RecordedSnapshotValue::Known(max_attempts),
-        backoff_seconds: RecordedSnapshotValue::Known(backoff_seconds),
-        start_to_close_timeout: RecordedSnapshotValue::Known(options.start_to_close_timeout),
-        schedule_to_start_timeout: RecordedSnapshotValue::Known(options.schedule_to_start_timeout),
-        schedule_to_close_timeout: RecordedSnapshotValue::Known(options.schedule_to_close_timeout),
-        heartbeat_timeout: RecordedSnapshotValue::Known(options.heartbeat_timeout),
-        non_retryable_error_types: RecordedSnapshotValue::Known(non_retryable_error_types),
-    }
 }
 
 fn activity_options_description(options: &RecordedActivityOptions) -> String {
@@ -22010,7 +21819,6 @@ impl ActivityCall {
         let current_recorded_options = RecordedActivityOptions {
             task_queue: RecordedSnapshotValue::Known(Some(task_queue.clone())),
             execution_mode: RecordedSnapshotValue::Known(self.local.then(|| "local".to_string())),
-            retry_policy: current_activity_retry_snapshot(&options),
             worker_session: RecordedSnapshotValue::Known(session),
         };
 
@@ -22116,27 +21924,6 @@ impl ActivityCall {
                                     Some(activity_options_description(&recorded_options)),
                                     Some(activity_options_description(&current_recorded_options)),
                                     "recorded activity execution mode differs from the current workflow command",
-                                ),
-                            )));
-                        }
-                        let current_retry_policy = if self.local {
-                            current_recorded_options
-                                .retry_policy
-                                .without_default_local_bound(&recorded_options.retry_policy)
-                        } else {
-                            current_recorded_options.retry_policy.clone()
-                        };
-                        if !recorded_options
-                            .retry_policy
-                            .matches_current(&current_retry_policy)
-                        {
-                            return Poll::Ready(Err(Error::NonDeterministicReplay(
-                                ReplayFailure::new(
-                                    "activity_retry_policy_mismatch",
-                                    Some(sequence),
-                                    Some(activity_options_description(&recorded_options)),
-                                    Some(activity_options_description(&current_recorded_options)),
-                                    "recorded activity retry policy differs from the current workflow command",
                                 ),
                             )));
                         }
@@ -22792,9 +22579,13 @@ impl Future for ConditionWaitCall {
                 // the run. A history that already recorded a shorter grouped
                 // reopen came from a Server that accepts them; keep its
                 // convention.
-                (None, Some(_))
+                // A first open with a fixed deadline takes the remaining time
+                // (sdk-rust#702).
+                (None, Some(first_sequence))
                     if !self.parallel_group_path.is_empty()
-                        && latest_timeout_seconds == options.timeout_seconds =>
+                        && latest_timeout_seconds == options.timeout_seconds
+                        && condition_deadline_budget(&state.history_events, first_sequence)
+                            .is_none() =>
                 {
                     None
                 }
@@ -23116,6 +22907,26 @@ fn condition_wait_opened_before_timeout(
     timed_out.is_some_and(|timed_out| next_open < timed_out)
 }
 
+/// The time limit of a condition wait whose opening fixed its deadline.
+fn condition_deadline_budget(history: &[HistoryEvent], sequence: u64) -> Option<u64> {
+    let opened = history.iter().find(|event| {
+        event.event_type == "ConditionWaitOpened"
+            && event.payload.get("sequence").and_then(Value::as_u64) == Some(sequence)
+    })?;
+    (opened
+        .payload
+        .get("deadline_policy")
+        .and_then(Value::as_str)
+        == Some("occurrence"))
+    .then(|| {
+        opened
+            .payload
+            .get("condition_wait_timeout_budget_seconds")?
+            .as_u64()
+    })
+    .flatten()
+}
+
 /// The timeout for reopening a recorded logical condition wait: the authored
 /// timeout less the time from its first physical open to the latest recorded
 /// history event, rounded up and clamped to `0..=authored`. Without both
@@ -23396,18 +23207,31 @@ impl ConditionWaitCall {
         }
         if let Some(timeout_seconds) = options.timeout_seconds {
             command.insert("timeout_seconds".to_string(), json!(timeout_seconds));
-            if !recorded_wait
+            let ordered = !recorded_wait
                 && state.condition_input_order_supported
-                && state.condition_wait_input_order_authoring
-            {
+                && state.condition_wait_input_order_authoring;
+            if ordered {
                 command.insert(
                     condition_input_order::CAPABILITY.into(),
                     json!(condition_input_order::ORDER),
                 );
+            }
+            // In a group, the Server gives a repeated open its full time again
+            // unless the first one fixed the deadline.
+            let budget = match recorded_sequence {
+                Some(sequence) if !self.parallel_group_path.is_empty() => {
+                    condition_deadline_budget(&state.history_events, sequence)
+                }
+                Some(_) => None,
+                None => (ordered
+                    || !self.parallel_group_path.is_empty() && state.condition_deadlines_supported)
+                    .then_some(timeout_seconds),
+            };
+            if let Some(budget) = budget {
                 command.insert("deadline_policy".into(), json!("occurrence"));
                 command.insert(
                     "condition_wait_timeout_budget_seconds".into(),
-                    json!(timeout_seconds),
+                    json!(budget),
                 );
             }
         }
@@ -25178,15 +25002,11 @@ fn recorded_commands(
                     Some(activity) => RecordedActivityOptions {
                         task_queue: recorded_optional_string(activity, "queue"),
                         execution_mode,
-                        retry_policy: recorded_activity_retry_snapshot(
-                            activity.get("retry_policy"),
-                        ),
                         worker_session: worker_session::recorded_session(&activity_events, sequence)?,
                     },
                     None => RecordedActivityOptions {
                         task_queue: RecordedSnapshotValue::Unknown,
                         execution_mode,
-                        retry_policy: recorded_activity_retry_snapshot(None),
                         worker_session: worker_session::recorded_session(&activity_events, sequence)?,
                     },
                 });
@@ -32165,21 +31985,6 @@ mod tests {
         replay
             .ensure_history_consumed()
             .expect("recorded history consumed");
-
-        options.retry_policy.as_mut().unwrap().backoff = Some(ActivityBackoff::Exponential {
-            initial_interval: Duration::from_secs(1),
-            coefficient: 2,
-            maximum_interval: Some(Duration::from_secs(60)),
-        });
-        let changed = workflow_context(history);
-        let mut changed_call = Box::pin(changed.activity_with_options("flaky", options, json!([])));
-        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-            changed_call.as_mut().poll(&mut cx)
-        else {
-            panic!("adding a cap must not reinterpret a recorded uncapped policy");
-        };
-        assert_eq!(failure.reason, "activity_retry_policy_mismatch");
-        assert!(changed.take_commands().unwrap().is_empty());
     }
 
     fn completed_worker_session_history(session: &WorkerSessionOptions) -> Vec<HistoryEvent> {
@@ -32372,86 +32177,6 @@ mod tests {
                 json!([1, 2, 5, 10, 15, 30, 60, 120])
             );
         }
-        let default_options = ActivityOptions::new().validate().expect("default options");
-        let default_policy = current_activity_retry_snapshot(&default_options);
-        assert_eq!(
-            default_policy.max_attempts,
-            RecordedSnapshotValue::Known(Some(1))
-        );
-        assert_eq!(
-            default_policy.backoff_seconds,
-            RecordedSnapshotValue::Known(Vec::new())
-        );
-    }
-
-    #[test]
-    fn published_php_snapshot_rejects_changed_unused_backoff_and_known_fields() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/replay-regressions/published-php-complete-explicit-backoff.json"
-        ))
-        .expect("published PHP fixture");
-        let history: Vec<HistoryEvent> = serde_json::from_value(fixture["history"].clone())
-            .expect("unchanged published history");
-        let matching = ActivityOptions::new().task_queue("default").retry_policy(
-            ActivityRetryPolicy::new(1)
-                .backoff_intervals([1, 2, 5, 10, 15, 30, 60, 120].map(Duration::from_secs)),
-        );
-        let mut changed_tail = matching.clone();
-        changed_tail.retry_policy.as_mut().unwrap().backoff = Some(ActivityBackoff::Explicit(
-            [1, 2, 5, 10, 15, 30, 60, 121]
-                .map(Duration::from_secs)
-                .to_vec(),
-        ));
-        let mut changed_first = matching.clone();
-        changed_first.retry_policy.as_mut().unwrap().backoff = Some(ActivityBackoff::Explicit(
-            [2, 2, 5, 10, 15, 30, 60, 120]
-                .map(Duration::from_secs)
-                .to_vec(),
-        ));
-        let mut changed_attempts = matching.clone();
-        changed_attempts.retry_policy.as_mut().unwrap().max_attempts = Some(2);
-        let mut changed_types = matching.clone();
-        changed_types
-            .retry_policy
-            .as_mut()
-            .unwrap()
-            .non_retryable_error_types = vec!["ChangedError".into()];
-        let mut changed_start = matching.clone();
-        changed_start.start_to_close_timeout = Some(Duration::from_secs(30));
-        let mut changed_schedule_start = matching.clone();
-        changed_schedule_start.schedule_to_start_timeout = Some(Duration::from_secs(30));
-        let mut changed_schedule_close = matching.clone();
-        changed_schedule_close.schedule_to_close_timeout = Some(Duration::from_secs(30));
-        let mut changed_heartbeat = matching;
-        changed_heartbeat.heartbeat_timeout = Some(Duration::from_secs(30));
-        let unchanged_defaults = ActivityOptions::new().task_queue("default");
-        for options in [
-            changed_tail,
-            changed_first,
-            changed_attempts,
-            changed_types,
-            changed_start,
-            changed_schedule_start,
-            changed_schedule_close,
-            changed_heartbeat,
-            unchanged_defaults,
-        ] {
-            let ctx = workflow_context(history.clone());
-            assert_eq!(ctx.get_version("frozen-zero", -7, 0).unwrap(), 0);
-            assert!(!ctx.patched("frozen-zero").unwrap());
-            ctx.deprecate_patch("frozen-zero").unwrap();
-            let mut call =
-                Box::pin(ctx.activity_with_options("MatrixActivity", options, json!([])));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-                call.as_mut().poll(&mut task_context)
-            else {
-                panic!("changed explicit policy must fail replay")
-            };
-            assert_eq!(failure.reason, "activity_retry_policy_mismatch");
-            assert_eq!(failure.sequence, Some(2));
-            assert!(ctx.take_commands().unwrap().is_empty());
-        }
     }
 
     #[test]
@@ -32642,106 +32367,54 @@ mod tests {
     }
 
     #[test]
-    fn replayed_activity_rejects_changed_queue_retry_and_every_timeout_field() {
-        let mut changed_queue = retry_activity_options();
-        changed_queue.task_queue = Some("different-queue".to_string());
-
-        let mut changed_max_attempts = retry_activity_options();
-        let retry_policy = changed_max_attempts
-            .retry_policy
-            .as_mut()
-            .expect("retry policy");
-        retry_policy.max_attempts = Some(4);
-
-        let mut changed_backoff = retry_activity_options();
-        let retry_policy = changed_backoff.retry_policy.as_mut().expect("retry policy");
-        retry_policy.backoff = Some(ActivityBackoff::Explicit(vec![
-            Duration::from_secs(3),
-            Duration::from_secs(4),
-        ]));
-
-        let mut changed_non_retryable_types = retry_activity_options();
-        let retry_policy = changed_non_retryable_types
-            .retry_policy
-            .as_mut()
-            .expect("retry policy");
-        retry_policy.non_retryable_error_types = vec!["AnotherPermanentError".to_string()];
-
-        let mut changed_start_to_close = retry_activity_options();
-        changed_start_to_close.start_to_close_timeout = Some(Duration::from_secs(31));
-        let mut changed_schedule_to_start = retry_activity_options();
-        changed_schedule_to_start.schedule_to_start_timeout = Some(Duration::from_secs(6));
-        let mut changed_schedule_to_close = retry_activity_options();
-        changed_schedule_to_close.schedule_to_close_timeout = Some(Duration::from_secs(91));
-        let mut changed_heartbeat = retry_activity_options();
-        changed_heartbeat.heartbeat_timeout = Some(Duration::from_secs(11));
-
-        let cases = [
-            (changed_queue, "activity_task_queue_mismatch"),
-            (changed_max_attempts, "activity_retry_policy_mismatch"),
-            (changed_backoff, "activity_retry_policy_mismatch"),
-            (
-                changed_non_retryable_types,
-                "activity_retry_policy_mismatch",
-            ),
-            (changed_start_to_close, "activity_retry_policy_mismatch"),
-            (changed_schedule_to_start, "activity_retry_policy_mismatch"),
-            (changed_schedule_to_close, "activity_retry_policy_mismatch"),
-            (changed_heartbeat, "activity_retry_policy_mismatch"),
-        ];
-
-        for (options, expected_reason) in cases {
-            let ctx = workflow_context(completed_retry_activity_history());
+    fn a_changed_retry_policy_or_timeout_replays() {
+        // What the Server records for an activity without a policy.
+        let mut history = completed_retry_activity_history();
+        history[0].payload["activity"]["retry_policy"] = json!({
+            "max_attempts": null,
+            "backoff_seconds": [1, 2, 4, 8, 16, 32, 64, 100],
+        });
+        for (history, options) in [
+            (completed_retry_activity_history(), ActivityOptions::new()),
+            (history, retry_activity_options()),
+        ] {
+            let options = options.task_queue("critical-activities");
+            let ctx = workflow_context(history);
             let mut call = Box::pin(ctx.activity_with_options("flaky", options, json!([])));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-                call.as_mut().poll(&mut task_context)
-            else {
-                panic!("changed activity options must fail replay");
-            };
-            assert_eq!(failure.reason, expected_reason);
-            assert_eq!(failure.sequence, Some(1));
+            assert!(matches!(
+                call.as_mut().poll(&mut task_context),
+                Poll::Ready(Ok(result)) if result == json!({"status": "recovered"})
+            ));
             assert!(ctx.take_commands().expect("commands").is_empty());
         }
     }
 
     #[test]
-    fn replayed_activity_rejects_changed_execution_mode_and_snapshot_version() {
-        let cases = [
+    fn replayed_activity_rejects_changed_queue_and_execution_mode() {
+        let mut other_queue = retry_activity_options();
+        other_queue.task_queue = Some("different-queue".to_string());
+        let mut local = completed_retry_activity_history();
+        local[0].payload["activity"]["execution_mode"] = json!("local");
+        for (history, options, expected_reason) in [
             (
-                "execution_mode",
-                json!("local"),
+                completed_retry_activity_history(),
+                other_queue,
+                "activity_task_queue_mismatch",
+            ),
+            (
+                local,
+                retry_activity_options(),
                 "activity_execution_mode_mismatch",
             ),
-            (
-                "snapshot_version",
-                json!(2),
-                "activity_retry_policy_mismatch",
-            ),
-        ];
-
-        for (field, value, expected_reason) in cases {
-            let mut history = completed_retry_activity_history();
-            let activity = history[0].payload["activity"]
-                .as_object_mut()
-                .expect("activity snapshot");
-            if field == "execution_mode" {
-                activity.insert(field.to_string(), value);
-            } else {
-                activity["retry_policy"]
-                    .as_object_mut()
-                    .expect("retry snapshot")
-                    .insert(field.to_string(), value);
-            }
-
+        ] {
             let ctx = workflow_context(history);
-            let mut call =
-                Box::pin(ctx.activity_with_options("flaky", retry_activity_options(), json!([])));
+            let mut call = Box::pin(ctx.activity_with_options("flaky", options, json!([])));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
             let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
                 call.as_mut().poll(&mut task_context)
             else {
-                panic!("changed {field} must fail replay");
+                panic!("a changed activity must fail replay");
             };
             assert_eq!(failure.reason, expected_reason);
             assert_eq!(failure.sequence, Some(1));

@@ -137,6 +137,56 @@ worker.register_workflow("approval", |ctx, _input| async move {
 A signal that arrives after the cancellation isn't lost.
 [`next_signal`](crate::WorkflowContext::next_signal) returns it.
 
+### Wait in a race
+
+If the workflow waits in `select` for a condition or a child workflow, put the race into a
+scope. Otherwise the cancellation of the run never reaches the workflow, and the run is
+closed without its cleanup when the time for it is over.
+
+```rust
+use durable_workflow::{
+    json, Client, ConditionWaitOptions, ParallelOperation, SelectionKey, Worker,
+};
+use std::time::Duration;
+# #[tokio::main]
+# async fn main() -> durable_workflow::Result<()> {
+# let client = Client::new("http://localhost:8080")?;
+
+let mut worker = Worker::new(client, "orders").cooperative_cancellation(true);
+worker.register_workflow("order-with-approval", |ctx, _input| async move {
+    let scope = ctx.open_cancellation_scope(false).await?;
+    let signals = ctx.clone();
+    let first = scope
+        .context()
+        .select(vec![
+            ParallelOperation::condition(ConditionWaitOptions::new("approved", "v1"), move || {
+                Ok(signals.signals("approve")?.iter().any(|args| args[0] == true))
+            }),
+            ParallelOperation::timer(Duration::from_secs(48 * 3600)),
+        ])
+        .await;
+    match first {
+        Err(error) if error.is_cancellation() => {
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("release", json!([42])).await?;
+            Err(error)
+        }
+        first => Ok(json!(first?.key == SelectionKey::Index(0))),
+    }
+});
+worker.declare_workflow_signals("order-with-approval", &["approve"])?;
+# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
+# assert_eq!(env.run_workflow("order-with-approval", ()).await?, json!(false));
+# env.signal_after(Duration::from_secs(60), "approve", json!([false]))?;
+# env.signal_after(Duration::from_secs(90), "approve", json!([true]))?;
+# assert_eq!(env.run_workflow("order-with-approval", ()).await?, json!(true));
+# Ok(())
+# }
+```
+
+Without another step in the race, you don't need `select` or a scope. Give the condition a
+time limit: `ConditionWaitOptions::new("approved", "v1").timeout(Duration::from_secs(48 * 3600))`.
+
 ### Cancel a scope from an update
 
 ```rust,no_run

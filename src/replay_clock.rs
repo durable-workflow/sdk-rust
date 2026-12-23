@@ -49,12 +49,6 @@ thread_local! {
     static QUERY_REPLAY: Cell<bool> = const { Cell::new(false) };
 }
 
-#[cfg(test)]
-thread_local! {
-    /// Whether this test's runs record the marker, as a later release does.
-    pub(super) static RECORDS_SIGNAL_CLOCK: Cell<bool> = const { Cell::new(false) };
-}
-
 pub(super) struct Guard(Option<Weak<Mutex<WorkflowState>>>, bool);
 
 impl Guard {
@@ -271,8 +265,6 @@ pub(super) struct Clock {
     signal_time: Option<Timestamp>,
     /// Whether the run's clock follows its signals, once that is decided.
     follows_signals: Option<bool>,
-    /// Record the marker for a new decision. Only tests do that.
-    records_signal_clock: bool,
     boundaries: HashMap<u64, usize>,
     /// The workflow clock after a consumed scalar condition timeout:
     /// `Some(index)` reads that event, `None` keeps the prior value, and a
@@ -628,10 +620,6 @@ impl Clock {
             time,
             signal_time: None,
             follows_signals: None,
-            #[cfg(not(test))]
-            records_signal_clock: false,
-            #[cfg(test)]
-            records_signal_clock: RECORDS_SIGNAL_CLOCK.with(Cell::get),
             boundaries,
             condition_timeouts,
             resolution_clocks: resolution::index(history),
@@ -987,8 +975,7 @@ impl WorkflowState {
                     .history_events
                     .iter()
                     .any(|event| event.event_type == "WorkflowCompleted");
-                let records = self.replay_clock.records_signal_clock && open;
-                if records {
+                if open {
                     self.commands.push(crate::json!({
                         "type": "record_version_marker",
                         "change_id": SIGNAL_CLOCK,
@@ -997,7 +984,7 @@ impl WorkflowState {
                         "max_supported": 1,
                     }));
                 }
-                records
+                open
             }
         };
         self.replay_clock.follows_signals = Some(follows);
@@ -1079,10 +1066,10 @@ impl WorkflowContext {
     /// also leave it unchanged. Missing or ambiguous timer evidence is
     /// unavailable.
     ///
-    /// A scalar [`WorkflowContext::wait_signal`] that returns a delivery also
-    /// leaves the clock unchanged, whether the delivery arrived with this task
-    /// or is replayed from its recorded `SignalApplied`. The Server writes that
-    /// record when the resuming task completes, so its time is never read.
+    /// After [`WorkflowContext::wait_signal`] the clock shows when the signal
+    /// arrived, and never a time before the wait began. The first such read in
+    /// a run records a version marker. A run that an earlier release took past
+    /// that place keeps the time before the wait.
     /// After a delivered cancellation the clock is unavailable until the next
     /// step of the cleanup ends.
     /// Migrate business decisions through normal workflow versioning. Event

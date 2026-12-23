@@ -154,11 +154,11 @@ fn validate_scoped_group_definition(
                     || !original
                         .execution_mode
                         .matches_current(&RecordedSnapshotValue::Known(None))
-                    || !original
-                        .retry_policy
-                        .matches_current(&current_activity_retry_snapshot(&options))
                 {
-                    return Err(invalid(sequence, "scoped activity changed its original queue, execution mode or retry policy"));
+                    return Err(invalid(
+                        sequence,
+                        "scoped activity changed its original queue or execution mode",
+                    ));
                 }
             }
             parallel_group_path
@@ -1280,12 +1280,29 @@ impl WorkflowState {
             .contexts
             .extend(replay.boundary_states[delivered.context.scope_id()].clone());
         let active_context = replay.contexts[&replay.active_scope].0.clone();
-        self.command_cursor = index
-            + if kind == CancellationCallKind::Parallel {
-                delivered.boundary.sequence_span as usize
-            } else {
-                1
-            };
+        self.command_cursor = if kind == CancellationCallKind::Parallel {
+            // A condition that a signal left false was opened again. Those
+            // openings follow the group's original members (sdk-rust#701).
+            let span = delivered.boundary.sequence_span;
+            let group_id = self
+                .recorded_commands
+                .iter()
+                .skip(index)
+                .take(span as usize)
+                .find_map(|command| match command {
+                    RecordedCommand::ConditionWait {
+                        parallel_group_path: Some(path),
+                        ..
+                    } => path.first().map(|entry| entry.parallel_group_id.clone()),
+                    _ => None,
+                });
+            match group_id {
+                Some(id) => scoped_group_end(&self.recorded_commands, index, sequence, span, &id),
+                None => index + span as usize,
+            }
+        } else {
+            index + 1
+        };
         Ok(Some(Error::CancellationScopeRequested(Box::new(
             CancellationScopeRequested {
                 context: active_context.with_replay(cancellation_replay_clock::active_binding()),
