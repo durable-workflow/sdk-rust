@@ -17,6 +17,12 @@
   or earlier can read another time when it is replayed. Let such runs end first, or upgrade to
   6.16.0 before.
 
+### Fixed
+
+- `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
+  reads the clock before its first step sees the same time as in the run itself. It could be a
+  millisecond off.
+
 ## [6.16.0] - 2026-12-23
 
 **A signal that leaves a condition false no longer breaks its race, and the clock moves on with

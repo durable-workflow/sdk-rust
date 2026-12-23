@@ -115,6 +115,14 @@ pub(super) fn entry_for(carrier: Option<&Value>, run_id: Option<&str>) -> Option
     parse(carrier.get("started_at"))
 }
 
+/// The start of the run as a history export names it, in the task's form.
+pub(super) fn exported_entry(workflow: &Value) -> Option<Value> {
+    let (run_id, started_at) = (workflow.get("run_id")?, workflow.get("started_at")?);
+    Some(
+        crate::json!({"schema": ENTRY_SCHEMA, "workflow_run_id": run_id, "started_at": started_at}),
+    )
+}
+
 fn is_failure(kind: &str) -> bool {
     matches!(
         kind,

@@ -65,6 +65,8 @@ mod already_true_waits;
 #[path = "replay_regression_corpus/cancelled_groups.rs"]
 mod cancelled_groups;
 
+#[path = "replay_regression_corpus/clock_of_every_step.rs"]
+mod clock_of_every_step;
 #[path = "replay_regression_corpus/error_text.rs"]
 mod error_text;
 #[path = "replay_regression_corpus/refused_race.rs"]
@@ -630,6 +632,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
+    }
+    if workflow_type == clock_of_every_step::WORKFLOW_TYPE {
+        return clock_of_every_step::execute(fixture);
     }
     if workflow_type == signal_clock::WORKFLOW_TYPE {
         return signal_clock::execute(fixture);
