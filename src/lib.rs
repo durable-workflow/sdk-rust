@@ -13624,6 +13624,11 @@ impl Worker {
                     self.lane_activity.settled();
                     return Ok(ActivitySettlement::Recorded);
                 }
+                Err(error) if register_again::activity_unknown(&error) => {
+                    self.log_unknown_activity(task_id);
+                    self.lane_activity.settled();
+                    return Ok(ActivitySettlement::Closed);
+                }
                 Err(error) if activity_task_rejection_is_final(&error) => {
                     self.lane_activity.settled();
                     return Ok(ActivitySettlement::Closed);

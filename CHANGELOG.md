@@ -11,6 +11,8 @@
   forgets the worker again within 3 minutes, the worker waits longer each time, up to a
   minute. If the Server refuses the new registration, `run` returns that error
   ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
+- If the Server has no record of an activity whose result it gets, the worker says so in one
+  warning. It used to log two errors, and one said that the activity had failed.
 - A worker whose registration the Server doesn't accept any more asks for queries once a
   second. It used to ask again at once.
 

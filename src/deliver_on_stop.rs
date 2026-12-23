@@ -83,6 +83,28 @@ impl LaneActivity {
 }
 
 impl Worker {
+    /// The Server has no record of the activity, as after it lost its database.
+    pub(crate) fn log_unknown_activity(&self, task_id: &str) {
+        let activity_type = self
+            .lane_activity
+            .with(|claim| Some(claim.as_ref()?.activity.activity_type.clone()))
+            .unwrap_or_default();
+        tracing::warn!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            activity_type,
+            task_id,
+            "the Server doesn't know this activity any more and takes no result of it"
+        );
+        without_subscriber(|| {
+            format!(
+                "the Server doesn't know activity {activity_type} (task {task_id}) any more and \
+                 takes no result of it"
+            )
+        });
+    }
+
     /// The application asked this worker to stop, and the Server still takes reports.
     pub(crate) fn stops_gracefully(&self) -> bool {
         self.graceful_stop.load(Ordering::SeqCst)

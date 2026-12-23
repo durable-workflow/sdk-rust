@@ -28,6 +28,12 @@ pub(crate) fn unknown(error: &Error) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|body| body["reason"] == "worker_not_registered")
 }
 
+/// Whether the Server has no record of the activity whose outcome it got, as
+/// after it lost its database.
+pub(crate) fn activity_unknown(error: &Error) -> bool {
+    matches!(error, Error::ActivityTaskRejected(rejection) if rejection.reason == "task_not_found")
+}
+
 /// Servers before 3.76.0 answer a query poll like this at once, and also if
 /// they don't know the worker. The other polls or a heartbeat find out what is
 /// the case, so the worker only waits before its next query poll.
