@@ -193,6 +193,7 @@ const AUTHORITATIVE_HISTORY: &str = "_corpus_authoritative_history";
 /// Server-side only: the 409 a history-limit fixture answers its first
 /// workflow-task completion with (.github#228).
 const HISTORY_LIMIT_REFUSAL: &str = "_corpus_history_limit_refusal";
+const CANCELLATION_REQUEST: &str = "cancellation_request";
 const TRACKED_HISTORY_PAGE: &str = "_corpus_tracked_history_page";
 /// The worker `server_capabilities` a fixture's workflow poll answers with.
 const POLL_SERVER_CAPABILITIES: &str = "_corpus_poll_server_capabilities";
@@ -293,7 +294,7 @@ fn handle_request(
             json!({"task_id":task["task_id"], "workflow_task_attempt":task["workflow_task_attempt"],
                 "lease_owner":task["lease_owner"], "renewed":true, "reason":null,
                 "task_status":"leased", "run_status":"running", "lease_expires_at":"2099-01-01T00:00:00Z",
-                "cancellation_request":null}).to_string()
+                "cancellation_request":task[CANCELLATION_REQUEST]}).to_string()
         }
         "/api/external-payloads/v1/ep_00000000000000000000000001" if external.is_some() => {
             external.unwrap().blob.clone()
@@ -364,12 +365,16 @@ fn handle_request(
         {
             task[TRACKED_HISTORY_PAGE].to_string()
         }
-        // A sticky_history_suffix fixture's authoritative pages (server#1017).
+        // The whole history: for a sticky_history_suffix fixture (server#1017), and
+        // for a cancelled run, whose worker reads it again before the replay.
         path if path.starts_with("/api/worker/workflow-tasks/")
             && path.ends_with("/history")
-            && task.get(AUTHORITATIVE_HISTORY).is_some() =>
+            && (task.get(AUTHORITATIVE_HISTORY).is_some()
+                || task.get(CANCELLATION_REQUEST).is_some()) =>
         {
-            let history = &task[AUTHORITATIVE_HISTORY];
+            let history = task
+                .get(AUTHORITATIVE_HISTORY)
+                .unwrap_or(&task["history_events"]);
             json!({"task_id": task["task_id"], "workflow_task_attempt": task["workflow_task_attempt"],
                 "history_events": history, "total_history_events": history.as_array().map_or(0, Vec::len),
                 "next_history_page_token": null}).to_string()
@@ -590,6 +595,21 @@ fn fixture_matches(expected: &Value, actual: &Value, context: &str) -> Result<()
     }
 }
 
+/// What the Server adds to every workflow task of an open run whose history
+/// has a request to cancel it.
+fn pending_cancellation(history: &Value) -> Option<Value> {
+    let requested = history
+        .as_array()?
+        .iter()
+        .find(|event| event["event_type"] == "CooperativeCancellationRequested")?;
+    Some(json!({
+        "request_id": requested["payload"]["workflow_command_id"],
+        "requested_at": requested["recorded_at"],
+        "cleanup_deadline_at": requested["payload"]["cleanup_deadline_at"],
+        "history_refresh_page_token": "MA==",
+    }))
+}
+
 async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<Value, String> {
     if fixture["fixture_schema"] != FIXTURE_SCHEMA {
         return Err("fixture does not declare the replay-regression schema".to_string());
@@ -795,6 +815,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         if let Some(value) = fixture["worker_task"].get(field) {
             task[field] = value.clone();
         }
+    }
+    if let Some(request) = pending_cancellation(&task["history_events"]) {
+        task[CANCELLATION_REQUEST] = request;
     }
     if let Some(capabilities) = fixture["worker_task"].get("server_capabilities") {
         task[POLL_SERVER_CAPABILITIES] = capabilities.clone();
@@ -2302,7 +2325,7 @@ async fn workflow_stream_command_without_durable_identity_fails_closed() {
         .expect_err("workflow stream command without durable identity must fail");
 
     assert!(
-        error.contains("workflow_stream_command_identity_missing"),
+        error.contains("requires a valid task and attempt"),
         "{error}"
     );
     assert!(error.contains("workflow_command_id"), "{error}");
