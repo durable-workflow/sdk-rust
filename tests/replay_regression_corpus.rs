@@ -718,6 +718,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | typed_children::WORKFLOW
             | "corpus.next-signal"
             | "corpus.wait-signal"
+            | "corpus.decided-race"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1621,6 +1622,30 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 ctx.activity("corpus.wait-signal.work", json!([])).await?;
                 ctx.sleep(Duration::from_secs(1)).await?;
                 Ok(signal[0]["v"].clone())
+            });
+        }
+        "corpus.decided-race" => {
+            // .github#942: "stop" and "go" arrive during the first activity, so
+            // both races are decided when they begin.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.activity("corpus.decided-race.work", json!([])).await?;
+                let mut winners = Vec::new();
+                for needed in 1..=2 {
+                    let reads = ctx.clone();
+                    let winner = ctx
+                        .select(vec![
+                            ParallelOperation::timer(Duration::from_secs(2)),
+                            ParallelOperation::signal("go"),
+                            ParallelOperation::condition(
+                                ConditionWaitOptions::new("stop", "v1"),
+                                move || Ok(reads.signals("stop")?.len() >= needed),
+                            ),
+                        ])
+                        .await?;
+                    winners.push(winner.kind);
+                }
+                ctx.activity("corpus.decided-race.work", json!([])).await?;
+                Ok(json!(winners))
             });
         }
         "corpus.next-signal" => {

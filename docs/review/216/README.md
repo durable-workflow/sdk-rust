@@ -15,6 +15,4 @@ The optional browser check passed 126 assertions in Chrome 156.0.8078.80 at 1440
 | API reference | 1440 | [Screenshot](api-1440-light.png) | [Screenshot](api-1440-dark.png) |
 | API reference | 390 | [Screenshot](api-390-light.png) | [Screenshot](api-390-dark.png) |
 
-The social card is rendered from [the editable SVG](../../assets/social-card.svg) with the unchanged canonical logo and licensed local fonts. It is [1200 × 630 pixels](../../assets/social-card.png).
-
 Run the optional check using the [documentation preview instructions](../../README.md). Normal current-head required checks and the actual protected Pages deployment/live receipt are recorded on [PR #217](https://github.com/durable-workflow/sdk-rust/pull/217).

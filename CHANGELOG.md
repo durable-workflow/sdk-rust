@@ -2,6 +2,38 @@
 
 ## Unreleased
 
+## [6.12.0] - 2026-12-23
+
+**A race that is already decided when it begins ends at once.**
+
+- **Who is affected:** every release, if a workflow uses `ctx.select` or
+  `ctx.select_keyed` with a signal or a condition, and the signal arrives before the race
+  begins, for example during the activity before it.
+- **How to recognize it:** the workflow reports that the time is up although the signal
+  came in time, or it waits until the child or activity in the race ends. The run's
+  history has `SignalReceived` before `ConditionWaitOpened` or `SignalWaitOpened`, and
+  nothing that ends this wait.
+- **What to do:** upgrade the workers. A run that already waits in such a race goes on
+  when the other member ends, or when you send the signal again.
+
+### Fixed
+
+- If a member of a race is decided when the race begins, it wins at once, the first one
+  in the list if there are several: a signal that has arrived, also one that the Server
+  hasn't delivered yet, or a condition that is true. The race then starts nothing.
+  Awaiting the handle of another member starts it, and cancelling it does nothing. The
+  worker records which member won, as a side effect in the run's history. A race that an
+  earlier release has opened replays as it was recorded. Upgrade all workers of a task
+  queue: 6.11.1 can't replay a run after such a race
+  ([.github#942](https://github.com/durable-workflow/.github/issues/942)).
+
+### Added
+
+- `Error::is_cancellation()` is true for all three errors that stand for a cancelled run
+  or scope. A cleanup that matched only `WorkflowCancellationRequested` never ran on a
+  worker with `cooperative_cancellation(true)`. The guide has a page on cleaning up a
+  cancelled run ([#682](https://github.com/durable-workflow/sdk-rust/issues/682)).
+
 ## [6.11.1] - 2026-12-23
 
 **`ctx.wait_signal()` no longer misses a signal that arrives before the workflow

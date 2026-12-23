@@ -21,6 +21,7 @@ mod cancelled_scope;
 mod condition_input_order;
 mod console;
 mod cooperative_cancellation;
+mod decided_selection;
 mod deliver_on_stop;
 mod early_signal;
 mod external_signal;
@@ -565,10 +566,19 @@ pub enum Error {
     InvalidParallelGroup(ParallelGroupError),
     #[error(transparent)]
     DurableOperationCancelled(DurableOperationCancelled),
+    /// The run was cancelled, on a worker without
+    /// [`cooperative_cancellation(true)`](Worker::cooperative_cancellation). Only
+    /// [`WorkflowContext::throw_if_cancellation_requested`] returns it. Match all
+    /// cancellations with [`Error::is_cancellation`].
     #[error(transparent)]
     WorkflowCancellationRequested(WorkflowCancellationRequested),
+    /// The run was cancelled, or its time for cleanup began, on a worker with
+    /// [`cooperative_cancellation(true)`](Worker::cooperative_cancellation). The step
+    /// that the workflow waits for returns it. Clean up under
+    /// [`WorkflowContext::cancellation_shield`], then return the error.
     #[error(transparent)]
     CooperativeCancellationRequested(Box<CooperativeCancellationRequested>),
+    /// The cancellation scope of the step was cancelled. The workflow can go on.
     #[error(transparent)]
     CancellationScopeRequested(Box<CancellationScopeRequested>),
     #[error(transparent)]
@@ -861,6 +871,22 @@ pub enum Error {
 }
 
 impl Error {
+    /// Whether the run or the step's cancellation scope was cancelled.
+    ///
+    /// True for [`Error::CooperativeCancellationRequested`],
+    /// [`Error::WorkflowCancellationRequested`] and
+    /// [`Error::CancellationScopeRequested`]. An activity or a child workflow that
+    /// was cancelled by itself is an [`Error::ActivityFailed`] or
+    /// [`Error::ChildWorkflowFailed`], and isn't meant here.
+    pub fn is_cancellation(&self) -> bool {
+        matches!(
+            self,
+            Self::WorkflowCancellationRequested(_)
+                | Self::CooperativeCancellationRequested(_)
+                | Self::CancellationScopeRequested(_)
+        )
+    }
+
     /// The caller command key echoed by the Server in a refusal body.
     ///
     /// Signals and updates send their key as the `request_id` body field, and a
@@ -2577,7 +2603,8 @@ pub struct ParallelGroupError {
     pub message: String,
 }
 
-/// Cooperative workflow cancellation observed at an author-controlled point.
+/// The run was cancelled, on a worker that doesn't deliver the cancellation to a
+/// step. See [`Error::is_cancellation`].
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[error("workflow cancellation was requested")]
 pub struct WorkflowCancellationRequested;
@@ -16310,8 +16337,16 @@ impl WorkflowContext {
         std::future::poll_fn(|cx| Pin::new(&mut call).poll_avro_value(cx)).await
     }
 
-    /// Start every durable operation and resume from the one winner persisted
-    /// by Server. Non-winning operations continue and remain addressable.
+    /// Start several steps and return the first one that ends.
+    ///
+    /// The others keep running. Await or cancel them through
+    /// [`SelectionResult::handles`].
+    ///
+    /// If a member is already decided when the selection begins, because its
+    /// signal has arrived or its condition holds, it wins at once, the first one
+    /// in the list, and the selection starts nothing. Awaiting the handle of
+    /// another member then starts it, and cancelling it does nothing. To have a
+    /// step run in any case, start it with [`start`](Self::start) before.
     pub fn select(&self, operations: Vec<ParallelOperation>) -> SelectCall {
         let operations = operations
             .into_iter()
@@ -16770,7 +16805,8 @@ impl WorkflowContext {
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
                     RecordedCommand::SideEffect { sequence, value }
-                        if early_signal::taken_id(&value).is_none() =>
+                        if early_signal::taken_id(&value).is_none()
+                            && !decided_selection::is_record(&value) =>
                     {
                         state.replay_clock.unavailable();
                         state.command_cursor += 1;
@@ -16819,7 +16855,8 @@ impl WorkflowContext {
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
                     RecordedCommand::SideEffect { value, .. }
-                        if early_signal::taken_id(&value).is_none() =>
+                        if early_signal::taken_id(&value).is_none()
+                            && !decided_selection::is_record(&value) =>
                     {
                         state.replay_clock.unavailable();
                         state.command_cursor += 1;
@@ -19874,7 +19911,7 @@ impl ParallelCall {
 
         let descriptors = parallel_descriptors(operations, base_sequence)?;
         let mut waits = self.replayed_conditions(descriptors, base_sequence)?;
-        self.take_occurrences(std::mem::take(&mut waits.settled))?;
+        parallel_conditions::take_occurrences(&self.ctx, std::mem::take(&mut waits.settled))?;
         if waits.descriptors.is_empty() {
             return Ok(());
         }
@@ -19932,7 +19969,10 @@ impl ParallelCall {
         if authoring && self.failure_policy.is_none() {
             waits = self.new_conditions(waits, base_sequence)?;
         }
-        self.take_occurrences(waits.settled + waits.opened.len() as u64)?;
+        parallel_conditions::take_occurrences(
+            &self.ctx,
+            waits.settled + waits.opened.len() as u64,
+        )?;
         let mut occurrences = waits.opened.into_iter();
         let evaluated_open = waits.evaluated;
         self.leaves = waits
@@ -20545,6 +20585,8 @@ pub struct DurableOperationHandle {
     pub size: usize,
     pub selection_group_id: String,
     shape: ParallelShape,
+    /// Set if the selection was decided when it began and started nothing.
+    unstarted: Option<decided_selection::UnstartedMember>,
 }
 
 impl std::fmt::Debug for DurableOperationHandle {
@@ -20630,6 +20672,7 @@ pub struct SelectCall {
     leaves: Vec<SelectionLeaf>,
     group_id: Option<String>,
     pending_scope_delivery: bool,
+    decided: Option<SelectionResult>,
 }
 
 impl SelectCall {
@@ -20641,6 +20684,7 @@ impl SelectCall {
             leaves: Vec::new(),
             group_id: None,
             pending_scope_delivery: false,
+            decided: None,
         }
     }
 
@@ -20652,7 +20696,9 @@ impl SelectCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
-            if let Some(RecordedCommand::CancellationGroup { sequence, .. }) =
+            if let Some(sequence) = decided_selection::recorded_sequence(&state) {
+                sequence
+            } else if let Some(RecordedCommand::CancellationGroup { sequence, .. }) =
                 state.recorded_commands.get(state.command_cursor)
             {
                 *sequence
@@ -20668,10 +20714,14 @@ impl SelectCall {
                     .ok_or(Error::TimerDurationOverflow)?
             }
         };
-        let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
+        let (mut descriptors, members) = selection_descriptors(operations, base_sequence)?;
+        self.decided = self.recorded_decision(&mut descriptors, &members)?;
+        if self.decided.is_some() {
+            return Ok(());
+        }
         let group_id = format!("select-calls:{base_sequence}:{}", descriptors.len());
         let group = self.ctx.group_context(&descriptors[0].operation);
-        {
+        let authoring = {
             let mut state = self
                 .ctx
                 .state
@@ -20697,6 +20747,29 @@ impl SelectCall {
             }
             state.expand_cancellation_group(&descriptors)?;
             state.prepare_group_cancellation(&descriptors)?;
+            // A cancellation delivered here comes before a decided member.
+            state.recorded_commands.get(cursor).is_none()
+                && state.cancellation_delivery_intent.is_none()
+        };
+        if authoring {
+            match self.start(&mut descriptors, &members)? {
+                decided_selection::Start::Open => {}
+                decided_selection::Start::Decided(result) => {
+                    self.decided = Some(*result);
+                    return Ok(());
+                }
+                decided_selection::Start::Wait => {
+                    let mut state = self
+                        .ctx
+                        .state
+                        .lock()
+                        .map_err(|_| Error::WorkflowStatePoisoned)?;
+                    state.matched_recorded_pending = true;
+                    state.observation_pending = true;
+                    self.pending_scope_delivery = true;
+                    return Ok(());
+                }
+            }
         }
         self.leaves = descriptors
             .into_iter()
@@ -20721,6 +20794,9 @@ impl Future for SelectCall {
                 self.pending_scope_delivery = ended.is_pending();
                 return ended;
             }
+        }
+        if let Some(result) = self.decided.take() {
+            return Poll::Ready(Ok(result));
         }
         if self.pending_scope_delivery {
             return Poll::Pending;
@@ -20902,6 +20978,7 @@ impl Future for SelectCall {
                     size: member.size,
                     selection_group_id: marker.selection_group_id.clone(),
                     shape: member.shape.clone(),
+                    unstarted: None,
                 })
                 .collect::<Vec<_>>();
             if let Err(error) = validate_selection_cancellations_for_handles(&state, &handles) {
@@ -21423,7 +21500,10 @@ pub struct DurableOperationAwaitCall {
 impl Future for DurableOperationAwaitCall {
     type Output = Result<ParallelResult>;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Some(member) = &self.handle.unstarted {
+            return member.poll(&self.handle, cx);
+        }
         let mut state = match self.handle.ctx.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
@@ -21543,6 +21623,9 @@ impl Future for CancelDurableOperationCall {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Some(member) = &self.handle.unstarted {
+            return Poll::Ready(member.cancel());
+        }
         let ctx = self.handle.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
@@ -23680,18 +23763,7 @@ impl SignalCall {
         state: &mut WorkflowState,
         arguments: SignalArguments,
     ) -> Result<SignalArguments> {
-        if state
-            .resume_signal
-            .as_ref()
-            .is_some_and(|signal| signal.arguments.history_sequence == arguments.history_sequence)
-        {
-            state.resume_signal = None;
-        }
-        if let Some(turn) = state.turn_replay.as_mut() {
-            turn.consume_early_signal(arguments.history_sequence)?;
-        }
-        state.consume_signal_delivery(None, &[]);
-        state.signal_taken(&self.signal_name, &arguments);
+        state.take_early_signal(&self.signal_name, &arguments)?;
         Ok(arguments)
     }
 
@@ -27154,6 +27226,7 @@ mod tests {
     mod condition_resolution_clock;
     mod continue_as_new_target;
     mod cooperative_cancellation;
+    mod decided_selection;
     mod early_signal;
     mod external_signal;
     mod finish_activities;
@@ -28682,7 +28755,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_immediate_condition_members_open_a_durable_wait() {
+    fn a_condition_member_opens_a_durable_wait_only_if_it_is_false() {
         for predicate_satisfied in [true, false] {
             let ctx = workflow_context(Vec::new());
             let mut selection = Box::pin(ctx.select_keyed(vec![(
@@ -28694,12 +28767,15 @@ mod tests {
             )]));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
-            assert!(matches!(
-                selection.as_mut().poll(&mut task_context),
-                Poll::Pending
-            ));
+            let first = selection.as_mut().poll(&mut task_context);
             let commands = ctx.take_commands().expect("condition selection command");
             assert_eq!(commands.len(), 1);
+            if predicate_satisfied {
+                assert!(matches!(first, Poll::Ready(Ok(_))));
+                assert_eq!(commands[0]["type"], json!("record_side_effect"));
+                continue;
+            }
+            assert!(matches!(first, Poll::Pending));
             assert_eq!(commands[0]["type"], json!("open_condition_wait"));
             assert_eq!(commands[0]["timeout_seconds"], json!(0));
             assert_eq!(

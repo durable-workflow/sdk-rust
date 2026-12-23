@@ -1,4 +1,22 @@
-# What a worker does when something goes wrong
+# Workers
+
+## How many tasks run at once
+
+A worker runs up to 10 workflow tasks and 10 activities at the same time:
+
+```rust,no_run
+use durable_workflow::{Client, Worker};
+# fn configure(client: Client) {
+
+let worker = Worker::new(client, "payments")
+    .max_concurrent_workflow_tasks(4)
+    .max_concurrent_activity_tasks(20);
+# let _ = worker;
+# }
+```
+
+Queries don't count. A local activity runs inside its workflow task, so the limit for activities
+doesn't apply to it. Clones of a worker share its limits.
 
 ## The Server is away
 

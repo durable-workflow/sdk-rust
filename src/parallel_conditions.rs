@@ -183,20 +183,16 @@ impl ParallelCall {
         }
         Ok(conditions)
     }
+}
 
-    /// Take the next occurrence numbers for conditions looked at here.
-    pub(super) fn take_occurrences(&self, count: u64) -> Result<()> {
-        let mut state = self
-            .ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        state.condition_wait_occurrence_counter = state
-            .condition_wait_occurrence_counter
-            .checked_add(count)
-            .ok_or_else(counter_overflowed)?;
-        Ok(())
-    }
+/// Take the next occurrence numbers for conditions looked at here.
+pub(super) fn take_occurrences(ctx: &WorkflowContext, count: u64) -> Result<()> {
+    let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+    state.condition_wait_occurrence_counter = state
+        .condition_wait_occurrence_counter
+        .checked_add(count)
+        .ok_or_else(counter_overflowed)?;
+    Ok(())
 }
 
 /// The occurrences of a replayed group's conditions that history lacks. It is

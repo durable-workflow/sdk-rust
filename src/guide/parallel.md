@@ -34,3 +34,35 @@ Use one policy for a whole group, and don't change it for runs that already star
 steps, for example an activity and a timer. The other one keeps running. `cancel()` on its
 handle stops it. The Server lists the
 [pairs that it supports](https://durable-workflow.com/docs/features/concurrency#selection-pairs).
+
+```rust,no_run
+use durable_workflow::{json, ConditionWaitOptions, ParallelOperation, Worker};
+use std::time::Duration;
+# fn configure(worker: &mut Worker) -> durable_workflow::Result<()> {
+
+worker.register_workflow("payment", |ctx, _input| async move {
+    let signals = ctx.clone();
+    let withdrawn = ConditionWaitOptions::new("withdrawn", "v1");
+    let race = ctx
+        .select(vec![
+            ParallelOperation::condition(withdrawn, move || {
+                Ok(!signals.signals("withdraw")?.is_empty())
+            }),
+            ParallelOperation::timer(Duration::from_secs(3600)),
+        ])
+        .await?;
+    if race.index == 0 {
+        return Ok(json!("withdrawn"));
+    }
+    ctx.activity("charge", json!([42])).await
+});
+worker.declare_workflow_signals("payment", &["withdraw"])?;
+# Ok(())
+# }
+```
+
+If one of them is already decided when the race begins, it wins at once, and the race
+starts nothing: a signal that has arrived, or a condition that is true. If there are
+several, the first one in the list wins. So a payment that races with a cancellation
+doesn't start when the cancellation is already there. Awaiting the handle of the other one
+starts it then.

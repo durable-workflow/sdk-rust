@@ -70,7 +70,7 @@ fn is_closed(event: &HistoryEvent) -> bool {
 impl WorkflowState {
     /// The received signal `id`, if no earlier `wait_signal` has returned it or
     /// a later one of the same name.
-    fn untaken_signal(&self, name: &str, id: &str) -> Result<Option<EarlySignal>> {
+    pub(super) fn untaken_signal(&self, name: &str, id: &str) -> Result<Option<EarlySignal>> {
         let Some(event) = self.history_events.iter().find(|event| {
             event.event_type == "SignalReceived"
                 && text(event, "signal_id") == Some(id)
@@ -117,6 +117,24 @@ impl WorkflowState {
         Ok(None)
     }
 
+    /// Whether a signal has arrived that the Server hasn't applied yet. It gets
+    /// a workflow task of its own, unless it came with this one.
+    pub(super) fn awaits_signal_delivery(&self, name: &str) -> bool {
+        let resumed = self
+            .resume_signal
+            .as_ref()
+            .and_then(|signal| signal.arguments.history_sequence);
+        self.history_events.iter().any(|event| {
+            event.event_type == "SignalReceived"
+                && text(event, "signal_name") == Some(name)
+                && (resumed.is_none() || recorded_history_sequence(event) != resumed)
+                && !self.history_events.iter().any(|applied| {
+                    applied.event_type == "SignalApplied"
+                        && text(applied, "signal_id") == text(event, "signal_id")
+                })
+        })
+    }
+
     /// The signal that this call took when it first ran, if the next recorded
     /// step isn't a wait. The flag says whether that step is its own record.
     pub(super) fn recorded_early_signal(
@@ -158,6 +176,27 @@ impl WorkflowState {
             .filter(|event| text(event, "signal_name") == Some(name))
             .find_map(|event| text(event, "signal_id"));
         id.map_or(Ok(None), |id| self.untaken_signal(name, id))
+    }
+
+    /// Consumes a signal that arrived before the call that returns it.
+    pub(super) fn take_early_signal(
+        &mut self,
+        name: &str,
+        arguments: &SignalArguments,
+    ) -> Result<()> {
+        if self
+            .resume_signal
+            .as_ref()
+            .is_some_and(|signal| signal.arguments.history_sequence == arguments.history_sequence)
+        {
+            self.resume_signal = None;
+        }
+        if let Some(turn) = self.turn_replay.as_mut() {
+            turn.consume_early_signal(arguments.history_sequence)?;
+        }
+        self.consume_signal_delivery(None, &[]);
+        self.signal_taken(name, arguments);
+        Ok(())
     }
 
     /// Remembers what a wait returned, so that a later wait returns a newer signal.
