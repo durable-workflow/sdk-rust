@@ -16572,7 +16572,7 @@ impl WorkflowState {
             run_id.as_deref().unwrap_or_default(),
             None,
         )?;
-        let scope_delivery = Some(cancellation_scope_replay::ScopeReplay::read(
+        let mut scope_delivery = Some(cancellation_scope_replay::ScopeReplay::read(
             &history,
             &scopes,
             run_id.as_deref().unwrap_or_default(),
@@ -16580,7 +16580,10 @@ impl WorkflowState {
             scope_history,
         )?);
         // From here on, conditions have the form that Server 3.77.0 records.
-        let (history, earlier_history) = earlier_histories::conditions(history);
+        let (history, left_out) = earlier_histories::conditions(history);
+        if let Some((replay, left_out)) = scope_delivery.as_mut().zip(left_out.as_ref()) {
+            replay.leave_out(left_out);
+        }
         let mut recorded_commands = cancellation_history.bind_commands(recorded_commands(
             &history,
             &payload_codec,
@@ -16737,7 +16740,7 @@ impl WorkflowState {
             messages: applied_messages::Messages::read(
                 &history_events,
                 &recorded_commands,
-                earlier_history,
+                left_out.is_some(),
             ),
             task_started_at: None,
             update_answers: Vec::new(),

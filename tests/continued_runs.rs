@@ -76,6 +76,7 @@ fn cancelled_runs_clean_up_again() {
         "reopened-group-held",
         "reopened-scope-race",
         "reopened-scope-race-held",
+        "reopened-scope-race-update",
     ] {
         let last = replay(name, usize::MAX, false);
         assert!(last.completed, "{name}");

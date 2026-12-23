@@ -92,7 +92,8 @@ async fn changed_waits(ctx: WorkflowContext, changed: bool) -> Result<Value> {
 
 /// A cancellation that arrives while a worker holds the task in which a
 /// condition becomes true ("held"), while a race or a group is open in a
-/// shielded scope, or while one is open that Server 3.76.0 opened again.
+/// shielded scope, or while one is open that Server 3.76.0 opened again. In
+/// `reopened-scope-race-update` an update cancels only the scope.
 async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result<Value> {
     let recorded = |index: usize| input[index].as_u64().unwrap_or_default();
     let (shape, held, key, last) = if reopened {
@@ -115,7 +116,12 @@ async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result
             .clone(),
         false => ctx.clone(),
     };
-    let votes = if reopened { 2 } else { 1 };
+    // Two votes, if the input names no other number.
+    let votes = if reopened {
+        recorded(2).max(2) as usize
+    } else {
+        1
+    };
     let reads = ctx.clone();
     let voted = move || Ok(reads.signals("vote")?.len() >= votes);
     let version = if reopened { "sha256:two" } else { "v1" };
@@ -165,7 +171,7 @@ async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result
         .await?;
     let clean = if reopened { "clean" } else { "release" };
     ctx.activity("echo", json!([clean])).await?;
-    Ok(json!("cleaned up"))
+    Ok(json!(clean))
 }
 
 pub fn register(worker: Worker, changed: bool) -> Worker {

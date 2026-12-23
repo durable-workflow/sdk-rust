@@ -204,6 +204,15 @@ fn validate_scoped_group_definition(
 }
 
 impl ScopeReplay {
+    /// Delete this in the first release after the one for Server 3.77.0: where
+    /// the requests stand once these positions are left out of the history.
+    pub fn leave_out(&mut self, positions: &[usize]) {
+        for request in self.canonical.pending_requests.values_mut() {
+            let index = request.history_index;
+            request.history_index -= positions.iter().filter(|left| **left < index).count();
+        }
+    }
+
     /// Whether the delivery recorded at `sequence` cancels the scope whose code
     /// runs, as its own scope or as one around it.
     pub fn cancels_active_scope_at(&self, sequence: u64) -> bool {

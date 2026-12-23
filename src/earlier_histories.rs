@@ -56,11 +56,14 @@ pub(super) fn upgraded_at(history: &[HistoryEvent]) -> usize {
         .unwrap_or(history.len())
 }
 
-/// The history as Server 3.77.0 would have recorded its conditions, and whether
-/// it holds anything that only Server 3.76.0 recorded.
-pub(super) fn conditions(mut history: Vec<HistoryEvent>) -> (Vec<HistoryEvent>, bool) {
+/// The history as Server 3.77.0 would have recorded its conditions. If it holds
+/// anything that only Server 3.76.0 recorded, also the positions of the events
+/// that were left out.
+pub(super) fn conditions(
+    mut history: Vec<HistoryEvent>,
+) -> (Vec<HistoryEvent>, Option<Vec<usize>>) {
     if !history.iter().any(is_earlier) {
-        return (history, false);
+        return (history, None);
     }
     let mut openings: BTreeMap<String, Vec<usize>> = BTreeMap::new();
     for (index, event) in history.iter().enumerate() {
@@ -104,18 +107,21 @@ pub(super) fn conditions(mut history: Vec<HistoryEvent>) -> (Vec<HistoryEvent>, 
         ended.extend(ids[..ids.len().saturating_sub(1)].iter().cloned());
     }
     let mut index = 0;
+    let mut left_out = Vec::new();
     history.retain_mut(|event| {
         let at = index;
         index += 1;
         if let Some((sequence, wait)) = text(event, WAIT).and_then(|id| moved.get(id)) {
             // The last opening itself now stands in the place of the first one.
             if replaced.contains(&at) {
+                left_out.push(at);
                 return false;
             }
             event.payload["sequence"] = sequence.clone();
             event.payload[WAIT] = wait.clone();
         } else if !replaced.contains(&at) && text(event, WAIT).is_some_and(|id| ended.contains(id))
         {
+            left_out.push(at);
             return false;
         }
         // Without this clock, the end of the wait didn't move the workflow's time.
@@ -125,7 +131,7 @@ pub(super) fn conditions(mut history: Vec<HistoryEvent>) -> (Vec<HistoryEvent>, 
         }
         true
     });
-    (history, true)
+    (history, Some(left_out))
 }
 
 /// The sequence that `resolve_condition_wait` names.

@@ -8,7 +8,8 @@ use crate::testing::WorkflowHistory;
 #[path = "../../tests/continued_runs/mod.rs"]
 mod workflows;
 
-fn decide(name: &str, end: impl Fn(&[HistoryEvent]) -> usize) -> WorkflowTaskDecision {
+/// The task that a worker gets when the history ends at `end`.
+fn task(name: &str, end: impl Fn(&[HistoryEvent]) -> usize) -> WorkflowTask {
     let path = format!(
         "{}/tests/fixtures/continued-runs/{name}.json",
         env!("CARGO_MANIFEST_DIR")
@@ -22,6 +23,11 @@ fn decide(name: &str, end: impl Fn(&[HistoryEvent]) -> usize) -> WorkflowTaskDec
     task.lease_owner = Some("worker".into());
     task.workflow_task_attempt = 1;
     task.history_events.truncate(end(&task.history_events));
+    task
+}
+
+fn decide(name: &str, end: impl Fn(&[HistoryEvent]) -> usize) -> WorkflowTaskDecision {
+    let task = task(name, end);
     let request = task
         .history_events
         .iter()
@@ -94,4 +100,31 @@ fn the_cleanup_counts_on_after_a_condition_that_opened_again() {
         decision.commands[1],
         json!({"type":"resolve_condition_wait","sequence":4})
     );
+}
+
+/// Server 3.76.0 opened the race's condition five times. Without the four waits
+/// that were replaced, the request stands earlier in the history. What the
+/// Server records after it must not count as recorded before it.
+#[test]
+fn a_scope_request_keeps_its_place_when_replaced_waits_are_left_out() {
+    let task = task("reopened-scope-race-update", undelivered);
+    let before = task.history_events.len();
+    let state = WorkflowState::new_with_identity(
+        task.history_events,
+        task.workflow_id,
+        task.run_id,
+        "queue".into(),
+        DEFAULT_CODEC.into(),
+    )
+    .unwrap();
+    assert!(state.history_events.len() < before);
+    let replay = state.scope_delivery.as_ref().unwrap();
+    let requests = &replay.canonical.pending_requests;
+    assert_eq!(requests.len(), 1);
+    for request in requests.values() {
+        assert_eq!(
+            state.history_events[request.history_index].event_type,
+            "CancellationScopeRequested"
+        );
+    }
 }
