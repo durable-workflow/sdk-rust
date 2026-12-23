@@ -1,0 +1,222 @@
+//! A running worker registers again when the Server no longer knows it.
+use durable_workflow::{json, Client, Error, Value, Worker};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::Notify,
+};
+
+#[derive(Default)]
+struct State {
+    known: bool,
+    registrations: usize,
+    polls: usize,
+    refuse: bool,
+    offer: bool,
+    results: usize,
+    requested: Vec<String>,
+}
+
+struct Server {
+    url: String,
+    state: Arc<Mutex<State>>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+async fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let mut bytes = Vec::new();
+    let mut buffer = [0; 4096];
+    loop {
+        let n = stream.read(&mut buffer).await.ok()?;
+        if n == 0 {
+            return None;
+        }
+        bytes.extend_from_slice(&buffer[..n]);
+        let Some(end) = bytes.windows(4).position(|v| v == b"\r\n\r\n") else {
+            continue;
+        };
+        let headers = String::from_utf8_lossy(&bytes[..end]).to_lowercase();
+        let length = headers
+            .lines()
+            .find_map(|line| line.strip_prefix("content-length:"))
+            .map_or(0, |value| value.trim().parse::<usize>().unwrap());
+        if bytes.len() >= end + 4 + length {
+            return Some(headers.split_whitespace().nth(1).unwrap().to_owned());
+        }
+    }
+}
+
+fn answer(state: &mut State, path: &str) -> (u16, Value) {
+    if path.ends_with("/cluster/info") {
+        return (200, json!({}));
+    }
+    if path.ends_with("/register") {
+        if state.refuse {
+            return (422, json!({"reason": "invalid_registration"}));
+        }
+        state.registrations += 1;
+        state.known = true;
+        return (
+            200,
+            json!({"registered": true, "worker_id": "forgotten", "namespace": "default",
+                "task_queue": "orders", "protocol_version": "1.20", "server_capabilities": {}}),
+        );
+    }
+    if path.ends_with("/complete") || path.ends_with("/fail") {
+        state.results += 1;
+        return (404, json!({"reason": "task_not_found"}));
+    }
+    if path.ends_with("/poll") {
+        if !state.known {
+            return (409, json!({"reason": "worker_not_registered"}));
+        }
+        state.polls += 1;
+        if path.contains("activity") && std::mem::take(&mut state.offer) {
+            return (
+                200,
+                json!({"task": {"task_id": "task-1", "activity_attempt_id": "attempt-1",
+                    "activity_type": "slow", "payload_codec": "avro", "attempt_number": 1,
+                    "lease_owner": "forgotten"}}),
+            );
+        }
+        return (200, json!({"task": null}));
+    }
+    state.requested.push(path.to_owned());
+    (
+        200,
+        json!({"worker_id": "forgotten", "acknowledged": true, "outcome": "deregistered", "recovered_workflow_task_count": 0}),
+    )
+}
+
+impl Server {
+    async fn start(offer: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let state = Arc::new(Mutex::new(State {
+            offer,
+            ..State::default()
+        }));
+        let shared = state.clone();
+        let task = tokio::spawn(async move {
+            loop {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                let shared = shared.clone();
+                tokio::spawn(async move {
+                    let Some(path) = read_request(&mut stream).await else {
+                        return;
+                    };
+                    if path.ends_with("/poll") {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let (status, body) = answer(&mut shared.lock().unwrap(), &path);
+                    let body = body.to_string();
+                    let response = format!(
+                        "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        Self { url, state, task }
+    }
+
+    async fn until(&self, what: &str, reached: impl Fn(&State) -> bool) {
+        for _ in 0..500 {
+            if reached(&self.state.lock().unwrap()) {
+                return;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        panic!("timed out waiting for {what}");
+    }
+
+    fn worker(&self) -> Worker {
+        let client = Client::builder(&self.url)
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        Worker::new(client, "orders").worker_id("forgotten")
+    }
+}
+
+#[tokio::test]
+async fn a_forgotten_worker_registers_again_and_its_activity_finishes() {
+    let server = Server::start(true).await;
+    let (running, finish) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+    let mut worker = server.worker();
+    let (started, released) = (running.clone(), finish.clone());
+    worker.register_activity("slow", move |_ctx, _input| {
+        let (started, released) = (started.clone(), released.clone());
+        async move {
+            started.notify_one();
+            released.notified().await;
+            Ok(json!("done"))
+        }
+    });
+    worker.register_workflow("idle", |_ctx, _input| async { Ok(Value::Null) });
+    let stop = Arc::new(Notify::new());
+    let stopped = stop.clone();
+    let run = tokio::spawn(async move {
+        worker
+            .run_until(async move { stopped.notified().await })
+            .await
+    });
+    running.notified().await;
+    let before = {
+        let mut state = server.state.lock().unwrap();
+        state.known = false;
+        state.polls
+    };
+    server
+        .until("polls of the new registration", |state| {
+            state.registrations == 2 && state.polls > before + 3
+        })
+        .await;
+    assert_eq!(server.state.lock().unwrap().results, 0);
+    finish.notify_one();
+    server
+        .until("the activity's result", |state| state.results > 0)
+        .await;
+    let polls = server.state.lock().unwrap().polls;
+    server
+        .until("polls after the result", |state| state.polls > polls + 3)
+        .await;
+    stop.notify_one();
+    run.await.unwrap().unwrap();
+    assert_eq!(server.state.lock().unwrap().registrations, 2);
+}
+
+#[tokio::test]
+async fn a_refused_registration_ends_the_worker() {
+    let server = Server::start(false).await;
+    let mut worker = server.worker();
+    worker.register_activity("slow", |_ctx, _input| async { Ok(Value::Null) });
+    let run = tokio::spawn(async move { worker.run_until(std::future::pending()).await });
+    server.until("a poll", |state| state.polls > 0).await;
+    {
+        let mut state = server.state.lock().unwrap();
+        (state.known, state.refuse) = (false, true);
+    }
+    let error = tokio::time::timeout(Duration::from_secs(10), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("invalid_registration"),
+        "{error}"
+    );
+    assert!(matches!(error, Error::Http { .. }), "{error:?}");
+}

@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A worker registers again if the Server no longer knows it, for example because the
+  Server has started with an empty database, or because the computer slept for more than a
+  day. Before, `Worker::run` ended with `worker_not_registered`. A running activity goes on,
+  and its result is offered to the Server. The sticky cache is emptied. If the Server
+  forgets the worker again within 3 minutes, the worker waits longer each time, up to a
+  minute. If the Server refuses the new registration, `run` returns that error
+  ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
+
 ## [6.13.0] - 2026-12-23
 
 **`ctx.replay_now()` works on workers that accept cancellations, and tests without a
