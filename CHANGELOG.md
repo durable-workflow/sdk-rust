@@ -22,6 +22,16 @@
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
   reads the clock before its first step sees the same time as in the run itself. It could be a
   millisecond off.
+- Exported history files with an empty map are accepted. The SDK refused them with "portable
+  history checksum verification failed", although nobody had changed them.
+  - **Who is affected:** anyone who downloads a history with `export_portable_workflow_history`
+    or reads one with `WorkflowHistory::from_portable_export`. It happens with the files of every
+    Server from 3.0 to 3.76.0, if they hold an empty map (`{}`), for example in an argument or in
+    a memo.
+  - **Why:** those Servers compute the checksum over a form of the file in which an empty map is
+    `[]`. The SDK accepts the checksum over that form and over the file as it is, which is what
+    Server 3.77.0 uses. A changed file still fails.
+  - **What to do:** update the SDK and use the same file again. It needs no new export.
 
 ## [6.16.0] - 2026-12-23
 
