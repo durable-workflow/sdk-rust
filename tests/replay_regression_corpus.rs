@@ -717,6 +717,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | typed_signals::WORKFLOW
             | typed_children::WORKFLOW
             | "corpus.next-signal"
+            | "corpus.wait-signal"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1612,6 +1613,16 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         }
         typed_signals::WORKFLOW => typed_signals::register(&mut worker),
         typed_children::WORKFLOW => typed_children::register(&mut worker),
+        "corpus.wait-signal" => {
+            // sdk-rust#680: a signal can arrive before the wait, and steps follow.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.activity("corpus.wait-signal.work", json!([])).await?;
+                let signal = ctx.wait_signal("go").await?;
+                ctx.activity("corpus.wait-signal.work", json!([])).await?;
+                ctx.sleep(Duration::from_secs(1)).await?;
+                Ok(signal[0]["v"].clone())
+            });
+        }
         "corpus.next-signal" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 let first = ctx.next_signal("vote").await?;

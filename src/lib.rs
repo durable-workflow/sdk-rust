@@ -22,6 +22,7 @@ mod condition_input_order;
 mod console;
 mod cooperative_cancellation;
 mod deliver_on_stop;
+mod early_signal;
 mod external_signal;
 mod failure_causes;
 mod failure_reporting;
@@ -15530,12 +15531,11 @@ async fn join_pollers(
     }
 }
 
+/// The process ID helps to find the worker in the logs. The random part tells
+/// two workers apart that start in the same millisecond, or in two containers.
 fn default_worker_id() -> String {
-    let millis = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    format!("rust-worker-{}-{millis}", std::process::id())
+    let random = Uuid::new_v4().simple().to_string();
+    format!("rust-worker-{}-{}", std::process::id(), &random[..12])
 }
 
 /// Only the endpoint origin, since base paths can contain namespace identities
@@ -16403,6 +16403,22 @@ impl WorkflowContext {
         Ok(())
     }
 
+    /// Wait for a signal and return its argument list.
+    ///
+    /// Each call returns the next signal of this name, in the order the run
+    /// received them. A signal that arrived before the call, for example during
+    /// an activity, is returned at once.
+    ///
+    /// ```no_run
+    /// # async fn order(ctx: durable_workflow::WorkflowContext) -> durable_workflow::Result<()> {
+    /// ctx.activity("charge", "order-1042").await?;
+    /// let approval = ctx.wait_signal("approved").await?;
+    /// # Ok(()) }
+    /// ```
+    ///
+    /// For a deadline, use [`next_signal`](Self::next_signal) with
+    /// [`NextSignalCall::timeout`]. Read one signal name with either method,
+    /// not both.
     pub fn wait_signal(&self, signal_name: impl Into<String>) -> SignalCall {
         SignalCall {
             ctx: self.clone(),
@@ -16539,10 +16555,9 @@ impl WorkflowContext {
     /// when the signal arrives. Add a deadline with
     /// [`NextSignalCall::timeout`].
     ///
-    /// [`wait_signal`](Self::wait_signal) keeps its own behavior: it waits
-    /// only for a signal delivered after its wait opens. Read one signal name
-    /// with either `next_signal` or `wait_signal`, not both. Await one
-    /// `next_signal` call per name at a time.
+    /// Read one signal name with either `next_signal` or
+    /// [`wait_signal`](Self::wait_signal), not both. Await one `next_signal`
+    /// call per name at a time.
     pub fn next_signal(&self, signal_name: impl Into<String>) -> NextSignalCall {
         NextSignalCall {
             ctx: self.clone(),
@@ -16754,7 +16769,9 @@ impl WorkflowContext {
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
-                    RecordedCommand::SideEffect { sequence, value } => {
+                    RecordedCommand::SideEffect { sequence, value }
+                        if early_signal::taken_id(&value).is_none() =>
+                    {
                         state.replay_clock.unavailable();
                         state.command_cursor += 1;
                         value.deserialize().map_err(|error| {
@@ -16801,7 +16818,9 @@ impl WorkflowContext {
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
-                    RecordedCommand::SideEffect { value, .. } => {
+                    RecordedCommand::SideEffect { value, .. }
+                        if early_signal::taken_id(&value).is_none() =>
+                    {
                         state.replay_clock.unavailable();
                         state.command_cursor += 1;
                         Ok(value)
@@ -17685,6 +17704,8 @@ struct WorkflowState {
     condition_wait_occurrence_counter: u64,
     /// How many signals of each name `next_signal` has returned in this replay.
     next_signal_positions: HashMap<String, usize>,
+    /// The newest signal of each name that `wait_signal` has returned.
+    taken_signals: HashMap<String, u64>,
     matched_recorded_pending: bool,
     version_markers: HashMap<String, (i32, u64)>,
     turn_replay: Option<workflow_turn_replay::Replay>,
@@ -18194,6 +18215,7 @@ impl WorkflowState {
             command_cursor: 0,
             condition_wait_occurrence_counter: 0,
             next_signal_positions: HashMap::new(),
+            taken_signals: HashMap::new(),
             matched_recorded_pending: false,
             version_markers: HashMap::new(),
             turn_replay: None,
@@ -23647,6 +23669,32 @@ pub struct SignalCall {
 }
 
 impl SignalCall {
+    /// Whether this call returns a signal that arrived before it. A member of a
+    /// group or race opens its wait, and message streams read their own buffer.
+    fn takes_early_signals(&self) -> bool {
+        !self.runtime_reserved_allowed && self.parallel_group_path.is_empty()
+    }
+
+    fn take_early(
+        &self,
+        state: &mut WorkflowState,
+        arguments: SignalArguments,
+    ) -> Result<SignalArguments> {
+        if state
+            .resume_signal
+            .as_ref()
+            .is_some_and(|signal| signal.arguments.history_sequence == arguments.history_sequence)
+        {
+            state.resume_signal = None;
+        }
+        if let Some(turn) = state.turn_replay.as_mut() {
+            turn.consume_early_signal(arguments.history_sequence)?;
+        }
+        state.consume_signal_delivery(None, &[]);
+        state.signal_taken(&self.signal_name, &arguments);
+        Ok(arguments)
+    }
+
     fn poll_avro_value(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -23759,6 +23807,7 @@ impl SignalCall {
                             return Poll::Ready(Err(error));
                         }
                         state.consume_signal_delivery(Some(sequence), &self.parallel_group_path);
+                        state.signal_taken(&self.signal_name, &value);
                         return Poll::Ready(Ok(value));
                     }
                     if !scope_cancelled
@@ -23778,6 +23827,7 @@ impl SignalCall {
                             return Poll::Ready(Err(error));
                         }
                         state.consume_signal_delivery(None, &self.parallel_group_path);
+                        state.signal_taken(&self.signal_name, &signal.arguments);
                         return Poll::Ready(Ok(signal.arguments));
                     }
 
@@ -23791,6 +23841,18 @@ impl SignalCall {
                     return Poll::Pending;
                 }
                 other => {
+                    if self.takes_early_signals() {
+                        match state.recorded_early_signal(&self.signal_name, &other) {
+                            Ok(Some((signal, own_record))) => {
+                                if own_record {
+                                    state.command_cursor += 1;
+                                }
+                                return Poll::Ready(self.take_early(&mut state, signal.arguments));
+                            }
+                            Ok(None) => {}
+                            Err(error) => return Poll::Ready(Err(error)),
+                        }
+                    }
                     return Poll::Ready(Err(command_mismatch(
                         &other,
                         format!("signal wait:{}", self.signal_name),
@@ -23803,7 +23865,16 @@ impl SignalCall {
             .resume_signal
             .as_ref()
             .is_some_and(|signal| signal.signal_name == self.signal_name);
-        if !self.opened_wait && !delivered {
+        let early = if self.opened_wait || !self.takes_early_signals() {
+            Ok(None)
+        } else {
+            state.early_signal(&self.signal_name)
+        };
+        let early = match early {
+            Ok(early) => early,
+            Err(error) => return Poll::Ready(Err(error)),
+        };
+        if !self.opened_wait && !delivered && early.is_none() {
             if let Err(error) = ctx.end_step_after_delivery(&mut state) {
                 return state.end_step(error);
             }
@@ -23820,6 +23891,31 @@ impl SignalCall {
             }
             Ok(false) => {}
             Err(error) => return Poll::Ready(Err(error)),
+        }
+
+        match state.early_signal_of_closed_run(&self.signal_name) {
+            Ok(Some(signal)) if early.is_some() => {
+                return Poll::Ready(self.take_early(&mut state, signal.arguments));
+            }
+            Ok(_) => {}
+            Err(error) => return Poll::Ready(Err(error)),
+        }
+        // A query sees the run as its last task left it, so it takes nothing.
+        if let Some(signal) = early.filter(|_| replay_clock::observation_mode(&ctx) != Some(true)) {
+            if let Err(error) = state.reject_unrecorded_probe_side_effect() {
+                return Poll::Ready(Err(error));
+            }
+            let result = match encode_typed_envelope(
+                &early_signal::record(&signal.id),
+                &state.payload_codec,
+            ) {
+                Ok(result) => result,
+                Err(error) => return Poll::Ready(Err(error)),
+            };
+            state
+                .commands
+                .push(json!({"type": "record_side_effect", "result": result}));
+            return Poll::Ready(self.take_early(&mut state, signal.arguments));
         }
 
         if state
@@ -27058,6 +27154,7 @@ mod tests {
     mod condition_resolution_clock;
     mod continue_as_new_target;
     mod cooperative_cancellation;
+    mod early_signal;
     mod external_signal;
     mod finish_activities;
     mod formal_compensation;
@@ -35293,8 +35390,8 @@ mod tests {
     }
 
     #[test]
-    fn next_signal_does_not_change_wait_signal() {
-        // A signal delivered before wait_signal opens is still not returned by it.
+    fn wait_signal_opens_a_wait_for_a_signal_that_is_not_applied() {
+        // The Server gives the wait this signal when it takes the command.
         let ctx = workflow_context(vec![next_signal_received(1, "finish", "early")]);
         let mut wait = Box::pin(ctx.wait_signal("finish"));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());

@@ -704,6 +704,18 @@ impl Replay {
         self.consume_input(sequence)
     }
 
+    /// A signal that `wait_signal` returns without a wait. Its applying turn may
+    /// be over already.
+    pub(super) fn consume_early_signal(&mut self, receipt: Option<u64>) -> Result<()> {
+        let applying = receipt
+            .and_then(|receipt| self.signal_receipts.get(&receipt))
+            .and_then(|sequence| self.inputs.get(sequence));
+        if applying.is_some_and(|turn| *turn < self.current) {
+            return Ok(());
+        }
+        self.consume_signal(receipt)
+    }
+
     pub(super) fn consume_condition(&mut self, command_sequence: u64) -> Result<()> {
         if let Some(input) = self.condition_applications.get(&command_sequence).copied() {
             self.consume_input(input)?;
