@@ -237,6 +237,32 @@ async fn child_workflows_are_mocked() {
 }
 
 #[tokio::test]
+async fn the_clock_works_after_a_child_workflow() {
+    let client = Client::new("http://127.0.0.1:9").unwrap();
+    let mut env = WorkflowEnvironment::from_worker(Worker::new(client, "test"));
+    env.register_workflow("parent", |ctx, _| async move {
+        ctx.sleep(Duration::from_secs(60)).await?;
+        let child = ctx
+            .start_child_workflow("invoice", ChildWorkflowOptions::new("test"), json!([]))
+            .await;
+        Ok(json!([child.is_ok(), seconds(&ctx, start())?]))
+    });
+    env.start_time(start());
+    env.mock_child_workflow("invoice", |_| async { Ok(json!("sent")) });
+    assert_eq!(
+        env.run_workflow("parent", ()).await.unwrap(),
+        json!([true, 60])
+    );
+    env.mock_child_workflow("invoice", |_| async {
+        Err(ActivityError::new("NoInvoice", "no invoice").into())
+    });
+    assert_eq!(
+        env.run_workflow("parent", ()).await.unwrap(),
+        json!([false, 60])
+    );
+}
+
+#[tokio::test]
 async fn a_workflow_continues_as_new_and_a_late_signal_reaches_the_next_run() {
     let client = Client::new("http://127.0.0.1:9").unwrap();
     let mut env = WorkflowEnvironment::from_worker(Worker::new(client, "test"));

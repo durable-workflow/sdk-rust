@@ -2,19 +2,44 @@
 
 ## Unreleased
 
+## [6.14.0] - 2026-12-23
+
+**A worker survives a Server that restarts or was replaced, and a computer that slept.**
+
+- **Who is affected:** every worker that runs while its Server, or a proxy in front of it,
+  restarts; while its Server starts with an empty database; or that the Server hasn't heard
+  from for more than a day.
+- **How to recognize it:** `Worker::run` ended with `worker_not_registered`, or with a
+  transport error that says `error decoding response body`, and your program with it.
+- **What to do:** upgrade the workers. You can remove your own code that starts the worker
+  again after this error.
+
 ### Changed
 
-- A worker registers again if the Server no longer knows it, for example because the
-  Server has started with an empty database, or because the computer slept for more than a
-  day. Before, `Worker::run` ended with `worker_not_registered`. A running activity goes on,
-  and its result is offered to the Server. The sticky cache is emptied. If the Server
-  forgets the worker again within 3 minutes, the worker waits longer each time, up to a
-  minute. If the Server refuses the new registration, `run` returns that error
+- A worker registers again if the Server no longer knows it, and logs one line. A running
+  activity goes on, and its result is offered to the Server. The sticky cache is emptied. If
+  the Server forgets the worker again within 3 minutes, the worker waits longer each time, up
+  to a minute. If the Server refuses the new registration, `run` returns that error
   ([.github#954](https://github.com/durable-workflow/.github/issues/954)).
+- The same happens if the Server says so while the worker finishes a workflow task, which
+  Servers from 3.76.0 on do. The worker drops the task, and the run waits until the Server
+  sends it again.
 - If the Server has no record of an activity whose result it gets, the worker says so in one
   warning. It used to log two errors, and one said that the activity had failed.
 - A worker whose registration the Server doesn't accept any more asks for queries once a
   second. It used to ask again at once.
+- A running worker logs one line when it loses the Server and one when the Server answers
+  again. It used to log each failed attempt. An outage that lasts is still repeated as an
+  error, after a minute and then every five minutes, now once for the whole worker.
+
+### Fixed
+
+- A worker ended when the connection broke in the middle of the Server's answer. Now it
+  sends the request again with the same identity, and so does a client that waits for a
+  result. A refusal such as 401 stays one, even if its text broke off
+  ([#691](https://github.com/durable-workflow/sdk-rust/issues/691)).
+- In `WorkflowEnvironment`, `ctx.replay_now()` works after a child workflow. It returned
+  `ReplayClockUnavailable`. Workers aren't affected.
 
 ## [6.13.0] - 2026-12-23
 

@@ -149,6 +149,7 @@ impl Worker {
                 }
             }
         }
+        self.log_server_back();
         if let Some(refused) = &self.client.refused_token {
             refused.accept_registration();
         }
