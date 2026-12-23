@@ -74,6 +74,32 @@ upgrade to 6.16.0 before.
 
 ### Fixed
 
+- A changed option of a recorded step no longer stops the run
+  ([#713](https://github.com/durable-workflow/sdk-rust/issues/713)). The type and the order of the
+  steps have to match the history. For a step that is already recorded, its recorded options
+  apply, also when it is cancelled later. The change applies to steps that begin afterwards.
+  - **Who is affected:** whoever changed one of these options and restarted the worker while runs
+    were open. It doesn't matter whether the step was still open or already done.
+  - **How to recognize it:** the runs stay open, and the worker's log asks you to repair them. It
+    names one of these errors:
+
+    | Changed option | Error in the log |
+    | --- | --- |
+    | Task queue of an activity | `activity_task_queue_mismatch` |
+    | Cancellation policy of an activity | `activity_cancellation_policy_changed` |
+    | Worker session of an activity | `activity_worker_session_mismatch` |
+    | Parent close policy or cancellation policy of a child workflow | `child_workflow_policy_changed` |
+    | Duration of a timer | `timer_delay_mismatch` |
+    | Time limit of a condition or of `next_signal` | `condition_wait_timeout_mismatch` |
+    | Failure policy of a group, unless it waits for all members | `parallel_group_policy_changed` |
+    | Shield of a cancellation scope | `cancellation_scope_opening_changed` |
+
+    In a cancelled scope, the error can be `cancellation_scope_call_mismatch` instead.
+  - **What to do:** update as above. Runs that stand still go on by themselves. They need no
+    `dw workflow:repair`.
+  - Another workflow ID of a child, or another key or predicate identity of a condition, still
+    stops the run: that is another child or another condition. Put such a change behind
+    `ctx.patched`.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
   reads the clock before its first step sees the same time as in the run itself. It could be a
   millisecond off.

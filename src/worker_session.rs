@@ -1,8 +1,7 @@
 //! Worker-held session routing. Session memory is never durable workflow state.
 
 use crate::{
-    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, HistoryEvent,
-    RequestProtocol, Result,
+    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, RequestProtocol, Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -771,62 +770,6 @@ impl crate::ParallelCall {
         self.worker_session = Some(options);
         self
     }
-}
-
-pub(super) fn recorded_session(
-    events: &[&HistoryEvent],
-    sequence: u64,
-) -> Result<crate::RecordedSnapshotValue<Option<Value>>> {
-    let mut original = None;
-    for event in events {
-        for source in [Some(&event.payload), event.payload.get("activity")]
-            .into_iter()
-            .flatten()
-        {
-            let Some(value) = source.get("worker_session") else {
-                continue;
-            };
-            let session = if value.is_null() {
-                None
-            } else {
-                let mut value = value.clone();
-                if let Some(object) = value.as_object_mut() {
-                    for field in ["lease_seconds", "ttl_seconds", "max_concurrent_activities"] {
-                        if object.get(field).is_some_and(Value::is_null) {
-                            object.remove(field);
-                        }
-                    }
-                }
-                let options = serde_json::from_value::<WorkerSessionOptions>(value)
-                    .and_then(|options| options.to_wire().map_err(serde::de::Error::custom))
-                    .map_err(|error| {
-                        crate::invalid_recorded_history(
-                            "worker_session_invalid",
-                            sequence,
-                            "valid worker-session routing",
-                            &error.to_string(),
-                            "recorded worker-session metadata is invalid",
-                        )
-                    })?;
-                Some(options)
-            };
-            if original.as_ref().is_some_and(|old| old != &session) {
-                return Err(crate::invalid_recorded_history(
-                    "worker_session_conflict",
-                    sequence,
-                    "one worker-session identity",
-                    "conflicting session options",
-                    "activity history changes worker-session routing at one command boundary",
-                ));
-            }
-            original = Some(session);
-        }
-    }
-    // `original` is None only when no event recorded the field at all.
-    Ok(original.map_or(
-        crate::RecordedSnapshotValue::Unknown,
-        crate::RecordedSnapshotValue::Known,
-    ))
 }
 
 #[cfg(test)]

@@ -643,7 +643,12 @@ impl Future for ScopeOpeningCall {
             state.refuse_step(Error::CancellationScopeExecutionUnavailable);
             return state.end_step(Error::CancellationScopeExecutionUnavailable);
         }
-        let parent = self.ctx.opening_parent(&state, self.shield_parent);
+        // A recorded scope stays shielded, or not, as it began.
+        let shield_parent = match state.recorded_commands.get(state.command_cursor) {
+            Some(RecordedCommand::CancellationScope { shield_parent, .. }) => *shield_parent,
+            _ => self.shield_parent,
+        };
+        let parent = self.ctx.opening_parent(&state, shield_parent);
         if parent == self.ctx.cancellation_scope_id {
             if let Err(error) = self.ctx.end_step_after_delivery(&mut state) {
                 return state.end_step(error);
@@ -670,16 +675,15 @@ impl Future for ScopeOpeningCall {
                 RecordedCommand::CancellationScope {
                     scope_id,
                     parent_scope_id,
-                    shield_parent,
                     ..
-                } if parent_scope_id == parent && shield_parent == self.shield_parent => {
+                } if parent_scope_id == parent => {
                     state.command_cursor += 1;
                     Poll::Ready(Ok(scope_id))
                 }
                 recorded => Poll::Ready(Err(invalid_recorded_history(
                     "cancellation_scope_opening_changed",
                     sequence,
-                    "original scope opening, parent and shielding",
+                    "original scope opening and parent",
                     recorded.shape(),
                     "authored cancellation scope differs from committed history",
                 ))),

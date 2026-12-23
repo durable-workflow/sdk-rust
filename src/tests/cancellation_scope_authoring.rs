@@ -140,17 +140,16 @@ fn cancellation_scope_authoring_prefix_does_not_enter_body_and_keeps_sequence() 
 }
 
 #[test]
-fn cancellation_scope_authoring_changed_parent_or_shield_cannot_enter_body() {
-    let ctx = context(vec![started(), opening(1, "outer", "root", true, 2)]);
-    let mut scope = Box::pin(ctx.cancellation_scope(false, |_| async move {
-        panic!("changed opening cannot enter body");
-        #[allow(unreachable_code)]
-        Ok(())
-    }));
-    assert!(
-        matches!(poll(&mut scope), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
-        if f.reason == "cancellation_scope_opening_changed")
-    );
+fn a_recorded_scope_keeps_its_shield() {
+    for (recorded, authored) in [(true, false), (false, true)] {
+        let ctx = context(vec![started(), opening(1, "outer", "root", recorded, 2)]);
+        let mut scope = Box::pin(ctx.cancellation_scope(authored, |_| async { Ok(7) }));
+        assert!(matches!(poll(&mut scope), Poll::Ready(Ok(7))));
+    }
+}
+
+#[test]
+fn cancellation_scope_authoring_changed_parent_cannot_enter_body() {
     let ctx = context(vec![
         started(),
         opening(1, "outer", "root", false, 2),

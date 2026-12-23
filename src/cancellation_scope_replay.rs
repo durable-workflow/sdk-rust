@@ -90,78 +90,44 @@ fn scope_operation_terminal(kind: &str) -> bool {
 }
 
 fn validate_scoped_group_definition(
-    state: &WorkflowState,
     descriptor: &ParallelDescriptor,
     recorded: &RecordedCommand,
 ) -> Result<()> {
     let sequence = recorded.sequence();
     let path = match (&descriptor.operation, recorded) {
         (
-            ParallelOperation::Activity {
-                activity_type,
-                options,
-                ..
-            },
+            ParallelOperation::Activity { activity_type, .. },
             RecordedCommand::Activity {
                 activity_type: original_type,
-                cancellation_policy,
-                options: original_options,
+                execution_mode: original_mode,
                 parallel_group_path,
                 ..
             },
         ) => {
-            let options = options.validate().map_err(Error::InvalidActivityOptions)?;
             if original_type
                 .as_ref()
                 .is_some_and(|original| original != activity_type)
-                || cancellation_policy
-                    != options
-                        .cancellation_policy
-                        .unwrap_or(CancellationPolicy::TryCancel)
-                        .as_str()
             {
                 return Err(invalid(
                     sequence,
-                    "scoped activity changed its original type or cancellation policy",
+                    "scoped activity changed its original type",
                 ));
             }
-            if let Some(original) = original_options {
-                let queue = RecordedSnapshotValue::Known(Some(
-                    options
-                        .task_queue
-                        .clone()
-                        .unwrap_or_else(|| state.task_queue.clone()),
+            if !original_mode.matches_current(&RecordedSnapshotValue::Known(None)) {
+                return Err(invalid(
+                    sequence,
+                    "scoped activity changed its original execution mode",
                 ));
-                if !original.task_queue.matches_current(&queue)
-                    || !original
-                        .execution_mode
-                        .matches_current(&RecordedSnapshotValue::Known(None))
-                {
-                    return Err(invalid(
-                        sequence,
-                        "scoped activity changed its original queue or execution mode",
-                    ));
-                }
             }
             parallel_group_path
         }
         (
-            ParallelOperation::Timer(delay),
+            ParallelOperation::Timer(_),
             RecordedCommand::Timer {
-                delay_seconds,
                 parallel_group_path,
                 ..
             },
-        ) => {
-            if delay
-                .as_secs()
-                .checked_add(u64::from(delay.subsec_nanos() > 0))
-                != Some(*delay_seconds)
-            {
-                return Err(invalid(sequence, "scoped timer changed its original delay"));
-            }
-            parallel_group_path
-        }
+        ) => parallel_group_path,
         (
             ParallelOperation::ChildWorkflow {
                 workflow_type,
@@ -170,7 +136,7 @@ fn validate_scoped_group_definition(
             },
             RecordedCommand::ChildWorkflow {
                 workflow_type: original_type,
-                policies,
+                requested_child_id,
                 parallel_group_path,
                 ..
             },
@@ -184,7 +150,7 @@ fn validate_scoped_group_definition(
                     "scoped child changed its original workflow type",
                 ));
             }
-            ensure_child_policies_match(sequence, policies, options)?;
+            ensure_child_id_matches(sequence, requested_child_id, options)?;
             parallel_group_path
         }
         (
@@ -192,7 +158,6 @@ fn validate_scoped_group_definition(
             RecordedCommand::ConditionWait {
                 condition_key,
                 predicate_identity,
-                timeout_seconds,
                 parallel_group_path,
                 ..
             },
@@ -202,11 +167,10 @@ fn validate_scoped_group_definition(
                 .map_err(Error::InvalidConditionWaitOptions)?;
             if condition_key.as_deref() != Some(options.condition_key.as_str())
                 || predicate_identity != &options.predicate_identity
-                || timeout_seconds != &options.timeout_seconds
             {
                 return Err(invalid(
                     sequence,
-                    "scoped condition changed its original key, predicate identity or timeout",
+                    "scoped condition changed its original key or predicate identity",
                 ));
             }
             // Delivery interrupts the original occurrence without evaluating the predicate.
@@ -666,7 +630,7 @@ impl WorkflowState {
                     "scoped group changed its original member address",
                 ));
             }
-            validate_scoped_group_definition(self, descriptor, recorded)?;
+            validate_scoped_group_definition(descriptor, recorded)?;
         }
         Ok(())
     }

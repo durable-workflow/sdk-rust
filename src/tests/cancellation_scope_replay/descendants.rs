@@ -98,7 +98,7 @@ async fn grandchild_body(
                 "original-activity"
             },
             ActivityOptions::new().cancellation_policy(if changed == "activity-policy" {
-                CancellationPolicy::Abandon
+                CancellationPolicy::WaitCancellationCompleted
             } else {
                 CancellationPolicy::TryCancel
             }),
@@ -448,13 +448,9 @@ fn descendant_cleanup_retains_ancestor_proof_narrower_authority_and_replacement_
 #[test]
 fn descendant_changed_subtree_cannot_enter_cleanup() {
     for (layout, change) in [
-        ("timer", "shield"),
-        ("timer", "timer"),
         ("timer", "prefix"),
         ("group", "activity"),
-        ("group", "activity-policy"),
         ("group", "child"),
-        ("group", "child-policy"),
         ("group", "layout"),
         ("group", "size"),
     ] {
@@ -467,6 +463,28 @@ fn descendant_changed_subtree_cannot_enter_cleanup() {
             "{layout}/{change}"
         );
         assert!(seen.lock().unwrap().is_empty(), "{layout}/{change}");
+    }
+}
+
+#[test]
+fn descendants_keep_their_recorded_options() {
+    for (layout, change) in [
+        ("timer", "shield"),
+        ("timer", "timer"),
+        ("group", "timer"),
+        ("group", "activity-policy"),
+        ("group", "child-policy"),
+    ] {
+        let source = descendant_fixture(layout);
+        let run = |change| {
+            let seen = Arc::new(Mutex::new(BTreeMap::new()));
+            let decision = descendant_worker(source.clone(), Arc::clone(&seen), "", change)
+                .execute_workflow_task_decision(task(&source))
+                .unwrap();
+            assert!(!seen.lock().unwrap().is_empty(), "{layout}/{change}");
+            decision.commands
+        };
+        assert_eq!(run(change), run(""), "{layout}/{change}");
     }
 }
 

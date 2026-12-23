@@ -2587,7 +2587,7 @@ pub struct ChildWorkflowRetryPolicy {
 
 /// Options recorded with a child-workflow command.
 ///
-/// The task queue is mandatory so routing is explicit and replay-stable.
+/// The task queue is mandatory, so that the routing is explicit.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ChildWorkflowOptions {
@@ -17224,7 +17224,7 @@ enum RecordedCommand {
         sequence: u64,
         activity_type: Option<String>,
         cancellation_policy: String,
-        options: Option<RecordedActivityOptions>,
+        execution_mode: RecordedSnapshotValue<Option<String>>,
         outcome: Option<ActivityOutcome>,
         /// History sequence of the `ActivityCompleted` event that recorded the result.
         result_history_sequence: Option<u64>,
@@ -17232,14 +17232,15 @@ enum RecordedCommand {
     },
     Timer {
         sequence: u64,
-        delay_seconds: u64,
         fired: bool,
         parallel_group_path: Option<Vec<ParallelGroupMetadata>>,
     },
     ChildWorkflow {
         sequence: u64,
         workflow_type: Option<String>,
-        policies: RecordedChildPolicies,
+        /// `ChildWorkflowScheduled.requested_child_id`, which the Server records
+        /// only for a child started with an explicit workflow ID.
+        requested_child_id: Option<String>,
         outcome: Option<ChildWorkflowOutcome>,
         result_history_sequence: Option<u64>,
         parallel_group_path: Option<Vec<ParallelGroupMetadata>>,
@@ -17258,7 +17259,6 @@ enum RecordedCommand {
         occurrence: Option<u64>,
         condition_key: Option<String>,
         predicate_identity: String,
-        timeout_seconds: Option<u64>,
         result: Option<ConditionWaitResult>,
         parallel_group_path: Option<Vec<ParallelGroupMetadata>>,
     },
@@ -17582,25 +17582,6 @@ fn required_selection_usize_allow_zero(payload: &Value, field: &str) -> Result<u
         })
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-struct RecordedActivityOptions {
-    task_queue: RecordedSnapshotValue<Option<String>>,
-    execution_mode: RecordedSnapshotValue<Option<String>>,
-    /// Native before durable-workflow/server#1655 recorded no worker-session
-    /// routing, so a history without the field cannot constrain replay
-    /// (sdk-rust#496). A recorded session, or an explicit null, still must match.
-    worker_session: RecordedSnapshotValue<Option<Value>>,
-}
-
-#[derive(Clone, Debug)]
-struct RecordedChildPolicies {
-    parent_close_policy: String,
-    cancellation_policy: String,
-    /// `ChildWorkflowScheduled.requested_child_id`, which the Server records
-    /// only for a child started with an explicit workflow ID.
-    requested_child_id: Option<String>,
-}
-
 fn recorded_activity_cancellation_policy(
     events: &[&HistoryEvent],
     sequence: u64,
@@ -17683,11 +17664,13 @@ fn recorded_child_policy_value<'a>(
     Ok(value.as_str())
 }
 
-fn recorded_child_policies(
+/// The child's explicit workflow ID, after a check that all of the child's
+/// events name the same policies.
+fn recorded_child_id(
     events: &[&HistoryEvent],
     scheduled: &HistoryEvent,
     sequence: u64,
-) -> Result<RecordedChildPolicies> {
+) -> Result<Option<String>> {
     let parent_close_policy =
         recorded_child_policy_value(&scheduled.payload, "parent_close_policy", sequence)?
             .unwrap_or("abandon")
@@ -17714,54 +17697,27 @@ fn recorded_child_policies(
             }
         }
     }
-    let requested_child_id = match scheduled.payload.get("requested_child_id") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(id)) if !id.is_empty() => Some(id.clone()),
-        Some(other) => {
-            return Err(invalid_recorded_history(
-                "invalid_child_workflow_id_history",
-                sequence,
-                "a non-empty requested_child_id string",
-                &other.to_string(),
-                "child workflow history records an invalid requested child ID",
-            ))
-        }
-    };
-    Ok(RecordedChildPolicies {
-        parent_close_policy,
-        cancellation_policy,
-        requested_child_id,
-    })
+    match scheduled.payload.get("requested_child_id") {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) if !id.is_empty() => Ok(Some(id.clone())),
+        Some(other) => Err(invalid_recorded_history(
+            "invalid_child_workflow_id_history",
+            sequence,
+            "a non-empty requested_child_id string",
+            &other.to_string(),
+            "child workflow history records an invalid requested child ID",
+        )),
+    }
 }
 
-fn ensure_child_policies_match(
+/// Workflow code can address the child by its explicit ID later, so another ID
+/// is another child. Its other options don't matter once it is recorded.
+fn ensure_child_id_matches(
     sequence: u64,
-    recorded: &RecordedChildPolicies,
+    recorded: &Option<String>,
     current: &ChildWorkflowOptions,
 ) -> Result<()> {
-    for (field, expected, actual) in [
-        (
-            "parent_close_policy",
-            recorded.parent_close_policy.as_str(),
-            current.parent_close_policy.as_str(),
-        ),
-        (
-            "cancellation_policy",
-            recorded.cancellation_policy.as_str(),
-            current.cancellation_policy.as_str(),
-        ),
-    ] {
-        if expected != actual {
-            return Err(Error::NonDeterministicReplay(ReplayFailure::new(
-                "child_workflow_policy_changed",
-                Some(sequence),
-                Some(expected.to_string()),
-                Some(actual.to_string()),
-                format!("child workflow {field} changed during replay"),
-            )));
-        }
-    }
-    if recorded.requested_child_id != current.workflow_id {
+    if *recorded != current.workflow_id {
         let shown = |id: &Option<String>| {
             id.as_deref()
                 .map_or_else(|| "a Server-assigned ID".to_string(), str::to_string)
@@ -17769,7 +17725,7 @@ fn ensure_child_policies_match(
         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
             "child_workflow_id_changed",
             Some(sequence),
-            Some(shown(&recorded.requested_child_id)),
+            Some(shown(recorded)),
             Some(shown(&current.workflow_id)),
             "child workflow ID differs from the recorded requested_child_id",
         )));
@@ -17790,17 +17746,6 @@ impl<T: PartialEq> RecordedSnapshotValue<T> {
             Self::Unknown => true,
             Self::Known(recorded) => matches!(current, Self::Known(value) if value == recorded),
         }
-    }
-}
-
-fn recorded_optional_string(
-    object: &serde_json::Map<String, Value>,
-    field: &str,
-) -> RecordedSnapshotValue<Option<String>> {
-    match object.get(field) {
-        None => RecordedSnapshotValue::Unknown,
-        Some(Value::Null) => RecordedSnapshotValue::Known(None),
-        Some(value) => RecordedSnapshotValue::Known(value.as_str().map(str::to_string)),
     }
 }
 
@@ -17857,10 +17802,6 @@ fn recorded_activity_execution_mode(
         }
     }
     Ok(recorded)
-}
-
-fn activity_options_description(options: &RecordedActivityOptions) -> String {
-    serde_json::to_string(options).unwrap_or_else(|_| format!("{options:?}"))
 }
 
 impl RecordedCommand {
@@ -18547,13 +18488,19 @@ impl ParallelCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
+            let recorded_policy = state.recorded_parallel_policies.instead_of(
+                &descriptors[0].group_path[0].parallel_group_id,
+                self.failure_policy,
+            );
+            let recorded = recorded_policy.is_some();
+            self.failure_policy = recorded_policy.unwrap_or(self.failure_policy);
             if let Some(policy) = self.failure_policy {
                 if !state.parallel_policies.contains(policy) {
                     return Err(Error::ParallelGroupPolicyUnavailable(policy));
                 }
             }
             for descriptor in &descriptors {
-                if let Some(policy) = self.failure_policy {
+                if let Some(policy) = self.failure_policy.filter(|_| !recorded) {
                     validate_explicit_parallel_member(descriptor, policy)?;
                 }
                 let sequence = base_sequence + descriptor.offset as u64;
@@ -20636,11 +20583,7 @@ impl ActivityCall {
                 "worker-session queue must match the activity task queue".into(),
             )));
         }
-        let current_recorded_options = RecordedActivityOptions {
-            task_queue: RecordedSnapshotValue::Known(Some(task_queue.clone())),
-            execution_mode: RecordedSnapshotValue::Known(self.local.then(|| "local".to_string())),
-            worker_session: RecordedSnapshotValue::Known(session),
-        };
+        let current_mode = RecordedSnapshotValue::Known(self.local.then(|| "local".to_string()));
 
         let cursor = state.command_cursor;
         let call_kind = if self.local {
@@ -20661,27 +20604,12 @@ impl ActivityCall {
                 RecordedCommand::Activity {
                     activity_type,
                     cancellation_policy,
-                    options: recorded_options,
+                    execution_mode,
                     outcome,
                     result_history_sequence,
                     parallel_group_path,
                     ..
                 } => {
-                    let current_policy = options
-                        .cancellation_policy
-                        .unwrap_or(CancellationPolicy::TryCancel)
-                        .as_str();
-                    if cancellation_policy != current_policy {
-                        return Poll::Ready(Err(Error::NonDeterministicReplay(
-                            ReplayFailure::new(
-                                "activity_cancellation_policy_changed",
-                                Some(sequence),
-                                Some(cancellation_policy),
-                                Some(current_policy.to_string()),
-                                "Activity cancellation policy changed during replay",
-                            ),
-                        )));
-                    }
                     if let Err(error) = ensure_parallel_path_matches(
                         sequence,
                         parallel_group_path.as_deref(),
@@ -20702,51 +20630,16 @@ impl ActivityCall {
                             )));
                         }
                     }
-                    if let Some(recorded_options) = recorded_options {
-                        if !recorded_options
-                            .worker_session
-                            .matches_current(&current_recorded_options.worker_session)
-                        {
-                            return Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
-                                "activity_worker_session_mismatch", Some(sequence),
-                                Some(activity_options_description(&recorded_options)),
-                                Some(activity_options_description(&current_recorded_options)),
-                                "recorded worker-session routing differs from the current activity",
-                            ))));
-                        }
-                        if !recorded_options
-                            .task_queue
-                            .matches_current(&current_recorded_options.task_queue)
-                        {
-                            return Poll::Ready(Err(Error::NonDeterministicReplay(
-                                ReplayFailure::new(
-                                    "activity_task_queue_mismatch",
-                                    Some(sequence),
-                                    Some(activity_options_description(&recorded_options)),
-                                    Some(activity_options_description(&current_recorded_options)),
-                                    "recorded activity task queue differs from the current workflow command",
-                                ),
-                            )));
-                        }
-                        if (self.local
-                            && matches!(
-                                recorded_options.execution_mode,
-                                RecordedSnapshotValue::Unknown
-                            ))
-                            || !recorded_options
-                                .execution_mode
-                                .matches_current(&current_recorded_options.execution_mode)
-                        {
-                            return Poll::Ready(Err(Error::NonDeterministicReplay(
-                                ReplayFailure::new(
-                                    "activity_execution_mode_mismatch",
-                                    Some(sequence),
-                                    Some(activity_options_description(&recorded_options)),
-                                    Some(activity_options_description(&current_recorded_options)),
-                                    "recorded activity execution mode differs from the current workflow command",
-                                ),
-                            )));
-                        }
+                    if self.local && matches!(execution_mode, RecordedSnapshotValue::Unknown)
+                        || !execution_mode.matches_current(&current_mode)
+                    {
+                        return Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
+                            "activity_execution_mode_mismatch",
+                            Some(sequence),
+                            Some(format!("{execution_mode:?}")),
+                            Some(format!("{current_mode:?}")),
+                            "recorded activity execution mode differs from the current workflow command",
+                        ))));
                     }
                     if let (Some(mut check), Some(Ok(args))) =
                         (state.argument_check.take(), &self.args)
@@ -20898,9 +20791,7 @@ impl ActivityCall {
             if let Some(policy) = options.cancellation_policy {
                 command.insert("cancellation_policy".to_string(), json!(policy.as_str()));
             }
-            if let RecordedSnapshotValue::Known(Some(session)) =
-                current_recorded_options.worker_session
-            {
+            if let Some(session) = session {
                 command.insert("worker_session".into(), session);
             }
             state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
@@ -21005,7 +20896,6 @@ impl TimerCall {
             match recorded {
                 RecordedCommand::Timer {
                     sequence,
-                    delay_seconds,
                     fired,
                     parallel_group_path,
                     ..
@@ -21021,17 +20911,6 @@ impl TimerCall {
                         &self.parallel_group_path,
                     ) {
                         return Poll::Ready(Err(error));
-                    }
-                    if delay_seconds != requested_delay {
-                        return Poll::Ready(Err(Error::NonDeterministicReplay(
-                            ReplayFailure::new(
-                                "timer_delay_mismatch",
-                                Some(sequence),
-                                Some(format!("timer:{delay_seconds}s")),
-                                Some(format!("timer:{requested_delay}s")),
-                                "recorded timer delay differs from the current workflow command",
-                            ),
-                        )));
                     }
                     if let Err(error) =
                         state.replay_cancellation_at(cursor, CancellationCallKind::Timer)
@@ -21181,7 +21060,6 @@ impl Future for ConditionWaitCall {
             sequence_to_resolve,
             condition_key,
             predicate_identity,
-            timeout_seconds,
             result,
             parallel_group_path,
             ..
@@ -21194,13 +21072,7 @@ impl Future for ConditionWaitCall {
             parallel_group_path.as_deref(),
             &self.parallel_group_path,
         )?;
-        validate_recorded_condition_wait(
-            sequence,
-            condition_key,
-            predicate_identity,
-            timeout_seconds,
-            &options,
-        )?;
+        validate_recorded_condition_wait(sequence, condition_key, predicate_identity, &options)?;
         state.replay_cancellation_at(cursor, CancellationCallKind::Condition)?;
         let delivering = state.prepare_scalar_cancellation(
             cursor,
@@ -21609,7 +21481,6 @@ fn validate_recorded_condition_wait(
     sequence: u64,
     recorded_key: Option<String>,
     recorded_predicate_identity: String,
-    recorded_timeout_seconds: Option<u64>,
     current: &ValidatedConditionWaitOptions,
 ) -> Result<()> {
     if recorded_key.as_deref() != Some(current.condition_key.as_str()) {
@@ -21628,15 +21499,6 @@ fn validate_recorded_condition_wait(
             Some(recorded_predicate_identity),
             Some(current.predicate_identity.clone()),
             "recorded condition predicate behavior differs from current workflow code",
-        )));
-    }
-    if recorded_timeout_seconds != current.timeout_seconds {
-        return Err(Error::NonDeterministicReplay(ReplayFailure::new(
-            "condition_wait_timeout_mismatch",
-            Some(sequence),
-            recorded_timeout_seconds.map(|seconds| format!("{seconds}s")),
-            current.timeout_seconds.map(|seconds| format!("{seconds}s")),
-            "recorded condition timeout differs from the current workflow wait",
         )));
     }
     Ok(())
@@ -21697,7 +21559,7 @@ impl ChildWorkflowCall {
             match recorded {
                 RecordedCommand::ChildWorkflow {
                     workflow_type,
-                    policies,
+                    requested_child_id,
                     outcome,
                     result_history_sequence,
                     parallel_group_path,
@@ -21724,7 +21586,7 @@ impl ChildWorkflowCall {
                         }
                     }
                     if let Err(error) =
-                        ensure_child_policies_match(sequence, &policies, &self.options)
+                        ensure_child_id_matches(sequence, &requested_child_id, &self.options)
                     {
                         return Poll::Ready(Err(error));
                     }
@@ -23182,28 +23044,11 @@ fn recorded_commands(
                     .and_then(Value::as_u64)
                     .filter(|sequence| (1..=i64::MAX as u64).contains(sequence));
                 let execution_mode = recorded_activity_execution_mode(&activity_events, sequence)?;
-                let activity_snapshot = activity_events
-                    .iter()
-                    .find(|event| event.event_type == "ActivityScheduled")
-                    .and_then(|event| event.payload.get("activity"))
-                    .and_then(Value::as_object);
-                let options = Some(match activity_snapshot {
-                    Some(activity) => RecordedActivityOptions {
-                        task_queue: recorded_optional_string(activity, "queue"),
-                        execution_mode,
-                        worker_session: worker_session::recorded_session(&activity_events, sequence)?,
-                    },
-                    None => RecordedActivityOptions {
-                        task_queue: RecordedSnapshotValue::Unknown,
-                        execution_mode,
-                        worker_session: worker_session::recorded_session(&activity_events, sequence)?,
-                    },
-                });
                 return Ok(RecordedCommand::Activity {
                     sequence,
                     activity_type,
                     cancellation_policy: recorded_activity_cancellation_policy(&activity_events, sequence)?,
-                    options,
+                    execution_mode,
                     outcome,
                     result_history_sequence,
                     parallel_group_path,
@@ -23226,7 +23071,7 @@ fn recorded_commands(
                         "child workflow replay requires exactly one recorded schedule event",
                     ));
                 }
-                let policies = recorded_child_policies(&child_events, scheduled[0], sequence)?;
+                let requested_child_id = recorded_child_id(&child_events, scheduled[0], sequence)?;
                 let workflow_type = child_events.iter().find_map(|event| {
                     event
                         .payload
@@ -23284,7 +23129,7 @@ fn recorded_commands(
                 return Ok(RecordedCommand::ChildWorkflow {
                     sequence,
                     workflow_type,
-                    policies,
+                    requested_child_id,
                     outcome: outcomes.pop(),
                     result_history_sequence: terminal_events
                         .iter()
@@ -23619,7 +23464,6 @@ fn recorded_commands(
 
             Ok(RecordedCommand::Timer {
                 sequence,
-                delay_seconds,
                 fired: !fired.is_empty(),
                 parallel_group_path: recorded_parallel_group_path(&timer_events, sequence)?,
             })
@@ -23806,7 +23650,6 @@ fn recorded_condition_wait(
         occurrence: earlier_histories::occurrence(opened),
         condition_key: optional_non_empty_history_string(opened, "condition_key"),
         predicate_identity,
-        timeout_seconds: optional_history_u64(opened, "timeout_seconds", sequence)?,
         result,
         parallel_group_path: recorded_parallel_group_path(&[opened], sequence)?,
     })
@@ -23837,21 +23680,6 @@ fn optional_non_empty_history_string(event: &HistoryEvent, field: &str) -> Optio
         .and_then(Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_string)
-}
-
-fn optional_history_u64(event: &HistoryEvent, field: &str, sequence: u64) -> Result<Option<u64>> {
-    match event.payload.get(field) {
-        None | Some(Value::Null) => Ok(None),
-        Some(value) => value_as_u64(value).map(Some).ok_or_else(|| {
-            invalid_recorded_history(
-                "condition_wait_definition_invalid",
-                sequence,
-                &format!("non-negative integer {field}"),
-                &value.to_string(),
-                "condition history contains an invalid numeric definition field",
-            )
-        }),
-    }
 }
 
 fn required_signal_wait_name(event: &HistoryEvent, sequence: u64) -> Result<String> {
@@ -29752,22 +29580,18 @@ mod tests {
 
     /// An explicitly recorded null still refuses a call that now has a session.
     #[test]
-    fn worker_session_cold_replay_rejects_a_session_added_to_a_recorded_plain_call() {
+    fn a_session_added_to_a_recorded_plain_call_does_not_matter() {
         let session = WorkerSessionOptions::new("render-1").queue("gpu-workers");
         let mut history = completed_worker_session_history(&session);
         history[0].payload["activity"]["worker_session"] = Value::Null;
         let ctx = workflow_context(history);
         let mut call = Box::pin(ctx.activity("render", json!([])).in_worker_session(session));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
-        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) = call.as_mut().poll(&mut cx)
-        else {
-            panic!("a session added to a recorded plain call must fail replay");
-        };
-        assert_eq!(failure.reason, "activity_worker_session_mismatch");
+        assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(value)) if value == 42));
     }
 
     #[test]
-    fn worker_session_cold_replay_rejects_changed_identity_and_lifetime() {
+    fn a_changed_worker_session_does_not_matter_for_a_recorded_activity() {
         let original = WorkerSessionOptions::new("render-1").queue("gpu-workers");
         for changed in [
             Some(WorkerSessionOptions::new("render-2").queue("gpu-workers")),
@@ -29786,12 +29610,7 @@ mod tests {
             }
             let mut call = Box::pin(call);
             let mut cx = TaskContext::from_waker(noop_waker_ref());
-            let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-                call.as_mut().poll(&mut cx)
-            else {
-                panic!("changed session must fail replay");
-            };
-            assert_eq!(failure.reason, "activity_worker_session_mismatch");
+            assert!(matches!(call.as_mut().poll(&mut cx), Poll::Ready(Ok(value)) if value == 42));
             assert!(ctx.take_commands().unwrap().is_empty());
         }
     }
@@ -30108,33 +29927,26 @@ mod tests {
     }
 
     #[test]
-    fn replayed_activity_rejects_changed_queue_and_execution_mode() {
+    fn a_replayed_activity_keeps_its_queue_but_not_another_execution_mode() {
         let mut other_queue = retry_activity_options();
         other_queue.task_queue = Some("different-queue".to_string());
         let mut local = completed_retry_activity_history();
         local[0].payload["activity"]["execution_mode"] = json!("local");
-        for (history, options, expected_reason) in [
-            (
-                completed_retry_activity_history(),
-                other_queue,
-                "activity_task_queue_mismatch",
-            ),
-            (
-                local,
-                retry_activity_options(),
-                "activity_execution_mode_mismatch",
-            ),
+        for (history, options, refused) in [
+            (completed_retry_activity_history(), other_queue, false),
+            (local, retry_activity_options(), true),
         ] {
             let ctx = workflow_context(history);
             let mut call = Box::pin(ctx.activity_with_options("flaky", options, json!([])));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-                call.as_mut().poll(&mut task_context)
-            else {
-                panic!("a changed activity must fail replay");
-            };
-            assert_eq!(failure.reason, expected_reason);
-            assert_eq!(failure.sequence, Some(1));
+            match call.as_mut().poll(&mut task_context) {
+                Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if refused => {
+                    assert_eq!(failure.reason, "activity_execution_mode_mismatch");
+                    assert_eq!(failure.sequence, Some(1));
+                }
+                Poll::Ready(Ok(_)) if !refused => {}
+                other => panic!("{refused}: {other:?}"),
+            }
             assert!(ctx.take_commands().expect("commands").is_empty());
         }
     }
@@ -30433,7 +30245,7 @@ mod tests {
     }
 
     #[test]
-    fn workflow_sleep_rejects_changed_delay_during_replay() {
+    fn a_recorded_timer_keeps_its_duration() {
         let ctx = workflow_context(vec![
             history_event(
                 "TimerScheduled",
@@ -30447,13 +30259,10 @@ mod tests {
         let mut sleep = Box::pin(ctx.sleep(Duration::from_secs(500)));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
-        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-            sleep.as_mut().poll(&mut task_context)
-        else {
-            panic!("changed timer delay must be rejected");
-        };
-        assert_eq!(failure.reason, "timer_delay_mismatch");
-        assert_eq!(failure.sequence, Some(1));
+        assert!(matches!(
+            sleep.as_mut().poll(&mut task_context),
+            Poll::Ready(Ok(()))
+        ));
     }
 
     #[test]
@@ -30646,7 +30455,7 @@ mod tests {
     }
 
     #[test]
-    fn condition_wait_replay_rejects_identity_predicate_and_timeout_changes() {
+    fn a_recorded_condition_keeps_its_time_limit_but_not_another_identity() {
         let history = vec![history_event(
             "ConditionWaitOpened",
             json!({
@@ -30662,29 +30471,36 @@ mod tests {
             (
                 ConditionWaitOptions::new("changed", "sha256:approval-v1")
                     .timeout(Duration::from_secs(30)),
-                "condition_wait_key_mismatch",
+                Some("condition_wait_key_mismatch"),
             ),
             (
                 ConditionWaitOptions::new("approval", "sha256:approval-v2")
                     .timeout(Duration::from_secs(30)),
-                "condition_wait_predicate_mismatch",
+                Some("condition_wait_predicate_mismatch"),
             ),
             (
                 ConditionWaitOptions::new("approval", "sha256:approval-v1")
                     .timeout(Duration::from_secs(29)),
-                "condition_wait_timeout_mismatch",
+                None,
+            ),
+            (
+                ConditionWaitOptions::new("approval", "sha256:approval-v1"),
+                None,
             ),
         ] {
             let ctx = workflow_context(history.clone());
             let mut wait = Box::pin(ctx.wait_condition(options, || Ok(false)));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-                wait.as_mut().poll(&mut task_context)
-            else {
-                panic!("changed condition definition must fail replay");
-            };
-            assert_eq!(failure.reason, expected_reason);
-            assert_eq!(failure.sequence, Some(12));
+            match (wait.as_mut().poll(&mut task_context), expected_reason) {
+                (Poll::Ready(Err(Error::NonDeterministicReplay(failure))), Some(reason)) => {
+                    assert_eq!(failure.reason, reason);
+                    assert_eq!(failure.sequence, Some(12));
+                }
+                (Poll::Pending, None) => {
+                    assert!(ctx.take_commands().unwrap().is_empty());
+                }
+                other => panic!("{other:?}"),
+            }
         }
     }
 

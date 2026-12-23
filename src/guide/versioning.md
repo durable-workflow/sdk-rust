@@ -29,6 +29,13 @@ To switch a whole queue at one moment, declare the patch with
 [`Worker::supported_patch_ids`](crate::Worker::supported_patch_ids) and activate it on the
 Server: [staged patches](https://durable-workflow.com/docs/polyglot/staged-patches).
 
+## Change an option of a step
+
+Task queues, timeouts, retry and cancellation policies, the duration of a timer and the time
+limit of a condition need no patch. A step that has begun keeps the options that it began with,
+and the change applies to steps that begin afterwards. A child's explicit workflow ID isn't such
+an option: another ID is another child.
+
 ## Remove the old branch
 
 First check that no open run needs it. This takes a token of an operator or admin:

@@ -3,16 +3,20 @@
 //! the time that the first run saw.
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, Client, ConditionWaitOptions, CooperativeCancellationOptions, Error, ParallelOperation,
-    Value, Worker, WorkflowResultOptions,
+    json, ChildWorkflowOptions, Client, ConditionWaitOptions, CooperativeCancellationOptions,
+    Error, ParallelOperation, Value, Worker, WorkflowResultOptions,
 };
-use std::time::Duration;
+use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::sleep};
 
 mod condition_waits;
 use condition_waits::{register, Differences, WORKFLOW_TYPE};
 
 const CLEANUP: &str = "corpus.condition-cleanup";
+const LOSERS: &str = "corpus.ended-losers";
+
+/// The runs whose task a worker has held once while their condition was true.
+static HELD: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 fn client() -> Client {
     Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
@@ -27,14 +31,29 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         .cooperative_cancellation(true);
     let differences = register(&mut worker);
     worker.register_workflow(CLEANUP, |ctx, input| async move {
+        let kind = input[0].as_str().unwrap().to_owned();
+        let held = kind.starts_with("held").then(|| input[1].to_string());
         let votes = || {
-            let ctx = ctx.clone();
-            let voted = move || Ok(!ctx.signals("vote")?.is_empty());
+            let (ctx, held) = (ctx.clone(), held.clone());
+            let voted = move || {
+                let voted = !ctx.signals("vote")?.is_empty();
+                if let Some(run) = held.clone().filter(|_| voted) {
+                    if HELD.lock().unwrap().insert(run) {
+                        // The cancellation arrives while the worker has the task.
+                        std::thread::sleep(Duration::from_secs(3));
+                    }
+                }
+                Ok(voted)
+            };
             ParallelOperation::condition(ConditionWaitOptions::new("voted", "v1"), voted)
         };
         let day = Duration::from_secs(86_400);
         let members = || vec![votes(), ParallelOperation::timer(day)];
-        let stopped = match input[0].as_str().unwrap() {
+        let scope = match kind.contains("scope") {
+            true => ctx.open_cancellation_scope(false).await?.context().clone(),
+            false => ctx.clone(),
+        };
+        let stopped = match kind.as_str() {
             // The cancellation arrives while these are open.
             "race" => ctx.select(members()).await.map(|_| ()),
             "group" => ctx.parallel(members()).await.map(|_| ()),
@@ -51,10 +70,25 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
                 .await?;
                 ctx.sleep(day).await
             }
+            // The condition becomes true in the task during which the
+            // cancellation arrives. It counts, and the next step is cancelled.
+            "held-alone" | "held-scope" => {
+                let options = ConditionWaitOptions::new("voted", "v1").timeout(day);
+                let ParallelOperation::Condition { predicate, .. } = votes() else {
+                    unreachable!()
+                };
+                scope.wait_condition(options, predicate).await?;
+                scope.sleep(day).await
+            }
+            "held-race" | "held-scope-race" => {
+                let won = scope.select(members()).await?;
+                assert_eq!(won.index, 0);
+                scope.sleep(day).await
+            }
             _ => ctx.sleep(day).await,
         };
         assert!(
-            matches!(stopped, Err(Error::CooperativeCancellationRequested(_))),
+            matches!(&stopped, Err(error) if error.is_cancellation()),
             "{stopped:?}"
         );
         // A condition that is already true, reached after the request.
@@ -65,6 +99,34 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         Ok(json!("released"))
     });
     worker.declare_workflow_signals(CLEANUP, &["vote"]).unwrap();
+    worker.register_activity("slow", |_, input| async move {
+        sleep(Duration::from_secs(3)).await;
+        Ok(input)
+    });
+    worker.register_workflow("corpus.slow-child", |ctx, _| async move {
+        ctx.sleep(Duration::from_secs(3)).await?;
+        Ok(Value::Null)
+    });
+    let task_queue = queue.to_owned();
+    worker.register_workflow(LOSERS, move |ctx, input| {
+        let child = ChildWorkflowOptions::new(&task_queue);
+        async move {
+            let timer = |seconds| ParallelOperation::timer(Duration::from_secs(seconds));
+            let members = match input.as_str().unwrap() {
+                "activity" => vec![timer(1), ParallelOperation::activity("slow", json!([]))],
+                "child" => vec![
+                    timer(1),
+                    ParallelOperation::child_workflow("corpus.slow-child", child, json!([])),
+                ],
+                _ => vec![ParallelOperation::activity("echo", json!([])), timer(3)],
+            };
+            let won = ctx.select(members).await?;
+            ctx.sleep(Duration::from_secs(6)).await?;
+            won.remaining()[0].cancel().await?;
+            ctx.activity("echo", json!(["after"])).await?;
+            Ok(json!(won.index))
+        }
+    });
     (worker, differences)
 }
 
@@ -255,6 +317,42 @@ async fn a_cancelled_run_cleans_up() {
 
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated Server 3.77.0 or later"]
+async fn a_condition_that_became_true_counts_before_a_cancellation() {
+    for case in ["held-alone", "held-race", "held-scope", "held-scope-race"] {
+        cancel(case).await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server 3.77.0 or later"]
+async fn cancelling_a_loser_that_has_ended_sends_nothing() {
+    let client = client();
+    let queue = format!("ended-losers-{}", durable_workflow::Uuid::new_v4());
+    let running = Running::start(&queue);
+    let id = |case: &str| format!("{queue}-{case}");
+    let cases = ["activity", "child", "timer"];
+    for case in cases {
+        client
+            .start_workflow(LOSERS, &queue, &id(case), json!(case))
+            .await
+            .unwrap();
+    }
+    for case in cases {
+        assert_eq!(result(&client, &id(case)).await, json!(0), "{case}");
+        let export = replay(&client, &queue, &id(case)).await;
+        let events = export["history_events"].as_array().unwrap();
+        assert!(
+            events
+                .iter()
+                .all(|event| event["type"] != "SelectionOperationCancelled"),
+            "{case}"
+        );
+    }
+    running.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server 3.77.0 or later"]
 async fn a_cancellation_ends_an_open_race_or_group() {
     for case in ["race", "group"] {
         cancel(case).await;
@@ -270,13 +368,17 @@ async fn cancel(case: &str) {
     );
     let running = Running::start(&queue);
     let handle = client
-        .start_workflow(CLEANUP, &queue, &queue, json!([case]))
+        .start_workflow(CLEANUP, &queue, &queue, json!([case, queue]))
         .await
         .unwrap();
-    if case.starts_with("after") {
+    let held = case.starts_with("held");
+    if held {
+        first_wait(&client, &queue).await;
+    }
+    if held || case.starts_with("after") {
         handle.signal("vote", json!([])).await.unwrap();
     }
-    sleep(Duration::from_millis(2500)).await;
+    sleep(Duration::from_millis(if held { 1500 } else { 2500 })).await;
     client
         .request_workflow_cancellation(&queue, CooperativeCancellationOptions::new())
         .await
@@ -295,6 +397,15 @@ async fn cancel(case: &str) {
         .filter(|event| event["type"] == "ActivityCompleted")
         .count();
     assert_eq!(released, 1, "{case}");
+    if held {
+        let events = export["history_events"].as_array().unwrap();
+        let position = |kind| events.iter().position(|event| event["type"] == kind);
+        assert!(
+            position("CooperativeCancellationRequested").unwrap()
+                < position("ConditionWaitSatisfied").unwrap(),
+            "{case}: the cancellation came too late for this test"
+        );
+    }
 }
 
 /// Wait until the workflow waits for a timer or a condition.

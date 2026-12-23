@@ -70,7 +70,7 @@ fn assert_activity_policy_failure(error: Error, reason: &str) {
 }
 
 #[test]
-fn changed_activity_cancellation_policy_is_rejected_during_replay() {
+fn a_recorded_activity_keeps_its_cancellation_policy() {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
@@ -87,14 +87,10 @@ fn changed_activity_cancellation_policy_is_rejected_during_replay() {
         }},
     }))
     .unwrap();
-    let error = worker
+    let commands = worker
         .execute_workflow_task(workflow_task("activity-policy", vec![event], DEFAULT_CODEC))
-        .expect_err("changing the original Activity policy must fail replay");
-    let Error::NonDeterministicReplay(failure) = error else {
-        panic!("expected replay failure, got {error:?}");
-    };
-    assert_eq!(failure.reason, "activity_cancellation_policy_changed");
-    assert_eq!(failure.sequence, Some(1));
+        .unwrap();
+    assert!(commands.is_empty());
 }
 
 #[test]
@@ -141,14 +137,12 @@ fn activity_policies_encode_and_replay_original_history_through_completion() {
             "sequential",
             true,
         );
-        if policy != Some(CancellationPolicy::WaitCancellationCompleted) {
-            assert_activity_policy_failure(
-                changed
-                    .execute_workflow_task(workflow_task("activity-policy", history, DEFAULT_CODEC))
-                    .unwrap_err(),
-                "activity_cancellation_policy_changed",
-            );
-        }
+        assert_eq!(
+            changed
+                .execute_workflow_task(workflow_task("activity-policy", history, DEFAULT_CODEC))
+                .unwrap(),
+            completed
+        );
     }
 }
 
@@ -177,12 +171,9 @@ fn activity_policies_match_ordinary_groups_and_cancellation_delivery() {
             }
             let mut task = workflow_task("activity-policy", history, DEFAULT_CODEC);
             task.run_id = Some("run".into());
-            original.execute_workflow_task(task.clone()).unwrap();
+            let expected = original.execute_workflow_task(task.clone()).unwrap();
             let changed = activity_policy_worker(Some(CancellationPolicy::TryCancel), mode, true);
-            assert_activity_policy_failure(
-                changed.execute_workflow_task(task).unwrap_err(),
-                "activity_cancellation_policy_changed",
-            );
+            assert_eq!(changed.execute_workflow_task(task).unwrap(), expected);
         }
     }
 }

@@ -128,7 +128,7 @@ fn child_policies_encode_all_choices_and_replay_the_same_snapshot() {
 }
 
 #[test]
-fn child_policies_are_checked_in_ordinary_parallel_selection_and_cancellation_replay() {
+fn a_recorded_child_keeps_its_policies_in_groups_races_and_cancellations() {
     for mode in ["sequential", "parallel", "selection"] {
         let original = policy_worker(
             ParentClosePolicy::RequestCancellation,
@@ -163,11 +163,11 @@ fn child_policies_are_checked_in_ordinary_parallel_selection_and_cancellation_re
                 ),
             ] {
                 let changed = policy_worker(parent, operation, mode, true);
-                assert_policy_failure(
+                assert_eq!(
                     changed
                         .execute_workflow_task(policy_task(events.clone()))
-                        .unwrap_err(),
-                    "child_workflow_policy_changed",
+                        .unwrap(),
+                    unchanged
                 );
             }
         }
@@ -175,7 +175,7 @@ fn child_policies_are_checked_in_ordinary_parallel_selection_and_cancellation_re
 }
 
 #[test]
-fn child_policies_preserve_historical_defaults_and_refuse_later_changes() {
+fn child_policies_preserve_historical_defaults_after_later_changes() {
     let worker = policy_worker(
         ParentClosePolicy::Abandon,
         CancellationPolicy::Abandon,
@@ -200,12 +200,10 @@ fn child_policies_preserve_historical_defaults_and_refuse_later_changes() {
         "sequential",
         true,
     );
-    assert_policy_failure(
-        changed
-            .execute_workflow_task(policy_task(events))
-            .unwrap_err(),
-        "child_workflow_policy_changed",
-    );
+    assert!(changed
+        .execute_workflow_task(policy_task(events))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]

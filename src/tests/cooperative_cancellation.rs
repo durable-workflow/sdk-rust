@@ -1748,11 +1748,8 @@ fn cooperative_parallel_validates_recorded_timer_signal_and_condition_leaves() {
         ]));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         match call.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(Error::CooperativeCancellationRequested(_))) if changed == 0 => {
+            Poll::Ready(Err(Error::CooperativeCancellationRequested(_))) if changed < 2 => {
                 ctx.ensure_history_consumed().unwrap();
-            }
-            Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if changed == 1 => {
-                assert_eq!(failure.reason, "timer_delay_mismatch");
             }
             Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if changed == 2 => {
                 assert_eq!(failure.reason, "condition_wait_predicate_mismatch");
@@ -2300,7 +2297,7 @@ fn cooperative_replay_observed_request_and_task_flag_do_not_inject_without_deliv
 }
 
 #[test]
-fn cooperative_replay_recorded_timer_validates_authored_details_before_delivery() {
+fn cooperative_replay_delivers_at_a_recorded_timer_of_any_duration() {
     for delay in [5, 500] {
         let ctx = workflow_context(vec![
             scheduled_timer(1),
@@ -2310,15 +2307,10 @@ fn cooperative_replay_recorded_timer_validates_authored_details_before_delivery(
         let mut timer = Box::pin(ctx.sleep(Duration::from_secs(delay)));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         match timer.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(Error::CooperativeCancellationRequested(cancellation)))
-                if delay == 5 =>
-            {
+            Poll::Ready(Err(Error::CooperativeCancellationRequested(cancellation))) => {
                 assert_eq!(cancellation.request.request_id, "original-request");
                 assert_eq!(cancellation.delivery.sequence, 1);
                 ctx.ensure_history_consumed().unwrap();
-            }
-            Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if delay == 500 => {
-                assert_eq!(failure.reason, "timer_delay_mismatch");
             }
             other => panic!("{delay}: {other:?}"),
         }

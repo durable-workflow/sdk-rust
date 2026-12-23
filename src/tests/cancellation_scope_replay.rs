@@ -147,13 +147,8 @@ fn cancellation_scope_replay_flat_and_nested_groups_wait_for_committed_delivery(
 fn cancellation_scope_replay_group_rejects_changed_members_before_cleanup() {
     for changed in [
         "activity",
-        "activity_policy",
-        "timer",
         "child",
-        "child_policy",
-        "parent_policy",
         "condition",
-        "condition_timeout",
         "predicate",
         "shield",
         "shape",
@@ -170,6 +165,27 @@ fn cancellation_scope_replay_group_rejects_changed_members_before_cleanup() {
             "{changed}"
         );
         assert_eq!(cleanup.load(Ordering::SeqCst), 0, "{changed}");
+    }
+}
+
+#[test]
+fn a_cancelled_group_keeps_the_options_of_its_recorded_members() {
+    for changed in [
+        "activity_policy",
+        "timer",
+        "child_policy",
+        "parent_policy",
+        "condition_timeout",
+    ] {
+        let run = |changed| {
+            let cleanup = Arc::new(AtomicUsize::new(0));
+            let decision = group_worker(Arc::clone(&cleanup), false, changed)
+                .execute_workflow_task_decision(task(&group_fixture("flat")))
+                .unwrap();
+            assert_eq!(cleanup.load(Ordering::SeqCst), 1, "{changed}");
+            decision.commands
+        };
+        assert_eq!(run(changed), run(""), "{changed}");
     }
 }
 
@@ -618,14 +634,16 @@ fn cancellation_scope_replay_cleanup_timer_refuses_changed_authority_before_fact
 }
 
 #[test]
-fn cancellation_scope_replay_descriptor_change_cannot_enter_cleanup() {
-    let cleanup = Arc::new(AtomicUsize::new(0));
-    let result =
-        worker(Arc::clone(&cleanup), true).execute_workflow_task_decision(task(&fixture()));
-    assert!(
-        matches!(result, Err(Error::NonDeterministicReplay(failure)) if failure.reason == "timer_delay_mismatch")
-    );
-    assert_eq!(cleanup.load(Ordering::SeqCst), 0);
+fn a_cancelled_timer_keeps_its_recorded_duration() {
+    let run = |changed_delay| {
+        let cleanup = Arc::new(AtomicUsize::new(0));
+        let decision = worker(Arc::clone(&cleanup), changed_delay)
+            .execute_workflow_task_decision(task(&fixture()))
+            .unwrap();
+        assert_eq!(cleanup.load(Ordering::SeqCst), 1);
+        decision.commands
+    };
+    assert_eq!(run(true), run(false));
 }
 
 #[test]

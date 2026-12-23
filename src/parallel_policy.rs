@@ -248,6 +248,23 @@ impl Recorded {
         Ok(())
     }
 
+    /// The recorded policy of a group that history knows. It applies instead of
+    /// the authored one, if both end the group at its first failure and differ
+    /// only in what happens to the other members.
+    pub(super) fn instead_of(
+        &self,
+        group: &str,
+        authored: Option<ParallelFailurePolicy>,
+    ) -> Option<Option<ParallelFailurePolicy>> {
+        let settles = |policy| policy == Some(ParallelFailurePolicy::Settle);
+        let recorded = *self.groups.get(group)?;
+        Some(if settles(recorded) == settles(authored) {
+            recorded
+        } else {
+            authored
+        })
+    }
+
     pub(super) fn match_group(
         &self,
         group: &str,
