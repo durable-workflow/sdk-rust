@@ -767,7 +767,6 @@ fn scope_authoring_worker(client: &Client, queue: &str, owner: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
         .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow("tests.rust-candidate-scope-replay", |ctx, _| async move {
         let _: String = ctx.side_effect(|| "original prefix".to_string())?;
@@ -936,8 +935,6 @@ fn scope_cleanup_worker(
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
         .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow(
         "tests.rust-candidate-scope-cleanup",
@@ -1121,9 +1118,7 @@ fn run_scope_worker(client: &Client, queue: &str, owner: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
         .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_secs(1))
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(RUN_SCOPE, |root, _| async move {
         let scoped = root
             .cancellation_scope(false, |parent| async move {
@@ -1199,8 +1194,6 @@ async fn qualify_scoped_remote_stop(grouped: bool, policy: CancellationPolicy) {
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-managed"))
         .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1))

@@ -234,15 +234,6 @@ fn respond(path: &str, _body: &str, _number: usize) -> Option<(&'static str, Str
     None
 }
 
-fn unadvertised(path: &str, _body: &str, _number: usize) -> Option<(&'static str, String)> {
-    (path == "/api/cluster/info").then(|| {
-        (
-            "200 OK",
-            json!({"capabilities": {"workflow_version_usage": "true"}}).to_string(),
-        )
-    })
-}
-
 #[tokio::test]
 async fn the_client_sends_the_query_and_follows_the_cursor() {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
@@ -279,15 +270,11 @@ async fn the_client_sends_the_query_and_follows_the_cursor() {
             "/api/workflow-version-usage?workflow_type=orders.checkout&change_id=add-fraud-check&min_version=2&limit=2&cursor=opaque%2B%2F%3D",
         ]
     );
-    assert_eq!(server.request_count("/api/cluster/info"), 2);
 }
 
 #[tokio::test]
-async fn options_are_checked_before_any_request_and_the_capability_before_the_read() {
-    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-        request_override: Some(unadvertised),
-        ..MockWorkerBehavior::default()
-    });
+async fn options_are_checked_before_any_request() {
+    let server = MockWorkerServer::start();
     let client = Client::new(server.base_url()).unwrap();
     for options in [
         VersionUsageOptions::new(" ", "change", 1),
@@ -308,16 +295,4 @@ async fn options_are_checked_before_any_request_and_the_capability_before_the_re
         );
     }
     assert_eq!(server.captured_paths().len(), 0);
-
-    let error = client
-        .workflow_version_usage(
-            VersionUsageOptions::new("t".repeat(255), "c".repeat(1024), i32::MIN).page_size(200),
-        )
-        .await
-        .expect_err("not advertised");
-    assert!(
-        matches!(error, Error::WorkflowVersionUsageUnavailable),
-        "{error:?}"
-    );
-    assert_eq!(server.captured_paths(), ["/api/cluster/info"]);
 }

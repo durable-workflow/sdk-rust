@@ -61,7 +61,7 @@ pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
     let actual = json!({
         "replay": replay(WorkflowEnvironment::from_worker(worker()), export.clone())?,
         "without_scopes": replay(
-            WorkflowEnvironment::from_worker(worker()).cancellation_scopes_supported(false),
+            WorkflowEnvironment::from_worker(worker().cooperative_cancellation(false)),
             export,
         )
         .err(),

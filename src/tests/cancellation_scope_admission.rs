@@ -167,7 +167,6 @@ async fn cancellation_scope_admission_publishes_no_completion_or_task_failure() 
             2,
             Some("scope-run"),
             Err(Error::CancellationScopeExecutionUnavailable),
-            true,
             None,
         )
         .await

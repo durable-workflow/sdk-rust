@@ -193,9 +193,7 @@ fn advance(
     tracked: &mut CooperativeTrackedClaim,
     refreshed: tracked_history::TrackedWorkflowTaskHistory,
 ) -> Result<()> {
-    tracked
-        .advance(refreshed, &BTreeSet::new(), false)
-        .map(|_| ())
+    tracked.advance(refreshed, &BTreeSet::new()).map(|_| ())
 }
 
 fn refused(result: Result<()>) {

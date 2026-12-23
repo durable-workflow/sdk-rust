@@ -379,7 +379,7 @@ impl Client {
         request = match protocol {
             RequestProtocol::DefaultWorker if !discovery => request.header(
                 "X-Durable-Workflow-Protocol-Version",
-                self.worker_protocol_version.as_str(),
+                WORKER_PROTOCOL_VERSION,
             ),
             RequestProtocol::Worker(version) if !discovery => {
                 request.header("X-Durable-Workflow-Protocol-Version", version)

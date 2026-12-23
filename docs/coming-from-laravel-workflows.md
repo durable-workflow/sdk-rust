@@ -90,8 +90,7 @@ let approve = workflows
 Register `durable_workflow_laravel::signal_url::routes` to serve it. A `GET` of the link shows a
 confirmation page and sends nothing, so mail scanners that open links don't approve anything. The
 page's button posts the link, which sends the signal. Every post of one link carries the same
-request ID, so the Server records the signal once. Signal URLs therefore need a Server that
-deduplicates request IDs (native Server 3.9.0 and later), and refuse to send otherwise. See the
+request ID, so the Server records the signal once. See the
 [crate README](../integrations/laravel/README.md#send-a-signal-from-a-link) for the details.
 
 ## What you gain

@@ -29,6 +29,7 @@ impl Server {
         let saved = sent.clone();
         let mut activities = VecDeque::from(activities);
         let task = tokio::spawn(async move {
+            let tasks = crate::server_fields::Tasks::default();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -79,8 +80,11 @@ impl Server {
                     saved.lock().unwrap().push((path.to_owned(), raw));
                     json!({"recorded":true})
                 } else {
-                    panic!("unexpected request: {path}");
+                    crate::server_fields::unanswered(path).1
                 };
+                let unanswered = response["message"] == "not found";
+                let status = if unanswered { 404 } else { 200 };
+                let (_, response) = tasks.complete(path, &request, (status, response));
                 let response = response.to_string();
                 let header=format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",response.len());
                 stream.write_all(header.as_bytes()).await.unwrap();

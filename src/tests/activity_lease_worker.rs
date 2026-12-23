@@ -46,9 +46,6 @@ fn replies(path: &str, _: &str, _: usize) -> Option<(&'static str, String)> {
     let value = match path {
         POLL => delivery(),
         RENEW => renewal(),
-        "/api/cluster/info" => json!({"worker_protocol":{"server_capabilities":{
-            "activity_lease_renewal":true
-        }}}),
         COMPLETE | FAIL => json!({"completed":true,"recorded":true}),
         _ => return None,
     };
@@ -252,20 +249,6 @@ fn long_wait(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
     }
 }
 
-fn long_wait_before_admission(
-    path: &str,
-    body: &str,
-    number: usize,
-) -> Option<(&'static str, String)> {
-    let (status, reply) = long_wait(path, body, number)?;
-    let mut reply: Value = serde_json::from_str(&reply).unwrap();
-    if path == POLL {
-        reply["task"]["admission_required"] = json!(true);
-        reply["task"]["deadlines"] = json!({});
-    }
-    Some((status, reply.to_string()))
-}
-
 #[tokio::test]
 async fn a_poll_that_waited_longer_than_the_timeouts_still_runs_the_activity() {
     /// The first renewal fails, so only the poll shows how long the lease is.
@@ -278,11 +261,7 @@ async fn a_poll_that_waited_longer_than_the_timeouts_still_runs_the_activity() {
         }
         long_wait(path, body, number)
     }
-    for (replies, admissions) in [
-        (long_wait as RequestOverride, 0),
-        (long_wait_before_admission as RequestOverride, 1),
-        (unconfirmed as RequestOverride, 0),
-    ] {
+    for replies in [long_wait as RequestOverride, unconfirmed] {
         let server = server(replies);
         let mut worker = worker(&server);
         let ran = Arc::new(AtomicUsize::new(0));
@@ -295,8 +274,8 @@ async fn a_poll_that_waited_longer_than_the_timeouts_still_runs_the_activity() {
         worker.register().await.unwrap();
         worker.poll_activity_once().await.unwrap();
 
-        assert_eq!(ran.load(Ordering::SeqCst), 1, "{admissions} admissions");
-        assert_eq!(server.request_count(ADMIT), admissions);
+        assert_eq!(ran.load(Ordering::SeqCst), 1);
+        assert_eq!(server.request_count(ADMIT), 1);
         assert_eq!(server.request_count(COMPLETE), 1);
         assert_eq!(server.request_count(RELEASE), 0);
     }
@@ -550,26 +529,6 @@ async fn renewals_do_not_extend_original_run_deadline() {
     assert_eq!(server.request_count(FAIL), 0);
 }
 
-fn legacy(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
-    if path == POLL {
-        let mut wire = delivery();
-        wire["server_capabilities"]["activity_lease_renewal"] = json!(false);
-        wire["task"].as_object_mut().unwrap().remove("run_id");
-        return Some(("200 OK", wire.to_string()));
-    }
-    replies(path, body, number)
-}
-
-#[tokio::test]
-async fn older_runtime_keeps_its_existing_callback_path() {
-    let server = server(legacy);
-    let mut worker = worker(&server);
-    worker.register_activity("LeaseActivity", |_ctx, _args| async { Ok(json!(true)) });
-    worker.poll_activity_once().await.unwrap();
-    assert_eq!(server.request_count(RENEW), 0);
-    assert_eq!(server.request_count(COMPLETE), 1);
-}
-
 #[tokio::test]
 async fn retained_callback_client_cannot_publish_after_worker_settlement() {
     let server = server(replies);
@@ -767,9 +726,7 @@ fn session_replies(path: &str, body: &str, number: usize) -> Option<(&'static st
 async fn acknowledged_same_session_renewal_keeps_the_callback_session_live() {
     let server = server(session_replies);
     let mut worker = worker(&server).worker_sessions(true);
-    worker
-        .session_registration_confirmed
-        .store(true, Ordering::SeqCst);
+    worker.registered.store(true, Ordering::SeqCst);
     worker.register_activity("LeaseActivity", |ctx, _args| async move {
         tokio::time::sleep(Duration::from_millis(850)).await;
         assert!(ctx.worker_session().unwrap().active());
@@ -789,9 +746,7 @@ async fn missing_required_session_renewal_abandons_without_running_user_code() {
     }
     let server = server(missing);
     let mut worker = worker(&server).worker_sessions(true);
-    worker
-        .session_registration_confirmed
-        .store(true, Ordering::SeqCst);
+    worker.registered.store(true, Ordering::SeqCst);
     let called = Arc::new(AtomicBool::new(false));
     let seen = called.clone();
     worker.register_activity("LeaseActivity", move |_ctx, _args| {
@@ -1012,9 +967,7 @@ async fn required_session_original_ttl_cannot_be_extended_by_an_activity_renewal
     }
     let server = server(changed_ttl);
     let mut worker = worker(&server).worker_sessions(true);
-    worker
-        .session_registration_confirmed
-        .store(true, Ordering::SeqCst);
+    worker.registered.store(true, Ordering::SeqCst);
     worker.register_activity("LeaseActivity", |_ctx, _args| async {
         tokio::time::sleep(Duration::from_millis(850)).await;
         Ok(json!(true))
@@ -1308,7 +1261,6 @@ fn failure_from(payload: Value) -> ActivityFailure {
 
 #[test]
 fn lease_loss_reason_names_released_and_server_settled_attempts() {
-    let lease_class = "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
     let released = failure_from(json!({"exception_type":"worker_lost",
         "exception_class":"ActivityWorkerLost","non_retryable":false,"message":"released"}));
     assert_eq!(
@@ -1317,39 +1269,15 @@ fn lease_loss_reason_names_released_and_server_settled_attempts() {
     );
     assert_eq!(LeaseLossReason::WorkerLost.as_str(), "worker_lost");
 
-    let expired =
-        failure_from(json!({"exception_class":lease_class,"failure_reason":"lease_expired"}));
+    let expired = failure_from(
+        json!({"exception_type":"activity_lease_expired","failure_reason":"lease_expired"}),
+    );
     assert_eq!(
         expired.lease_loss_reason(),
         Some(LeaseLossReason::LeaseExpired)
     );
     assert_eq!(LeaseLossReason::LeaseExpired.as_str(), "lease_expired");
 
-    // Server 3.16 shape: failure_reason beside exception_class, no exception.
-    let revoked_beside = failure_from(json!({"exception_class":lease_class,
-        "failure_category":"internal","failure_reason":"worker_deregistered",
-        "lease_owner":"gone-worker","non_retryable":false,"timeout_kind":"lease"}));
-    assert_eq!(
-        revoked_beside.lease_loss_reason(),
-        Some(LeaseLossReason::WorkerDeregistered)
-    );
-    assert_eq!(
-        revoked_beside.exception.as_ref().unwrap()["failure_reason"],
-        "worker_deregistered"
-    );
-    // A recorded exception keeps its own fields and gains only the reason.
-    let with_exception = failure_from(json!({"exception_class":lease_class,
-        "failure_reason":"worker_deregistered","exception":{"class":lease_class,"message":"lost"}}));
-    assert_eq!(
-        with_exception.lease_loss_reason(),
-        Some(LeaseLossReason::WorkerDeregistered)
-    );
-    assert_eq!(
-        with_exception.exception.as_ref().unwrap()["message"],
-        "lost"
-    );
-
-    // durable-workflow/server#2114: the Server names no PHP class.
     let revoked = failure_from(json!({"exception_type":"activity_lease_expired",
         "failure_category":"internal","failure_reason":"worker_deregistered"}));
     assert_eq!(
@@ -1359,12 +1287,6 @@ fn lease_loss_reason_names_released_and_server_settled_attempts() {
     assert_eq!(
         revoked.lease_loss_reason().unwrap().to_string(),
         "worker_deregistered"
-    );
-
-    let bare = failure_from(json!({"exception_class":lease_class,"message":"lost"}));
-    assert_eq!(
-        bare.lease_loss_reason(),
-        Some(LeaseLossReason::LeaseExpired)
     );
 }
 

@@ -82,13 +82,6 @@ pub(crate) async fn server(
     (client, requests)
 }
 
-fn cluster() -> (u16, Value) {
-    (
-        200,
-        json!({"version": "3.6.0", "capabilities": {"update_outcome_reads": true}}),
-    )
-}
-
 fn envelope(value: AvroValue) -> Value {
     encode_typed_envelope(&value, DEFAULT_CODEC).unwrap()
 }
@@ -106,7 +99,6 @@ async fn waiting_for_the_outcome_outlasts_an_outage() {
     let away = || (503, json!({"reason": "storage_unavailable"}));
     let (client, requests) = server(vec![
         away(),
-        cluster(),
         away(),
         (
             200,
@@ -130,7 +122,6 @@ async fn waiting_for_the_outcome_outlasts_an_outage() {
 #[tokio::test]
 async fn a_completed_read_returns_the_decoded_result_including_null() {
     let (client, requests) = server(vec![
-        cluster(),
         (
             200,
             json!({"update_id": "upd-1", "update_status": "completed", "wait_timed_out": false,
@@ -160,33 +151,29 @@ async fn a_completed_read_returns_the_decoded_result_including_null() {
         "a handler that returned null is a completed null result"
     );
 
-    // Discovery happens once; each read is a GET on the update, never a POST.
+    // Each read is a GET on the update, never a POST.
     let requests = requests.await.unwrap();
-    assert_eq!(requests.len(), 3);
-    assert_eq!(requests[0].path, "/api/cluster/info");
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].method, "GET");
+    assert_eq!(
+        requests[0].path,
+        "/api/workflows/order%201/updates/upd-1?wait_for=completed&wait_timeout_seconds=10"
+    );
+    assert!(requests[0].body.is_empty());
     assert_eq!(requests[1].method, "GET");
     assert_eq!(
         requests[1].path,
-        "/api/workflows/order%201/updates/upd-1?wait_for=completed&wait_timeout_seconds=10"
-    );
-    assert!(requests[1].body.is_empty());
-    assert_eq!(requests[2].method, "GET");
-    assert_eq!(
-        requests[2].path,
         "/api/workflows/order%201/updates/upd-2?wait_for=completed"
     );
 }
 
 #[tokio::test]
 async fn a_typed_completed_read_keeps_the_avro_value() {
-    let (client, _requests) = server(vec![
-        cluster(),
-        (
-            200,
-            json!({"update_id": "upd-1", "update_status": "completed",
+    let (client, _requests) = server(vec![(
+        200,
+        json!({"update_id": "upd-1", "update_status": "completed",
                 "result_envelope": envelope(AvroValue::Long(42))}),
-        ),
-    ])
+    )])
     .await;
     let handle = crate::WorkflowHandle {
         client: client.clone(),
@@ -206,7 +193,7 @@ async fn a_typed_completed_read_keeps_the_avro_value() {
 
 #[tokio::test]
 async fn a_pending_read_is_a_typed_error_that_points_at_reading_again() {
-    let (client, _requests) = server(vec![cluster(), (202, pending_receipt())]).await;
+    let (client, _requests) = server(vec![(202, pending_receipt())]).await;
 
     let error = client
         .update_outcome("order-1", "upd-1", Some(1))
@@ -234,7 +221,6 @@ async fn a_pending_read_is_a_typed_error_that_points_at_reading_again() {
 #[tokio::test]
 async fn reading_again_after_pending_returns_the_result() {
     let (client, requests) = server(vec![
-        cluster(),
         (202, pending_receipt()),
         (
             200,
@@ -268,7 +254,7 @@ async fn reading_again_after_pending_returns_the_result() {
 async fn an_accepted_receipt_read_returns_the_receipt_without_waiting() {
     let receipt = json!({"update_id": "upd-1", "update_status": "accepted",
         "result_envelope": null, "wait_timed_out": false});
-    let (client, requests) = server(vec![cluster(), (202, receipt.clone())]).await;
+    let (client, requests) = server(vec![(202, receipt.clone())]).await;
 
     assert_eq!(
         client
@@ -278,14 +264,14 @@ async fn an_accepted_receipt_read_returns_the_receipt_without_waiting() {
         receipt
     );
     let requests = requests.await.unwrap();
-    assert_eq!(requests[1].path, "/api/workflows/order-1/updates/upd-1");
+    assert_eq!(requests[0].path, "/api/workflows/order-1/updates/upd-1");
 }
 
 #[tokio::test]
 async fn a_failed_update_surfaces_its_failure_receipt() {
     let failure = json!({"update_id": "upd-1", "update_status": "failed", "reason": "update_failed",
         "failure_id": "fail-1", "failure_message": "boom"});
-    let (client, _requests) = server(vec![cluster(), (422, failure.clone())]).await;
+    let (client, _requests) = server(vec![(422, failure.clone())]).await;
 
     let error = client
         .update_outcome("order-1", "upd-1", None)
@@ -301,14 +287,11 @@ async fn a_failed_update_surfaces_its_failure_receipt() {
 
 #[tokio::test]
 async fn an_unknown_update_is_update_not_found() {
-    let (client, _requests) = server(vec![
-        cluster(),
-        (
-            404,
-            json!({"reason": "update_not_found", "workflow_id": "order-1", "update_id": "upd-x",
+    let (client, _requests) = server(vec![(
+        404,
+        json!({"reason": "update_not_found", "workflow_id": "order-1", "update_id": "upd-x",
                 "message": "No retained update has this id."}),
-        ),
-    ])
+    )])
     .await;
 
     let error = client
@@ -316,32 +299,6 @@ async fn an_unknown_update_is_update_not_found() {
         .await
         .expect_err("an unknown update has no outcome");
     assert!(error.is_update_not_found(), "{error:?}");
-}
-
-#[tokio::test]
-async fn a_server_without_the_capability_is_refused_before_any_read() {
-    let (client, requests) = server(vec![(
-        200,
-        json!({"version": "3.5.0", "capabilities": {"command_request_keys": false}}),
-    )])
-    .await;
-
-    let error = client
-        .update_outcome("order-1", "upd-1", None)
-        .await
-        .expect_err("an older Server must be refused");
-    assert!(
-        matches!(error, Error::UpdateOutcomeReadsUnavailable),
-        "{error:?}"
-    );
-    assert!(error.to_string().contains("update_outcome_reads"));
-    let requests = requests.await.unwrap();
-    assert_eq!(
-        requests.len(),
-        1,
-        "only discovery ran: nothing was read or resubmitted"
-    );
-    assert_eq!(requests[0].path, "/api/cluster/info");
 }
 
 #[tokio::test]
@@ -452,7 +409,6 @@ async fn a_success_that_is_not_a_receipt_for_the_update_is_never_an_outcome() {
     let other_workflow = json!({"workflow_id": "order-2", "update_id": "upd-1",
         "update_status": "completed", "result_envelope": envelope(AvroValue::Long(7))});
     let (client, _requests) = server(vec![
-        cluster(),
         (200, describe.clone()),
         (200, json!({})),
         (200, other_update),
@@ -491,14 +447,11 @@ async fn a_success_that_is_not_a_receipt_for_the_update_is_never_an_outcome() {
 
 #[tokio::test]
 async fn a_successful_receipt_that_is_not_completed_is_never_an_outcome() {
-    let (client, _requests) = server(vec![
-        cluster(),
-        (
-            200,
-            json!({"workflow_id": "order-1", "update_id": "upd-1", "update_status": "failed",
+    let (client, _requests) = server(vec![(
+        200,
+        json!({"workflow_id": "order-1", "update_id": "upd-1", "update_status": "failed",
                 "wait_timed_out": false, "result": null, "result_envelope": null}),
-        ),
-    ])
+    )])
     .await;
 
     let error = client

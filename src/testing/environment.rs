@@ -63,30 +63,7 @@ impl WorkflowEnvironment {
 
     /// Reuse an application's complete registered workflow/activity set.
     /// Execution methods on this environment do not use the Worker's transport.
-    pub fn from_worker(mut worker: Worker) -> Self {
-        // Nothing here is submitted to a Server. A new external signal reaches
-        // the offline executor (an explicit unsupported command) or replay's
-        // divergence check instead of the Server capability refusal.
-        worker.signal_external_workflow_supported =
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        // Offline replay treats Nexus calls as runnable unless told otherwise.
-        worker.service_operations_supported =
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        worker.child_workflow_explicit_id_supported =
-            std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-        // The policies that the worker asked for, as a Server confirms them.
-        worker.confirmed_parallel_policies = std::sync::Arc::new(std::sync::atomic::AtomicU8::new(
-            worker.requested_parallel_policies.0,
-        ));
-        // A cooperative worker replays as on a Native Server that advertises
-        // cancellation scopes (Server #1800), as its registration would.
-        if worker.cooperative_cancellation_enabled {
-            worker.cooperative_registration_confirmed =
-                std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
-            worker.cancellation_scopes = std::sync::Arc::new(std::sync::Mutex::new(Some(
-                crate::cancellation_scope_capability::ScopeCapability::native_v1(),
-            )));
-        }
+    pub fn from_worker(worker: Worker) -> Self {
         Self {
             worker,
             last_history: None,
@@ -258,31 +235,6 @@ impl WorkflowEnvironment {
         &self.sent_signals
     }
 
-    /// Replay as a Server that does not list `start_service_operation` in its
-    /// worker `supported_workflow_task_commands`, such as Native Server
-    /// through 3.56.0. A Nexus call with nothing recorded then returns
-    /// [`Error::ServiceOperationsUnavailable`] as it did live. The default is
-    /// `true`.
-    pub fn service_operations_supported(self, supported: bool) -> Self {
-        self.worker
-            .service_operations_supported
-            .store(supported, std::sync::atomic::Ordering::SeqCst);
-        self
-    }
-
-    /// Replay as a Server that does not advertise
-    /// `server_capabilities.cancellation_scopes`, such as Native Server through
-    /// 3.57.0. A cancellation scope then returns
-    /// `cancellation_scope_execution_not_supported` as it did live. A
-    /// cooperative worker's default is `true`.
-    pub fn cancellation_scopes_supported(self, supported: bool) -> Self {
-        if let Ok(mut scopes) = self.worker.cancellation_scopes.lock() {
-            *scopes = (supported && self.worker.cooperative_cancellation_enabled)
-                .then(crate::cancellation_scope_capability::ScopeCapability::native_v1);
-        }
-        self
-    }
-
     pub fn max_steps(mut self, limit: usize) -> Self {
         self.max_steps = limit.max(1);
         self
@@ -316,51 +268,6 @@ impl WorkflowEnvironment {
         worker.argument_check = Some(check.clone());
         if let Some(queue) = &history.task_queue {
             worker.task_queue = queue.clone();
-        }
-        // A history that records no scoped signal or condition wait may come
-        // from a Server that refused them (before Native 3.63.0, Server
-        // #1808): replay refuses a new one as that run did.
-        let scoped_waits = history.events().iter().any(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "SignalWaitOpened" | "ConditionWaitOpened"
-            ) && event.payload["cancellation_scope_id"]
-                .as_str()
-                .is_some_and(|scope| scope != "root")
-        });
-        if !scoped_waits {
-            let scopes = worker
-                .cancellation_scopes
-                .lock()
-                .ok()
-                .and_then(|scopes| scopes.clone());
-            worker.cancellation_scopes =
-                std::sync::Arc::new(std::sync::Mutex::new(scopes.map(
-                    crate::cancellation_scope_capability::ScopeCapability::without_wait_members,
-                )));
-        }
-        // Likewise, a history that records no scoped abandon activity may
-        // come from a Server that refused one (before Native 3.67.0, Server
-        // #1808).
-        let scoped_abandon = history.events().iter().any(|event| {
-            event.event_type == "ActivityScheduled"
-                && event.payload["activity"]["cancellation_policy"] == "abandon"
-                && [
-                    &event.payload["cancellation_scope_id"],
-                    &event.payload["activity"]["cancellation_scope_id"],
-                ]
-                .iter()
-                .any(|scope| scope.as_str().is_some_and(|scope| scope != "root"))
-        });
-        if !scoped_abandon {
-            let scopes = worker
-                .cancellation_scopes
-                .lock()
-                .ok()
-                .and_then(|scopes| scopes.clone());
-            worker.cancellation_scopes = std::sync::Arc::new(std::sync::Mutex::new(scopes.map(
-                crate::cancellation_scope_capability::ScopeCapability::without_scoped_abandon,
-            )));
         }
         worker.ordered_condition_claim.replay_entry = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();

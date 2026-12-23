@@ -1,5 +1,6 @@
 //! These public controls also run unchanged against the prior registry crate.
 mod failure_reporting_support;
+mod server_fields;
 use durable_workflow::{json, ActivityError, Client, Worker};
 use failure_reporting_support::{Server, MIB};
 use std::time::Duration;

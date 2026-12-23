@@ -78,10 +78,6 @@ pub(super) enum HeartbeatResume {
 
 impl HeartbeatResume {
     pub(super) fn from_poll(wire: &Value, namespace: &str) -> Result<Self> {
-        let capability = &wire["server_capabilities"][CAPABILITY];
-        if capability["supported"] != true || capability["version"].as_u64() != Some(1) {
-            return Ok(Self::Unavailable);
-        }
         let task = &wire["task"];
         let (details, at) = (
             task.get("last_heartbeat_details"),

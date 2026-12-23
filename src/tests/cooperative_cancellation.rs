@@ -2654,31 +2654,9 @@ fn cooperative_history_rejects_delivery_over_an_earlier_resolved_call() {
 fn responses(path: &str, _body: &str, number: usize) -> Option<(&'static str, String)> {
     let case = path.split('/').nth(1).unwrap_or_default();
     if path.ends_with("/api/cluster/info") {
-        if case == "discovery-http" {
-            return Some(("403 Forbidden", r#"{"reason":"forbidden"}"#.into()));
-        }
-        if case == "budget" {
-            thread::sleep(Duration::from_millis(2500));
-        }
-        let mut discovery = json!({"worker_protocol": {
+        let discovery = json!({"worker_protocol": {
             "version": "1.20", "server_capabilities": {"cooperative_cancellation": true}
         }});
-        match case {
-            "unsupported" => {
-                discovery["worker_protocol"]["server_capabilities"]["cooperative_cancellation"] =
-                    json!(false)
-            }
-            "missing" => discovery = json!({}),
-            "string-flag" => {
-                discovery["worker_protocol"]["server_capabilities"]["cooperative_cancellation"] =
-                    json!("true")
-            }
-            "old" => discovery["worker_protocol"]["version"] = json!("1.19"),
-            "future-major" => discovery["worker_protocol"]["version"] = json!("2.20"),
-            "malformed-version" => discovery["worker_protocol"]["version"] = json!("1.+20"),
-            "new-minor" => discovery["worker_protocol"]["version"] = json!("1.21"),
-            _ => {}
-        }
         return Some(("200 OK", discovery.to_string()));
     }
     if !path.ends_with("/request-cancellation") {
@@ -2691,7 +2669,7 @@ fn responses(path: &str, _body: &str, number: usize) -> Option<(&'static str, St
         ));
     }
     if case == "budget" {
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_secs(6));
     }
     let mut response = json!({
         "accepted": true, "duplicate": number > 1,
@@ -3073,7 +3051,7 @@ fn remote_activity_responses(
     if path.ends_with("/worker/heartbeat") {
         return Some(("200 OK", json!({}).to_string()));
     }
-    if path.ends_with("/worker/registrations/actual-owner") {
+    if path.contains("/worker/registrations/actual-owner") {
         if case == "register-cleanup-refused" {
             return Some((
                 "503 Service Unavailable",
@@ -3097,10 +3075,10 @@ fn remote_activity_responses(
         }
         match case {
             "remote-missing-owner" => {
-                task.as_object_mut().unwrap().remove("lease_owner");
+                task["lease_owner"] = Value::Null;
             }
             "remote-missing-attempt" => {
-                task.as_object_mut().unwrap().remove("activity_attempt_id");
+                task["activity_attempt_id"] = Value::Null;
             }
             "remote-invented-owner" => task["lease_owner"] = json!("other-worker"),
             "remote-conflicting-attempt" => task["attempt_id"] = json!("other-attempt"),
@@ -3273,13 +3251,12 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
             .cooperative_cancellation(true);
         let registration = worker.register().await.unwrap();
         assert!(registration.registered);
-        assert!(worker
-            .cooperative_registration_confirmed
-            .load(Ordering::SeqCst));
-        original
-            .poll_activity_task("actual-owner", "queue", Duration::ZERO)
+        assert!(worker.registered.load(Ordering::SeqCst));
+        // The task that it gets belongs to the first worker.
+        assert!(original
+            .poll_activity_task("another-worker", "queue", Duration::ZERO)
             .await
-            .unwrap();
+            .is_err());
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].worker_protocol.as_deref(), Some("1.20"));
@@ -3304,101 +3281,8 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
 }
 
 #[tokio::test]
-async fn cooperative_registration_refuses_incompatible_receipts_before_polling() {
-    for case in [
-        "register-old-protocol",
-        "register-wrong-major",
-        "register-malformed-protocol",
-        "register-missing-protocol",
-        "register-unsupported",
-        "register-string-support",
-        "register-missing-support",
-        "register-wrong-worker",
-        "register-wrong-namespace",
-        "register-wrong-queue",
-        "register-missing-capability",
-        "register-no-cooperative",
-        "register-declined",
-    ] {
-        let server = remote_activity_server();
-        let worker = coordinator_worker(&server, case);
-        assert!(
-            matches!(
-                worker.register().await,
-                Err(Error::CooperativeCancellationUnavailable(_))
-            ),
-            "{case}"
-        );
-        assert!(
-            matches!(
-                worker.run_once().await,
-                Err(Error::CooperativeCancellationUnavailable(_))
-            ),
-            "{case}"
-        );
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            if matches!(case, "register-wrong-worker" | "register-declined") {
-                1
-            } else {
-                2
-            },
-            "{case}"
-        );
-        assert!(requests[0].path.ends_with("/register"));
-        assert!(
-            !requests
-                .iter()
-                .any(|request| request.path.ends_with("/poll")),
-            "{case}"
-        );
-        if requests.len() > 1 {
-            assert_eq!(requests[1].method, "DELETE");
-            assert!(requests[1].path.ends_with("/registrations/actual-owner"));
-            assert_eq!(requests[1].worker_protocol.as_deref(), Some("1.20"));
-        }
-    }
-}
-
-#[tokio::test]
-async fn cooperative_registration_preserves_cleanup_failure_and_requires_registration() {
+async fn cooperative_registration_belongs_to_one_worker_id() {
     let server = remote_activity_server();
-    let worker = coordinator_worker(&server, "register-cleanup-refused");
-    assert!(matches!(
-        worker.run_once().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert!(server.requests.lock().unwrap().is_empty());
-    let error = worker.register().await.unwrap_err();
-    assert!(
-        matches!(error, Error::WorkerShutdown {primary, deregistration}
-        if matches!(*primary, Error::CooperativeCancellationUnavailable(_))
-        && matches!(*deregistration, Error::Http { status, .. } if status.as_u16() == 503))
-    );
-    assert!(!worker
-        .cooperative_registration_confirmed
-        .load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn cooperative_registration_refusal_invalidates_previous_confirmation_and_changed_identity() {
-    let server = remote_activity_server();
-    let worker = coordinator_worker(&server, "register-replaced");
-    worker.register().await.unwrap();
-    assert!(worker
-        .cooperative_registration_confirmed
-        .load(Ordering::SeqCst));
-    assert!(matches!(
-        worker.register().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert!(matches!(
-        worker.run_once().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
-
     let worker = coordinator_worker(&server, "register-valid");
     worker.register().await.unwrap();
     let changed = worker.worker_id("replacement");
@@ -3406,7 +3290,7 @@ async fn cooperative_registration_refusal_invalidates_previous_confirmation_and_
         changed.run_once().await,
         Err(Error::CooperativeCancellationUnavailable(_))
     ));
-    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -3786,6 +3670,7 @@ async fn cooperative_activity_that_ends_without_noticing_its_cancellation_is_ack
             sent,
             [
                 "poll",
+                "renew-lease",
                 "status",
                 "status",
                 reported,
@@ -3818,7 +3703,6 @@ async fn cooperative_activity_observation_has_one_five_second_budget() {
 async fn cooperative_activity_refuses_execution_without_current_claim_deadlines_and_session() {
     for case in [
         "remote-refused",
-        "remote-offline",
         "remote-cancelled",
         "remote-wrong-task",
         "remote-wrong-attempt",
@@ -3850,7 +3734,7 @@ async fn cooperative_activity_refuses_execution_without_current_claim_deadlines_
         );
         assert!(!called.load(Ordering::SeqCst), "{case}");
         let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "{case}");
+        assert_eq!(requests.len(), 3, "{case}");
         assert!(requests.last().unwrap().path.ends_with("/status"), "{case}");
     }
     for case in [
@@ -3860,12 +3744,13 @@ async fn cooperative_activity_refuses_execution_without_current_claim_deadlines_
         "remote-conflicting-attempt",
     ] {
         let server = remote_activity_server();
-        let worker = coordinator_worker(&server, case);
-        assert!(
-            matches!(
-                worker.poll_activity_once().await,
-                Err(Error::InvalidCooperativeCancellation(_))
-            ),
+        let mut worker = coordinator_worker(&server, case);
+        worker.register_activity("work", |_, _| async {
+            panic!("ran an activity that this worker doesn't hold")
+        });
+        assert_eq!(
+            worker.poll_activity_once().await.unwrap(),
+            ManagedPollOutcome::Handled,
             "{case}"
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1, "{case}");
@@ -3911,7 +3796,15 @@ async fn cooperative_activity_fences_success_failure_heartbeat_and_late_context(
             .iter()
             .map(|r| r.path.rsplit('/').next().unwrap())
             .collect::<Vec<_>>();
-        let mut expected = vec!["poll", "status", "status", "heartbeat", "status", "status"];
+        let mut expected = vec![
+            "poll",
+            "renew-lease",
+            "status",
+            "status",
+            "heartbeat",
+            "status",
+            "status",
+        ];
         if !fail {
             expected.push("info");
         }
@@ -3961,7 +3854,7 @@ async fn cooperative_activity_discards_results_and_failure_after_attempt_replace
             ManagedPollOutcome::Handled
         );
         let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         assert!(requests.last().unwrap().path.ends_with("/status"));
         assert!(!requests.iter().any(|r| r.path.ends_with("/complete")
             || r.path.ends_with("/fail")
@@ -4039,7 +3932,7 @@ async fn cooperative_activity_observer_drops_a_pending_callback_and_fences_its_c
         Err(Error::ActivityExecutionAbandoned(_))
     ));
     assert_eq!(server.requests.lock().unwrap().len(), before);
-    assert_eq!(before, 3);
+    assert_eq!(before, 4);
 }
 
 #[tokio::test]
@@ -4076,8 +3969,8 @@ async fn cooperative_activity_worker_shutdown_bounds_pending_callbacks_before_de
     let deregistration = requests.last().unwrap();
     assert!(deregistration
         .path
-        .ends_with("/worker/registrations/actual-owner"));
-    assert_eq!(deregistration.method, "DELETE");
+        .ends_with("/worker/registrations/actual-owner/deregister"));
+    assert_eq!(deregistration.method, "POST");
     assert!(!requests
         .iter()
         .any(|r| r.path.ends_with("/complete") || r.path.ends_with("/fail")));
@@ -4206,7 +4099,7 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.path.ends_with("/registrations/actual-owner"))
+            .filter(|request| request.path.contains("/registrations/actual-owner"))
             .count(),
         1
     );
@@ -4215,7 +4108,7 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
             .last()
             .unwrap()
             .path
-            .ends_with("/registrations/actual-owner"),
+            .ends_with("/registrations/actual-owner/deregister"),
         "all lanes must stop before deregistration"
     );
 }
@@ -5458,7 +5351,7 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
         "2026-10-01T08:10:00Z"
     );
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 2);
     for request in requests.iter() {
         assert_eq!(
             request.authorization.as_deref(),
@@ -5468,10 +5361,9 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
         assert_eq!(request.control_protocol.as_deref(), Some("2"));
         assert_eq!(request.worker_protocol, None);
     }
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[0].method, "POST");
     assert_eq!(
-        serde_json::from_str::<Value>(&requests[1].body).unwrap(),
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
         json!({
             "reason":"caller stopped", "cleanup_timeout_seconds":60
         })
@@ -5479,32 +5371,9 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
 }
 
 #[tokio::test]
-async fn cooperative_request_refuses_missing_unsupported_or_incompatible_discovery_before_mutation()
-{
-    for case in [
-        "unsupported",
-        "missing",
-        "string-flag",
-        "old",
-        "future-major",
-        "malformed-version",
-    ] {
-        let server = server();
-        let result = client(&server, case)
-            .request_workflow_cancellation("workflow", Default::default())
-            .await;
-        assert!(
-            matches!(result, Err(Error::CooperativeCancellationUnavailable(_))),
-            "{case}: {result:?}"
-        );
-        assert_eq!(server.requests.lock().unwrap().len(), 1, "{case}");
-    }
-}
-
-#[tokio::test]
-async fn cooperative_request_accepts_additive_minor_discovery_without_changing_worker_default() {
+async fn cooperative_request_leaves_the_worker_as_it_is() {
     let server = server();
-    client(&server, "new-minor")
+    client(&server, "valid")
         .request_workflow_cancellation("workflow", Default::default())
         .await
         .unwrap();
@@ -5625,22 +5494,14 @@ async fn cooperative_request_does_not_substitute_worker_credentials() {
 }
 
 #[tokio::test]
-async fn cooperative_request_preserves_discovery_and_active_claim_refusals() {
-    for (case, expected) in [
-        ("discovery-http", reqwest::StatusCode::FORBIDDEN),
-        ("refused", reqwest::StatusCode::CONFLICT),
-    ] {
-        let server = server();
-        let error = client(&server, case)
-            .request_workflow_cancellation("workflow", Default::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Http {status, ..} if status==expected));
-        assert_eq!(
-            server.requests.lock().unwrap().len(),
-            if case == "discovery-http" { 1 } else { 2 }
-        );
-    }
+async fn cooperative_request_preserves_a_refusal() {
+    let server = server();
+    let error = client(&server, "refused")
+        .request_workflow_cancellation("workflow", Default::default())
+        .await
+        .unwrap_err();
+    assert!(matches!(error, Error::Http {status, ..} if status == reqwest::StatusCode::CONFLICT));
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -5678,11 +5539,11 @@ async fn cooperative_request_handles_keep_current_and_selected_run_routing_separ
             .await,
         Err(Error::InvalidCooperativeCancellation(_))
     ));
-    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    assert_eq!(server.requests.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
-async fn cooperative_request_bounds_discovery_and_mutation_with_one_total_budget() {
+async fn cooperative_request_ends_after_its_budget() {
     let server = server();
     let started = Instant::now();
     let result = client(&server, "budget")
@@ -5695,7 +5556,7 @@ async fn cooperative_request_bounds_discovery_and_mutation_with_one_total_budget
         "total budget exceeded: {:?}",
         started.elapsed()
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 /// Core's `CancellationContextCauseTest` snapshot (workflow#863).

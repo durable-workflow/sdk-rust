@@ -593,7 +593,7 @@ async fn inline_local_registration_cannot_claim_cooperative_supervision() {
 }
 
 #[tokio::test]
-async fn local_registration_requires_acknowledged_capability_and_actual_worker() {
+async fn local_registration_belongs_to_one_worker_id() {
     let (server, worker, _) = setup("registration");
     assert!(worker.run_once().await.is_err());
     assert!(server.captured_paths().is_empty());
@@ -608,20 +608,10 @@ async fn local_registration_requires_acknowledged_capability_and_actual_worker()
         .unwrap()
         .iter()
         .any(|capability| capability == "local_activities"));
-    assert!(worker.local_registration_confirmed.load(Ordering::SeqCst));
+    assert!(worker.registered.load(Ordering::SeqCst));
     let changed = worker.clone().worker_id("another-worker");
-    assert!(!changed.local_registration_confirmed.load(Ordering::SeqCst));
-    assert!(worker.local_registration_confirmed.load(Ordering::SeqCst));
-
-    let (server, worker, _) = setup("bad-registration");
-    assert!(
-        matches!(worker.register().await, Err(Error::WorkerLoop(message)) if message.starts_with("local_activity_registration_unconfirmed:"))
-    );
-    assert!(!worker.local_registration_confirmed.load(Ordering::SeqCst));
-    assert_eq!(
-        server.request_count("/bad-registration/api/worker/registrations/local-worker"),
-        1
-    );
+    assert!(!changed.registered.load(Ordering::SeqCst));
+    assert!(worker.registered.load(Ordering::SeqCst));
 }
 
 /// .github#525: the first task past a marked wait keeps its confirmation

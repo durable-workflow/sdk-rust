@@ -1,10 +1,6 @@
-//! Cancellation scopes against a live Native Server (Server #1800,
-//! `server_capabilities.cancellation_scopes` version 1). Ordinary cargo tests
-//! leave these ignored: they need `DURABLE_WORKFLOW_SERVER_URL` and
+//! Cancellation scopes against a live Server. Ordinary cargo tests leave these
+//! ignored: they need `DURABLE_WORKFLOW_SERVER_URL` and
 //! `DURABLE_WORKFLOW_AUTH_TOKEN` for an isolated Server.
-//!
-//! `server_scope_*` need a Native build that advertises scopes.
-//! `server_without_scopes_*` need one that does not, such as Native 3.57.0.
 //! `DURABLE_WORKFLOW_SCOPE_FIXTURE_DIR`, when set, receives each run's
 //! history export for the replay corpus.
 
@@ -25,8 +21,6 @@ use support::{
     CONTINUED, NESTED, NESTED_CONFLICT, PARENT, PREFIXED, REFUSED, RUN_CONFLICT, SIGNALLED,
     UPDATED, WAIT_CONDITION, WAIT_GROUP, WAIT_KEPT, WAIT_RESOLVED, WAIT_SELECTED, WAIT_SIGNAL,
 };
-
-const UNSUPPORTED: &str = "tests.rust-scope-unsupported";
 
 fn client() -> Client {
     Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").expect("isolated Server URL"))
@@ -476,35 +470,6 @@ async fn server_outer_scope_cancellation_reaches_an_inner_scope_with_its_own_req
     replays(
         scope_worker(&client, &queue, CancellationPolicy::TryCancel),
         export,
-    );
-}
-
-#[tokio::test]
-#[ignore = "requires a Native Server that does not advertise cancellation_scopes (3.57.0)"]
-async fn server_without_scopes_refuses_a_scope_clearly() {
-    let client = client();
-    let queue = queue();
-    let mut worker = Worker::new(client.clone(), &queue)
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_millis(200));
-    worker.register_workflow(UNSUPPORTED, |ctx, _| async move {
-        match ctx.open_cancellation_scope(false).await {
-            Ok(scope) => Ok(json!({"opened": scope.id()})),
-            Err(error) => Ok(json!({"refused": error.to_string()})),
-        }
-    });
-    worker.register().await.unwrap();
-    let handle = client
-        .start_workflow(UNSUPPORTED, &queue, &queue, json!([]))
-        .await
-        .unwrap();
-    let result = tick_until_closed(&worker, &handle).await;
-    println!("unsupported result: {result}");
-    let refused = result["refused"].as_str().expect("the scope is refused");
-    assert!(
-        refused.starts_with("cancellation_scope_execution_not_supported:")
-            && refused.contains("server_capabilities.cancellation_scopes version 1"),
-        "{refused}"
     );
 }
 

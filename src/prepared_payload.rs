@@ -240,7 +240,6 @@ impl Client {
             },
             input: self.encode_client_payload(&input, Boundary::WorkflowInput)?,
         };
-        self.require_signal_with_start().await?;
         self.prepare_command_references(&mut command, &path).await?;
         Ok(command)
     }
@@ -288,7 +287,6 @@ impl Client {
         if let Operation::SignalWithStart { signal_input, .. } = &command.operation {
             self.verify_prepared_input(signal_input, Boundary::SignalInput)
                 .await?;
-            self.require_signal_with_start().await?;
         }
         let receipt = self
             .send_payload_command(

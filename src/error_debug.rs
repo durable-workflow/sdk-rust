@@ -93,6 +93,7 @@ impl fmt::Debug for Error {
             ResponseBodyTooLarge { limit_bytes };
             MissingRoleCredentials { role, opposite_role };
             WorkerLoop(a);
+            UnsupportedServer(a);
             UnsupportedUpdateValidators { workflow_type };
             UpdateRejection(a);
             UpdateValidationUnavailable(a);
@@ -101,21 +102,14 @@ impl fmt::Debug for Error {
             InvalidTimeoutCleanup(a);
             TimeoutCleanupNotSupported(a);
             InvalidVersionUsageOptions(a);
-            WorkflowVersionUsageUnavailable;
             InvalidVersionUsageResponse(a);
             InvalidScheduleOptions(a);
             InvalidScheduleResponse(a);
             InvalidNamespaceOptions(a);
             InvalidNamespaceResponse(a);
             InvalidMemoUpdate(a);
-            WorkflowMemoUpdatesUnavailable;
-            SignalExternalWorkflowUnavailable;
-            ChildWorkflowExplicitIdUnavailable;
-            ServiceOperationsUnavailable;
             InvalidExternalSignal(a);
             UpdateStillPending(a);
-            UpdateOutcomeReadsUnavailable;
-            SignalWithStartUnavailable;
             UnrecognizedUpdateOutcome { workflow_id, update_id, receipt };
             CooperativeCancellationUnavailable(a);
             CancellationScopeExecutionUnavailable;
@@ -129,8 +123,6 @@ impl fmt::Debug for Error {
             InvalidActivityOptions(a);
             InvalidContinueAsNewOptions(a);
             InvalidContinueAsNewTarget;
-            ContinueAsNewTargetUnsupported;
-            WorkflowStreamDirectivesUnavailable;
             TaskPanicked(a);
             ContinueAsNew(a);
         }

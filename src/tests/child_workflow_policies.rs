@@ -283,7 +283,7 @@ fn child_policies_require_worker_opt_in_but_legacy_choices_remain_available() {
         };
         assert!(message.contains("child_cancellation_policy_not_supported"));
         assert!(message.contains(&worker.worker_id));
-        assert!(message.contains("1.20"));
+        assert!(message.contains("Worker::cooperative_cancellation(true)"));
     }
     for parent in [
         ParentClosePolicy::Abandon,

@@ -17,17 +17,12 @@ fn options() -> NexusServiceOptions {
     }
 }
 
-fn advertised() -> Value {
-    json!({"supported_workflow_task_commands":["start_timer","start_service_operation"]})
-}
-
 fn worker() -> Worker {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
     )
     .cooperative_cancellation(true);
-    worker.observe_workflow_poll_capabilities(Some(&advertised()));
     worker.register_workflow("nexus", |ctx, _| async move {
         let result = ctx
             .call_nexus_service_with_options(
@@ -457,7 +452,6 @@ fn authored_nexus_payload_preserves_the_request_value_shape() {
         json!(["argument"]),
     ] {
         let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue");
-        worker.observe_workflow_poll_capabilities(Some(&advertised()));
         let original = request.clone();
         worker.register_workflow("nexus", move |ctx, _| {
             let request = request.clone();
@@ -477,216 +471,6 @@ fn authored_nexus_payload_preserves_the_request_value_shape() {
     }
 }
 
-/// Native through 3.56.0: the command list omits `start_service_operation`,
-/// while cluster-info `capabilities.nexus` may still be true.
-fn unadvertised() -> Value {
-    json!({"supported_workflow_task_commands":["start_timer","signal_external_workflow"],
-        "nexus":true,"capabilities":{"nexus":true}})
-}
-
-const UNAVAILABLE_MESSAGE: &str = "service_operations_unavailable: the connected runtime did not advertise start_service_operation support.";
-
-fn unadvertised_worker() -> Worker {
-    let worker = worker();
-    worker.observe_workflow_poll_capabilities(Some(&unadvertised()));
-    worker
-}
-
-/// Catches the refusal and takes a timer instead, as the live fallback test does.
-fn fallback_worker(capabilities: &Value) -> Worker {
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue");
-    worker.observe_workflow_poll_capabilities(Some(capabilities));
-    worker.register_workflow("nexus-fallback", |ctx, _| async move {
-        match ctx
-            .call_nexus_service("endpoint", "service", "operation", json!(["world"]))
-            .await
-        {
-            Err(Error::ServiceOperationsUnavailable) => {
-                ctx.sleep(std::time::Duration::from_secs(5)).await?;
-                Ok(json!("fallback"))
-            }
-            Ok(result) => result.result.into_json(),
-            Err(error) => Err(error),
-        }
-    });
-    worker
-}
-
-fn sequenced(events: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
-    events
-        .into_iter()
-        .enumerate()
-        .map(|(index, mut event)| {
-            event.raw.insert("sequence".into(), json!(index + 1));
-            event
-        })
-        .collect()
-}
-
-fn timer_event(kind: &str) -> HistoryEvent {
-    serde_json::from_value(json!({"event_type":kind,
-        "payload":{"sequence":1,"timer_id":"fallback-timer","delay_seconds":5}}))
-    .unwrap()
-}
-
-#[test]
-fn only_the_worker_command_list_advertises_service_operations() {
-    assert!(crate::nexus::runtime_supports(Some(&advertised())));
-    assert!(!crate::nexus::runtime_supports(Some(&unadvertised())));
-    assert!(!crate::nexus::runtime_supports(Some(
-        &json!({"nexus":true})
-    )));
-    assert!(!crate::nexus::runtime_supports(Some(
-        &json!({"supported_workflow_task_commands":"start_service_operation"})
-    )));
-    assert!(!crate::nexus::runtime_supports(None));
-    let worker = unadvertised_worker();
-    assert!(!worker.service_operations_supported.load(Ordering::SeqCst));
-    worker.observe_workflow_poll_capabilities(Some(&advertised()));
-    assert!(worker.service_operations_supported.load(Ordering::SeqCst));
-    worker.observe_workflow_poll_capabilities(None);
-    assert!(!worker.service_operations_supported.load(Ordering::SeqCst));
-}
-
-#[test]
-fn unadvertised_uncaught_call_fails_the_run_once_without_a_command() {
-    let commands = unadvertised_worker()
-        .execute_workflow_task(workflow_task("nexus", vec![], DEFAULT_CODEC))
-        .unwrap();
-    assert_eq!(commands.len(), 1, "{commands:?}");
-    let failure = &commands[0];
-    assert_eq!(failure["type"], "fail_workflow");
-    assert_eq!(failure["non_retryable"], true);
-    assert_eq!(failure["exception_type"], "ServiceOperationsUnavailable");
-    assert_eq!(failure["message"], UNAVAILABLE_MESSAGE);
-    assert_eq!(
-        failure["exception"]["properties"]["reason"],
-        "service_operations_unavailable"
-    );
-    assert_eq!(
-        Error::ServiceOperationsUnavailable.to_string(),
-        UNAVAILABLE_MESSAGE
-    );
-    assert!(!workflow_task_integrity_error(
-        &Error::ServiceOperationsUnavailable
-    ));
-    assert!(workflow_error_non_retryable(
-        &Error::ServiceOperationsUnavailable
-    ));
-}
-
-#[test]
-fn unadvertised_caught_call_keeps_the_fallback_at_sequence_one_on_cold_replay() {
-    let unadvertised = unadvertised();
-    let commands = fallback_worker(&unadvertised)
-        .execute_workflow_task(workflow_task("nexus-fallback", vec![], DEFAULT_CODEC))
-        .unwrap();
-    assert_eq!(commands.len(), 1, "{commands:?}");
-    assert_eq!(commands[0]["type"], "start_timer");
-    assert_eq!(commands[0]["delay_seconds"], 5);
-    assert!(commands[0]
-        .get("sequence")
-        .is_none_or(|sequence| sequence == 1));
-
-    // Cold replay of the recorded fallback: the timer still owns sequence 1.
-    for history in [
-        vec![timer_event("TimerScheduled")],
-        vec![timer_event("TimerScheduled"), timer_event("TimerFired")],
-    ] {
-        let fired = history.len() == 2;
-        let commands = fallback_worker(&unadvertised)
-            .execute_workflow_task(workflow_task(
-                "nexus-fallback",
-                sequenced(history),
-                DEFAULT_CODEC,
-            ))
-            .unwrap();
-        if fired {
-            assert_eq!(commands.len(), 1, "{commands:?}");
-            assert_eq!(commands[0]["type"], "complete_workflow");
-            assert_eq!(
-                decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
-                json!("fallback")
-            );
-        } else {
-            assert!(commands.is_empty(), "{commands:?}");
-        }
-    }
-}
-
-#[test]
-fn recorded_calls_replay_even_when_the_command_is_unadvertised() {
-    let commands = unadvertised_worker()
-        .execute_workflow_task(workflow_task(
-            "nexus",
-            vec![service_event("ServiceCallStarted")],
-            DEFAULT_CODEC,
-        ))
-        .unwrap();
-    assert!(commands.is_empty(), "a pending recorded call stays pending");
-    let commands = unadvertised_worker()
-        .execute_workflow_task(workflow_task(
-            "nexus",
-            vec![
-                service_event("ServiceCallStarted"),
-                service_event("ServiceCallCompleted"),
-            ],
-            DEFAULT_CODEC,
-        ))
-        .unwrap();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["type"], "complete_workflow");
-    assert_eq!(
-        decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
-        json!({"answer":42})
-    );
-}
-
-#[test]
-fn advertised_server_receives_the_command() {
-    let commands = fallback_worker(&advertised())
-        .execute_workflow_task(workflow_task("nexus-fallback", vec![], DEFAULT_CODEC))
-        .unwrap();
-    assert_eq!(commands.len(), 1, "{commands:?}");
-    assert_eq!(commands[0]["type"], "start_service_operation");
-    assert_eq!(commands[0]["endpoint_name"], "endpoint");
-}
-
-#[test]
-fn offline_replay_runs_calls_unless_told_the_server_lacks_them() {
-    let build = |supported: Option<bool>| {
-        let mut environment = crate::testing::WorkflowEnvironment::new().unwrap();
-        if let Some(supported) = supported {
-            environment = environment.service_operations_supported(supported);
-        }
-        environment.register_workflow("nexus-fallback", |ctx, _| async move {
-            match ctx
-                .call_nexus_service("endpoint", "service", "operation", json!([]))
-                .await
-            {
-                Err(Error::ServiceOperationsUnavailable) => {
-                    ctx.sleep(std::time::Duration::from_secs(5)).await?;
-                    Ok(json!("fallback"))
-                }
-                other => Ok(json!(other.is_ok())),
-            }
-        });
-        environment
-    };
-    let history = crate::testing::WorkflowHistory::from_history(
-        "nexus-fallback",
-        json!([]),
-        json!({"events":[
-            {"sequence":1,"event_type":"TimerScheduled","payload":{"sequence":1,"timer_id":"t","delay_seconds":5}},
-            {"sequence":2,"event_type":"TimerFired","payload":{"sequence":1,"timer_id":"t","delay_seconds":5}}
-        ]}),
-    )
-    .unwrap();
-    let refused = build(Some(false)).replay(&history).unwrap();
-    assert!(refused.completed, "{:?}", refused.commands);
-    assert!(build(None).replay(&history).is_err());
-}
-
 fn capabilities() -> Value {
     json!({"cooperative_cancellation":true,"nexus_cooperative_cancellation":true,
         "nexus_cooperative_cancellation_binding_kinds":["workflow_run"]})
@@ -695,51 +479,17 @@ fn capabilities() -> Value {
 fn transport_response(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
     let case = path.split('/').nth(1).unwrap_or_default();
     if path.ends_with("/cluster/info") {
-        let mut caps = capabilities();
-        if case.starts_with("joint-") {
-            caps["query_task_authority"] = json!(case != "joint-no-query");
-            if case == "joint-no-nexus" || (case == "joint-reregister" && number > 2) {
-                caps["nexus_cooperative_cancellation"] = json!(false);
-            }
-        }
-        match case {
-            "no-nexus" => caps["nexus_cooperative_cancellation"] = json!(false),
-            "no-cooperation" => caps["cooperative_cancellation"] = json!(false),
-            "string-support" => caps["nexus_cooperative_cancellation"] = json!("true"),
-            "wrong-binding" => {
-                caps["nexus_cooperative_cancellation_binding_kinds"] = json!(["workflow_query"])
-            }
-            _ => {}
-        }
         return Some((
             "200 OK",
-            json!({"worker_protocol":{"server_capabilities":caps}}).to_string(),
+            json!({"worker_protocol":{"server_capabilities":capabilities()}}).to_string(),
         ));
     }
     if path.ends_with("/worker/register") {
         let request: Value = serde_json::from_str(body).unwrap();
-        let mut reply = json!({"registered":true,"worker_id":request["worker_id"],
+        let reply = json!({"registered":true,"worker_id":request["worker_id"],
             "namespace":"nexus-test","task_queue":request["task_queue"],
             "capabilities":request["capabilities"],"heartbeat_interval_seconds":3600,
             "protocol_version":"1.20","server_capabilities":capabilities()});
-        if case.starts_with("joint-") {
-            reply["server_capabilities"]["query_task_authority"] = json!(true);
-        }
-        match case {
-            "ack-no-nexus" => {
-                reply["server_capabilities"]["nexus_cooperative_cancellation"] = json!(false)
-            }
-            "ack-wrong-binding" => {
-                reply["server_capabilities"]["nexus_cooperative_cancellation_binding_kinds"] =
-                    json!(["workflow_query"])
-            }
-            "ack-no-capability" => reply["capabilities"]
-                .as_array_mut()
-                .unwrap()
-                .retain(|value| value != "nexus_cooperative_cancellation"),
-            "ack-old-protocol" => reply["protocol_version"] = json!("1.19"),
-            _ => {}
-        }
         return Some(("200 OK", reply.to_string()));
     }
     if path.ends_with("/deliver-cancellation") {
@@ -818,137 +568,38 @@ fn transport_worker(server: &MockWorkerServer, case: &str) -> Worker {
 }
 
 #[tokio::test]
-async fn nexus_registration_requires_installed_discovery_and_exact_acknowledgment() {
-    for case in [
-        "supported",
-        "no-nexus",
-        "no-cooperation",
-        "string-support",
-        "wrong-binding",
-        "ack-no-nexus",
-        "ack-wrong-binding",
-        "ack-no-capability",
-        "ack-old-protocol",
-    ] {
-        let server = transport_server();
-        let worker = transport_worker(&server, case);
-        let result = worker.register().await;
-        assert_eq!(result.is_ok(), case == "supported", "{case}: {result:?}");
-        assert_eq!(
-            worker.nexus_registration_confirmed.load(Ordering::SeqCst),
-            case == "supported"
-        );
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests[0].method, "GET");
-        assert!(requests[0].path.ends_with("/cluster/info"));
-        for request in requests.iter() {
-            assert_eq!(request.authorization.as_deref(), Some("Bearer worker-only"));
-            assert_eq!(request.namespace.as_deref(), Some("nexus-test"));
-            assert_eq!(request.worker_protocol.as_deref(), Some("1.20"));
-            assert!(request.control_protocol.is_none());
-        }
-        let registration = requests
-            .iter()
-            .find(|request| request.path.ends_with("/register"));
-        assert_eq!(
-            registration.is_some(),
-            case == "supported" || case.starts_with("ack-")
-        );
-        if let Some(registration) = registration {
-            let body: Value = serde_json::from_str(&registration.body).unwrap();
-            for flag in ["cooperative_cancellation", "nexus_cooperative_cancellation"] {
-                assert!(body["capabilities"]
-                    .as_array()
-                    .unwrap()
-                    .contains(&json!(flag)));
-            }
-            assert_eq!(
-                body["capability_manifest"]["nexus_cooperative_cancellation"]["binding_kinds"],
-                json!(["workflow_run"])
-            );
-        }
-        if case.starts_with("ack-") {
-            assert!(
-                requests
-                    .iter()
-                    .any(|request| request.path.ends_with("/registrations/nexus-worker")),
-                "invalid registration must be retired"
-            );
-        }
-    }
-}
-
-#[tokio::test]
-async fn nexus_and_query_authority_preserve_both_registration_requirements() {
-    for case in ["joint-supported", "joint-no-query", "joint-no-nexus"] {
-        let server = transport_server();
-        let mut worker = transport_worker(&server, case).require_query_task_authority(true);
-        worker.register_query("nexus", "status", |_, _| async { Ok(json!("ready")) });
-        let result = worker.register().await;
-        let supported = case == "joint-supported";
-        assert_eq!(result.is_ok(), supported, "{case}: {result:?}");
-        assert_eq!(
-            worker.nexus_registration_confirmed.load(Ordering::SeqCst),
-            supported
-        );
-        assert_eq!(
-            worker.query_authority_confirmed.load(Ordering::SeqCst),
-            supported
-        );
-        let requests = server.requests.lock().unwrap();
-        let registration = requests
-            .iter()
-            .find(|request| request.path.ends_with("/register"));
-        assert_eq!(registration.is_some(), supported);
-        if let Some(request) = registration {
-            let body: Value = serde_json::from_str(&request.body).unwrap();
-            assert!(body["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("query_tasks")));
-            assert!(body["capabilities"]
-                .as_array()
-                .unwrap()
-                .contains(&json!("nexus_cooperative_cancellation")));
-        }
-    }
-}
-
-#[tokio::test]
-async fn failed_nexus_rediscovery_cannot_keep_an_old_query_confirmation() {
+async fn nexus_registration_names_its_capability_and_belongs_to_one_worker() {
     let server = transport_server();
-    let mut worker =
-        transport_worker(&server, "joint-reregister").require_query_task_authority(true);
+    let mut worker = transport_worker(&server, "supported");
     worker.register_query("nexus", "status", |_, _| async { Ok(json!("ready")) });
     worker.register().await.unwrap();
-    assert!(worker.nexus_registration_confirmed.load(Ordering::SeqCst));
-    assert!(worker.query_authority_confirmed.load(Ordering::SeqCst));
-    assert!(worker.register().await.is_err());
-    assert!(!worker.nexus_registration_confirmed.load(Ordering::SeqCst));
-    assert!(!worker.query_authority_confirmed.load(Ordering::SeqCst));
-    assert_eq!(
-        server
-            .captured_paths()
-            .iter()
-            .filter(|path| path.ends_with("/register"))
-            .count(),
-        1
-    );
-}
-
-#[tokio::test]
-async fn ordinary_cooperation_needs_no_nexus_discovery_and_changed_worker_loses_confirmation() {
-    let server = transport_server();
-    let worker = transport_worker(&server, "no-nexus").nexus_cooperative_cancellation(false);
-    worker.register().await.unwrap();
-    assert!(!server
-        .captured_paths()
-        .iter()
-        .any(|path| path.ends_with("/cluster/info")));
-    let worker = transport_worker(&server, "supported");
-    worker.register().await.unwrap();
+    assert!(worker.registered.load(Ordering::SeqCst));
+    {
+        let requests = server.requests.lock().unwrap();
+        let request = &requests[0];
+        assert!(request.path.ends_with("/register"));
+        assert_eq!(request.authorization.as_deref(), Some("Bearer worker-only"));
+        assert_eq!(request.namespace.as_deref(), Some("nexus-test"));
+        assert_eq!(request.worker_protocol.as_deref(), Some("1.20"));
+        assert!(request.control_protocol.is_none());
+        let body: Value = serde_json::from_str(&request.body).unwrap();
+        for flag in [
+            "cooperative_cancellation",
+            "nexus_cooperative_cancellation",
+            "query_tasks",
+        ] {
+            assert!(body["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(flag)));
+        }
+        assert_eq!(
+            body["capability_manifest"]["nexus_cooperative_cancellation"]["binding_kinds"],
+            json!(["workflow_run"])
+        );
+    }
     let worker = worker.worker_id("replacement-worker");
-    assert!(!worker.nexus_registration_confirmed.load(Ordering::SeqCst));
+    assert!(!worker.registered.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

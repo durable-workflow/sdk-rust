@@ -70,24 +70,6 @@ fn scalar(kind: CancellationCallKind) -> bool {
     )
 }
 
-/// Refuse a scope boundary whose kind the Server's `delivery_call_kinds`
-/// does not list (Server #1808). Without the field, every kind but a
-/// selection handle is listed.
-fn assert_delivery_kind(state: &WorkflowState, kind: CancellationCallKind) -> Result<()> {
-    let Some(capability) = state.cancellation_scopes.as_ref() else {
-        return Ok(());
-    };
-    let name = serde_json::to_value(kind)?;
-    if name
-        .as_str()
-        .is_some_and(|name| capability.delivers_at(name))
-    {
-        Ok(())
-    } else {
-        Err(Error::CancellationScopeExecutionUnavailable)
-    }
-}
-
 fn scope_operation_terminal(kind: &str) -> bool {
     matches!(
         kind,
@@ -582,7 +564,6 @@ impl WorkflowState {
         {
             return Ok(false);
         }
-        assert_delivery_kind(self, CancellationCallKind::Parallel)?;
         let span = descriptors.len() as u64;
         let resolved = |sequence| {
             self.history_events
@@ -832,7 +813,6 @@ impl WorkflowState {
         if !scalar(kind) || !path.is_empty() {
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
-        assert_delivery_kind(self, kind)?;
         let boundary = CancellationDelivery {
             request_id: request.context.request_id().into(),
             sequence,
@@ -966,7 +946,6 @@ impl WorkflowState {
             return Ok(false);
         }
         validate_selection_delivery_handle(self, handle)?;
-        assert_delivery_kind(self, CancellationCallKind::SelectionHandle)?;
         let sequence = self.recorded_commands.get(cursor).map_or_else(
             || self.next_scope_cancellation_sequence(),
             |command| Ok(command.sequence()),
@@ -1073,7 +1052,6 @@ impl WorkflowState {
                     if !scalar(kind) {
                         return Err(Error::CancellationScopeExecutionUnavailable);
                     }
-                    assert_delivery_kind(self, kind)?;
                     let boundary = CancellationDelivery {
                         request_id: request.context.request_id().into(),
                         sequence,

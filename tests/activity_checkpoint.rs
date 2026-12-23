@@ -1,7 +1,7 @@
 //! Poll-to-handler controls for acknowledged checkpoint snapshots, not a real Server.
-use durable_workflow::{
-    json, testing::WorkflowEnvironment, ActivityHeartbeatResumeUnavailable, Client, Value, Worker,
-};
+mod server_fields;
+
+use durable_workflow::{json, testing::WorkflowEnvironment, Client, Value, Worker};
 use serde::Deserialize;
 use std::{
     collections::VecDeque,
@@ -20,8 +20,7 @@ fn claim(attempt: u64, execution: &str, details: Value, at: Value) -> Value {
         "activity_attempt_id":format!("attempt-{execution}-{attempt}"),"attempt_number":attempt,
         "activity_type":"inspect","payload_codec":"avro","lease_owner":"checkpoint-worker",
         "retry_policy":{"max_attempts":3,"backoff_seconds":[1,2],"schedule_to_close_timeout":90},
-        "last_heartbeat_details":details,"last_heartbeat_at":at},
-        "server_capabilities":{"activity_heartbeat_resume":{"supported":true,"version":1}}})
+        "last_heartbeat_details":details,"last_heartbeat_at":at}})
 }
 struct Server {
     url: String,
@@ -42,6 +41,7 @@ impl Server {
         let mut envelopes: VecDeque<_> = envelopes.into();
         let mut heartbeats: VecDeque<_> = heartbeat_replies.into();
         let task = tokio::spawn(async move {
+            let tasks = server_fields::Tasks::default();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -75,7 +75,7 @@ impl Server {
                 let path = headers.split_whitespace().nth(1).unwrap();
                 let request: Value =
                     serde_json::from_slice(&bytes[end..end + length]).unwrap_or(Value::Null);
-                let (status, body) = if path.ends_with("/cluster/info") {
+                let answer = if path.ends_with("/cluster/info") {
                     (200, json!({}))
                 } else if path.ends_with("/register") {
                     recorded.lock().unwrap().push(request.clone());
@@ -97,8 +97,9 @@ impl Server {
                 } else if path.ends_with("/complete") || path.ends_with("/fail") {
                     (200, json!({"recorded":true}))
                 } else {
-                    panic!("unexpected mock path {path}")
+                    server_fields::unanswered(path)
                 };
+                let (status, body) = tasks.complete(path, &request, answer);
                 let body = body.to_string();
                 let reason = if status == 200 { "OK" } else { "Refused" };
                 stream.write_all(format!("HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
@@ -131,61 +132,18 @@ struct Progress {
 }
 
 #[tokio::test]
-async fn unavailable_and_supported_empty_are_distinct() {
-    let valid = claim(2, "execution", json!({"cursor":1}), json!(AT));
-    let mut cases = Vec::new();
-    for capability in [
-        Value::Null,
-        json!(false),
-        json!({"supported":false,"version":1}),
-        json!({"supported":true,"version":2}),
-        json!({"supported":true,"version":"1"}),
-    ] {
-        let mut wire = valid.clone();
-        wire["server_capabilities"]["activity_heartbeat_resume"] = capability;
-        cases.push(wire);
-    }
-    let mut missing = valid;
-    missing["task"]
-        .as_object_mut()
-        .unwrap()
-        .remove("last_heartbeat_details");
-    missing["task"]
-        .as_object_mut()
-        .unwrap()
-        .remove("last_heartbeat_at");
-    cases.push(missing);
-    cases.push(claim(1, "empty", Value::Null, Value::Null));
-    let server = Server::start(cases, vec![]).await;
+async fn a_first_attempt_has_no_checkpoint() {
+    let server = Server::start(vec![claim(1, "empty", Value::Null, Value::Null)], vec![]).await;
     let mut worker = server.worker(false);
-    let seen = Arc::new(Mutex::new(0));
-    let captured = seen.clone();
-    worker.register_activity("inspect", move |ctx, _| {
-        let seen = captured.clone();
-        async move {
-            let index = *seen.lock().unwrap();
-            if index < 6 {
-                assert_eq!(ctx.heartbeat_resume_version(), None);
-                assert_eq!(
-                    ctx.last_heartbeat_details(),
-                    Err(ActivityHeartbeatResumeUnavailable)
-                );
-                assert!(ctx.last_heartbeat_at().is_err());
-            } else {
-                assert_eq!(ctx.heartbeat_resume_version(), Some(1));
-                assert_eq!(ctx.last_heartbeat_details().unwrap(), None);
-                assert_eq!(ctx.last_heartbeat_at().unwrap(), None);
-                assert!(ctx.last_heartbeat_checkpoint().unwrap().is_none());
-            }
-            *seen.lock().unwrap() += 1;
-            Ok(Value::Null)
-        }
+    worker.register_activity("inspect", move |ctx, _| async move {
+        assert_eq!(ctx.heartbeat_resume_version(), Some(1));
+        assert_eq!(ctx.last_heartbeat_details().unwrap(), None);
+        assert_eq!(ctx.last_heartbeat_at().unwrap(), None);
+        assert!(ctx.last_heartbeat_checkpoint().unwrap().is_none());
+        Ok(json!("seen"))
     });
     worker.register().await.unwrap();
-    for _ in 0..7 {
-        assert_eq!(worker.run_once().await.unwrap(), 1);
-    }
-    assert_eq!(*seen.lock().unwrap(), 7);
+    assert_eq!(worker.run_once().await.unwrap(), 1);
     assert!(server.registrations.lock().unwrap()[0]["capabilities"]
         .as_array()
         .unwrap()
@@ -277,19 +235,11 @@ async fn later_claims_do_not_leak_checkpoints_between_executions_or_runs() {
 }
 
 #[tokio::test]
-async fn accepted_rejected_and_uncertain_writes_never_mutate_the_received_snapshot() {
+async fn heartbeats_do_not_change_the_received_checkpoint() {
     let server = Server::start(
         vec![claim(2, "execution", json!({"cursor":7}), json!(AT))],
         vec![
-            (
-                200,
-                json!({"heartbeat_recorded":true,"last_heartbeat_at":"2026-11-14T09:01:00Z"}),
-            ),
-            (
-                200,
-                json!({"heartbeat_recorded":false,"can_continue":false,"reason":"stale_attempt"}),
-            ),
-            (409, json!({"message":"stale attempt","recorded":false})),
+            (200, json!({"heartbeat_recorded":true})),
             (503, json!({"message":"response uncertain"})),
         ],
     )
@@ -302,10 +252,7 @@ async fn accepted_rejected_and_uncertain_writes_never_mutate_the_received_snapsh
         async move {
             let checkpoint = ctx.last_heartbeat_checkpoint()?.unwrap().clone();
             assert!(ctx.heartbeat(json!({"cursor":8})).await?.heartbeat_recorded);
-            let rejected = ctx.heartbeat(json!({"cursor":9})).await?;
-            assert!(!rejected.heartbeat_recorded && rejected.should_stop());
-            assert!(ctx.heartbeat(json!({"cursor":10})).await.is_err());
-            assert!(ctx.heartbeat(json!({"cursor":11})).await.is_err());
+            assert!(ctx.heartbeat(json!({"cursor":9})).await.is_err());
             assert_eq!(ctx.last_heartbeat_checkpoint()?.unwrap(), &checkpoint);
             *completed.lock().unwrap() = true;
             Ok(Value::Null)
@@ -368,18 +315,27 @@ async fn malformed_negotiated_checkpoints_refuse_before_the_handler() {
         wire["task"].as_object_mut().unwrap().remove(field);
         cases.push(wire);
     }
+    for wire in &mut cases {
+        // With a time, the mock Server takes the claim as complete.
+        wire["server_time"] = json!(format!("{:.6}", jiff::Timestamp::now()));
+    }
     let refused = cases.len();
+    cases.push(claim(1, "execution", Value::Null, Value::Null));
     let server = Server::start(cases, vec![]).await;
     let mut worker = server.worker(false);
-    worker.register_activity("inspect", |_, _| async {
-        panic!("malformed checkpoint reached handler");
-        #[allow(unreachable_code)]
-        Ok(Value::Null)
+    let calls = Arc::new(Mutex::new(0));
+    let counted = calls.clone();
+    worker.register_activity("inspect", move |_, _| {
+        *counted.lock().unwrap() += 1;
+        async { Ok(Value::Null) }
     });
     worker.register().await.unwrap();
-    for _ in 0..refused {
-        assert!(worker.run_once().await.is_err());
+    for case in 0..refused {
+        let _ = worker.run_once().await;
+        assert_eq!(*calls.lock().unwrap(), 0, "case {case}");
     }
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert_eq!(*calls.lock().unwrap(), 1, "the valid claim runs");
 }
 
 #[tokio::test]

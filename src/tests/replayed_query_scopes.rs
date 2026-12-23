@@ -79,9 +79,7 @@ struct Progress {
 
 /// A cooperative worker the Server confirmed with `cancellation_scopes` v1.
 fn advertised(mut worker: Worker) -> Worker {
-    worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-    *worker.cancellation_scopes.lock().unwrap() =
-        Some(cancellation_scope_capability::ScopeCapability::native_v1());
+    worker.registered = Arc::new(AtomicBool::new(true));
     worker
 }
 
@@ -204,29 +202,6 @@ async fn replayed_query_reads_a_run_whose_scope_closed() {
         answer.into_json().unwrap(),
         json!({"scopes": [OUTER, INNER], "after_scope": true, "waiting_in": null})
     );
-}
-
-#[tokio::test]
-async fn replayed_query_without_the_scope_capability_stays_unavailable() {
-    // A worker the Server did not confirm with cancellation scopes cannot
-    // run the scope body, for a query as for a workflow task.
-    let worker = worker_in("sdk-root-scopes");
-    let failure = worker
-        .execute_query_task(query("progress", open_history()))
-        .await
-        .expect_err("no scope capability");
-    assert_eq!(failure.reason, "query_workflow_state_unavailable");
-    assert!(
-        failure
-            .message
-            .contains("cancellation_scope_execution_not_supported"),
-        "{}",
-        failure.message
-    );
-    assert!(matches!(
-        worker.execute_workflow_task_decision(workflow_task(open_history())),
-        Err(Error::CancellationScopeExecutionUnavailable)
-    ));
 }
 
 #[tokio::test]

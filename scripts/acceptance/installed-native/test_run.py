@@ -690,7 +690,7 @@ class MainOutcome(unittest.TestCase):
         out = io.StringIO()
         with mock.patch.object(sys, 'argv', argv), mock.patch.object(run, 'call', self.docker), \
                 mock.patch.object(run, 'server_identity', return_value={'executed_manifest': 'img'}), \
-                mock.patch.object(run, 'crate_provenance', return_value={'baselines': {'pass': True}}), \
+                mock.patch.object(run, 'crate_provenance', return_value={}), \
                 mock.patch.object(run, 'build_fixture') as self.build, mock.patch.object(run, 'Cell', cell), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exited:
             run.main()
@@ -793,9 +793,7 @@ class MainOutcome(unittest.TestCase):
 VERSION = '4.11.2'
 CARGO_V = 'cargo 1.89.0 (c24e10642 2025-06-23)'
 SOURCE_MANIFEST = ('[package]\nname = "durable-workflow"\nversion = "%s"\nedition = "2021"\n\n'
-                   '[package.metadata.durable-workflow]\nproduct-train = "%s"\n'
-                   'supported-server-versions = "2.0.0"\n'
-                   'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2" }\n') % (VERSION, VERSION)
+                   '[package.metadata.durable-workflow]\nproduct-train = "%s"\n') % (VERSION, VERSION)
 SOURCE_FILES = {'Cargo.toml': SOURCE_MANIFEST.encode(), 'Cargo.lock': b'version = 4\n',
                 'CHANGELOG.md': b'# Changelog\n\n## 4.11.2\n\n- Fix.\n', 'src/lib.rs': b'pub fn settle() {}\n',
                 'schema/contract.json': b'{"v": 1}\n'}
@@ -904,8 +902,7 @@ class FakeCargo:
 
 def package_args(checkout, commit, **overrides):
     values = dict(package_from=checkout, package_commit=commit, expect_version=VERSION, expect_package_sha256=None,
-                  package_cargo_version='1.89.0', rust_image=RUST, jobs=2, baselines='required',
-                  expected_baselines={'2': '2.0.0', '3': '3.0.2'})
+                  package_cargo_version='1.89.0', rust_image=RUST, jobs=2)
     values.update(overrides)
     return argparse.Namespace(**values)
 
@@ -949,7 +946,6 @@ class PrePublication(HarnessRun):
         self.assertEqual((crate['sha256'], crate['lock_checksum'], crate['lock_source']),
                          (digest, digest, run.CRATES_IO_SOURCE))
         self.assertIs(crate['registry_published'], False)
-        self.assertTrue(crate['baselines']['pass'])
         self.assertEqual(build['network'], 'none')
         json.dumps(identity)  # evidence is serializable and carries no raw bytes
         self.assertEqual(self.run.cleanup_errors, [])
@@ -1225,7 +1221,7 @@ class PrePublicationOutcome(unittest.TestCase):
                 mock.patch.object(run, 'server_identity', return_value=server), \
                 mock.patch.object(run, 'package_release', package_release), \
                 mock.patch.object(run, 'build_packaged_fixture', return_value={'network': 'none'}), \
-                mock.patch.object(run, 'packaged_provenance', return_value={'baselines': {'pass': True}}), \
+                mock.patch.object(run, 'packaged_provenance', return_value={}), \
                 mock.patch.object(run, 'crate_provenance') as published, mock.patch.object(run, 'Cell', cell), \
                 contextlib.redirect_stdout(out), self.assertRaises(SystemExit) as exited:
             run.main()
@@ -1316,7 +1312,7 @@ class PathConfinement(unittest.TestCase):
                         contextlib.redirect_stderr(io.StringIO()):
                     run.parse_args(argv)
         base = ['--server-index', 'sha256:x', '--work-dir', str(self.tmp / 'w'), '--crate-version', '4.11.1']
-        for option in ('--fixture-from', '--baselines-control'):
+        for option in ('--fixture-from',):
             with self.subTest(option=option), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
                 run.parse_args(base + [option, str(self.tmp / 'link')])
 

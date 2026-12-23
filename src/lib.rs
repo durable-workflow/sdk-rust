@@ -3,7 +3,6 @@
 mod activity_checkpoint;
 mod activity_delivery;
 mod activity_error;
-mod activity_hydration;
 mod activity_lease;
 mod activity_retry;
 mod argument_comparison;
@@ -13,7 +12,6 @@ mod avro_json_numbers;
 mod avro_value_de;
 mod cancellation_context;
 mod cancellation_scope;
-mod cancellation_scope_capability;
 mod cancellation_scope_history;
 mod cancellation_scope_replay;
 mod cancelled_scope;
@@ -71,6 +69,7 @@ mod sdk_behavior_flags;
 mod server_capabilities_digest;
 mod server_link;
 mod server_retry_after;
+mod server_version;
 mod signal_with_start;
 mod sticky_signal_sequence;
 mod sticky_worker;
@@ -119,7 +118,7 @@ pub use update_validation::{
 };
 pub use version_usage::{
     VersionUsageCounts, VersionUsageOptions, VersionUsagePage, VersionUsageRun, VersionUsageState,
-    VersionUsageUnknownReason, WORKFLOW_VERSION_USAGE_CAPABILITY,
+    VersionUsageUnknownReason,
 };
 pub use workflow_logging::{WorkflowLogger, WorkflowReplayState};
 
@@ -166,7 +165,7 @@ use std::{
     panic::Location,
     pin::Pin,
     sync::{
-        atomic::{AtomicBool, AtomicU8, Ordering},
+        atomic::{AtomicBool, Ordering},
         Arc, Mutex, OnceLock,
     },
     task::{Context as TaskContext, Poll},
@@ -206,25 +205,6 @@ const CONTINUE_AS_NEW_TARGET_PROTOCOL: &str = "1.21";
 const CONTINUE_AS_NEW_TARGET_CAPABILITY: &str = "continue_as_new_target_build";
 const PROMOTED_BUILD_UNAVAILABLE: &str = "promoted_build_unavailable";
 
-/// Select the worker request protocol without enabling optional capabilities.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum WorkerProtocolVersion {
-    /// Compatibility with Servers that implement only worker protocol 1.19.
-    V119,
-    /// The default worker protocol.
-    #[default]
-    V120,
-}
-
-impl WorkerProtocolVersion {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::V119 => MINIMUM_WORKER_PROTOCOL_VERSION,
-            Self::V120 => WORKER_PROTOCOL_VERSION,
-        }
-    }
-}
 const WORKFLOW_HISTORY_PAGE_SIZE: usize = 500;
 /// First additive worker protocol that defines portable worker-affinity features.
 pub const PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION: &str = "1.18";
@@ -668,6 +648,10 @@ pub enum Error {
     },
     #[error("worker loop error: {0}")]
     WorkerLoop(String),
+    /// The Server is older than this SDK needs, or didn't say its version. A
+    /// worker checks it once, when it starts. The message names both versions.
+    #[error("{0}")]
+    UnsupportedServer(String),
     /// A low-level workflow command contract declared `update_validators`
     /// that is not a list of non-empty update names.
     #[error(
@@ -680,10 +664,8 @@ pub enum Error {
     /// [`Error::update_validator_rejection`] instead.
     #[error(transparent)]
     UpdateRejection(UpdateRejection),
-    /// The worker declares update validators, but registration cannot safely
-    /// run them: a validator names an update the workflow does not handle, or
-    /// the Server does not advertise synchronous pre-accept update validation
-    /// with multiplexed workflow/update-validation polling.
+    /// The worker declares an update validator for an update the workflow does
+    /// not handle.
     #[error("update validation unavailable: {0}")]
     UpdateValidationUnavailable(String),
     #[error("{primary}; worker deregistration also failed: {deregistration}")]
@@ -706,13 +688,6 @@ pub enum Error {
     /// [`VersionUsageOptions`] broke the Server's limits. Nothing was sent.
     #[error("invalid version usage options: {0}")]
     InvalidVersionUsageOptions(String),
-    /// The connected Server does not advertise `workflow_version_usage`, so
-    /// [`Client::workflow_version_usage`] can't read open-run version usage.
-    /// Only the discovery request was sent.
-    #[error(
-        "workflow_version_usage_unavailable: the connected Server does not advertise workflow_version_usage; open-run version usage can't be read"
-    )]
-    WorkflowVersionUsageUnavailable,
     /// A version-usage answer didn't match the query, or its counts, order or
     /// continuation didn't hold together. No page is returned for it.
     #[error("invalid_version_usage: {0}")]
@@ -734,43 +709,6 @@ pub enum Error {
     InvalidNamespaceResponse(String),
     #[error("invalid workflow memo update: {0}")]
     InvalidMemoUpdate(String),
-    #[error(
-        "workflow_memo_updates_unavailable: the connected runtime did not advertise workflow memo update support"
-    )]
-    WorkflowMemoUpdatesUnavailable,
-    /// The connected Server does not advertise the `signal_external_workflow`
-    /// workflow-task command. Nothing was submitted. Returned to workflow code
-    /// from [`WorkflowContext::signal_external_workflow`]; if the workflow
-    /// returns it, the worker fails the workflow task (not the run).
-    #[error(
-        "signal_external_workflow_unavailable: the connected Server does not advertise the signal_external_workflow workflow command; nothing was submitted"
-    )]
-    SignalExternalWorkflowUnavailable,
-    /// A child workflow set [`ChildWorkflowOptions::workflow_id`], but the
-    /// Server that delivered the task does not advertise
-    /// `child_workflow_explicit_id`. Nothing was
-    /// submitted. Returned to workflow code from
-    /// [`WorkflowContext::start_child_workflow`] and parallel child members;
-    /// if the workflow returns it, the worker fails the workflow task (not the
-    /// run), so a worker connected to a capable Server can retry it.
-    #[error(
-        "child_workflow_explicit_id_unavailable: the connected Server does not advertise child_workflow_explicit_id, so a child workflow cannot be given a workflow ID; nothing was submitted"
-    )]
-    ChildWorkflowExplicitIdUnavailable,
-    /// The connected Server does not list `start_service_operation` in its
-    /// worker `supported_workflow_task_commands`, so it cannot run a Nexus
-    /// call from workflow code. Native Server does not yet (through 3.56.0)
-    /// (durable-workflow/server#1746). Returned to workflow code from
-    /// [`WorkflowContext::call_nexus_service`] when nothing is recorded for
-    /// the call. Nothing was sent, and the call took no command sequence.
-    /// Workflow code may handle it. If the workflow returns it, the run fails
-    /// once, non-retryable. The refusal is not recorded in history, so a run
-    /// that handles it and continues replays differently once the Server runs
-    /// the command.
-    #[error(
-        "service_operations_unavailable: the connected runtime did not advertise start_service_operation support."
-    )]
-    ServiceOperationsUnavailable,
     /// [`WorkflowContext::signal_external_workflow`] was given an invalid
     /// target or signal name. Nothing was submitted.
     #[error("invalid external signal: {0}")]
@@ -779,18 +717,6 @@ pub enum Error {
     /// result yet. See [`UpdatePending`].
     #[error(transparent)]
     UpdateStillPending(Box<UpdatePending>),
-    /// The connected Server does not advertise `update_outcome_reads`, so an
-    /// update outcome cannot be read by update id. Nothing was read or sent.
-    #[error(
-        "update_outcome_reads_unavailable: the connected Server does not advertise update_outcome_reads, so an update outcome cannot be read by update id; call update_workflow() again with the same request_id instead"
-    )]
-    UpdateOutcomeReadsUnavailable,
-    /// The connected Server does not advertise `signal_with_start`, so the
-    /// atomic intake is unavailable. Nothing was sent.
-    #[error(
-        "signal_with_start_unavailable: the connected Server does not advertise signal_with_start; separate start_workflow() and signal_workflow() calls are not atomic, because the run can close between them"
-    )]
-    SignalWithStartUnavailable,
     /// A successful update outcome read did not answer with a receipt for the
     /// requested update: it lacked a matching `update_id` and `update_status`,
     /// or claimed a finished outcome without being completed. No outcome is
@@ -806,9 +732,8 @@ pub enum Error {
     #[error("cooperative cancellation is unavailable: {0}")]
     CooperativeCancellationUnavailable(String),
     /// Cancellation scopes need a cooperative worker
-    /// ([`Worker::cooperative_cancellation`]) and a Server that advertises
-    /// `server_capabilities.cancellation_scopes` version 1 (Native after
-    /// 3.57.0). The same error refuses scoped history this worker can't replay.
+    /// ([`Worker::cooperative_cancellation`]). The same error refuses scoped
+    /// history this worker can't replay.
     ///
     /// The workflow task fails with this error, and the workflow's code doesn't
     /// get it. The Server retries the task, and a worker that can run the scope
@@ -816,8 +741,7 @@ pub enum Error {
     #[error("cancellation_scope_execution_not_supported: Rust worker cannot run this cancellation scope; scopes need a cooperative worker and a Server that advertises server_capabilities.cancellation_scopes version 1")]
     CancellationScopeExecutionUnavailable,
     /// Workflow code put an operation in a cancellation scope that the scope
-    /// contract does not admit: a signal or condition wait, a local activity,
-    /// or an activity with `CancellationPolicy::Abandon`. The workflow task fails
+    /// contract does not admit: a local activity. The workflow task fails
     /// with this error, and the workflow's code doesn't get it.
     #[error("cancellation_scope_member_not_supported: {0}")]
     CancellationScopeMemberRefused(String),
@@ -857,17 +781,6 @@ pub enum Error {
     /// A raw continue-as-new command specified an invalid build target.
     #[error("invalid_target_build: expected the exact inherited or promoted target")]
     InvalidContinueAsNewTarget,
-    /// The current worker registration did not negotiate explicit build targets.
-    #[error("unsupported_target_build: the current worker registration does not support explicit continue-as-new targets")]
-    ContinueAsNewTargetUnsupported,
-    /// A workflow task's commands append to, close or error a workflow
-    /// stream, and the Server's cluster info does not advertise
-    /// `workflow_stream_directives`. Native before 3.62.0 records the side
-    /// effect and drops the directive (server#1870), so nothing was sent. A
-    /// managed worker fails the task with this message; the retried task
-    /// completes once the Server is upgraded.
-    #[error("{WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE}")]
-    WorkflowStreamDirectivesUnavailable,
     /// A workflow, handler or activity panicked while a running worker held
     /// its task. The worker fails that task and keeps running.
     #[error("the code of this task panicked: {0}")]
@@ -898,8 +811,7 @@ impl Error {
     ///
     /// Signals and updates send their key as the `request_id` body field, and a
     /// Server refusal can echo it. A `request_id_conflict` refusal always
-    /// carries it: when the Server does not echo it (native Server 3.9.0 does
-    /// not), the SDK adds the key it sent. Transport failures and other
+    /// carries it: when the Server does not echo it, the SDK adds the key it sent. Transport failures and other
     /// refusals without an echoed key return `None`: keep the key you passed
     /// to a `*_with_request_id` method, or obtained from
     /// [`Client::generate_signal_request_id`] or
@@ -1026,18 +938,14 @@ impl Error {
 /// Nothing was admitted or recorded, and the key stays bound to the retained
 /// command. Send a new key for a different command, or repeat the retained
 /// command's exact intent to receive its receipt. `conflict` lists the
-/// mismatched intent parts: `name`, `arguments` or `target_or_arguments`
-/// (native Server 3.9.0). `retained_command_id` names the retained command.
+/// mismatched intent parts: `name`, `arguments` or `target_or_arguments`.
+/// `retained_command_id` names the retained command.
 /// `request_id` is the key that was sent. `retained_command_type` is `None`
-/// when the Server does not report it, as native Server 3.9.0 does not; the
+/// when the Server does not report it; the
 /// full answer, including `outcome: "rejected_request_id_conflict"`, is in
 /// `body`.
 ///
-/// A Server that advertises `capabilities.command_request_keys` in
-/// [`Client::cluster_info`] compares every keyed signal and update this way.
-/// Older Servers (PHP Server 2.x and native up to 3.8) do not: a repeated
-/// signal key can record a second signal there, and an update retried with
-/// changed arguments returns the original receipt.
+/// The Server compares every keyed signal and update this way.
 #[derive(Clone, Debug, PartialEq)]
 #[non_exhaustive]
 pub struct RequestIdConflict {
@@ -2262,6 +2170,9 @@ pub struct ActivityFailure {
     /// `lease_expired`. A failure that an activity reports has none.
     pub failure_reason: Option<String>,
     /// `exception_class` came from the exception, not from the event itself.
+    /// Nothing reads it, but the `{:?}` text shows it. A run that passed this
+    /// text to a step can't be replayed once the text changes.
+    #[allow(dead_code)]
     pub(crate) class_from_exception: bool,
 }
 
@@ -2302,10 +2213,6 @@ impl std::fmt::Display for LeaseLossReason {
     }
 }
 
-/// `exception_class` in older histories for an attempt that lost its lease.
-const ACTIVITY_LEASE_EXPIRED_CLASS: &str =
-    "Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException";
-
 impl ActivityFailure {
     /// Return the recorded causes in their original order, nearest first.
     pub fn causes(&self) -> Vec<ActivityFailureCause<'_>> {
@@ -2324,9 +2231,8 @@ impl ActivityFailure {
     /// `WorkerLost` means a worker released the attempt (`exception_type`
     /// `worker_lost`) because it could not keep the lease. A lease the Server
     /// settled reports the `failure_reason` the Server recorded: `LeaseExpired`
-    /// or `WorkerDeregistered`. An older history without that reason names only
-    /// an exception class and reports `LeaseExpired`. Whether to retry is the
-    /// retry policy's choice; the default policy is unchanged.
+    /// or `WorkerDeregistered`. Whether to retry is the retry policy's choice;
+    /// the default policy is unchanged.
     pub fn lease_loss_reason(&self) -> Option<LeaseLossReason> {
         if self.exception_type.as_deref() == Some(activity_lease::authority::WORKER_LOST_TYPE) {
             return Some(LeaseLossReason::WorkerLost);
@@ -2339,10 +2245,7 @@ impl ActivityFailure {
         match self.failure_reason.as_deref() {
             Some("lease_expired") => Some(LeaseLossReason::LeaseExpired),
             Some("worker_deregistered") => Some(LeaseLossReason::WorkerDeregistered),
-            Some(_) => None,
-            None => (!self.class_from_exception
-                && self.exception_class.as_deref() == Some(ACTIVITY_LEASE_EXPIRED_CLASS))
-            .then_some(LeaseLossReason::LeaseExpired),
+            _ => None,
         }
     }
 }
@@ -2751,10 +2654,7 @@ impl ChildWorkflowOptions {
     /// child runs in the parent's namespace and keeps the ID across retries
     /// and continue-as-new.
     ///
-    /// The Server must advertise `child_workflow_explicit_id`, as Native
-    /// does; otherwise the call returns
-    /// [`Error::ChildWorkflowExplicitIdUnavailable`] and nothing is sent. An
-    /// ID that already names a workflow in the namespace, open or closed, is
+    /// An ID that already names a workflow in the namespace, open or closed, is
     /// refused with HTTP 409 `child_workflow_id_unavailable`: the Server
     /// rolls back the whole workflow task completion, so nothing is recorded;
     /// the worker fails that workflow task with reason
@@ -4619,12 +4519,10 @@ pub struct Client {
     /// poll asks for update-validation tasks and parks a leased one here.
     update_validation_slot: Option<update_validation::Slot>,
     cooperative_worker_protocol: bool,
-    worker_protocol_version: WorkerProtocolVersion,
     local_activities_enabled: bool,
     worker_sessions_enabled: bool,
     max_concurrent_worker_sessions: usize,
     worker_build_id: Option<String>,
-    continue_as_new_registrations: Arc<Mutex<HashMap<String, Arc<AtomicBool>>>>,
     /// Registration tokens by worker ID, sent on that worker's lease requests
     /// once its registration acknowledged `lease_registration_token`.
     lease_registration_tokens: Arc<Mutex<HashMap<String, String>>>,
@@ -4634,14 +4532,6 @@ pub struct Client {
     /// bounds from the newest registration. One shared allocation keeps
     /// `Client` (and every worker future holding one) the same size.
     failure_reports: Arc<failure_reporting::ReportState>,
-    activity_lease_renewal_supported: Arc<AtomicBool>,
-    /// Server #1017: the Server sends sticky hits only the history after the cached sequence.
-    sticky_history_suffix_supported: Arc<AtomicBool>,
-    /// Server #1131: the Server advertised `update_outcome_reads`.
-    update_outcome_reads_supported: Arc<AtomicBool>,
-    /// Server #1133: the Server advertised `signal_with_start`.
-    signal_with_start_supported: Arc<AtomicBool>,
-    activity_lease_discovery: Arc<activity_lease::Discovery>,
     activity_lease_authority: Option<Arc<activity_lease::authority::Authority>>,
     /// server#1262: the newest capabilities digest learned from a tagged copy,
     /// shared by this Client's clones.
@@ -4651,9 +4541,6 @@ pub struct Client {
     avro_json: Option<Arc<avro_json::State>>,
     /// The Server's newest `Retry-After` advice, shared by this Client's clones.
     retry_after: Arc<server_retry_after::Advice>,
-    /// Whether the newest cluster info answer advertised
-    /// `workflow_stream_directives` (sdk-rust#570), shared by this Client's clones.
-    workflow_stream_directives: Arc<AtomicBool>,
     #[cfg(feature = "telemetry")]
     execution_telemetry: Option<telemetry::ExecutionTelemetry>,
     #[cfg(feature = "telemetry")]
@@ -4723,7 +4610,6 @@ impl std::fmt::Debug for Client {
                 &self.max_external_payload_bytes,
             )
             .field("max_response_bytes", &self.max_response_bytes)
-            .field("worker_protocol_version", &self.worker_protocol_version)
             .field("worker_build_id", &self.worker_build_id)
             .field("local_activities_enabled", &self.local_activities_enabled)
             .field("worker_sessions_enabled", &self.worker_sessions_enabled)
@@ -4778,7 +4664,6 @@ impl Client {
             timeout: Duration::from_secs(60),
             max_external_payload_bytes: 64 * 1024 * 1024,
             max_response_bytes: DEFAULT_MAX_RESPONSE_BYTES,
-            worker_protocol_version: WorkerProtocolVersion::default(),
             additional_root_certificates: Vec::new(),
             danger_accept_invalid_certs: false,
             avro_json: false,
@@ -4834,48 +4719,6 @@ impl Client {
         }
     }
 
-    /// Every cluster info answer, whichever plane or caller read it, records
-    /// whether the Server applies workflow stream directives (sdk-rust#570).
-    fn observe_workflow_stream_directives(
-        &self,
-        method: &reqwest::Method,
-        path: &str,
-        bytes: &[u8],
-    ) {
-        if *method == reqwest::Method::GET && path == "/cluster/info" {
-            let advertised = serde_json::from_slice::<Value>(bytes)
-                .is_ok_and(|info| info["capabilities"]["workflow_stream_directives"] == true);
-            self.workflow_stream_directives
-                .store(advertised, Ordering::SeqCst);
-        }
-    }
-
-    /// Refuses commands carrying a `workflow_stream` directive unless the
-    /// Server advertises `workflow_stream_directives`. While it is not known
-    /// to, cluster info is read again, so an upgraded Server is discovered.
-    async fn require_workflow_stream_directives(&self, commands: &[Value]) -> Result<()> {
-        if !commands
-            .iter()
-            .any(|command| command.get("workflow_stream").is_some())
-        {
-            return Ok(());
-        }
-        if !self.workflow_stream_directives.load(Ordering::SeqCst) {
-            self.request_json::<Value, Value>(
-                reqwest::Method::GET,
-                "/cluster/info",
-                RequestProtocol::DefaultWorker,
-                None,
-            )
-            .await?;
-        }
-        if self.workflow_stream_directives.load(Ordering::SeqCst) {
-            Ok(())
-        } else {
-            Err(Error::WorkflowStreamDirectivesUnavailable)
-        }
-    }
-
     pub async fn cluster_info(&self) -> Result<Value> {
         let discovery: Value = self
             .request_json(
@@ -4885,9 +4728,6 @@ impl Client {
                 Option::<&Value>::None,
             )
             .await?;
-        self.observe_activity_lease_capabilities(
-            &discovery["worker_protocol"]["server_capabilities"],
-        );
         self.observe_failure_request_limit(&discovery);
         Ok(discovery)
     }
@@ -5616,9 +5456,8 @@ impl Client {
     ///
     /// The request is the one [`Client::update_workflow`] sends, with the same
     /// caller command key rules, and it is sent once. The receipt carries the
-    /// `request_id`, `update_id`, `run_id`, `update_status` and, on a Server
-    /// that advertises `capabilities.command_request_keys`, the `retained` and
-    /// `intent_verified` flags. Use it when the caller must tell a verified
+    /// `request_id`, `update_id`, `run_id`, `update_status` and the
+    /// `retained` and `intent_verified` flags. Use it when the caller must tell a verified
     /// retry from a legacy readback: a receipt with `retained: true` and
     /// `intent_verified: false` is the original update for a key retained
     /// before the Server compared intent, so its result is not proof that this
@@ -6072,19 +5911,14 @@ impl Client {
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
         group_policies: parallel_policy::Policies,
-        staged_offer: Option<workflow_turn_replay::Offer>,
+        staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
-        // This worker proves its lease requests with its registration token
-        // once the Server advertises support.
+        // This worker proves its lease requests with its registration token.
         if !capabilities
             .iter()
             .any(|capability| capability == lease_credential::CAPABILITY)
         {
             capabilities.push(lease_credential::CAPABILITY.to_owned());
-        }
-        let target_support = Arc::new(AtomicBool::new(false));
-        if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
-            registrations.insert(worker_id.to_owned(), Arc::clone(&target_support));
         }
         if let Some(contracts) = workflow_command_contracts.as_object() {
             for (workflow_type, contract) in contracts {
@@ -6115,11 +5949,9 @@ impl Client {
             "max_concurrent_workflow_tasks": max_concurrent_workflow_tasks,
             "max_concurrent_activity_tasks": max_concurrent_activity_tasks
         });
-        if self.worker_protocol_version == WorkerProtocolVersion::V120 {
-            body["capability_manifest"][CONTINUE_AS_NEW_TARGET_CAPABILITY] = json!({
-                "supported": true, "minimum_protocol_version": CONTINUE_AS_NEW_TARGET_PROTOCOL,
-            });
-        }
+        body["capability_manifest"][CONTINUE_AS_NEW_TARGET_CAPABILITY] = json!({
+            "supported": true, "minimum_protocol_version": CONTINUE_AS_NEW_TARGET_PROTOCOL,
+        });
         if capabilities
             .iter()
             .any(|capability| capability == "nexus_cooperative_cancellation")
@@ -6186,179 +6018,28 @@ impl Client {
             )
             .await
         };
-        let (response, staged_registration) = if let Some(offer) = staged_offer {
+        let (response, staged_registration) = if let Some(declared) = staged_patch_ids {
             let mut offered_body = body.clone();
-            workflow_turn_replay::add_registration_offer(
-                &mut offered_body,
-                &offer.declared,
-                offer.flag_reader,
-            );
-            let offered_receipt = register(&offered_body).await?;
-            let registration = workflow_turn_replay::Registration::confirm(
-                &offered_receipt,
+            workflow_turn_replay::add_registration_offer(&mut offered_body, &declared);
+            let receipt = register(&offered_body).await?;
+            let accepted = workflow_turn_replay::Registration::confirm(
+                &receipt,
                 worker_id,
                 &self.namespace,
                 task_queue,
-                offer.declared,
-                offer.flag_reader,
+                declared,
             )?;
-            match registration {
-                Some(accepted) => (offered_receipt, Some(accepted)),
-                None => (register(&body).await?, None),
-            }
+            (receipt, Some(accepted))
         } else {
             (register(&body).await?, None)
         };
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
-            self.observe_worker_activity_lease_capabilities(&response["server_capabilities"]);
             self.failure_reports
                 .causes
                 .observe(&response["server_capabilities"]);
         }
         self.remember_lease_registration_token(worker_id, &response);
         self.remember_avro_json_registration(worker_id, &capabilities, &response);
-        if self.sticky_cache.is_some() {
-            self.confirm_sticky_registration(
-                &response,
-                worker_id,
-                task_queue,
-                staged_registration.as_ref(),
-            )
-            .await?;
-        }
-        if self.local_activities_enabled || self.worker_sessions_enabled {
-            let compatible = response["registered"].as_bool() == Some(true)
-                && response["worker_id"].as_str() == Some(worker_id)
-                && response["namespace"].as_str() == Some(self.namespace.as_str())
-                && response["task_queue"].as_str() == Some(task_queue)
-                && response["protocol_version"]
-                    .as_str()
-                    .and_then(|version| version.strip_prefix("1."))
-                    .and_then(|minor| minor.parse::<u64>().ok())
-                    .is_some_and(|minor| minor >= 18)
-                && (!self.local_activities_enabled
-                    || response["capability_manifest"]["local_activities"]["supported"].as_bool()
-                        == Some(true))
-                && (!self.worker_sessions_enabled
-                    || (response["capability_manifest"]["worker_sessions"]["supported"].as_bool()
-                        == Some(true)
-                        && response["capabilities"].as_array().is_some_and(|accepted| {
-                            capabilities.iter().all(|capability| {
-                                accepted
-                                    .iter()
-                                    .any(|value| value.as_str() == Some(capability.as_str()))
-                            })
-                        })));
-            if !compatible {
-                let error = Error::WorkerLoop(if self.worker_sessions_enabled {
-                    "worker_session_registration_unconfirmed: Server must acknowledge this worker, namespace, queue and session capabilities".into()
-                } else {
-                    "local_activity_registration_unconfirmed: Server must acknowledge this worker, namespace, queue and local capability".into()
-                });
-                if response["registered"] == true
-                    && response["worker_id"].as_str() == Some(worker_id)
-                {
-                    if let Err(deregistration) = self
-                        .deregister_workflow_registration(worker_id, staged_registration.as_ref())
-                        .await
-                    {
-                        return Err(Error::WorkerShutdown {
-                            primary: Box::new(error),
-                            deregistration: Box::new(deregistration),
-                        });
-                    }
-                }
-                return Err(error);
-            }
-        }
-        if self.cooperative_worker_protocol {
-            let compatible = response["registered"].as_bool() == Some(true)
-                && response["worker_id"].as_str() == Some(worker_id)
-                && response["namespace"].as_str() == Some(self.namespace.as_str())
-                && response["task_queue"].as_str() == Some(task_queue)
-                && response["protocol_version"]
-                    .as_str()
-                    .is_some_and(cooperative_cancellation::supports_protocol)
-                && response["server_capabilities"]["cooperative_cancellation"].as_bool()
-                    == Some(true)
-                && (!capabilities
-                    .iter()
-                    .any(|capability| capability == "nexus_cooperative_cancellation")
-                    || nexus::installed_cooperation(&response["server_capabilities"]))
-                && response["capabilities"].as_array().is_some_and(|accepted| {
-                    capabilities.iter().all(|capability| {
-                        accepted
-                            .iter()
-                            .any(|value| value.as_str() == Some(capability.as_str()))
-                    })
-                });
-            if !compatible {
-                let error = Error::CooperativeCancellationUnavailable(
-                    "registration must acknowledge this namespace, queue, worker, capabilities and compatible runtime protocol 1.20".into(),
-                );
-                if response["registered"].as_bool() == Some(true)
-                    && response["worker_id"].as_str() == Some(worker_id)
-                {
-                    if let Err(deregistration) = self
-                        .deregister_workflow_registration(worker_id, staged_registration.as_ref())
-                        .await
-                    {
-                        return Err(Error::WorkerShutdown {
-                            primary: Box::new(error),
-                            deregistration: Box::new(deregistration),
-                        });
-                    }
-                }
-                return Err(error);
-            }
-        }
-        if !group_policies.is_empty()
-            && !(response["registered"] == true
-                && response["worker_id"].as_str() == Some(worker_id)
-                && response["namespace"].as_str() == Some(self.namespace.as_str())
-                && response["task_queue"].as_str() == Some(task_queue)
-                && response["capabilities"].as_array().is_some_and(|flags| {
-                    flags.iter().any(|flag| flag == parallel_policy::CAPABILITY)
-                })
-                && parallel_policy::Policies::read_descriptor(
-                    &response["capability_manifest"][parallel_policy::CAPABILITY],
-                )
-                .is_ok_and(|accepted| accepted == group_policies))
-        {
-            let error = Error::WorkerLoop(
-                "Server did not acknowledge the negotiated parallel group policies".into(),
-            );
-            if response["registered"] == true
-                && response["worker_id"].as_str() == Some(worker_id)
-                && response["namespace"].as_str() == Some(self.namespace.as_str())
-                && response["task_queue"].as_str() == Some(task_queue)
-            {
-                if let Err(deregistration) = self
-                    .deregister_workflow_registration(worker_id, staged_registration.as_ref())
-                    .await
-                {
-                    return Err(Error::WorkerShutdown {
-                        primary: Box::new(error),
-                        deregistration: Box::new(deregistration),
-                    });
-                }
-            }
-            return Err(error);
-        }
-        let target_confirmed = self.worker_protocol_version == WorkerProtocolVersion::V120
-            && response["registered"] == true
-            && response["worker_id"].as_str() == Some(worker_id)
-            && response["namespace"].as_str() == Some(self.namespace.as_str())
-            && response["task_queue"].as_str() == Some(task_queue)
-            && response["server_capabilities"][CONTINUE_AS_NEW_TARGET_CAPABILITY] == true
-            && response["protocol_version"]
-                .as_str()
-                .and_then(|version| version.strip_prefix("1."))
-                .filter(|minor| {
-                    !minor.is_empty() && minor.bytes().all(|byte| byte.is_ascii_digit())
-                })
-                .and_then(|minor| minor.parse::<u64>().ok())
-                .is_some_and(|minor| minor >= 21);
         let delivery = if capabilities
             .iter()
             .any(|flag| flag == activity_delivery::CAPABILITY)
@@ -6373,7 +6054,6 @@ impl Client {
             None
         };
         let response = serde_json::from_value(response)?;
-        target_support.store(target_confirmed, Ordering::SeqCst);
         Ok((
             response,
             WorkerRegistrationCapabilities {
@@ -6381,18 +6061,6 @@ impl Client {
                 activity_delivery: delivery,
             },
         ))
-    }
-
-    fn worker_supports_continue_as_new_target(&self, worker_id: &str) -> bool {
-        self.continue_as_new_registrations
-            .lock()
-            .ok()
-            .and_then(|registrations| {
-                registrations
-                    .get(worker_id)
-                    .map(|supported| supported.load(Ordering::SeqCst))
-            })
-            .unwrap_or(false)
     }
 
     /// Gracefully remove one worker's registration through the worker plane.
@@ -6412,9 +6080,6 @@ impl Client {
         worker_id: &str,
         staged: Option<&workflow_turn_replay::Registration>,
     ) -> Result<WorkerDeregistrationEnvelope> {
-        if let Ok(mut registrations) = self.continue_as_new_registrations.lock() {
-            registrations.remove(worker_id);
-        }
         // Keep the token until the Server confirms: a failed attempt must be
         // retried through the same fenced route.
         let lease_token = self.lease_registration_token(worker_id);
@@ -6695,7 +6360,7 @@ impl Client {
                 self.resolve_runtime_payloads(
                     &mut wire,
                     "/worker/workflow-tasks/poll",
-                    RequestProtocol::Worker(self.worker_protocol_version.as_str()),
+                    RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
                 )
                 .await?;
                 let mut data: PollWorkflowTaskResponse = serde_json::from_value(wire)?;
@@ -6812,7 +6477,6 @@ impl Client {
         sticky_cache: Option<Value>,
         workflow_protocol: Option<&'static str>,
     ) -> Result<Value> {
-        let target_supported = self.worker_supports_continue_as_new_target(lease_owner);
         let mut continuation = false;
         for command in &commands {
             let is_continuation = command["type"] == "continue_as_new";
@@ -6820,14 +6484,10 @@ impl Client {
                 if !is_continuation || ContinueAsNewTarget::parse(target).is_none() {
                     return Err(Error::InvalidContinueAsNewTarget);
                 }
-                if !target_supported {
-                    return Err(Error::ContinueAsNewTargetUnsupported);
-                }
             }
             continuation |= is_continuation;
         }
         validate_workflow_task_commands(&commands)?;
-        self.require_workflow_stream_directives(&commands).await?;
         let has_message_stream_metadata =
             !message_stream_cursors.is_empty() || !message_stream_waits.is_empty();
         if has_message_stream_metadata {
@@ -6845,7 +6505,7 @@ impl Client {
             &commands,
             has_message_stream_metadata,
         );
-        let protocol_version = if continuation && target_supported {
+        let protocol_version = if continuation {
             CONTINUE_AS_NEW_TARGET_PROTOCOL
         } else if sticky_cache.is_some()
             && protocol_version
@@ -6957,9 +6617,7 @@ impl Client {
         {
             self.refuse_unsupported_protected_boundary()?;
         }
-        let protocol = if failure["reason"] == PROMOTED_BUILD_UNAVAILABLE
-            && self.worker_supports_continue_as_new_target(lease_owner)
-        {
+        let protocol = if failure["reason"] == PROMOTED_BUILD_UNAVAILABLE {
             RequestProtocol::Worker(CONTINUE_AS_NEW_TARGET_PROTOCOL)
         } else {
             RequestProtocol::DefaultWorker
@@ -7075,12 +6733,6 @@ impl Client {
         let observed = self.with_activity_lease_authority(
             lease.as_ref().map(|lease| Arc::clone(&lease.authority)),
         );
-        let claim = if lease.is_none() {
-            activity_hydration::HydrationClaim::from_poll(&wire, worker_id, self)?
-                .map(|claim| claim.with_admission(admission_confirmed))
-        } else {
-            None
-        };
         let loading = async {
             observed
                 .resolve_runtime_payloads(
@@ -7113,12 +6765,9 @@ impl Client {
                     return Err(error);
                 }
             },
-            None => {
-                activity_hydration::HydrationClaim::protect(claim.as_ref(), self, loading).await?
-            }
+            None => loading.await?,
         };
         if let Some(task) = data.task.as_mut() {
-            task.hydration_claim = claim;
             task.activity_lease = lease;
             task.lease_deadline = lease_deadline;
             task.admission_confirmed = admission_confirmed;
@@ -7341,31 +6990,7 @@ impl Client {
         };
         Ok(match protocol {
             RequestProtocol::DefaultWorker | RequestProtocol::Worker(_) => {
-                let selected = self.worker_protocol_version.as_str();
-                if self.cooperative_worker_protocol
-                    && !cooperative_cancellation::supports_protocol(selected)
-                {
-                    return Err(Error::CooperativeCancellationUnavailable(
-                        "explicit protocol 1.19 cannot enable cooperative cancellation; select protocol 1.20".into(),
-                    ));
-                }
-                if let RequestProtocol::Worker(minimum) = protocol {
-                    let supported = minimum
-                        .strip_prefix("1.")
-                        .and_then(|minor| minor.parse::<u64>().ok())
-                        .zip(
-                            selected
-                                .strip_prefix("1.")
-                                .and_then(|minor| minor.parse::<u64>().ok()),
-                        )
-                        .is_some_and(|(minimum, selected)| selected >= minimum);
-                    if !supported {
-                        return Err(Error::WorkerLoop(format!(
-                            "worker request requires protocol {minimum}; client explicitly selects {selected}"
-                        )));
-                    }
-                }
-                RequestProtocol::Worker(selected)
+                RequestProtocol::Worker(WORKER_PROTOCOL_VERSION)
             }
             RequestProtocol::ControlPlane => RequestProtocol::ControlPlane,
         })
@@ -7428,14 +7053,9 @@ impl Client {
                             "history" | "complete" | "fail" | "cancellation-scopes/checkpoint"
                         )
                 });
-        if tracked_history
-            && (self.worker_protocol_version != WorkerProtocolVersion::V120
-                || method != reqwest::Method::POST
-                || !tracked_workflow_route)
-        {
+        if tracked_history && (method != reqwest::Method::POST || !tracked_workflow_route) {
             return Err(Error::WorkerLoop(
-                "protocol 1.24 requires a compatible 1.20 worker and a tracked workflow task endpoint"
-                    .into(),
+                "protocol 1.24 requires a tracked workflow task endpoint".into(),
             ));
         }
         let protocol = self.worker_request_protocol(protocol)?;
@@ -7452,7 +7072,7 @@ impl Client {
             RequestProtocol::DefaultWorker => {
                 request = request.header(
                     "X-Durable-Workflow-Protocol-Version",
-                    self.worker_protocol_version.as_str(),
+                    WORKER_PROTOCOL_VERSION,
                 );
             }
             RequestProtocol::Worker(version) => {
@@ -7812,7 +7432,6 @@ impl Client {
             // server#1598: every Avro JSON payload becomes canonical binary
             // before any other reader sees the answer.
             let bytes = self.read_avro_json_answer(&method, path, bytes)?;
-            self.observe_workflow_stream_directives(&method, path, &bytes);
 
             #[cfg(feature = "telemetry")]
             return self.decode_observability_response(
@@ -9036,7 +8655,6 @@ pub struct ClientBuilder {
     timeout: Duration,
     max_external_payload_bytes: usize,
     max_response_bytes: usize,
-    worker_protocol_version: WorkerProtocolVersion,
     additional_root_certificates: Vec<reqwest::Certificate>,
     danger_accept_invalid_certs: bool,
     avro_json: bool,
@@ -9057,7 +8675,6 @@ impl std::fmt::Debug for ClientBuilder {
                 &self.max_external_payload_bytes,
             )
             .field("max_response_bytes", &self.max_response_bytes)
-            .field("worker_protocol_version", &self.worker_protocol_version)
             .field(
                 "additional_root_certificates",
                 &self.additional_root_certificates.len(),
@@ -9110,11 +8727,6 @@ impl ClientBuilder {
     /// Configure stable request metrics. Newly constructed workers inherit this recorder.
     pub fn metrics_recorder(mut self, recorder: Arc<dyn metrics::MetricsRecorder>) -> Self {
         self.metrics = metrics::Metrics::new(recorder);
-        self
-    }
-    /// Explicitly select 1.19 for an older Server. Cooperation requires 1.20.
-    pub fn worker_protocol_version(mut self, version: WorkerProtocolVersion) -> Self {
-        self.worker_protocol_version = version;
         self
     }
 
@@ -9257,25 +8869,17 @@ impl ClientBuilder {
             worker_task_slot: None,
             update_validation_slot: None,
             cooperative_worker_protocol: false,
-            worker_protocol_version: self.worker_protocol_version,
             local_activities_enabled: false,
             worker_sessions_enabled: false,
             max_concurrent_worker_sessions: 10,
             worker_build_id: None,
-            continue_as_new_registrations: Arc::default(),
             lease_registration_tokens: Arc::default(),
             sticky_cache: None,
             runtime_upload_policy: Arc::new(Mutex::new([None, None])),
             failure_reports: Arc::default(),
-            activity_lease_renewal_supported: Arc::new(AtomicBool::new(false)),
-            sticky_history_suffix_supported: Arc::new(AtomicBool::new(false)),
-            update_outcome_reads_supported: Arc::new(AtomicBool::new(false)),
-            signal_with_start_supported: Arc::new(AtomicBool::new(false)),
-            activity_lease_discovery: Arc::new(activity_lease::Discovery::default()),
             capabilities_digest: server_capabilities_digest::Digest::default(),
             avro_json: avro_json.then(Arc::default),
             retry_after: Arc::default(),
-            workflow_stream_directives: Arc::default(),
             activity_lease_authority: None,
             #[cfg(feature = "telemetry")]
             execution_telemetry: None,
@@ -10145,33 +9749,6 @@ impl PollWorkflowTaskResponse {
     }
 }
 
-fn runtime_supports_workflow_memo_updates(capabilities: Option<&Value>) -> bool {
-    let Some(capabilities) = capabilities.and_then(Value::as_object) else {
-        return false;
-    };
-    let supported = capabilities
-        .get("workflow_memo_updates")
-        .and_then(Value::as_object)
-        .and_then(|memo| memo.get("supported"))
-        .and_then(Value::as_bool)
-        == Some(true);
-    let command_advertised = capabilities
-        .get("supported_workflow_task_commands")
-        .and_then(Value::as_array)
-        .is_some_and(|commands| {
-            commands
-                .iter()
-                .any(|command| command.as_str() == Some("upsert_memo"))
-        });
-    supported && command_advertised
-}
-
-fn commands_use_workflow_memo_updates(commands: &[Value]) -> bool {
-    commands
-        .iter()
-        .any(|command| command.get("type").and_then(Value::as_str) == Some("upsert_memo"))
-}
-
 #[derive(Clone, Debug, Deserialize)]
 #[non_exhaustive]
 pub struct PollActivityTaskResponse {
@@ -10759,9 +10336,7 @@ pub struct Worker {
     signals: HashMap<String, Vec<String>>,
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
-    update_validation_confirmed: Arc<AtomicBool>,
     requested_parallel_policies: parallel_policy::Policies,
-    confirmed_parallel_policies: Arc<AtomicU8>,
     registration_definitions:
         HashMap<(RegistrationKind, Option<String>, String), HandlerRegistration>,
     registration_error: Option<DuplicateRegistrationError>,
@@ -10788,30 +10363,11 @@ pub struct Worker {
     heartbeat_observer: Option<WorkerHeartbeatObserver>,
     cooperative_cancellation_enabled: bool,
     nexus_cooperative_cancellation_enabled: bool,
-    allow_cancellation_scope_authoring: bool,
-    allow_cancellation_scope_delivery: bool,
-    /// The Server's confirmed `cancellation_scopes` version 1 block, set by a
-    /// cooperative registration and refreshed from each workflow poll.
-    cancellation_scopes: Arc<Mutex<Option<cancellation_scope_capability::ScopeCapability>>>,
-    cooperative_registration_confirmed: Arc<AtomicBool>,
-    nexus_registration_confirmed: Arc<AtomicBool>,
-    local_registration_confirmed: Arc<AtomicBool>,
-    session_registration_confirmed: Arc<AtomicBool>,
+    /// The Server took the registration, and the worker hasn't ended it.
+    registered: Arc<AtomicBool>,
     activity_delivery_registration: Arc<Mutex<Option<activity_delivery::Registration>>>,
-    sticky_registration_confirmed: Arc<AtomicBool>,
-    require_query_task_authority: bool,
-    query_authority_confirmed: Arc<AtomicBool>,
     resource_capabilities: Vec<String>,
     sessions: Arc<Mutex<HashMap<String, WorkerSession>>>,
-    /// Whether the latest workflow poll's `server_capabilities` advertised
-    /// the `signal_external_workflow` command.
-    signal_external_workflow_supported: Arc<AtomicBool>,
-    /// Whether the latest workflow poll's `server_capabilities` advertised
-    /// `child_workflow_explicit_id` (sdk-rust#610).
-    child_workflow_explicit_id_supported: Arc<AtomicBool>,
-    /// Whether the latest workflow poll's `server_capabilities` listed the
-    /// `start_service_operation` command (sdk-rust#522).
-    service_operations_supported: Arc<AtomicBool>,
     condition_input_order_supported: Arc<AtomicBool>,
     condition_deadlines_supported: Arc<AtomicBool>,
     ordered_condition_claim: condition_input_order::Claim,
@@ -10843,9 +10399,7 @@ impl Worker {
             signals: HashMap::new(),
             updates: HashMap::new(),
             update_validators: HashMap::new(),
-            update_validation_confirmed: Arc::new(AtomicBool::new(false)),
             requested_parallel_policies: parallel_policy::Policies::default(),
-            confirmed_parallel_policies: Arc::new(AtomicU8::new(0)),
             registration_definitions: HashMap::new(),
             registration_error: None,
             max_concurrent_workflow_tasks: 10,
@@ -10868,22 +10422,10 @@ impl Worker {
             heartbeat_observer: None,
             cooperative_cancellation_enabled: false,
             nexus_cooperative_cancellation_enabled: false,
-            allow_cancellation_scope_authoring: false,
-            allow_cancellation_scope_delivery: false,
-            cancellation_scopes: Arc::new(Mutex::new(None)),
-            cooperative_registration_confirmed: Arc::new(AtomicBool::new(false)),
-            nexus_registration_confirmed: Arc::new(AtomicBool::new(false)),
-            local_registration_confirmed: Arc::new(AtomicBool::new(false)),
-            session_registration_confirmed: Arc::new(AtomicBool::new(false)),
+            registered: Arc::new(AtomicBool::new(false)),
             activity_delivery_registration: Arc::new(Mutex::new(None)),
-            sticky_registration_confirmed: Arc::new(AtomicBool::new(false)),
-            require_query_task_authority: false,
-            query_authority_confirmed: Arc::new(AtomicBool::new(false)),
             resource_capabilities: Vec::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            signal_external_workflow_supported: Arc::new(AtomicBool::new(false)),
-            child_workflow_explicit_id_supported: Arc::new(AtomicBool::new(false)),
-            service_operations_supported: Arc::new(AtomicBool::new(false)),
             condition_input_order_supported: Arc::new(AtomicBool::new(false)),
             condition_deadlines_supported: Arc::new(AtomicBool::new(false)),
             ordered_condition_claim: condition_input_order::Claim::default(),
@@ -10897,16 +10439,6 @@ impl Worker {
     /// Record the workflow commands the polling Server advertises, so
     /// workflow code can refuse an unadvertised command before submitting it.
     fn observe_workflow_poll_capabilities(&self, capabilities: Option<&Value>) {
-        self.signal_external_workflow_supported.store(
-            external_signal::runtime_supports(capabilities),
-            Ordering::SeqCst,
-        );
-        self.child_workflow_explicit_id_supported.store(
-            capabilities.is_some_and(child_workflow_explicit_id_advertised),
-            Ordering::SeqCst,
-        );
-        self.service_operations_supported
-            .store(nexus::runtime_supports(capabilities), Ordering::SeqCst);
         self.condition_input_order_supported.store(
             capabilities.is_some_and(condition_input_order::marked),
             Ordering::SeqCst,
@@ -10917,57 +10449,13 @@ impl Worker {
             }),
             Ordering::SeqCst,
         );
-        // A poll that carries capabilities refreshes the scope block, so a
-        // Server rolled back to a release without scopes stops new scopes.
-        if let Some(capabilities) = capabilities {
-            if let Ok(mut scopes) = self.cancellation_scopes.lock() {
-                if scopes.is_some() {
-                    *scopes =
-                        cancellation_scope_capability::ScopeCapability::advertised(capabilities);
-                }
-            }
-        }
-    }
-
-    /// The Server's confirmed scope block, for this worker's cooperative claims.
-    fn confirmed_cancellation_scopes(
-        &self,
-    ) -> Option<cancellation_scope_capability::ScopeCapability> {
-        if !self.cooperative_cancellation_enabled
-            || !self
-                .cooperative_registration_confirmed
-                .load(Ordering::SeqCst)
-        {
-            return None;
-        }
-        self.cancellation_scopes
-            .lock()
-            .ok()
-            .and_then(|scopes| scopes.clone())
-    }
-
-    /// Scope authoring: the advertised capability, or the earlier candidate opt-in.
-    fn cancellation_scope_authoring(&self) -> bool {
-        self.allow_cancellation_scope_authoring || self.confirmed_cancellation_scopes().is_some()
-    }
-
-    /// Scope delivery: the advertised capability, or the earlier candidate opt-in.
-    fn cancellation_scope_delivery(&self) -> bool {
-        self.allow_cancellation_scope_delivery || self.confirmed_cancellation_scopes().is_some()
     }
 
     pub fn worker_id(mut self, worker_id: impl Into<String>) -> Self {
         self.worker_id = worker_id.into();
-        self.cooperative_registration_confirmed = Arc::new(AtomicBool::new(false));
-        self.cancellation_scopes = Arc::new(Mutex::new(None));
-        self.nexus_registration_confirmed = Arc::new(AtomicBool::new(false));
-        self.local_registration_confirmed = Arc::new(AtomicBool::new(false));
-        self.session_registration_confirmed = Arc::new(AtomicBool::new(false));
+        self.registered = Arc::new(AtomicBool::new(false));
+        self.registered = Arc::new(AtomicBool::new(false));
         self.activity_delivery_registration = Arc::new(Mutex::new(None));
-        self.sticky_registration_confirmed = Arc::new(AtomicBool::new(false));
-        self.query_authority_confirmed = Arc::new(AtomicBool::new(false));
-        self.update_validation_confirmed = Arc::new(AtomicBool::new(false));
-        self.confirmed_parallel_policies = Arc::new(AtomicU8::new(0));
         self.staged_registration = Arc::new(Mutex::new(None));
         self.client.reset_sticky_cache();
         self.sessions = Arc::new(Mutex::new(HashMap::new()));
@@ -11021,16 +10509,6 @@ impl Worker {
             .fold(self, |worker, interceptor| worker.interceptor(interceptor))
     }
 
-    /// Require original query timing and non-renewing runtime observation.
-    ///
-    /// Registration refuses before creating a Worker unless protocol 1.20 and
-    /// the runtime's `query_task_authority` capability are available. By default,
-    /// older Servers retain their weaker, disclosed local-timing behavior.
-    pub fn require_query_task_authority(mut self, required: bool) -> Self {
-        self.require_query_task_authority = required;
-        self
-    }
-
     /// Explicitly enable inline local activities in this workflow worker.
     ///
     /// The worker advertises the capability to Server only when enabled.
@@ -11038,25 +10516,21 @@ impl Worker {
     /// Cooperative prepared local supervision is a separate capability.
     pub fn local_activities(mut self, enabled: bool) -> Self {
         self.client.local_activities_enabled = enabled;
-        self.local_registration_confirmed = Arc::new(AtomicBool::new(false));
+        self.registered = Arc::new(AtomicBool::new(false));
         self
     }
 
-    /// Opt in to separate cooperative workflow cancellation requests.
+    /// Let workflows and activities of this worker clean up when a workflow
+    /// is cancelled. It is off by default.
     ///
-    /// Registration requires the Server to acknowledge this exact worker,
-    /// namespace, queue and capabilities with compatible protocol 1.20. Task
-    /// processing uses canonical delivery and activity ownership fences.
-    /// Existing terminal cancel and terminate operations remain terminal.
-    /// The default is disabled. Protocol 1.20 alone does not enable cooperation.
+    /// Cancellation scopes need it too. `cancel` and `terminate` still end a
+    /// workflow at once.
     /// Call [`Worker::register`] before [`Worker::run_once`]. [`Worker::run`]
     /// and [`Worker::run_until`] register automatically.
     pub fn cooperative_cancellation(mut self, enabled: bool) -> Self {
         self.cooperative_cancellation_enabled = enabled;
         self.client.cooperative_worker_protocol = enabled;
-        self.cooperative_registration_confirmed = Arc::new(AtomicBool::new(false));
-        self.cancellation_scopes = Arc::new(Mutex::new(None));
-        self.nexus_registration_confirmed = Arc::new(AtomicBool::new(false));
+        self.registered = Arc::new(AtomicBool::new(false));
         if !enabled {
             self.nexus_cooperative_cancellation_enabled = false;
         }
@@ -11065,8 +10539,7 @@ impl Worker {
 
     /// Opt in to cooperative Nexus completion waits on an installed workflow binding.
     ///
-    /// This also enables ordinary cooperative cancellation. Registration checks
-    /// protocol 1.20 and Server's installed `workflow_run` bridge before advertising.
+    /// This also enables [`Worker::cooperative_cancellation`].
     pub fn nexus_cooperative_cancellation(self, enabled: bool) -> Self {
         let mut worker = if enabled {
             self.cooperative_cancellation(true)
@@ -11074,29 +10547,7 @@ impl Worker {
             self
         };
         worker.nexus_cooperative_cancellation_enabled = enabled;
-        worker.nexus_registration_confirmed = Arc::new(AtomicBool::new(false));
         worker
-    }
-
-    /// Enable candidate scope authoring without advertising scoped execution.
-    ///
-    /// Not needed any more: a cooperative worker enables cancellation scopes
-    /// when the Server advertises `server_capabilities.cancellation_scopes`
-    /// version 1. Scope requests and scoped child workflows always need that
-    /// capability.
-    #[doc(hidden)]
-    pub fn candidate_cancellation_scope_authoring(mut self, enabled: bool) -> Self {
-        self.allow_cancellation_scope_authoring = enabled;
-        self
-    }
-
-    /// Enable the candidate scoped call consumer with canonical authoring.
-    ///
-    /// Not needed any more; see [`Worker::cooperative_cancellation`].
-    #[doc(hidden)]
-    pub fn candidate_cancellation_scope_delivery(mut self, enabled: bool) -> Self {
-        self.allow_cancellation_scope_delivery = enabled;
-        self
     }
 
     /// Configure bounded retries for task-poll acquisition and worker heartbeats.
@@ -12000,34 +11451,7 @@ impl Worker {
         policies: impl IntoIterator<Item = ParallelFailurePolicy>,
     ) -> Self {
         self.requested_parallel_policies = parallel_policy::Policies::requested(policies);
-        self.confirmed_parallel_policies = Arc::new(AtomicU8::new(0));
         self
-    }
-
-    async fn discover_parallel_group_policies(&self) -> Result<parallel_policy::Policies> {
-        if self.requested_parallel_policies.is_empty() {
-            return Ok(self.requested_parallel_policies);
-        }
-
-        let discovery: Value = self
-            .client
-            .retry_cluster_info(|| {
-                self.client
-                    .request_json_unresolved_with_timeout::<Value, Value>(
-                        reqwest::Method::GET,
-                        "/cluster/info",
-                        RequestProtocol::DefaultWorker,
-                        None,
-                        Duration::from_secs(5),
-                    )
-            })
-            .await?;
-        let offered = discovery["worker_protocol"]["server_capabilities"]
-            .get(parallel_policy::CAPABILITY)
-            .map(parallel_policy::Policies::read_descriptor)
-            .transpose()?
-            .unwrap_or_default();
-        Ok(self.requested_parallel_policies.intersect(offered))
     }
 
     /// Namespace this worker uses for registration and polling.
@@ -12064,55 +11488,12 @@ impl Worker {
         if !self.registrations.renewing() {
             self.forget_registration()?;
         }
-        let staged_offer = self.discover_staged_workflow_patches().await?;
-        let group_policies = self.discover_parallel_group_policies().await?;
-        if self.nexus_cooperative_cancellation_enabled {
-            let info: Value = self
-                .client
-                .retry_cluster_info(|| {
-                    self.client.request_json(
-                        reqwest::Method::GET,
-                        "/cluster/info",
-                        RequestProtocol::Worker("1.20"),
-                        Option::<&Value>::None,
-                    )
-                })
-                .await?;
-            if !nexus::installed_cooperation(&info["worker_protocol"]["server_capabilities"]) {
-                return Err(Error::CooperativeCancellationUnavailable(
-                    "nexus_cooperative_cancellation_not_supported: Server must advertise the installed workflow_run bridge".into(),
-                ));
-            }
-        }
-        if self.require_query_task_authority {
-            if self.client.worker_protocol_version != WorkerProtocolVersion::V120 {
-                return Err(Error::WorkerLoop(
-                    "query authority requires worker protocol 1.20".into(),
-                ));
-            }
-            // Discovery uses the Worker credential, including worker-only Clients.
-            let discovery: Value = self
-                .client
-                .retry_cluster_info(|| {
-                    self.client
-                        .request_json_unresolved_with_timeout::<Value, Value>(
-                            reqwest::Method::GET,
-                            "/cluster/info",
-                            RequestProtocol::Worker("1.20"),
-                            None,
-                            Duration::from_secs(5),
-                        )
-                })
-                .await?;
-            if discovery["worker_protocol"]["server_capabilities"]["query_task_authority"] != true {
-                return Err(Error::WorkerLoop(
-                    "runtime does not advertise query_task_authority".into(),
-                ));
-            }
-        }
-        if self.worker_needs_update_validation() {
-            self.require_update_validation_support().await?;
-        }
+        self.check_update_validators()?;
+        let staged_patch_ids = self
+            .staged_patch_ids
+            .clone()
+            .filter(|_| !self.workflows.is_empty());
+        let group_policies = self.requested_parallel_policies;
         for capability in &self.resource_capabilities {
             worker_session::validate_resource_capability(capability)?;
         }
@@ -12262,7 +11643,7 @@ impl Worker {
                         .collect(),
                 ),
                 group_policies,
-                staged_offer,
+                staged_patch_ids,
             )
             .await?;
         *self
@@ -12273,58 +11654,7 @@ impl Worker {
             .activity_delivery_registration
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)? = negotiated.activity_delivery;
-        if response.registered {
-            self.confirmed_parallel_policies
-                .store(group_policies.0, Ordering::SeqCst);
-        }
-        if self.cooperative_cancellation_enabled && response.registered {
-            self.cooperative_registration_confirmed
-                .store(true, Ordering::SeqCst);
-        }
-        // Server #1800: scopes need protocol 1.20, a cooperative registration
-        // and the advertised version 1 block.
-        *self
-            .cancellation_scopes
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = (self.cooperative_cancellation_enabled
-            && response.registered
-            && self.client.worker_protocol_version == WorkerProtocolVersion::V120)
-            .then(|| {
-                response
-                    .server_capabilities
-                    .as_ref()
-                    .and_then(cancellation_scope_capability::ScopeCapability::advertised)
-            })
-            .flatten();
-        if self.nexus_cooperative_cancellation_enabled && response.registered {
-            self.nexus_registration_confirmed
-                .store(true, Ordering::SeqCst);
-        }
-        if self.client.local_activities_enabled && response.registered {
-            self.local_registration_confirmed
-                .store(true, Ordering::SeqCst);
-        }
-        if self.client.worker_sessions_enabled && response.registered {
-            self.session_registration_confirmed
-                .store(true, Ordering::SeqCst);
-        }
-        if self.client.sticky_cache.is_some() && response.registered {
-            self.sticky_registration_confirmed
-                .store(true, Ordering::SeqCst);
-        }
-        self.update_validation_confirmed.store(
-            response.registered && self.worker_needs_update_validation(),
-            Ordering::SeqCst,
-        );
-        self.query_authority_confirmed.store(
-            response.registered
-                && self.client.worker_protocol_version == WorkerProtocolVersion::V120
-                && response
-                    .server_capabilities
-                    .as_ref()
-                    .is_some_and(|capabilities| capabilities["query_task_authority"] == true),
-            Ordering::SeqCst,
-        );
+        self.registered.store(response.registered, Ordering::SeqCst);
         Ok(response)
     }
 
@@ -12332,62 +11662,12 @@ impl Worker {
     /// has to be negotiated. A running worker that registers again keeps what
     /// was confirmed before, because its other lanes go on meanwhile.
     fn forget_registration(&self) -> Result<()> {
-        self.confirmed_parallel_policies.store(0, Ordering::SeqCst);
-        for confirmed in [
-            &self.nexus_registration_confirmed,
-            &self.query_authority_confirmed,
-            &self.update_validation_confirmed,
-            &self.sticky_registration_confirmed,
-            &self.session_registration_confirmed,
-            &self.local_registration_confirmed,
-            &self.cooperative_registration_confirmed,
-        ] {
-            confirmed.store(false, Ordering::SeqCst);
-        }
+        self.registered.store(false, Ordering::SeqCst);
         *self
             .staged_registration
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)? = None;
-        *self
-            .cancellation_scopes
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
         Ok(())
-    }
-
-    async fn discover_staged_workflow_patches(
-        &self,
-    ) -> Result<Option<workflow_turn_replay::Offer>> {
-        let Some(ids) = self.staged_patch_ids.as_ref().filter(|_| {
-            self.client.worker_protocol_version == WorkerProtocolVersion::V120
-                && !self.workflows.is_empty()
-        }) else {
-            return Ok(None);
-        };
-        let discovery: Value = self
-            .client
-            .retry_cluster_info(|| {
-                self.client
-                    .request_json_unresolved_with_timeout::<Value, Value>(
-                        reqwest::Method::GET,
-                        "/cluster/info",
-                        RequestProtocol::DefaultWorker,
-                        None,
-                        Duration::from_secs(5),
-                    )
-            })
-            .await?;
-        let advertised = &discovery["worker_protocol"]["server_capabilities"];
-        // The flag reader rides on the tracked-turn profile: a worker without
-        // turns is a non-reader, and the Server keeps flagged work from it.
-        Ok(
-            workflow_turn_replay::supports_staged_turns(advertised).then(|| {
-                workflow_turn_replay::Offer {
-                    declared: Arc::clone(ids),
-                    flag_reader: sdk_behavior_flags::advertised(advertised),
-                }
-            }),
-        )
     }
 
     /// Run until shutdown or a terminal worker error occurs.
@@ -12561,9 +11841,18 @@ impl Worker {
         stop: Arc<AtomicBool>,
         on_registered: impl FnOnce(&RegisterWorkerResponse),
     ) -> Result<()> {
+        self.validate_registration()?;
         let mut outage = Outage::default();
+        let mut version_checked = false;
         let registration = loop {
-            match self.register().await {
+            let started = async {
+                if !version_checked {
+                    self.client.check_server_version().await?;
+                    version_checked = true;
+                }
+                self.register().await
+            };
+            match started.await {
                 Ok(registration) => break registration,
                 Err(error) => {
                     // Shutdown during the wait still reports the refusal: the
@@ -12596,12 +11885,6 @@ impl Worker {
                 deregistration: Box::new(close),
             }),
         };
-        self.session_registration_confirmed
-            .store(false, Ordering::SeqCst);
-        self.cooperative_registration_confirmed
-            .store(false, Ordering::SeqCst);
-        self.local_registration_confirmed
-            .store(false, Ordering::SeqCst);
         if let Ok(mut registration) = self.activity_delivery_registration.lock() {
             *registration = None;
         }
@@ -12646,8 +11929,7 @@ impl Worker {
                 *active = None;
             }
         }
-        self.sticky_registration_confirmed
-            .store(false, Ordering::SeqCst);
+        self.registered.store(false, Ordering::SeqCst);
         self.client.clear_sticky_cache()?;
 
         match (primary, deregistration) {
@@ -12667,13 +11949,6 @@ impl Worker {
         registration: RegisterWorkerResponse,
         on_registered: impl FnOnce(&RegisterWorkerResponse),
     ) -> Result<()> {
-        if self.require_query_task_authority
-            && !self.query_authority_confirmed.load(Ordering::SeqCst)
-        {
-            return Err(Error::WorkerLoop(
-                "registration did not confirm query_task_authority".into(),
-            ));
-        }
         if !stop.load(Ordering::SeqCst) {
             on_registered(&registration);
             self.log_started();
@@ -12867,11 +12142,7 @@ impl Worker {
         if self.client.worker_sessions_enabled {
             self.require_session_registration()?;
         }
-        if self.cooperative_cancellation_enabled
-            && !self
-                .cooperative_registration_confirmed
-                .load(Ordering::SeqCst)
-        {
+        if self.cooperative_cancellation_enabled && !self.registered.load(Ordering::SeqCst) {
             return Err(Error::CooperativeCancellationUnavailable(
                 "register this cooperative worker before polling tasks".into(),
             ));
@@ -12901,14 +12172,10 @@ impl Worker {
     }
 
     async fn poll_workflow_once_reserved(&self) -> Result<ManagedPollOutcome> {
-        if self.client.sticky_cache.is_some()
-            && !self.sticky_registration_confirmed.load(Ordering::SeqCst)
-        {
+        if self.client.sticky_cache.is_some() && !self.registered.load(Ordering::SeqCst) {
             return Err(Error::WorkerLoop("sticky_registration_unconfirmed: register the sticky-capable worker before polling".into()));
         }
-        if self.client.local_activities_enabled
-            && !self.local_registration_confirmed.load(Ordering::SeqCst)
-        {
+        if self.client.local_activities_enabled && !self.registered.load(Ordering::SeqCst) {
             return Err(Error::WorkerLoop("local_activity_registration_unconfirmed: register this local-capable worker before polling workflow tasks".into()));
         }
         if self.cooperative_cancellation_enabled {
@@ -12932,8 +12199,6 @@ impl Worker {
         if response.outcome().should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
-        let memo_updates_supported =
-            runtime_supports_workflow_memo_updates(response.server_capabilities.as_ref());
         let local_failure_details_limit = response
             .server_capabilities
             .as_ref()
@@ -13052,7 +12317,6 @@ impl Worker {
                     attempt,
                     run_id.as_deref(),
                     decision,
-                    memo_updates_supported,
                     snapshot,
                 )
                 .await;
@@ -13124,7 +12388,6 @@ impl Worker {
         attempt: u64,
         run_id: Option<&str>,
         decision: Result<WorkflowTaskDecision>,
-        memo_updates_supported: bool,
         snapshot: Option<sticky_worker::StickySnapshot>,
     ) -> Result<ManagedPollOutcome> {
         let protocol = self
@@ -13140,19 +12403,6 @@ impl Worker {
                 return Err(Error::CooperativeCancellationUnavailable(
                     "worker cancellation delivery has not been negotiated".into(),
                 ));
-            }
-            Ok(decision)
-                if commands_use_workflow_memo_updates(&decision.commands)
-                    && !memo_updates_supported =>
-            {
-                self.client
-                    .fail_workflow_task(
-                        task_id,
-                        lease_owner,
-                        attempt,
-                        Error::WorkflowMemoUpdatesUnavailable.to_string(),
-                    )
-                    .await
             }
             Ok(decision) if decision.commands.is_empty() && protocol.is_none() => {
                 // .github#525 (server#1424 rules 1, 6 and 10): the engines record
@@ -13283,22 +12533,6 @@ impl Worker {
                         )
                         .await
                     }
-                    Err(Error::WorkflowStreamDirectivesUnavailable) => {
-                        // Nothing was sent; the Server would have dropped the directive.
-                        self.discard_sticky_snapshot(snapshot.as_ref())?;
-                        self.client
-                            .fail_workflow_task_with_failure(
-                                task_id,
-                                lease_owner,
-                                attempt,
-                                json!({
-                                    "message": WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE,
-                                    "type": "RuntimeCapabilityUnsupported",
-                                    "reason": "workflow_stream_directives_unavailable",
-                                }),
-                            )
-                            .await
-                    }
                     reported => reported,
                 }
             }
@@ -13311,10 +12545,6 @@ impl Worker {
             Err(Error::ParallelGroupPolicyUnavailable(_)) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
                 return Ok(ManagedPollOutcome::Handled);
-            }
-            Err(error @ Error::ContinueAsNewTargetUnsupported) => {
-                self.discard_sticky_snapshot(snapshot.as_ref())?;
-                return self.abandon_claim(task_id, error);
             }
             Err(error @ Error::FailureReporting(_)) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
@@ -13548,7 +12778,6 @@ impl Worker {
         };
         let settled = match result {
             Err(Error::ActivityExecutionAbandoned(_)) => ActivitySettlement::Recorded,
-            Err(error) if activity_hydration::stopped(&error) => ActivitySettlement::Recorded,
             Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
             Ok(value) => {
                 let (settlement, too_large) = self
@@ -13867,7 +13096,7 @@ impl Worker {
         };
         let authority = if wire.get("task").is_some_and(|task| !task.is_null()) {
             match query_authority::Authority::capture(&wire["task"], self) {
-                Ok(authority) => authority,
+                Ok(authority) => Some(authority),
                 Err(_) => return Ok(ManagedPollOutcome::Handled),
             }
         } else {
@@ -13876,15 +13105,13 @@ impl Worker {
         let loading = self.client.resolve_runtime_payloads(
             &mut wire,
             "/worker/query-tasks/poll",
-            RequestProtocol::Worker(self.client.worker_protocol_version.as_str()),
+            RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
         );
         match query_authority::Authority::protect(authority.as_ref(), self, loading).await {
             Err(_) => return Ok(ManagedPollOutcome::Handled),
             Ok(result) => result?,
         }
-        // Server 3.30.0 (server#1338) and later attest the entry instant
-        // on query tasks; an older Server omits the key and leaves the
-        // rebuild's entry unattested.
+        // The Server attests the entry instant on query tasks.
         let replay_entry = replay_clock::entry(&wire["task"]);
         let protected_offer = self.check_protected_query_offer(&wire["task"]);
         let response = PollQueryTaskResponse::deserialize(&wire)?;
@@ -14210,8 +13437,7 @@ impl Worker {
             }
             match operation().await {
                 Err(error)
-                    if (workflow_hydration::stopped(&error)
-                        || activity_hydration::stopped(&error))
+                    if workflow_hydration::stopped(&error)
                         && self
                             .run_stop
                             .as_ref()
@@ -14511,29 +13737,18 @@ impl Worker {
                             "QueryWorkflowStateUnavailable",
                         )
                     })?;
-                // Replay the scopes the workflow task replayed, with the
-                // capability this worker negotiated (sdk-rust#595).
-                let scope_authoring = self.cancellation_scope_authoring();
-                let scope_delivery = self.cancellation_scope_delivery();
-                let mut replayed_state = if (scope_authoring || scope_delivery)
-                    && !self.cooperative_cancellation_enabled
-                {
-                    Err(Error::CancellationScopeExecutionUnavailable)
-                } else {
-                    WorkflowState::new_with_identity_and_scope_delivery(
-                        history_events.as_ref().clone(),
-                        context.workflow_id.clone(),
-                        context.run_id.clone(),
-                        self.task_queue.clone(),
-                        task.payload_codec,
-                        None,
-                        CancellationScopeAllowance {
-                            authoring: scope_authoring,
-                            delivery: scope_delivery,
-                            history: cancellation_scope::HistorySource::Worker,
-                        },
-                    )
-                }
+                let mut replayed_state = WorkflowState::new_with_identity_and_scope_delivery(
+                    history_events.as_ref().clone(),
+                    context.workflow_id.clone(),
+                    context.run_id.clone(),
+                    self.task_queue.clone(),
+                    task.payload_codec,
+                    None,
+                    CancellationScopeAllowance {
+                        allowed: self.cooperative_cancellation_enabled,
+                        history: cancellation_scope::HistorySource::Worker,
+                    },
+                )
                 .map_err(|error| {
                     QueryTaskExecutionFailure::new(
                         "query_workflow_state_unavailable",
@@ -14541,26 +13756,15 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
-                replayed_state.cancellation_scopes = self.confirmed_cancellation_scopes();
-                // Query replay never submits commands, so an external signal
-                // past the recorded history waits like any new command.
-                replayed_state.signal_external_workflow_supported = true;
                 replayed_state
                     .argument_check
                     .clone_from(&self.argument_check);
-                replayed_state.child_workflow_explicit_id_supported = true;
-                // A Nexus call refused live must be refused here too, or the
-                // query would observe the run before its fallback path.
-                replayed_state.service_operations_supported =
-                    self.service_operations_supported.load(Ordering::SeqCst);
                 replayed_state.turn_replay = self.tracked_replay.as_deref().cloned();
                 replayed_state
                     .staged_patch_ids
                     .clone_from(&self.staged_patch_ids);
                 replayed_state
-                    .authorize_parallel_policies(parallel_policy::Policies(
-                        self.confirmed_parallel_policies.load(Ordering::SeqCst),
-                    ))
+                    .authorize_parallel_policies(self.requested_parallel_policies)
                     .map_err(|error| {
                         QueryTaskExecutionFailure::new(
                             "query_workflow_state_unavailable",
@@ -14850,11 +14054,6 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
-        if (self.cancellation_scope_authoring() || self.cancellation_scope_delivery())
-            && !self.cooperative_cancellation_enabled
-        {
-            return Err(Error::CancellationScopeExecutionUnavailable);
-        }
         let validated = self
             .client
             .project_workflow_claim(&mut task)
@@ -14879,13 +14078,10 @@ impl Worker {
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         sdk_behavior_flags::require_tracked(&task.history_events, self.tracked_replay.is_some())?;
-        let scope_capability = self.confirmed_cancellation_scopes();
-        let scope_authoring = self.cancellation_scope_authoring();
-        let scope_delivery = self.cancellation_scope_delivery();
+        let scopes = self.cooperative_cancellation_enabled;
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &task.history_events,
-            scope_authoring,
-            scope_delivery,
+            scopes,
         )?;
         let cancellation_history = if let Some(observation) = observation {
             observation.validate_observation()?;
@@ -14909,21 +14105,13 @@ impl Worker {
             .as_deref()
             .filter(|update_id| !update_id.is_empty())
         {
-            // An update-only claim never delivers a scope's cancellation, so
-            // Native's advertised scopes leave update handlers running. The
-            // candidate opt-in alone keeps its earlier refusal.
-            if self.allow_cancellation_scope_delivery && scope_capability.is_none() {
-                return Err(Error::CancellationScopeExecutionUnavailable);
-            }
             CancellationHistory::from_events(
                 &task.history_events,
                 task.run_id.as_deref().unwrap_or_default(),
                 None,
             )?;
-            let scopes_advertised =
-                self.cooperative_cancellation_enabled && scope_capability.is_some();
             return self
-                .execute_update_task(&task, update_id, scopes_advertised)
+                .execute_update_task(&task, update_id, scopes)
                 .map(WorkflowTaskDecision::without_message_streams)
                 .map(PreparedWorkflowTask::Decision);
         }
@@ -14957,32 +14145,16 @@ impl Worker {
             task.payload_codec.clone(),
             resume_signal,
             CancellationScopeAllowance {
-                authoring: scope_authoring,
-                delivery: scope_delivery,
+                allowed: scopes,
                 history: scope_history,
             },
         )?;
-        workflow_state.authorize_parallel_policies(parallel_policy::Policies(
-            self.confirmed_parallel_policies.load(Ordering::SeqCst),
-        ))?;
+        workflow_state.authorize_parallel_policies(self.requested_parallel_policies)?;
         workflow_state.adopt_replay_entry(self.ordered_condition_claim.replay_entry);
-        workflow_state.cancellation_scopes = scope_capability;
         workflow_state.observation_namespace = Some(self.client.namespace.clone());
-        workflow_state.continue_as_new_target_supported =
-            self.client.worker_supports_continue_as_new_target(
-                task.lease_owner.as_deref().unwrap_or(&self.worker_id),
-            );
         workflow_state
             .argument_check
             .clone_from(&self.argument_check);
-        workflow_state.signal_external_workflow_supported = self
-            .signal_external_workflow_supported
-            .load(Ordering::SeqCst);
-        workflow_state.child_workflow_explicit_id_supported = self
-            .child_workflow_explicit_id_supported
-            .load(Ordering::SeqCst);
-        workflow_state.service_operations_supported =
-            self.service_operations_supported.load(Ordering::SeqCst);
         workflow_state.condition_input_order_supported =
             self.condition_input_order_supported.load(Ordering::SeqCst);
         workflow_state.condition_deadlines_supported =
@@ -15249,7 +14421,7 @@ impl Worker {
             })
         {
             return Err(Error::CooperativeCancellationUnavailable(format!(
-                "activity_cancellation_policy_not_supported: Rust worker {} must enable cooperative cancellation with worker protocol 1.20 and a compatible Server/Native backend",
+                "activity_cancellation_policy_not_supported: worker {} needs Worker::cooperative_cancellation(true)",
                 self.worker_id,
             )));
         }
@@ -15264,7 +14436,7 @@ impl Worker {
             })
         {
             return Err(Error::CooperativeCancellationUnavailable(format!(
-                "child_cancellation_policy_not_supported: Rust worker {} must enable cooperative cancellation with worker protocol 1.20 and a compatible Server/Native backend",
+                "child_cancellation_policy_not_supported: worker {} needs Worker::cooperative_cancellation(true)",
                 self.worker_id,
             )));
         }
@@ -15325,7 +14497,7 @@ impl Worker {
         &self,
         task: &WorkflowTask,
         update_id: &str,
-        scopes_advertised: bool,
+        scopes: bool,
     ) -> Result<Vec<Value>> {
         if !self.workflows.contains_key(&task.workflow_type) {
             return Err(Error::WorkflowNotRegistered(task.workflow_type.clone()));
@@ -15371,7 +14543,7 @@ impl Worker {
             return Ok(vec![update_replay::argument_decode_failure(update_id)]);
         };
         let mut context = update_replay::context(task, &task.history_events, update_id)?;
-        let scope_requests = update_scope::UpdateScopeRequests::new(scopes_advertised);
+        let scope_requests = update_scope::UpdateScopeRequests::new(scopes);
         context.update_scopes = Some(scope_requests.clone());
         let scope_read_failure = Arc::clone(&context.scope_read_failure);
         let outcome = update_replay::poll_handler(handler, context, arguments);
@@ -15444,7 +14616,6 @@ impl Worker {
     ) -> Result<AvroValue> {
         let worker_session::ActivityInvocation {
             worker_session,
-            hydration_claim,
             retry_info,
             heartbeat_resume,
         } = invocation;
@@ -15479,9 +14650,6 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let session = worker_session.clone();
-        if let Some(claim) = &hydration_claim {
-            claim.confirm(&self.client).await?;
-        }
         #[cfg(feature = "telemetry")]
         let observations = self.activity_observations(&task);
         #[cfg(feature = "telemetry")]
@@ -16151,24 +15319,12 @@ impl WorkflowContext {
 
     /// Continue on an explicitly selected build. The successor must be able to
     /// decode and accept the supplied arguments on that build.
-    ///
-    /// On a new execution, the current worker registration must acknowledge
-    /// build targets. Otherwise the authoring call returns
-    /// [`Error::ContinueAsNewTargetUnsupported`] and the worker sends no report.
     pub fn continue_as_new_with_target<T: Serialize>(
         &self,
         options: ContinueAsNewOptions,
         target: ContinueAsNewTarget,
         args: T,
     ) -> Result<Value> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if state.recorded_continue_as_new.is_none() && !state.continue_as_new_target_supported {
-            return Err(Error::ContinueAsNewTargetUnsupported);
-        }
-        drop(state);
         self.request_continue_as_new(options, Some(target), args)
     }
 
@@ -17743,8 +16899,8 @@ fn is_authored_command_open_event(event: &HistoryEvent) -> bool {
 /// Which cancellation-scope features a workflow state may use.
 #[derive(Clone, Copy)]
 struct CancellationScopeAllowance {
-    authoring: bool,
-    delivery: bool,
+    /// The worker is cooperative.
+    allowed: bool,
     history: cancellation_scope::HistorySource,
 }
 
@@ -17769,10 +16925,8 @@ struct WorkflowState {
     cancellation_delivery_enabled: bool,
     cancellation_delivery_intent: Option<CancellationDelivery>,
     cancellation_delivery_command_count: usize,
-    allow_cancellation_scope_authoring: bool,
-    /// The Server's confirmed `cancellation_scopes` block. Scope requests and
-    /// scoped child workflows need it; the candidate opt-ins do not grant it.
-    cancellation_scopes: Option<cancellation_scope_capability::ScopeCapability>,
+    /// The worker runs cancellation scopes: it is cooperative.
+    scopes_allowed: bool,
     cancellation_scope_opening: Option<cancellation_scope::CancellationScopeOpening>,
     cancellation_scope_memberships: BTreeMap<u64, String>,
     /// A step that this worker can't run. The task fails with it.
@@ -17786,7 +16940,6 @@ struct WorkflowState {
     cancelled_selection_members: Vec<SelectionCancellation>,
     recorded_continue_as_new: Option<RecordedContinueAsNew>,
     continue_as_new_consumed: bool,
-    continue_as_new_target_supported: bool,
     command_cursor: usize,
     condition_wait_occurrence_counter: u64,
     /// How many signals of each name `next_signal` has returned in this replay.
@@ -17804,16 +16957,7 @@ struct WorkflowState {
     message_stream_messages: HashMap<String, Vec<MessageStreamMessage>>,
     message_stream_cursors: HashMap<String, u64>,
     message_stream_waits: HashMap<String, u64>,
-    /// Whether the Server that delivered this task advertises the
-    /// `signal_external_workflow` command.
-    signal_external_workflow_supported: bool,
     argument_check: Option<argument_comparison::Check>,
-    /// Whether the Server that delivered this task advertises
-    /// `child_workflow_explicit_id`.
-    child_workflow_explicit_id_supported: bool,
-    /// Whether the Server that delivered this task lists the
-    /// `start_service_operation` command.
-    service_operations_supported: bool,
     condition_input_order_supported: bool,
     /// The Server keeps the deadline of a condition's first opening.
     condition_deadlines_supported: bool,
@@ -18024,7 +17168,7 @@ impl WorkflowState {
         task_queue: String,
         payload_codec: String,
         resume_signal: Option<ResumeSignal>,
-        allow_cancellation_scope_authoring: bool,
+        scopes_allowed: bool,
     ) -> Result<Self> {
         Self::new_with_identity_and_scope_delivery(
             history,
@@ -18034,8 +17178,7 @@ impl WorkflowState {
             payload_codec,
             resume_signal,
             CancellationScopeAllowance {
-                authoring: allow_cancellation_scope_authoring,
-                delivery: false,
+                allowed: scopes_allowed,
                 history: cancellation_scope::HistorySource::Worker,
             },
         )
@@ -18051,8 +17194,7 @@ impl WorkflowState {
         scopes: CancellationScopeAllowance,
     ) -> Result<Self> {
         let CancellationScopeAllowance {
-            authoring: allow_cancellation_scope_authoring,
-            delivery: allow_cancellation_scope_delivery,
+            allowed: scopes_allowed,
             history: scope_history,
         } = scopes;
         // The history budget counts every committed event, including any
@@ -18061,10 +17203,9 @@ impl WorkflowState {
         let history = history_observed_by_workflow(history);
         cooperative_cancellation::assert_cancellation_scope_replay_supported(
             &history,
-            allow_cancellation_scope_authoring,
-            allow_cancellation_scope_delivery,
+            scopes_allowed,
         )?;
-        let scopes = if allow_cancellation_scope_authoring {
+        let scopes = if scopes_allowed {
             cancellation_scope::CancellationScopeHistory::read_from(
                 &history,
                 run_id.as_deref().unwrap_or_default(),
@@ -18078,13 +17219,7 @@ impl WorkflowState {
             run_id.as_deref().unwrap_or_default(),
             None,
         )?;
-        if allow_cancellation_scope_authoring
-            && cancellation_history.request.is_some()
-            && !allow_cancellation_scope_delivery
-        {
-            return Err(Error::CancellationScopeExecutionUnavailable);
-        }
-        let scope_delivery = if allow_cancellation_scope_delivery {
+        let scope_delivery = if scopes_allowed {
             Some(cancellation_scope_replay::ScopeReplay::read(
                 &history,
                 &scopes,
@@ -18268,8 +17403,7 @@ impl WorkflowState {
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
             cancellation_delivery_command_count: 0,
-            allow_cancellation_scope_authoring,
-            cancellation_scopes: None,
+            scopes_allowed,
             cancellation_scope_opening: None,
             cancellation_scope_memberships: scopes.memberships,
             step_fault: None,
@@ -18282,7 +17416,6 @@ impl WorkflowState {
             cancelled_selection_members,
             recorded_continue_as_new,
             continue_as_new_consumed: false,
-            continue_as_new_target_supported: false,
             command_cursor: 0,
             condition_wait_occurrence_counter: 0,
             next_signal_positions: HashMap::new(),
@@ -18296,10 +17429,7 @@ impl WorkflowState {
             message_stream_messages: HashMap::new(),
             message_stream_cursors,
             message_stream_waits: HashMap::new(),
-            signal_external_workflow_supported: false,
             argument_check: None,
-            child_workflow_explicit_id_supported: false,
-            service_operations_supported: false,
             condition_input_order_supported: false,
             condition_deadlines_supported: false,
             condition_wait_input_order_authoring: false,
@@ -19425,16 +18555,6 @@ fn validate_parallel_operations(
         member_path.pop();
     }
     Ok(())
-}
-
-/// Whether worker `server_capabilities` advertise explicit child workflow IDs
-/// (`child_workflow_explicit_id: true`, or an object with `supported: true`).
-fn child_workflow_explicit_id_advertised(capabilities: &Value) -> bool {
-    match capabilities.get("child_workflow_explicit_id") {
-        Some(Value::Bool(supported)) => *supported,
-        Some(Value::Object(capability)) => capability.get("supported") == Some(&Value::Bool(true)),
-        _ => false,
-    }
 }
 
 /// The Server's explicit workflow ID rule: 1 to 128 ASCII letters, digits or
@@ -23418,9 +22538,6 @@ impl ChildWorkflowCall {
             if let Err(error) = validate_child_workflow_id(self.options.workflow_id.as_deref()) {
                 return Poll::Ready(Err(error));
             }
-            if self.options.workflow_id.is_some() && !state.child_workflow_explicit_id_supported {
-                return Poll::Ready(Err(Error::ChildWorkflowExplicitIdUnavailable));
-            }
             for (name, value) in [
                 (
                     "execution_timeout_seconds",
@@ -23955,8 +23072,7 @@ impl ActivityContext {
     /// Logical Server activity execution ID, stable across that activity's retries.
     ///
     /// This is the received claim identity, including for worker-session activities.
-    /// It is unavailable when an older Server omits it, for inline local activities
-    /// before the Server records their command, and in Server-free tests. It is
+    /// It is unavailable for inline local activities before the Server records their command, and in Server-free tests. It is
     /// never derived from a per-attempt task or attempt ID. Use an application
     /// business key when this value is unavailable.
     pub fn activity_execution_id(&self) -> Option<&str> {
@@ -23980,6 +23096,13 @@ impl ActivityContext {
         &self.retry_info
     }
 
+    /// Record the activity's progress. The next attempt can read it with
+    /// [`ActivityContext::last_heartbeat_checkpoint`].
+    ///
+    /// If the attempt is over, for example because the workflow was cancelled,
+    /// this returns [`Error::ActivityExecutionAbandoned`]. Pass the error on with
+    /// `?`. The worker reports nothing and drops the activity's future at its next
+    /// `.await`, so clean up in a `Drop` implementation.
     pub async fn heartbeat<T: Serialize>(&self, details: T) -> Result<ActivityHeartbeatResponse> {
         if let Some(heartbeats) = &self.local_heartbeats {
             return heartbeats
@@ -26149,30 +25272,10 @@ fn activity_outcome(
         ),
         _ => unreachable!("activity_outcome is called only for terminal activity events"),
     };
-    let mut exception = payload
+    let exception = payload
         .get("exception")
         .filter(|value| !value.is_null())
         .cloned();
-    // Older histories: workflow code may read the reason of a lost lease from
-    // the exception, so it stays there for the old exception class.
-    if payload_string(payload, "exception_class").as_deref() == Some(ACTIVITY_LEASE_EXPIRED_CLASS) {
-        if let Some(reason) = payload_string(payload, "failure_reason") {
-            match &mut exception {
-                Some(Value::Object(fields)) => {
-                    fields
-                        .entry("failure_reason")
-                        .or_insert_with(|| json!(reason));
-                }
-                None => {
-                    exception = Some(json!({
-                        "class": ACTIVITY_LEASE_EXPIRED_CLASS,
-                        "failure_reason": reason,
-                    }));
-                }
-                Some(_) => {}
-            }
-        }
-    }
     let failure_category = payload_string(payload, "failure_category");
     let timeout_kind = payload_string(payload, "timeout_kind");
     let reason = payload_string(payload, "reason").unwrap_or_else(|| match kind {
@@ -26498,11 +25601,6 @@ fn workflow_failure_command(
                 "structural_limit_configured": refusal.configured_limit,
             }),
         ),
-        Error::ServiceOperationsUnavailable => (
-            "ServiceOperationsUnavailable",
-            "durable_workflow::Error",
-            json!({"reason": "service_operations_unavailable"}),
-        ),
         _ => ("RustWorkflowError", "durable_workflow::Error", Value::Null),
     };
     let non_retryable = match error {
@@ -26515,7 +25613,7 @@ fn workflow_failure_command(
         Error::WorkflowCancellationRequested(_)
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_) => true,
-        Error::NonDeterministicReplay(_) | Error::ServiceOperationsUnavailable => true,
+        Error::NonDeterministicReplay(_) => true,
         Error::WorkflowTaskCompletionTooLarge(_) | Error::WorkflowTaskHistoryLimitExceeded(_) => {
             true
         }
@@ -26563,7 +25661,6 @@ fn workflow_error_type(error: &Error) -> &'static str {
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_) => "WorkflowCancellationRequested",
         Error::NonDeterministicReplay(_) => "NonDeterministicReplay",
-        Error::ServiceOperationsUnavailable => "ServiceOperationsUnavailable",
         _ => "RustWorkflowError",
     }
 }
@@ -26579,15 +25676,10 @@ fn workflow_error_non_retryable(error: &Error) -> bool {
         Error::WorkflowCancellationRequested(_)
         | Error::CooperativeCancellationRequested(_)
         | Error::CancellationScopeRequested(_)
-        | Error::NonDeterministicReplay(_)
-        | Error::ServiceOperationsUnavailable => true,
+        | Error::NonDeterministicReplay(_) => true,
         _ => false,
     }
 }
-
-/// sdk-rust#570: the failure message of a workflow task whose stream
-/// directives the Server would drop (server#1870).
-pub(crate) const WORKFLOW_STREAM_DIRECTIVES_UNAVAILABLE: &str = "workflow_stream_directives_unavailable: the Server does not apply workflow stream directives; upgrade it to a release that advertises workflow_stream_directives (Native 3.62.0 or later)";
 
 fn workflow_task_integrity_error(error: &Error) -> bool {
     matches!(
@@ -26599,10 +25691,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::RecordedExternalPayloadFault { .. }
             | Error::Protocol(_)
             | Error::CancellationScopeExecutionUnavailable
-            | Error::ContinueAsNewTargetUnsupported
             | Error::ParallelGroupPolicyUnavailable(_)
-            | Error::SignalExternalWorkflowUnavailable
-            | Error::ChildWorkflowExplicitIdUnavailable
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
     )
@@ -27095,6 +26184,7 @@ mod tests {
     mod schedules;
     mod scope_cancelled_before_a_nested_step;
     mod sdk_behavior_flags;
+    pub(crate) mod server_fields;
     mod server_history_events;
     mod signal_clock;
     mod static_credentials;
@@ -27573,7 +26663,7 @@ mod tests {
         let ctx = workflow_context(history.events.clone());
         let declared = BTreeSet::from(["legacy".into(), "fresh".into(), "inactive".into()]);
         ctx.state.lock().unwrap().turn_replay =
-            Some(workflow_turn_replay::Replay::from_claim(&history, &declared, false).unwrap());
+            Some(workflow_turn_replay::Replay::from_claim(&history, &declared).unwrap());
         assert!(!ctx.patched("legacy").unwrap());
         assert!(ctx.take_commands().unwrap().is_empty());
 
@@ -27673,7 +26763,6 @@ mod tests {
             let replay = workflow_turn_replay::Replay::from_claim(
                 &history,
                 &BTreeSet::from(["pricing".into()]),
-                false,
             )
             .unwrap();
             ctx.state.lock().unwrap().turn_replay = Some(replay);
@@ -27767,7 +26856,6 @@ mod tests {
                 workflow_turn_replay::Replay::from_claim(
                     &history,
                     &BTreeSet::from(["pricing".into()]),
-                    false,
                 )
                 .unwrap(),
             );
@@ -27913,10 +27001,7 @@ mod tests {
                 worker.execute_workflow_task(task),
                 Err(Error::ParallelGroupPolicyUnavailable(chosen)) if chosen == policy
             ));
-            worker.confirmed_parallel_policies.store(
-                parallel_policy::Policies::requested([policy]).0,
-                Ordering::SeqCst,
-            );
+            let worker = worker.parallel_group_policies([policy]);
 
             if policy == ParallelFailurePolicy::Settle {
                 let waiting = worker
@@ -36307,23 +35392,6 @@ mod tests {
     }
 
     #[test]
-    fn workflow_memo_capability_requires_flag_and_command_advertisement() {
-        let supported = json!({
-            "workflow_memo_updates": {"supported": true, "minimum_protocol_version": "1.14"},
-            "supported_workflow_task_commands": ["complete_workflow", "upsert_memo"]
-        });
-        assert!(runtime_supports_workflow_memo_updates(Some(&supported)));
-        assert!(!runtime_supports_workflow_memo_updates(Some(&json!({
-            "workflow_memo_updates": {"supported": false},
-            "supported_workflow_task_commands": ["upsert_memo"]
-        }))));
-        assert!(commands_use_workflow_memo_updates(&[json!({
-            "type": "upsert_memo",
-            "entries": {"stage": "processing"}
-        })]));
-    }
-
-    #[test]
     fn workflow_task_replay_completes_without_rescheduling_recorded_commands() {
         let client = Client::new("http://127.0.0.1:8080").expect("client");
         let mut worker = Worker::new(client, "rust-workers");
@@ -36965,8 +36033,8 @@ mod tests {
         );
     }
 
-    fn explicit_child_context(supported: bool) -> WorkflowContext {
-        let mut state = WorkflowState::new_with_identity(
+    fn explicit_child_context() -> WorkflowContext {
+        let state = WorkflowState::new_with_identity(
             Vec::new(),
             Some("wf-parent".to_string()),
             Some("run-parent".to_string()),
@@ -36975,7 +36043,6 @@ mod tests {
             None,
         )
         .expect("workflow state");
-        state.child_workflow_explicit_id_supported = supported;
         WorkflowContext {
             cancellation_scope_id: "root".into(),
             state: Arc::new(Mutex::new(state)),
@@ -36983,9 +36050,9 @@ mod tests {
     }
 
     #[test]
-    fn child_workflow_id_is_sent_only_when_set_and_advertised() {
+    fn child_workflow_id_is_sent_only_when_set() {
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let ctx = explicit_child_context(true);
+        let ctx = explicit_child_context();
         let mut call = Box::pin(ctx.start_child_workflow(
             "orders.ship",
             ChildWorkflowOptions::new("orders").workflow_id("order-42:shipment_1.a-b"),
@@ -36996,7 +36063,7 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0]["workflow_id"], "order-42:shipment_1.a-b");
 
-        let ctx = explicit_child_context(true);
+        let ctx = explicit_child_context();
         let mut call = Box::pin(ctx.start_child_workflow(
             "orders.ship",
             ChildWorkflowOptions::new("orders"),
@@ -37006,33 +36073,10 @@ mod tests {
         let commands = ctx.take_commands().expect("commands");
         assert_eq!(commands[0].get("workflow_id"), None);
 
-        // Without the capability nothing is submitted, and the error fails
-        // the workflow task rather than the run.
-        let ctx = explicit_child_context(false);
-        let mut call = Box::pin(ctx.start_child_workflow(
-            "orders.ship",
-            ChildWorkflowOptions::new("orders").workflow_id("order-42"),
-            json!([]),
-        ));
-        let Poll::Ready(Err(error)) = call.as_mut().poll(&mut task_context) else {
-            panic!("an unadvertised explicit child ID must be refused");
-        };
-        assert!(matches!(error, Error::ChildWorkflowExplicitIdUnavailable));
-        assert!(workflow_task_integrity_error(&error));
-        assert!(ctx.take_commands().expect("commands").is_empty());
-        let ctx = explicit_child_context(false);
-        let mut call = Box::pin(ctx.start_child_workflow(
-            "orders.ship",
-            ChildWorkflowOptions::new("orders"),
-            json!([]),
-        ));
-        assert!(call.as_mut().poll(&mut task_context).is_pending());
-        assert_eq!(ctx.take_commands().expect("commands").len(), 1);
-
         let too_long = "x".repeat(129);
         let longest = "x".repeat(128);
         for invalid in ["", "an/id", "an id", "é", ".", "..", too_long.as_str()] {
-            let ctx = explicit_child_context(true);
+            let ctx = explicit_child_context();
             let mut call = Box::pin(ctx.start_child_workflow(
                 "orders.ship",
                 ChildWorkflowOptions::new("orders").workflow_id(invalid),
@@ -37105,19 +36149,6 @@ mod tests {
     #[test]
     fn replay_checks_the_recorded_requested_child_id() {
         let worker = explicit_child_worker(Some("order-42-shipment"));
-        let new = worker
-            .execute_workflow_task(workflow_task(
-                "rust.explicit-parent",
-                Vec::new(),
-                DEFAULT_CODEC,
-            ))
-            .expect_err("a worker that saw no capability refuses the explicit ID");
-        assert!(
-            matches!(new, Error::ChildWorkflowExplicitIdUnavailable),
-            "{new}"
-        );
-        worker
-            .observe_workflow_poll_capabilities(Some(&json!({"child_workflow_explicit_id": true})));
         let commands = worker
             .execute_workflow_task(workflow_task(
                 "rust.explicit-parent",
@@ -37127,21 +36158,8 @@ mod tests {
             .expect("explicit child start");
         assert_eq!(commands[0]["type"], "start_child_workflow");
         assert_eq!(commands[0]["workflow_id"], "order-42-shipment");
-        // A later poll from a Server without the capability withdraws it.
-        worker.observe_workflow_poll_capabilities(Some(
-            &json!({"child_workflow_explicit_id": false}),
-        ));
-        assert!(matches!(
-            worker.execute_workflow_task(workflow_task(
-                "rust.explicit-parent",
-                Vec::new(),
-                DEFAULT_CODEC
-            )),
-            Err(Error::ChildWorkflowExplicitIdUnavailable)
-        ));
 
-        // Recorded history replays without the capability, because nothing
-        // new is submitted.
+        // Recorded history submits nothing new.
         let commands = worker
             .execute_workflow_task(workflow_task(
                 "rust.explicit-parent",
@@ -38418,16 +37436,6 @@ mod tests {
         Some(("202 Accepted", receipt.to_string()))
     }
 
-    /// A Server released before #216: accepts the body field but echoes nothing.
-    fn legacy_command_server(path: &str, body: &str, _: usize) -> Option<(&'static str, String)> {
-        keyed_command_request(path, body)?;
-        Some((
-            "202 Accepted",
-            r#"{"outcome":"accepted","command_status":"accepted","command_id":"cmd-legacy"}"#
-                .to_string(),
-        ))
-    }
-
     fn retained_command_server(path: &str, body: &str, _: usize) -> Option<(&'static str, String)> {
         let request = keyed_command_request(path, body)?;
         Some((
@@ -38529,6 +37537,20 @@ mod tests {
                 encode_typed_envelope(&AvroValue::Long(7), DEFAULT_CODEC).expect("result");
         }
         Some(("200 OK", receipt.to_string()))
+    }
+
+    /// An answer that doesn't echo the key.
+    fn command_server_without_echo(
+        path: &str,
+        body: &str,
+        _: usize,
+    ) -> Option<(&'static str, String)> {
+        keyed_command_request(path, body)?;
+        Some((
+            "202 Accepted",
+            r#"{"outcome":"accepted","command_status":"accepted","command_id":"cmd-plain"}"#
+                .to_string(),
+        ))
     }
 
     /// A native Server 3.13.0 answer for a key that matches more than one
@@ -38650,7 +37672,7 @@ mod tests {
     #[tokio::test]
     async fn signal_without_key_sends_a_generated_sdk_rust_signal_key_and_returns_it() {
         let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            request_override: Some(legacy_command_server),
+            request_override: Some(command_server_without_echo),
             ..MockWorkerBehavior::default()
         });
         let client = keyed_client(&server);
@@ -38668,10 +37690,10 @@ mod tests {
             json!({
                 "outcome": "accepted",
                 "command_status": "accepted",
-                "command_id": "cmd-legacy",
+                "command_id": "cmd-plain",
                 "request_id": request_id,
             }),
-            "the sent key is added when an older Server omits it"
+            "the sent key is added when the answer omits it"
         );
         assert_key_sent_only_in_body(&server, KEYED_SIGNAL_PATH);
 
@@ -39103,26 +38125,6 @@ mod tests {
             .await
             .expect("retained update result");
         assert_eq!(result, json!(7));
-    }
-
-    #[tokio::test]
-    async fn older_server_without_command_keys_is_unchanged() {
-        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            request_override: Some(legacy_command_server),
-            ..MockWorkerBehavior::default()
-        });
-        let client = keyed_client(&server);
-
-        // Before native 3.9.0 the same key with other input is admitted again.
-        for input in [json!(["ok"]), json!(["changed"])] {
-            let receipt = client
-                .signal_workflow_with_request_id("keyed-1", "approve", input, "approve-1")
-                .await
-                .expect("legacy receipt");
-            assert_eq!(receipt["request_id"], "approve-1");
-            assert_eq!(receipt.get("retained"), None);
-        }
-        assert_eq!(server.request_bodies(KEYED_SIGNAL_PATH).len(), 2);
     }
 
     #[test]
@@ -40552,34 +39554,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn managed_worker_survives_late_completion_and_restart_during_cancellation() {
+    async fn a_heartbeat_ends_a_cancelled_activity_and_the_worker_goes_on() {
         let server = MockWorkerServer::cancelled_activity();
         let client = Client::builder(server.base_url())
             .timeout(Duration::from_secs(2))
             .build()
             .expect("client");
-        let cancellation_observed = Arc::new(AtomicBool::new(false));
-        let observed = Arc::clone(&cancellation_observed);
         let mut worker = Worker::new(client.clone(), "rust-workers")
             .worker_id("rust-cancel-worker")
             .poll_timeout(Duration::from_millis(10));
-        worker.register_activity("cancel-aware", move |ctx, _args| {
-            let observed = Arc::clone(&observed);
-            async move {
-                let heartbeat = ctx.heartbeat(json!({"stage":"running"})).await?;
-                observed.store(heartbeat.should_stop(), Ordering::SeqCst);
-                Ok(json!({"late":"completion"}))
-            }
+        worker.register_activity("cancel-aware", |ctx, _args| async move {
+            ctx.heartbeat(json!({"stage":"running"})).await?;
+            Ok(json!({"late":"completion"}))
         });
 
         assert_eq!(
             worker.run_once().await.expect("cancelled attempt handled"),
             1
         );
-        assert!(cancellation_observed.load(Ordering::SeqCst));
         assert_eq!(
             server.request_count("/api/worker/activity-tasks/activity-cancel/complete"),
-            1
+            0
         );
 
         let mut restarted = Worker::new(client, "rust-workers")
@@ -40592,134 +39587,6 @@ mod tests {
                 .await
                 .expect("replacement worker continues polling"),
             0
-        );
-    }
-
-    fn stream_directive_commands() -> Vec<Value> {
-        vec![json!({
-            "type": "record_side_effect",
-            "result": fixture_envelope(Value::Null),
-            "workflow_stream": {
-                "operation": "close",
-                "stream_name": "output",
-                "command_identity": "command-1",
-                "command_ordinal": 0
-            }
-        })]
-    }
-
-    fn stream_directive_paths(server: &MockWorkerServer) -> Vec<String> {
-        server
-            .requests
-            .lock()
-            .expect("captured requests")
-            .iter()
-            .map(|request| request.path.clone())
-            .collect()
-    }
-
-    // sdk-rust#570: Native before 3.62.0 drops record_side_effect's
-    // workflow_stream directive (server#1870), so nothing is sent to it.
-    #[tokio::test]
-    async fn stream_directives_are_never_sent_to_a_server_that_drops_them() {
-        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            response_override: Some(|path| {
-                if path == "/api/cluster/info" {
-                    Some(("200 OK", r#"{"capabilities":{"workflow_streams":true,"workflow_stream_directives":false}}"#.to_string()))
-                } else if path.ends_with("/complete") {
-                    Some((
-                        "200 OK",
-                        r#"{"outcome":"completed","recorded":true}"#.to_string(),
-                    ))
-                } else {
-                    None
-                }
-            }),
-            ..MockWorkerBehavior::default()
-        });
-        let client = Client::builder(server.base_url())
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("client");
-        let error = client
-            .complete_workflow_task(
-                "stream-task",
-                "stream-worker",
-                1,
-                stream_directive_commands(),
-            )
-            .await
-            .expect_err("the directive is refused before it is sent");
-        assert!(matches!(error, Error::WorkflowStreamDirectivesUnavailable));
-        assert!(error
-            .to_string()
-            .starts_with("workflow_stream_directives_unavailable:"));
-        assert_eq!(stream_directive_paths(&server), ["/api/cluster/info"]);
-
-        // Commands without a directive add no discovery of their own; the
-        // second read is the Client's discovery before its first worker request.
-        client
-            .complete_workflow_task(
-                "plain-task",
-                "stream-worker",
-                1,
-                vec![json!({"type": "complete_workflow", "result": fixture_envelope(Value::Null)})],
-            )
-            .await
-            .expect("an ordinary completion is sent");
-        assert_eq!(
-            stream_directive_paths(&server),
-            [
-                "/api/cluster/info",
-                "/api/cluster/info",
-                "/api/worker/workflow-tasks/plain-task/complete"
-            ]
-        );
-    }
-
-    #[tokio::test]
-    async fn stream_directives_reach_a_server_that_advertises_them_after_one_discovery() {
-        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            response_override: Some(|path| {
-                if path == "/api/cluster/info" {
-                    Some((
-                        "200 OK",
-                        r#"{"capabilities":{"workflow_stream_directives":true}}"#.to_string(),
-                    ))
-                } else if path.ends_with("/complete") {
-                    Some((
-                        "200 OK",
-                        r#"{"outcome":"completed","recorded":true}"#.to_string(),
-                    ))
-                } else {
-                    None
-                }
-            }),
-            ..MockWorkerBehavior::default()
-        });
-        let client = Client::builder(server.base_url())
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("client");
-        assert!(!client.workflow_stream_directives.load(Ordering::SeqCst));
-        client.cluster_info().await.expect("discovery");
-        assert!(client.workflow_stream_directives.load(Ordering::SeqCst));
-        for task in ["stream-1", "stream-2"] {
-            client
-                .complete_workflow_task(task, "stream-worker", 1, stream_directive_commands())
-                .await
-                .expect("the directive is sent");
-        }
-        // The second read is the Client's discovery before its first worker
-        // request; the gate itself reads nothing once the flag is known.
-        assert_eq!(
-            stream_directive_paths(&server),
-            [
-                "/api/cluster/info",
-                "/api/cluster/info",
-                "/api/worker/workflow-tasks/stream-1/complete",
-                "/api/worker/workflow-tasks/stream-2/complete"
-            ]
         );
     }
 
@@ -40805,7 +39672,6 @@ mod tests {
                         3,
                         Some("run-selected-timeout"),
                         decision,
-                        false,
                         None,
                     )
                     .await
@@ -40819,17 +39685,11 @@ mod tests {
         }
     }
 
-    fn workflow_timeout_failure_decisions() -> [(&'static str, Result<WorkflowTaskDecision>); 4] {
+    fn workflow_timeout_failure_decisions() -> [(&'static str, Result<WorkflowTaskDecision>); 3] {
         [
             (
                 "history wait",
                 Ok(WorkflowTaskDecision::without_message_streams(vec![])),
-            ),
-            (
-                "unsupported memo",
-                Ok(WorkflowTaskDecision::without_message_streams(vec![
-                    json!({"type":"upsert_memo"}),
-                ])),
             ),
             (
                 "ordinary failure",
@@ -40903,7 +39763,6 @@ mod tests {
                         3,
                         Some("run-selected-timeout"),
                         decision,
-                        false,
                         None,
                     )
                     .await
@@ -41023,7 +39882,6 @@ mod tests {
                 Ok(WorkflowTaskDecision::without_message_streams(
                     fan_out_commands(),
                 )),
-                false,
                 None,
             )
             .await
@@ -41076,7 +39934,6 @@ mod tests {
                 Ok(WorkflowTaskDecision::without_message_streams(
                     fan_out_commands(),
                 )),
-                false,
                 None,
             )
             .await
@@ -41108,7 +39965,6 @@ mod tests {
                     Ok(WorkflowTaskDecision::without_message_streams(
                         fan_out_commands(),
                     )),
-                    false,
                     None,
                 )
                 .await
@@ -41443,7 +40299,6 @@ mod tests {
                             3,
                             Some("run-selected-timeout"),
                             decision,
-                            false,
                             None,
                         )
                         .await
@@ -41661,7 +40516,6 @@ mod tests {
                         3,
                         Some("run-selected-timeout"),
                         decision,
-                        false,
                         None,
                     )
                     .await
@@ -41694,7 +40548,6 @@ mod tests {
                 3,
                 None,
                 Err(Error::WorkerLoop("fixture failure".into())),
-                false,
                 None,
             )
             .await
@@ -42196,75 +41049,6 @@ mod tests {
                     .iter()
                     .any(|capability| capability.as_str() == Some(optional))));
         }
-    }
-
-    #[tokio::test]
-    async fn explicit_previous_worker_protocol_preserves_headers() {
-        let server = MockWorkerServer::start();
-        let client = Client::builder(server.base_url())
-            .worker_protocol_version(WorkerProtocolVersion::V119)
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("client");
-        client
-            .register_worker("legacy-worker", "capture", vec![], vec![], 1, 1)
-            .await
-            .expect("register");
-        client
-            .heartbeat_worker("legacy-worker", 1, 1)
-            .await
-            .expect("heartbeat");
-        client
-            .poll_workflow_task("legacy-worker", "capture", Duration::from_millis(10))
-            .await
-            .expect("workflow poll");
-        client
-            .poll_activity_task("legacy-worker", "capture", Duration::from_millis(10))
-            .await
-            .expect("activity poll");
-        client
-            .poll_query_task("legacy-worker", "capture", Duration::from_millis(10))
-            .await
-            .expect("query poll");
-        client
-            .deregister_worker_registration("legacy-worker")
-            .await
-            .expect("deregister");
-        for path in [
-            "/api/worker/register",
-            "/api/worker/heartbeat",
-            "/api/worker/workflow-tasks/poll",
-            "/api/worker/activity-tasks/poll",
-            "/api/worker/query-tasks/poll",
-            "/api/worker/registrations/legacy-worker",
-        ] {
-            assert_eq!(
-                server.worker_protocol_for(path).as_deref(),
-                Some("1.19"),
-                "{path}"
-            );
-            assert_eq!(server.control_protocol_for(path), None, "{path}");
-        }
-    }
-
-    #[tokio::test]
-    async fn explicit_previous_protocol_refuses_cooperation_before_registration() {
-        let server = MockWorkerServer::start();
-        let client = Client::builder(server.base_url())
-            .worker_protocol_version(WorkerProtocolVersion::V119)
-            .timeout(Duration::from_secs(2))
-            .build()
-            .expect("client");
-        let worker = Worker::new(client, "capture").cooperative_cancellation(true);
-        let error = worker
-            .register()
-            .await
-            .expect_err("legacy cooperation must be refused");
-        assert!(matches!(
-            error,
-            Error::CooperativeCancellationUnavailable(_)
-        ));
-        assert_eq!(server.worker_protocol_for("/api/worker/register"), None);
     }
 
     #[tokio::test]
@@ -42895,7 +41679,7 @@ mod tests {
                 0
             );
             assert_eq!(
-                server.request_count("/api/worker/registrations/mock-worker"),
+                server.request_count("/api/worker/registrations/storage-worker/deregister"),
                 usize::from(!path.ends_with("/register"))
             );
         }
@@ -43157,7 +41941,7 @@ mod tests {
             .await
             .expect("normal shutdown");
 
-        let deregistration_path = "/api/worker/registrations/mock-worker";
+        let deregistration_path = "/api/worker/registrations/joined-worker/deregister";
         assert_eq!(server.request_count(deregistration_path), 1);
         for poll_path in [
             "/api/worker/workflow-tasks/poll",
@@ -43272,7 +42056,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            server.request_count("/api/worker/registrations/mock-worker"),
+            server.request_count("/api/worker/registrations/forbidden-cleanup/deregister"),
             1
         );
     }
@@ -43299,7 +42083,7 @@ mod tests {
             Some(WORKER_PROTOCOL_VERSION)
         );
         assert_eq!(
-            server.request_count("/api/worker/registrations/mock-worker"),
+            server.request_count("/api/worker/registrations/protocol-cleanup/deregister"),
             1
         );
     }
@@ -43348,7 +42132,7 @@ mod tests {
             }
         ));
         assert_eq!(
-            server.request_count("/api/worker/registrations/mock-worker"),
+            server.request_count("/api/worker/registrations/combined-failure/deregister"),
             1
         );
     }
@@ -43412,8 +42196,11 @@ mod tests {
                 },
                 |receipt| {
                     assert!(receipt.registered);
-                    assert_eq!(receipt.worker_id, "mock-worker");
-                    assert_eq!(server.captured_paths(), ["/api/worker/register"]);
+                    assert_eq!(receipt.worker_id, "startup-worker");
+                    assert_eq!(
+                        server.captured_paths(),
+                        ["/api/cluster/info", "/api/worker/register"]
+                    );
                     registered.send(()).expect("shutdown still waiting");
                 },
             )
@@ -43421,7 +42208,7 @@ mod tests {
             .expect("run worker");
         assert_eq!(server.request_count("/api/worker/register"), 1);
         assert_eq!(
-            server.request_count("/api/worker/registrations/mock-worker"),
+            server.request_count("/api/worker/registrations/startup-worker/deregister"),
             1
         );
     }
@@ -43955,6 +42742,7 @@ mod tests {
             });
             let client = Client::builder(server.base_url()).build().expect("client");
             let mut worker = Worker::new(client, "rust-workers")
+                .worker_id("mock-worker")
                 .max_concurrent_workflow_tasks(1)
                 .max_concurrent_activity_tasks(1)
                 .recover_transient_outages(true)
@@ -43977,7 +42765,7 @@ mod tests {
             };
             assert_eq!(server.request_count(path), 1);
             assert_eq!(
-                server.request_count("/api/worker/registrations/mock-worker"),
+                server.request_count("/api/worker/registrations/mock-worker/deregister"),
                 1
             );
         }
@@ -44479,6 +43267,7 @@ mod tests {
             let server_stop = Arc::clone(&stop);
             let requests = Arc::new(Mutex::new(Vec::new()));
             let server_requests = Arc::clone(&requests);
+            let tasks = Arc::new(server_fields::Tasks::default());
             let thread = thread::spawn(move || {
                 let mut request_threads = Vec::new();
                 while !server_stop.load(Ordering::SeqCst) {
@@ -44489,11 +43278,22 @@ mod tests {
                             let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
                             if behavior.concurrent_requests {
                                 let requests = Arc::clone(&server_requests);
+                                let tasks = Arc::clone(&tasks);
                                 request_threads.push(thread::spawn(move || {
-                                    handle_mock_worker_request(&mut stream, &requests, behavior)
+                                    handle_mock_worker_request(
+                                        &mut stream,
+                                        &requests,
+                                        &tasks,
+                                        behavior,
+                                    )
                                 }));
                             } else {
-                                handle_mock_worker_request(&mut stream, &server_requests, behavior);
+                                handle_mock_worker_request(
+                                    &mut stream,
+                                    &server_requests,
+                                    &tasks,
+                                    behavior,
+                                );
                             }
                         }
                         Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
@@ -44675,6 +43475,7 @@ mod tests {
         handle_mock_worker_request(
             &mut stream,
             &requests,
+            &server_fields::Tasks::default(),
             MockWorkerBehavior {
                 request_override: Some(|_, _, _| {
                     panic!("closed connection cannot invoke an HTTP handler")
@@ -44685,9 +43486,18 @@ mod tests {
         assert!(requests.lock().unwrap().is_empty());
     }
 
+    struct MockReply<'a> {
+        stream: &'a mut TcpStream,
+        path: &'a str,
+        namespace: &'a str,
+        body: &'a str,
+        tasks: &'a server_fields::Tasks,
+    }
+
     fn handle_mock_worker_request(
         stream: &mut TcpStream,
         requests: &Arc<Mutex<Vec<CapturedRequest>>>,
+        tasks: &server_fields::Tasks,
         behavior: MockWorkerBehavior,
     ) {
         let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
@@ -44764,7 +43574,7 @@ mod tests {
                 method: method.to_string(),
                 path: path.to_string(),
                 authorization,
-                namespace,
+                namespace: namespace.clone(),
                 worker_protocol: worker_protocol.clone(),
                 control_protocol,
                 body: body.to_string(),
@@ -44782,6 +43592,13 @@ mod tests {
         {
             return;
         }
+        let stream = &mut MockReply {
+            stream,
+            path,
+            namespace: &namespace.clone().unwrap_or_default(),
+            body,
+            tasks,
+        };
         if let Some(response) = behavior
             .request_override
             .and_then(|handler| handler(path, body, request_number))
@@ -45243,7 +44060,7 @@ mod tests {
         }
 
         let (status, body) = match path {
-            "/api/cluster/info" => ("200 OK", r#"{"limits":{"max_payload_bytes":2097152}}"#),
+            "/api/cluster/info" => ("200 OK", r#"{"version":"0.0.0","limits":{"max_payload_bytes":2097152}}"#),
             "/api/health" => ("200 OK", r#"{"status":"ok"}"#),
             "/api/workflows" => (
                 "201 Created",
@@ -45267,7 +44084,7 @@ mod tests {
             {
                 (
                     "200 OK",
-                    r#"{"task":{"task_id":"activity-cancel","activity_attempt_id":"attempt-cancel","activity_type":"cancel-aware","payload_codec":"avro","arguments":{"codec":"avro","blob":"wwHioz3/VYAiNwwA"},"attempt_number":1,"lease_owner":"rust-cancel-worker"}}"#,
+                    r#"{"task":{"task_id":"activity-cancel","activity_attempt_id":"attempt-cancel","activity_type":"cancel-aware","payload_codec":"avro","arguments":{"codec":"avro","blob":"wwHioz3/VYAiNwwA"},"attempt_number":1}}"#,
                 )
             }
             "/api/worker/activity-tasks/poll"
@@ -45279,7 +44096,7 @@ mod tests {
             {
                 (
                     "200 OK",
-                    r#"{"task":{"task_id":"capacity-activity","activity_attempt_id":"capacity-attempt","activity_type":"capacity.activity","payload_codec":"avro","arguments":{"codec":"avro","blob":"wwHioz3/VYAiNwwA"},"attempt_number":1,"lease_owner":"capacity-worker"}}"#,
+                    r#"{"task":{"task_id":"capacity-activity","activity_attempt_id":"capacity-attempt","activity_type":"capacity.activity","payload_codec":"avro","arguments":{"codec":"avro","blob":"wwHioz3/VYAiNwwA"},"attempt_number":1}}"#,
                 )
             }
             "/api/worker/activity-tasks/poll" | "/api/worker/workflow-tasks/poll" => {
@@ -45429,7 +44246,7 @@ mod tests {
         write_mock_response(stream, status, body);
     }
 
-    fn mock_request_is_complete(request: &[u8]) -> bool {
+    pub(crate) fn mock_request_is_complete(request: &[u8]) -> bool {
         let Some(header_end) = request
             .windows(4)
             .position(|window| window == b"\r\n\r\n")
@@ -45448,14 +44265,18 @@ mod tests {
         request.len() >= header_end + content_length.unwrap_or(0)
     }
 
-    fn write_mock_response(stream: &mut TcpStream, status: &str, body: &str) {
+    fn write_mock_response(reply: &mut MockReply, status: &str, body: &str) {
+        let (status, body) =
+            reply
+                .tasks
+                .complete(reply.path, reply.namespace, reply.body, status, body);
         let response = format!(
             "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
             body.len()
         );
 
-        let _ = stream.write_all(response.as_bytes());
-        let _ = stream.flush();
+        let _ = reply.stream.write_all(response.as_bytes());
+        let _ = reply.stream.flush();
     }
 
     fn typed_activity_failure_server(

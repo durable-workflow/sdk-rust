@@ -108,12 +108,9 @@ impl Metrics {
     }
 }
 
-// This is producer data, not a wall-clock estimate. Missing/invalid data is
-// unavailable; in particular, never synthesize zero for an unsupported Server.
+// This is producer data, not a wall-clock estimate. Missing or invalid data is
+// unavailable, and never zero.
 pub(super) fn ready_age_from_poll(wire: &crate::Value) -> Option<f64> {
-    if wire["server_capabilities"]["claimed_task_ready_age"] != true {
-        return None;
-    }
     let milliseconds = wire["task"]["ready_age_ms"].as_u64()?;
     (milliseconds <= 9_007_199_254_740_991).then_some(milliseconds as f64 / 1000.0)
 }

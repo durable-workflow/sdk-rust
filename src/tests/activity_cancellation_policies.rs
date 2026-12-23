@@ -235,7 +235,7 @@ fn explicit_activity_policies_require_worker_opt_in_and_abandon_requires_total_l
             panic!("unexpected error {error:?}");
         };
         assert!(message.contains("activity_cancellation_policy_not_supported"));
-        assert!(message.contains("1.20"));
+        assert!(message.contains("Worker::cooperative_cancellation(true)"));
     }
     let absent = ActivityOptions::new()
         .cancellation_policy(CancellationPolicy::Abandon)

@@ -91,7 +91,7 @@ impl HydrationClaim {
             .heartbeat_workflow_task_with_protocol(
                 &self.task,
                 self.pending.as_ref(),
-                client.worker_protocol_version.as_str(),
+                WORKER_PROTOCOL_VERSION,
             )
             .await?;
         self.pending = receipt.cancellation_request;
@@ -475,24 +475,5 @@ mod tests {
             Some(CancellationRequest::from_observation(&observation).unwrap())
         );
         assert_eq!(requests.await.unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn explicit_protocol_119_is_preserved() {
-        let (url, requests) = server(vec![(200, receipt()), (200, receipt())]).await;
-        let client = Client::builder(url)
-            .namespace("example-ns")
-            .worker_protocol_version(WorkerProtocolVersion::V119)
-            .build()
-            .unwrap();
-        HydrationClaim::protect(claim(&wire()), &client, async { Ok(()) })
-            .await
-            .unwrap();
-        for request in requests.await.unwrap() {
-            assert!(request["headers"]
-                .as_str()
-                .unwrap()
-                .contains("x-durable-workflow-protocol-version: 1.19\r\n"));
-        }
     }
 }

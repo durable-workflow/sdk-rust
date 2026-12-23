@@ -212,9 +212,7 @@ fn descendant_worker(
     changed: &'static str,
 ) -> Worker {
     let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .cooperative_cancellation(true);
     worker.register_workflow("scope-replay", move |ctx, _| {
         let source = source.clone();
         let observed = Arc::clone(&seen);

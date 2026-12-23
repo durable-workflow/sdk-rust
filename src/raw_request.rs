@@ -369,7 +369,7 @@ impl Client {
         let worker_version = request
             .protocol_version
             .clone()
-            .unwrap_or_else(|| self.worker_protocol_version.as_str().to_string());
+            .unwrap_or_else(|| crate::WORKER_PROTOCOL_VERSION.to_string());
         let control_version = request
             .control_plane_version
             .as_deref()

@@ -261,8 +261,6 @@ pub(super) struct SessionActivityTask {
     #[serde(default)]
     pub(super) worker_session: Option<Value>,
     #[serde(skip)]
-    pub(super) hydration_claim: Option<crate::activity_hydration::HydrationClaim>,
-    #[serde(skip)]
     pub(super) activity_lease: Option<Arc<crate::activity_lease::authority::Lease>>,
     #[serde(skip)]
     pub(super) heartbeat_resume: crate::activity_checkpoint::HeartbeatResume,
@@ -278,7 +276,6 @@ pub(super) struct SessionActivityTask {
 
 pub(super) struct ActivityInvocation {
     pub(super) worker_session: Option<WorkerSession>,
-    pub(super) hydration_claim: Option<crate::activity_hydration::HydrationClaim>,
     pub(super) retry_info: crate::ActivityRetryInfo,
     pub(super) heartbeat_resume: crate::activity_checkpoint::HeartbeatResume,
 }
@@ -288,7 +285,6 @@ impl ActivityInvocation {
     pub(super) fn unknown(attempt_number: u64) -> Self {
         Self {
             worker_session: None,
-            hydration_claim: None,
             retry_info: crate::ActivityRetryInfo::new(attempt_number, None),
             heartbeat_resume: Default::default(),
         }
@@ -299,7 +295,6 @@ impl SessionActivityTask {
     pub(super) fn invocation(&self, worker_session: Option<WorkerSession>) -> ActivityInvocation {
         ActivityInvocation {
             worker_session,
-            hydration_claim: self.hydration_claim.clone(),
             retry_info: crate::ActivityRetryInfo::new(
                 self.task.attempt_number,
                 self.retry_policy.clone(),
@@ -341,7 +336,7 @@ impl crate::Worker {
     /// Opt in to remote activity sessions. Sticky execution stays unsupported.
     pub fn worker_sessions(mut self, enabled: bool) -> Self {
         self.client.worker_sessions_enabled = enabled;
-        self.session_registration_confirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self
     }
 
@@ -412,9 +407,7 @@ impl crate::Worker {
 
     pub(super) fn require_session_registration(&self) -> Result<()> {
         if !self.client.worker_sessions_enabled
-            || !self
-                .session_registration_confirmed
-                .load(std::sync::atomic::Ordering::SeqCst)
+            || !self.registered.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(invalid(
                 "register a session-capable worker before acquiring session handles or tasks",

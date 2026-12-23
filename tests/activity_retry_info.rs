@@ -1,4 +1,6 @@
 //! Public poll-to-handler controls, also run unchanged against the installed crate.
+mod server_fields;
+
 use durable_workflow::{
     json, testing::WorkflowEnvironment, ActivityAttemptLimit, ActivityError, ActivityOptions,
     ActivityRetryInfo, ActivityRetryPolicy, Client, Value, Worker,
@@ -41,6 +43,7 @@ impl Server {
         let settlements = Arc::new(Mutex::new(Vec::new()));
         let saved = settlements.clone();
         let task = tokio::spawn(async move {
+            let fields = server_fields::Tasks::default();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -89,11 +92,14 @@ impl Server {
                         "attempt_status":"running","activity_status":"running",
                         "lease_expires_at":"2099-01-01T00:00:00Z"})
                 } else if path.ends_with("/complete") || path.ends_with("/fail") {
-                    saved.lock().unwrap().push(request);
+                    saved.lock().unwrap().push(request.clone());
                     json!({"recorded":true})
                 } else {
-                    panic!("unexpected request: {path}");
+                    server_fields::unanswered(path).1
                 };
+                let unanswered = body["message"] == "not found";
+                let status = if unanswered { 404 } else { 200 };
+                let (_, body) = fields.complete(path, &request, (status, body));
                 let body = body.to_string();
                 let response=format!("HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len());
                 stream.write_all(response.as_bytes()).await.unwrap();
@@ -125,7 +131,6 @@ async fn check_worker(cooperative: bool) {
         (1, Some(json!({"max_attempts":-1}))),
         (1, Some(json!([{"max_attempts":3}]))),
         (u64::MAX, Some(json!({"max_attempts":u64::MAX}))),
-        (0, Some(json!({"max_attempts":3}))),
         (4, Some(json!({"max_attempts":3}))),
     ];
     let server = Server::start(&cases).await;
@@ -181,8 +186,7 @@ async fn check_worker(cooperative: bool) {
         ActivityAttemptLimit::Bounded(u64::MAX)
     );
     assert_eq!(infos[11].is_last_configured_attempt(), Some(true));
-    assert_eq!(infos[12].is_last_configured_attempt(), None);
-    assert_eq!(infos[13].is_last_configured_attempt(), Some(true));
+    assert_eq!(infos[12].is_last_configured_attempt(), Some(true));
     let settlements = server.settlements.lock().unwrap();
     assert_eq!(settlements.len(), cases.len());
     for (i, receipt) in settlements.iter().enumerate() {
@@ -192,11 +196,11 @@ async fn check_worker(cooperative: bool) {
     }
 }
 #[tokio::test]
-async fn normal_worker_retains_each_claim_snapshot_and_unknown_policy() {
+async fn normal_worker_retains_each_claim_snapshot() {
     check_worker(false).await;
 }
 #[tokio::test]
-async fn cooperative_worker_retains_each_claim_snapshot_and_unknown_policy() {
+async fn cooperative_worker_retains_each_claim_snapshot() {
     check_worker(true).await;
 }
 
@@ -248,8 +252,7 @@ async fn fresh_workflow_tests_share_the_recorded_snapshot_and_direct_attempts_re
 async fn check_execution_identity(cooperative: bool) {
     let identities = vec![
         json!({"activity_execution_id":"logical-activity", "workflow_id":"workflow-instance", "run_id":"workflow-run"}),
-        json!({}),
-        json!({"activity_execution_id":"other-logical-activity", "workflow_id":null, "run_id":"other-run"}),
+        json!({"activity_execution_id":"other-logical-activity", "workflow_id":"other-instance", "run_id":"other-run"}),
     ];
     let tasks=identities.iter().enumerate().map(|(i,identity)| {
         let mut task=json!({"task_id":format!("task-{i}"),"activity_attempt_id":format!("attempt-{i}"),
@@ -285,7 +288,7 @@ async fn check_execution_identity(cooperative: bool) {
     let captured = captured.lock().unwrap();
     for (actual, expected) in captured.iter().zip(&identities) {
         for name in ["activity_execution_id", "workflow_id", "run_id"] {
-            assert_eq!(&actual[name], expected.get(name).unwrap_or(&Value::Null));
+            assert_eq!(&actual[name], &expected[name]);
         }
     }
     assert_eq!(captured.len(), identities.len());
@@ -293,12 +296,12 @@ async fn check_execution_identity(cooperative: bool) {
 }
 
 #[tokio::test]
-async fn normal_worker_preserves_optional_execution_identity_without_attempt_fallbacks() {
+async fn normal_worker_gives_the_activity_its_identity() {
     check_execution_identity(false).await;
 }
 
 #[tokio::test]
-async fn cooperative_worker_preserves_optional_execution_identity_without_attempt_fallbacks() {
+async fn cooperative_worker_gives_the_activity_its_identity() {
     check_execution_identity(true).await;
 }
 

@@ -6,8 +6,7 @@
 
 use crate::{
     cancellation_scope::{self, CancellationScopeHistory},
-    cancellation_scope_capability, json, Error, HistoryEvent, QueryContext,
-    QueryTaskExecutionFailure, Result, Value,
+    json, Error, HistoryEvent, QueryContext, QueryTaskExecutionFailure, Result, Value,
 };
 use std::{
     collections::BTreeSet,
@@ -18,14 +17,14 @@ use std::{
 /// What an update handler's context may request. A query's context has none.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpdateScopeRequests {
-    advertised: bool,
+    allowed: bool,
     commands: Arc<Mutex<Vec<Value>>>,
 }
 
 impl UpdateScopeRequests {
-    pub(crate) fn new(advertised: bool) -> Self {
+    pub(crate) fn new(allowed: bool) -> Self {
         Self {
-            advertised,
+            allowed,
             commands: Arc::default(),
         }
     }
@@ -144,8 +143,7 @@ impl QueryContext {
     /// call returns [`Error::CancellationScopeRequested`].
     ///
     /// A query handler gets [`Error::InvalidCooperativeCancellation`]:
-    /// queries stay read-only. Without a Server that advertises
-    /// `cancellation_scopes` version 1 to this cooperative worker, the workflow
+    /// queries stay read-only. Without a cooperative worker, the workflow
     /// task fails with [`Error::CancellationScopeExecutionUnavailable`], whatever
     /// the handler returns, and the Server retries it.
     pub fn request_scope_cancellation(&self, scope_id: &str, reason: Option<&str>) -> Result<()> {
@@ -174,7 +172,7 @@ impl QueryContext {
                 "invalid_scope_cancellation_request: query handlers are read-only; only an update handler can request a scope's cancellation".into(),
             ));
         };
-        if !requests.advertised {
+        if !requests.allowed {
             return Err(
                 self.record_scope_read_failure(Error::CancellationScopeExecutionUnavailable)
             );
@@ -195,7 +193,7 @@ impl QueryContext {
             )));
         }
         let mut command =
-            json!({"type": cancellation_scope_capability::REQUEST_COMMAND, "scope_id": scope_id});
+            json!({"type": cancellation_scope::REQUEST_COMMAND, "scope_id": scope_id});
         if let Some(reason) = reason {
             command["reason"] = json!(reason);
         }

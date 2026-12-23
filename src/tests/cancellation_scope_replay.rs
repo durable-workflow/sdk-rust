@@ -14,9 +14,7 @@ fn group_fixture(name: &str) -> Value {
 
 fn group_worker(cleanup: Arc<AtomicUsize>, nested: bool, changed: &'static str) -> Worker {
     let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .cooperative_cancellation(true);
     worker.register_workflow("scope-replay", move |ctx, _| {
         let cleanup = Arc::clone(&cleanup);
         async move {
@@ -182,9 +180,7 @@ fn cancellation_scope_replay_unqualified_groups_stop_before_factory() {
     ] {
         let invoked = Arc::new(AtomicUsize::new(0));
         let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-            .cooperative_cancellation(true)
-            .candidate_cancellation_scope_authoring(true)
-            .candidate_cancellation_scope_delivery(true);
+            .cooperative_cancellation(true);
         let calls = Arc::clone(&invoked);
         worker.register_workflow("scope-replay", move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -203,9 +199,7 @@ fn cancellation_scope_replay_unqualified_groups_stop_before_factory() {
     for name in ["flat-selection", "flat-signal"] {
         let invoked = Arc::new(AtomicUsize::new(0));
         let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-            .cooperative_cancellation(true)
-            .candidate_cancellation_scope_authoring(true)
-            .candidate_cancellation_scope_delivery(true);
+            .cooperative_cancellation(true);
         let calls = Arc::clone(&invoked);
         worker.register_workflow("scope-replay", move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -379,9 +373,7 @@ fn cancellation_scope_replay_completed_group_preserves_results_and_prepares_next
         "2026-10-04T00:00:03.123456Z",
     );
     let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .cooperative_cancellation(true);
     worker.register_workflow("scope-replay", |ctx, _| async move {
         ctx.cancellation_scope(false, |outer| async move {
             outer
@@ -426,9 +418,7 @@ fn task(value: &Value) -> WorkflowTask {
 
 fn worker(cleanup: Arc<AtomicUsize>, changed_delay: bool) -> Worker {
     let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .cooperative_cancellation(true);
     worker.register_workflow("scope-replay", move |ctx, _| {
             let cleanup = Arc::clone(&cleanup);
             async move {
@@ -635,24 +625,19 @@ fn cancellation_scope_replay_descriptor_change_cannot_enter_cleanup() {
 }
 
 #[test]
-fn cancellation_scope_replay_default_and_incomplete_opt_in_refuse_before_factory() {
-    for (authoring, delivery) in [(false, false), (true, false), (false, true)] {
-        let calls = Arc::new(AtomicUsize::new(0));
-        let observed = Arc::clone(&calls);
-        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-            .cooperative_cancellation(true)
-            .candidate_cancellation_scope_authoring(authoring)
-            .candidate_cancellation_scope_delivery(delivery);
-        worker.register_workflow("scope-replay", move |_, _| {
-            observed.fetch_add(1, Ordering::SeqCst);
-            async { Ok(json!("must-not-enter")) }
-        });
-        assert!(matches!(
-            worker.execute_workflow_task_decision(task(&fixture())),
-            Err(Error::CancellationScopeExecutionUnavailable)
-        ));
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
-    }
+fn cancellation_scope_replay_refuses_before_factory_without_cooperation() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = Arc::clone(&calls);
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
+    worker.register_workflow("scope-replay", move |_, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!("must-not-enter")) }
+    });
+    assert!(matches!(
+        worker.execute_workflow_task_decision(task(&fixture())),
+        Err(Error::CancellationScopeExecutionUnavailable)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]
@@ -666,9 +651,7 @@ fn cancellation_scope_replay_bad_projection_refuses_before_factory() {
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
     let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .cooperative_cancellation(true);
     worker.register_workflow("scope-replay", move |_, _| {
         observed.fetch_add(1, Ordering::SeqCst);
         async { Ok(json!("must-not-enter")) }

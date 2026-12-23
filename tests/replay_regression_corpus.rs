@@ -34,6 +34,7 @@ fn explicit_parallel_workflow(value: Option<&str>) -> bool {
 
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
+mod server_fields;
 
 #[path = "replay_regression_corpus/workflow_logging.rs"]
 mod workflow_logging;
@@ -126,6 +127,7 @@ impl FixtureServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let server_requests = Arc::clone(&requests);
         let thread = thread::spawn(move || {
+            let tasks = server_fields::Tasks::default();
             while !server_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -135,6 +137,7 @@ impl FixtureServer {
                         handle_request(
                             &mut stream,
                             &server_requests,
+                            &tasks,
                             &task,
                             completion_storage_refusals,
                             external.as_ref(),
@@ -198,6 +201,7 @@ const POLL_SERVER_CAPABILITIES: &str = "_corpus_poll_server_capabilities";
 fn handle_request(
     stream: &mut TcpStream,
     requests: &Arc<Mutex<Vec<CapturedRequest>>>,
+    tasks: &server_fields::Tasks,
     task: &Value,
     completion_storage_refusals: u64,
     external: Option<&ExternalInput>,
@@ -375,6 +379,9 @@ fn handle_request(
             json!({"task": null}).to_string()
         }
         "/api/worker/query-tasks/poll" if task.get("query_task_id").is_some() => json!({"task":task}).to_string(),
+        path if path.contains("/status?") && cancellation_scope_queries::query_task(task) => {
+            json!({}).to_string()
+        }
         path if path.starts_with("/api/worker/query-tasks/") && path.contains("/status?") => {
             let mut reply = task.clone();
             reply["can_continue"] = json!(false);
@@ -405,6 +412,13 @@ fn handle_request(
         "404 Not Found"
     } else {
         "200 OK"
+    };
+    let body = match serde_json::from_str(&body) {
+        Ok(reply) if status == "200 OK" => {
+            let (_, reply) = tasks.complete(&path, &registration, (200, reply));
+            reply.to_string()
+        }
+        _ => body,
     };
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -702,9 +716,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
-            | "corpus.nexus-legacy-json-number"
-            | "corpus.nexus-unadvertised-uncaught"
-            | "corpus.nexus-unadvertised-caught"
             | "corpus.schedule-origin-window"
             | "corpus.nexus-cancellation"
             | "corpus.run-closed-selection"
@@ -946,38 +957,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "corpus.nexus-result" => {
             worker.register_workflow(workflow_type, |ctx, _| async move {
                 ctx.call_nexus_service("endpoint", "service", "operation", json!(["world"]))
-                    .await?
-                    .result
-                    .deserialize::<Value>()
-            });
-        }
-        "corpus.nexus-unadvertised-uncaught" => {
-            // sdk-rust#522: a Server without start_service_operation.
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.call_nexus_service("billing", "invoices", "create", json!({"invoice": 42}))
-                    .await?
-                    .result
-                    .deserialize::<Value>()
-            });
-        }
-        "corpus.nexus-unadvertised-caught" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                match ctx
-                    .call_nexus_service("billing", "invoices", "create", json!({"invoice": 42}))
-                    .await
-                {
-                    Err(Error::ServiceOperationsUnavailable) => {
-                        ctx.sleep(Duration::from_secs(1)).await?;
-                        Ok(json!("fallback"))
-                    }
-                    Ok(reply) => reply.result.deserialize::<Value>(),
-                    Err(error) => Err(error),
-                }
-            });
-        }
-        "corpus.nexus-legacy-json-number" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.call_nexus_service("endpoint", "service", "operation", json!([0]))
                     .await?
                     .result
                     .deserialize::<Value>()

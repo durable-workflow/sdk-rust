@@ -479,7 +479,6 @@ async fn managed_worker_reports_the_fault_on_the_fenced_failure_route() {
             3,
             Some("run-selected-timeout"),
             decision,
-            false,
             None,
         )
         .await

@@ -121,10 +121,11 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
+            let tasks = crate::tests::server_fields::Tasks::default();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
-                while !bytes.windows(4).any(|b| b == b"\r\n\r\n") {
+                while !crate::tests::mock_request_is_complete(&bytes) {
                     let mut buffer = [0; 4096];
                     let n = stream.read(&mut buffer).await.unwrap();
                     if n == 0 {
@@ -135,7 +136,10 @@ impl Server {
                 let text = String::from_utf8_lossy(&bytes);
                 let path = text.split_whitespace().nth(1).unwrap();
                 if let Some((status, body)) = handler(path) {
-                    let body = body.to_string();
+                    let request = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                    let status = status.to_string();
+                    let (_, body) =
+                        tasks.complete(path, "default", request, &status, &body.to_string());
                     let response=format!("HTTP/1.1 {status} fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len());
                     stream.write_all(response.as_bytes()).await.unwrap();
                     stream.shutdown().await.unwrap();
@@ -423,24 +427,8 @@ async fn prometheus_adapter_exports_actual_request_counter_and_histogram() {
 }
 
 #[test]
-fn ready_age_requires_an_advertised_bounded_integer_and_preserves_real_zero() {
-    for (wire, expected) in [
-        (json!({"task":{"ready_age_ms":100}}), None),
-        (
-            json!({"server_capabilities":{"claimed_task_ready_age":false},"task":{"ready_age_ms":100}}),
-            None,
-        ),
-        (
-            json!({"server_capabilities":{"claimed_task_ready_age":"true"},"task":{"ready_age_ms":100}}),
-            None,
-        ),
-        (
-            json!({"server_capabilities":{"claimed_task_ready_age":true},"task":null}),
-            None,
-        ),
-    ] {
-        assert_eq!(ready_age_from_poll(&wire), expected);
-    }
+fn ready_age_is_a_bounded_integer_and_keeps_a_real_zero() {
+    assert_eq!(ready_age_from_poll(&json!({"task":null})), None);
     for (value, expected) in [
         (json!(0), Some(0.0)),
         (json!(1250), Some(1.25)),
@@ -453,7 +441,7 @@ fn ready_age_requires_an_advertised_bounded_integer_and_preserves_real_zero() {
         (Value::Null, None),
         (json!({}), None),
     ] {
-        let wire = json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"ready_age_ms":value}});
+        let wire = json!({"task":{"ready_age_ms":value}});
         assert_eq!(ready_age_from_poll(&wire), expected, "{value}");
     }
 }

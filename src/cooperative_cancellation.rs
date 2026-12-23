@@ -21,11 +21,10 @@ fn scope_child_completion_pending(error: &Error) -> bool {
 
 pub(super) fn assert_cancellation_scope_replay_supported(
     events: &[HistoryEvent],
-    allow_authoring: bool,
-    allow_delivery: bool,
+    allowed: bool,
 ) -> Result<()> {
-    if allow_delivery && !allow_authoring {
-        return Err(Error::CancellationScopeExecutionUnavailable);
+    if allowed {
+        return Ok(());
     }
     for event in events {
         let scope_marker = matches!(
@@ -47,10 +46,7 @@ pub(super) fn assert_cancellation_scope_replay_supported(
                     .get("cancellation_scope_id")
                     .is_some_and(|scope| scope.as_str() != Some("root"))
             });
-        if (scope_marker && !allow_delivery)
-            || (!allow_authoring
-                && (event.event_type == "CancellationScopeOpened" || scoped_membership))
-        {
+        if scope_marker || scoped_membership || event.event_type == "CancellationScopeOpened" {
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
     }
@@ -254,7 +250,7 @@ fn scope_prefix_command(command: &Value) -> bool {
             | "continue_as_new"
             | "cancel_selection_operation"
             | "signal_external_workflow"
-            | cancellation_scope_capability::REQUEST_COMMAND
+            | cancellation_scope::REQUEST_COMMAND
     ) && !(kind == "start_child_workflow" && command["await"] == "started")
 }
 
@@ -410,7 +406,6 @@ impl CooperativeTrackedClaim {
         &mut self,
         refreshed: tracked_history::TrackedWorkflowTaskHistory,
         declared: &BTreeSet<String>,
-        flag_reader: bool,
     ) -> Result<workflow_turn_replay::Replay> {
         if refreshed.events.len() < self.history.events.len()
             || refreshed
@@ -444,7 +439,7 @@ impl CooperativeTrackedClaim {
                 "retained checkpoint changed the verified workflow history",
             ));
         }
-        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared, flag_reader)?;
+        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared)?;
         self.history = refreshed;
         Ok(replay)
     }
@@ -1619,29 +1614,6 @@ impl WorkflowContext {
     }
 }
 
-pub(super) fn supports_protocol(version: &str) -> bool {
-    let Some((major, minor)) = version.split_once('.') else {
-        return false;
-    };
-    major == "1"
-        && !minor.is_empty()
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.parse::<u64>().is_ok_and(|minor| minor >= 20)
-}
-
-fn require_discovery(info: &Value) -> Result<()> {
-    let protocol = &info["worker_protocol"];
-    if protocol["server_capabilities"]["cooperative_cancellation"].as_bool() != Some(true)
-        || !protocol["version"].as_str().is_some_and(supports_protocol)
-    {
-        return Err(Error::CooperativeCancellationUnavailable(
-            "runtime discovery must explicitly advertise support and compatible protocol 1.20"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
 fn acknowledgment(
     value: &Value,
     workflow_id: &str,
@@ -2322,17 +2294,8 @@ impl Client {
             ));
         }
 
-        // Bound discovery, mutation and any storage retry by one total budget.
+        // Bound the mutation and any storage retry by one total budget.
         tokio::time::timeout(CONTROL_BUDGET, async {
-            let info: Value = self
-                .request_json(
-                    reqwest::Method::GET,
-                    "/cluster/info",
-                    RequestProtocol::ControlPlane,
-                    Option::<&Value>::None,
-                )
-                .await?;
-            require_discovery(&info)?;
             let response: Value = self
                 .request_json(
                     reqwest::Method::POST,
@@ -2518,7 +2481,6 @@ impl Worker {
     ) -> Result<AvroValue> {
         let worker_session::ActivityInvocation {
             worker_session,
-            hydration_claim,
             retry_info,
             heartbeat_resume,
         } = invocation;
@@ -2546,9 +2508,6 @@ impl Worker {
             local_heartbeats: None,
             worker_session,
         };
-        if let Some(claim) = &hydration_claim {
-            claim.confirm(&self.client).await?;
-        }
         guard.boundary()?;
         *callback_started = true;
         #[cfg(feature = "telemetry")]
@@ -2603,8 +2562,6 @@ impl Worker {
         if response.outcome.should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
-        let memo_updates_supported =
-            runtime_supports_workflow_memo_updates(response.server_capabilities.as_ref());
         self.observe_workflow_poll_capabilities(response.server_capabilities.as_ref());
         let Some(claim) = response.task else {
             return Ok(ManagedPollOutcome::Idle);
@@ -2642,7 +2599,6 @@ impl Worker {
                     workflow_turn_replay::Replay::from_claim(
                         &tracked.history,
                         &registration.declared,
-                        registration.flag_reader,
                     )
                 })
                 .transpose();
@@ -2755,7 +2711,6 @@ impl Worker {
                     claim.task.workflow_task_attempt,
                     claim.task.run_id.as_deref(),
                     decision,
-                    memo_updates_supported,
                     claim.sticky_snapshot.clone(),
                 )
                 .await;
@@ -2928,13 +2883,6 @@ impl Worker {
                 decision.cancellation_delivery = None;
                 return Ok(Some(decision));
             }
-            if intent.call_kind == CancellationCallKind::ServiceOperation
-                && !self.nexus_registration_confirmed.load(Ordering::SeqCst)
-            {
-                return Err(Error::CooperativeCancellationUnavailable(
-                    "nexus_cooperative_cancellation_not_supported: new delivery requires confirmed Nexus registration".into(),
-                ));
-            }
             let delivery_error = match self
                 .client
                 .deliver_workflow_cancellation(&claim.task, intent)
@@ -3024,11 +2972,8 @@ impl Worker {
                 let registration = registration.ok_or_else(|| {
                     invalid("tracked workflow claim requires acknowledged protocol 1.24")
                 })?;
-                self.tracked_replay = Some(Arc::new(tracked.advance(
-                    history,
-                    &registration.declared,
-                    registration.flag_reader,
-                )?));
+                self.tracked_replay =
+                    Some(Arc::new(tracked.advance(history, &registration.declared)?));
                 tracked.history.events.clone()
             }
             (None, None) => legacy(),

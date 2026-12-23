@@ -777,12 +777,7 @@ impl Lease {
         queue: &str,
         times: crate::PollTimes,
     ) -> Result<Option<Arc<Self>>> {
-        client.observe_worker_activity_lease_capabilities(&wire["server_capabilities"]);
-        if wire["task"].is_null()
-            || !client
-                .activity_lease_renewal_supported
-                .load(Ordering::SeqCst)
-        {
+        if wire["task"].is_null() {
             return Ok(None);
         }
         let authority = Arc::new(Authority::delivery(

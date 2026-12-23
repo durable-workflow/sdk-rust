@@ -1,5 +1,4 @@
 use super::*;
-use crate::cancellation_scope_capability::ScopeCapability;
 
 const OPEN_BUDGET: Duration = Duration::from_secs(5);
 const MAX_SCOPE_SEQUENCE: u64 = i64::MAX as u64;
@@ -245,6 +244,9 @@ impl CancellationScopeHistory {
     }
 }
 
+/// The workflow-task command that requests a scope's cancellation.
+pub(crate) const REQUEST_COMMAND: &str = "request_scope_cancellation";
+
 #[derive(Clone, Debug)]
 pub(super) struct CancellationScopeOpening {
     pub sequence: u64,
@@ -259,7 +261,7 @@ impl WorkflowContext {
         state: &mut WorkflowState,
         cursor: usize,
     ) -> Result<()> {
-        if !state.allow_cancellation_scope_authoring {
+        if !state.scopes_allowed {
             return Ok(());
         }
         if let Some(replay) = &mut state.scope_delivery {
@@ -318,7 +320,7 @@ impl WorkflowContext {
             return Ok(());
         }
         self.end_step_after_delivery(state)?;
-        if let Err(error) = admit_member(member, command, state.cancellation_scopes.as_ref()) {
+        if let Err(error) = admit_member(member) {
             state.refuse_step(error);
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
@@ -331,15 +333,13 @@ impl WorkflowContext {
 
     /// Open a cancellation scope, then run `body` with a context in it.
     ///
-    /// Activities, timers, child workflows and (on Native 3.63.0 and later)
-    /// signal and condition waits started from the body's context belong to
+    /// Activities, timers, child workflows, signal and condition waits started from the body's context belong to
     /// the scope, also when they are awaited later. Inside the body,
     /// [`WorkflowContext::current_cancellation_scope`] returns a handle that can
     /// [`CancellationScope::cancel`] it. With `shield_parent` the scope is
     /// outside the propagation of its parent's cancellation, for cleanup.
     ///
-    /// Needs a cooperative worker ([`Worker::cooperative_cancellation`]) and a
-    /// Server with version 1 of `server_capabilities.cancellation_scopes`.
+    /// Needs a cooperative worker ([`Worker::cooperative_cancellation`]).
     /// Otherwise the workflow task fails with
     /// [`Error::CancellationScopeExecutionUnavailable`], which the workflow's code
     /// doesn't get. The Server retries the task, and a worker that supports
@@ -421,91 +421,14 @@ where
     }
 }
 
-/// Native's scope member rules: refuse what `cancellation_scopes` version 1
-/// does not admit before anything is sent.
-fn admit_member(
-    member: ScopeMember,
-    command: &serde_json::Map<String, Value>,
-    capability: Option<&ScopeCapability>,
-) -> Result<()> {
-    let refused = |detail: &str| Err(Error::CancellationScopeMemberRefused(detail.into()));
-    match member {
-        ScopeMember::LocalActivity => {
-            return refused(
-                "a local activity can't run in a cancellation scope; call it outside the scope or use a remote activity",
-            );
-        }
-        // Native 3.63.0 lists both waits as members (Server #1808).
-        ScopeMember::SignalWait => {
-            if !capability.is_some_and(|capability| capability.admits_member("signal_wait")) {
-                return Err(wait_refusal(member));
-            }
-        }
-        ScopeMember::ConditionWait => {
-            if !capability.is_some_and(|capability| capability.admits_member("condition_wait")) {
-                return Err(wait_refusal(member));
-            }
-        }
-        ScopeMember::Activity => {
-            let policy = command
-                .get("cancellation_policy")
-                .and_then(Value::as_str)
-                .unwrap_or("try_cancel");
-            // Native 3.67.0 lists abandon (Server #1808). Earlier Servers
-            // refuse a scoped abandon activity.
-            if policy == "abandon"
-                && !capability.is_some_and(|capability| capability.admits_activity_policy(policy))
-            {
-                return refused(
-                    "a scoped activity uses CancellationPolicy::Abandon only when the Server lists abandon in cancellation_scopes.activity_cancellation_policies (Native 3.67.0 and later); use TryCancel or WaitCancellationCompleted, or start the activity outside the scope",
-                );
-            }
-            if let Some(capability) = capability {
-                if !capability.admits_member("activity")
-                    || !capability.admits_activity_policy(policy)
-                {
-                    return refused(&format!(
-                        "the Server's cancellation_scopes does not admit a scoped activity with policy {policy}"
-                    ));
-                }
-            }
-        }
-        ScopeMember::Timer => {
-            if capability.is_some_and(|capability| !capability.admits_member("timer")) {
-                return refused("the Server's cancellation_scopes does not admit a scoped timer");
-            }
-        }
-        ScopeMember::ChildWorkflow => {
-            // Only Native's advertised scopes run scoped children.
-            let Some(capability) = capability else {
-                return Err(Error::CancellationScopeExecutionUnavailable);
-            };
-            let policy = command
-                .get("cancellation_policy")
-                .and_then(Value::as_str)
-                .unwrap_or("abandon");
-            if !capability.admits_member("child_workflow")
-                || !capability.admits_child_policy(policy)
-            {
-                return refused(&format!(
-                    "the Server's cancellation_scopes does not admit a scoped child workflow with policy {policy}"
-                ));
-            }
-        }
+/// A local activity runs in the worker, so the Server can't cancel it with a scope.
+fn admit_member(member: ScopeMember) -> Result<()> {
+    if matches!(member, ScopeMember::LocalActivity) {
+        return Err(Error::CancellationScopeMemberRefused(
+            "a local activity can't run in a cancellation scope; call it outside the scope or use a remote activity".into(),
+        ));
     }
     Ok(())
-}
-
-/// The refusal of a signal or condition wait in a scope, on a Server whose
-/// `cancellation_scopes` does not list it as a member.
-pub(super) fn wait_refusal(member: ScopeMember) -> Error {
-    let (wait, kind, outside) = match member {
-        ScopeMember::SignalWait => ("signal wait", "signal_wait", "signal"),
-        _ => ("condition wait", "condition_wait", "condition"),
-    };
-    Error::CancellationScopeMemberRefused(format!(
-        "a {wait} joins a cancellation scope only when the Server lists {kind} in cancellation_scopes.member_kinds (Native 3.63.0 and later); wait for the {outside} outside the scope"
-    ))
 }
 
 /// The scope kinds a command can join, for Native's member refusals.
@@ -519,11 +442,10 @@ pub(super) enum ScopeMember {
     ConditionWait,
 }
 
-/// A durable cancellation scope (Server #1800, `cancellation_scopes` version 1).
+/// A durable cancellation scope (Server #1800).
 ///
 /// Work started from [`CancellationScope::context`] joins the scope:
-/// activities, timers, child workflows and, when the Server lists them as
-/// members (Native 3.63.0 and later), signal and condition waits.
+/// activities, timers, child workflows, and signal and condition waits.
 /// [`CancellationScope::cancel`] requests the scope's cancellation. The
 /// request is recorded when the workflow task completes. The Server then
 /// fences the scope's activities, timers and open waits, and asks its child
@@ -591,7 +513,7 @@ impl CancellationScope {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if state.cancellation_scopes.is_none() {
+        if !state.scopes_allowed {
             state.refuse_step(Error::CancellationScopeExecutionUnavailable);
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
@@ -616,8 +538,7 @@ impl CancellationScope {
                 other => Err(command_mismatch(&other, "scope cancellation request")),
             };
         }
-        let mut command =
-            json!({"type": cancellation_scope_capability::REQUEST_COMMAND, "scope_id": scope_id});
+        let mut command = json!({"type": REQUEST_COMMAND, "scope_id": scope_id});
         if let Some(reason) = reason {
             command["reason"] = json!(reason);
         }
@@ -718,7 +639,7 @@ impl Future for ScopeOpeningCall {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
-        if !state.allow_cancellation_scope_authoring {
+        if !state.scopes_allowed {
             state.refuse_step(Error::CancellationScopeExecutionUnavailable);
             return state.end_step(Error::CancellationScopeExecutionUnavailable);
         }
@@ -1045,102 +966,25 @@ impl Client {
 mod tests {
     use super::*;
 
-    fn command(policy: Option<&str>) -> serde_json::Map<String, Value> {
-        let mut command = serde_json::Map::new();
-        if let Some(policy) = policy {
-            command.insert("cancellation_policy".into(), json!(policy));
-        }
-        command
-    }
-
-    fn refusal(member: ScopeMember, policy: Option<&str>) -> String {
-        match admit_member(
-            member,
-            &command(policy),
-            Some(&ScopeCapability::native_v1()),
-        ) {
-            Err(Error::CancellationScopeMemberRefused(detail)) => detail,
-            other => panic!("{member:?} with {policy:?} was not refused: {other:?}"),
-        }
-    }
-
     #[test]
-    fn native_scopes_admit_activities_timers_and_children() {
-        let native = ScopeCapability::native_v1();
-        for (member, policy) in [
-            (ScopeMember::Activity, None),
-            (ScopeMember::Activity, Some("try_cancel")),
-            (ScopeMember::Activity, Some("wait_cancellation_completed")),
-            // Native 3.67.0 lists abandon for scoped activities (Server #1808).
-            (ScopeMember::Activity, Some("abandon")),
-            (ScopeMember::Timer, None),
-            (ScopeMember::ChildWorkflow, None),
-            (ScopeMember::ChildWorkflow, Some("try_cancel")),
-            (
-                ScopeMember::ChildWorkflow,
-                Some("wait_cancellation_completed"),
-            ),
-            (ScopeMember::ChildWorkflow, Some("abandon")),
-            // Native 3.63.0 lists both waits (Server #1808).
-            (ScopeMember::SignalWait, None),
-            (ScopeMember::ConditionWait, None),
-        ] {
-            admit_member(member, &command(policy), Some(&native))
-                .unwrap_or_else(|error| panic!("{member:?} {policy:?}: {error}"));
-        }
-    }
-
-    #[test]
-    fn waits_local_activities_and_abandoned_activities_are_refused() {
-        // A Server before Native 3.63.0 lists no wait member.
-        let earlier = ScopeCapability::native_v1().without_wait_members();
-        for (member, kind) in [
-            (ScopeMember::SignalWait, "signal_wait"),
-            (ScopeMember::ConditionWait, "condition_wait"),
-        ] {
-            assert!(matches!(
-                admit_member(member, &command(None), Some(&earlier)),
-                Err(Error::CancellationScopeMemberRefused(detail)) if detail.contains(kind)
-            ));
-        }
-        assert!(refusal(ScopeMember::LocalActivity, None).contains("local activity"));
-        // A Server before Native 3.67.0 does not list abandon.
-        let earlier = ScopeCapability::native_v1().without_scoped_abandon();
-        assert!(matches!(
-            admit_member(ScopeMember::Activity, &command(Some("abandon")), Some(&earlier)),
-            Err(Error::CancellationScopeMemberRefused(detail))
-                if detail.contains("Abandon") && detail.contains("activity_cancellation_policies")
-        ));
-        admit_member(
+    fn a_scope_takes_every_member_but_a_local_activity() {
+        for member in [
             ScopeMember::Activity,
-            &command(Some("try_cancel")),
-            Some(&earlier),
-        )
-        .expect("try_cancel stays admitted");
-        // Without the capability the same members are still refused.
-        assert!(matches!(
-            admit_member(ScopeMember::SignalWait, &command(None), None),
-            Err(Error::CancellationScopeMemberRefused(_))
-        ));
-        assert!(matches!(
-            admit_member(ScopeMember::Activity, &command(Some("abandon")), None),
-            Err(Error::CancellationScopeMemberRefused(detail)) if detail.contains("Abandon")
-        ));
-        let error = Error::CancellationScopeMemberRefused("detail".into());
+            ScopeMember::Timer,
+            ScopeMember::ChildWorkflow,
+            ScopeMember::SignalWait,
+            ScopeMember::ConditionWait,
+        ] {
+            admit_member(member).unwrap_or_else(|error| panic!("{member:?}: {error}"));
+        }
+        let error = admit_member(ScopeMember::LocalActivity).unwrap_err();
+        assert!(
+            matches!(&error, Error::CancellationScopeMemberRefused(detail)
+            if detail.contains("local activity"))
+        );
         assert!(error
             .to_string()
             .starts_with("cancellation_scope_member_not_supported: "));
-    }
-
-    #[test]
-    fn a_scoped_child_needs_the_advertised_capability() {
-        assert!(matches!(
-            admit_member(ScopeMember::ChildWorkflow, &command(None), None),
-            Err(Error::CancellationScopeExecutionUnavailable)
-        ));
-        let unsupported = Error::CancellationScopeExecutionUnavailable.to_string();
-        assert!(unsupported.starts_with("cancellation_scope_execution_not_supported: Rust worker"));
-        assert!(unsupported.contains("server_capabilities.cancellation_scopes version 1"));
     }
 
     #[test]

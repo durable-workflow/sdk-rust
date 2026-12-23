@@ -104,6 +104,10 @@ progress before a crash can be missing, so an item may be processed twice. The
 [batch example](https://github.com/durable-workflow/sdk-rust/blob/main/examples/CHECKPOINTED_BATCH.md)
 shows how to deal with that.
 
+If the workflow was cancelled or the attempt timed out, `heartbeat` returns an error. Pass it
+on with `?`. The worker stops the activity at its next `.await`, so clean up in a `Drop`
+implementation.
+
 ## Code that blocks
 
 Activities run on Tokio. Run blocking code and long calculations with

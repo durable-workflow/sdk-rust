@@ -191,7 +191,6 @@ impl WorkflowHistory {
             self.events(),
             &observation,
             &declared,
-            true,
         )?;
         self.task
             .history_events

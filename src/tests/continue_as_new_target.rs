@@ -172,39 +172,10 @@ async fn continue_as_new_ambiguous_conflict_has_no_failure_report() {
 }
 
 #[tokio::test]
-async fn continue_as_new_requires_a_matching_registration_for_each_explicit_target() {
-    for case in [
-        "legacy",
-        "wrong-queue",
-        "missing-capability",
-        "wrong-capability-type",
-        "wrong-major",
-    ] {
-        let (server, client) = client(case);
-        let worker = worker(client, Some(ContinueAsNewTarget::Inherited));
-        worker.register().await.unwrap();
-        assert!(matches!(
-            worker.run_once().await,
-            Err(Error::ContinueAsNewTargetUnsupported)
-        ));
-        assert_eq!(server.request_count(&format!("/{case}{COMPLETE}")), 0);
-        assert_eq!(server.request_count(&format!("/{case}{FAIL}")), 0);
-    }
-}
-
-#[tokio::test]
-async fn continue_as_new_direct_reports_cannot_reuse_a_deregistered_or_replaced_announcement() {
+async fn continue_as_new_direct_reports_refuse_an_unknown_target() {
     let (server, client) = client("replace");
-    let worker = worker(client.clone(), None);
-    worker.register().await.unwrap();
     let promoted = json!({"type":"continue_as_new", "target_build":"promoted",
         "arguments":encode_value_envelope(&json!([]), DEFAULT_CODEC).unwrap()});
-    assert!(matches!(
-        client
-            .complete_workflow_task(TASK, "another-worker", 1, vec![promoted.clone()])
-            .await,
-        Err(Error::ContinueAsNewTargetUnsupported)
-    ));
     for invalid in [
         Value::Null,
         json!(true),
@@ -222,16 +193,6 @@ async fn continue_as_new_direct_reports_cannot_reuse_a_deregistered_or_replaced_
             Err(Error::InvalidContinueAsNewTarget)
         ));
     }
-    assert!(client.worker_supports_continue_as_new_target(WORKER));
-    client.deregister_worker_registration(WORKER).await.unwrap();
-    assert!(!client.worker_supports_continue_as_new_target(WORKER));
-    worker.register().await.unwrap();
-    assert!(matches!(
-        client
-            .complete_workflow_task(TASK, WORKER, 1, vec![promoted])
-            .await,
-        Err(Error::ContinueAsNewTargetUnsupported)
-    ));
     assert!(server
         .captured_paths()
         .iter()
@@ -239,18 +200,16 @@ async fn continue_as_new_direct_reports_cannot_reuse_a_deregistered_or_replaced_
 }
 
 #[tokio::test]
-async fn continue_as_new_default_omits_target_in_both_protocols() {
-    for (case, protocol) in [("legacy", "1.20"), ("supported", "1.21")] {
-        let (server, client) = client(case);
-        let worker = worker(client, None);
-        worker.register().await.unwrap();
-        assert_eq!(worker.run_once().await.unwrap(), 1);
-        let path = format!("/{case}{COMPLETE}");
-        assert_eq!(server.worker_protocol_for(&path).as_deref(), Some(protocol));
-        assert!(server.request_body(&path)["commands"][0]
+async fn continue_as_new_default_omits_target() {
+    let (server, client) = client("supported");
+    let worker = worker(client, None);
+    worker.register().await.unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(
+        server.request_body(&format!("/supported{COMPLETE}"))["commands"][0]
             .get("target_build")
-            .is_none());
-    }
+            .is_none()
+    );
 }
 
 #[tokio::test]

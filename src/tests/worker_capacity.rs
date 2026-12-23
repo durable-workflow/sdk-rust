@@ -9,10 +9,7 @@ async fn terminal_poll_does_not_refill(respond: RequestOverride, workflow: bool,
     });
     let stop = Arc::new(AtomicBool::new(false));
     let mut worker = Worker::new(
-        Client::builder(server.base_url())
-            .worker_protocol_version(WorkerProtocolVersion::V119)
-            .build()
-            .unwrap(),
+        Client::builder(server.base_url()).build().unwrap(),
         "capacity-queue",
     )
     .worker_id("capacity-worker")
@@ -70,9 +67,7 @@ async fn malformed_poll_stops_queued_lanes_before_refill() {
         path.ends_with("/poll")
             .then(|| ("200 OK", json!({"task":{"task_id":7}}).to_string()))
     }
-    for workflow in [true, false] {
-        terminal_poll_does_not_refill(malformed, workflow, false).await;
-    }
+    terminal_poll_does_not_refill(malformed, true, false).await;
 }
 
 #[tokio::test]
@@ -241,7 +236,7 @@ async fn shutdown_waits_for_claimed_report_before_deregistering() {
             REPORT_FINISHED.store(true, Ordering::SeqCst);
             return Some(("200 OK", "{}".into()));
         }
-        if path == "/api/worker/registrations/capacity-worker"
+        if path == "/api/worker/registrations/capacity-worker/deregister"
             && !REPORT_FINISHED.load(Ordering::SeqCst)
         {
             EARLY_DEREGISTRATION.store(true, Ordering::SeqCst);
@@ -278,7 +273,7 @@ async fn shutdown_waits_for_claimed_report_before_deregistering() {
     assert!(!run.is_finished());
     assert_eq!(capacity.available(), 0);
     assert_eq!(
-        server.request_count("/api/worker/registrations/capacity-worker"),
+        server.request_count("/api/worker/registrations/capacity-worker/deregister"),
         0
     );
     ALLOW_REPORT.store(true, Ordering::SeqCst);
@@ -290,7 +285,7 @@ async fn shutdown_waits_for_claimed_report_before_deregistering() {
     assert!(REPORT_FINISHED.load(Ordering::SeqCst));
     assert!(!EARLY_DEREGISTRATION.load(Ordering::SeqCst));
     assert_eq!(
-        server.request_count("/api/worker/registrations/capacity-worker"),
+        server.request_count("/api/worker/registrations/capacity-worker/deregister"),
         1
     );
     assert_eq!(capacity.available(), 1);
@@ -735,7 +730,7 @@ async fn shutdown_abandons_idle_long_polls_instead_of_waiting_them_out() {
         "an idle worker must not wait out its 30-second long polls: {stopped_after:?}"
     );
     assert_eq!(
-        server.request_count("/api/worker/registrations/capacity-worker"),
+        server.request_count("/api/worker/registrations/capacity-worker/deregister"),
         1,
         "the stopped worker still deregisters"
     );

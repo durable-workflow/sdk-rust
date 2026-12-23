@@ -134,7 +134,7 @@ async fn completion_carries_the_confirmation_only_when_one_was_made() {
     ]);
     decision.condition_resolution_confirmation = Some(WAIT.into());
     worker
-        .settle_workflow_task_decision("task-a", "owner", 1, None, Ok(decision), false, None)
+        .settle_workflow_task_decision("task-a", "owner", 1, None, Ok(decision), None)
         .await
         .unwrap();
     let body = server.request_body("/api/worker/workflow-tasks/task-a/complete");
@@ -190,7 +190,7 @@ async fn bare_confirmation_completes_or_falls_back_to_waiting() {
         let mut decision = WorkflowTaskDecision::without_message_streams(Vec::new());
         decision.condition_resolution_confirmation = Some(WAIT.into());
         worker
-            .settle_workflow_task_decision("task-bare", "owner", 1, None, Ok(decision), false, None)
+            .settle_workflow_task_decision("task-bare", "owner", 1, None, Ok(decision), None)
             .await
             .unwrap();
         let body = server.request_body("/api/worker/workflow-tasks/task-bare/complete");
@@ -256,7 +256,7 @@ async fn resolution_clock_refusals_abandon_only_the_claim() {
         ]);
         decision.condition_resolution_confirmation = confirmation.map(str::to_owned);
         let outcome = worker
-            .settle_workflow_task_decision(task, "owner", 1, None, Ok(decision), false, None)
+            .settle_workflow_task_decision(task, "owner", 1, None, Ok(decision), None)
             .await
             .unwrap();
         assert!(matches!(outcome, ManagedPollOutcome::Handled), "{task}");

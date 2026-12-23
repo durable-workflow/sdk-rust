@@ -234,7 +234,6 @@ impl Worker {
         accepted: Result<T>,
     ) -> Result<T> {
         let error = match accepted {
-            Err(error) if crate::activity_hydration::stopped(&error) => return Err(error),
             // Here it says that the delivery or its grant is not valid.
             Err(error @ Error::WorkerLoop(_)) if self.run_stop.is_some() => error,
             Err(error)

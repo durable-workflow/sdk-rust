@@ -78,7 +78,6 @@ async fn settle(worker: &Worker, task: WorkflowTask) {
             3,
             Some("run-selected-timeout"),
             decision,
-            false,
             None,
         )
         .await

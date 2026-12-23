@@ -217,11 +217,11 @@ fn without_scopes_the_exports_are_refused_before_workflow_code_runs() {
     for name in ["held", "update", "after", "elsewhere", "open"] {
         let fixture = fixture(name);
         let history = WorkflowHistory::from_export(export(&fixture)).unwrap();
-        let error = WorkflowEnvironment::from_worker(worker(&fixture))
-            .cancellation_scopes_supported(false)
-            .replay(&history)
-            .unwrap_err()
-            .to_string();
+        let error =
+            WorkflowEnvironment::from_worker(worker(&fixture).cooperative_cancellation(false))
+                .replay(&history)
+                .unwrap_err()
+                .to_string();
         assert!(
             error.starts_with("cancellation_scope_execution_not_supported:"),
             "{name}: {error}"

@@ -42,9 +42,7 @@ where
 {
     let client = Client::new("http://unused.invalid").unwrap();
     let mut worker = Worker::new(client, "late-7957201-b").cooperative_cancellation(true);
-    worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-    *worker.cancellation_scopes.lock().unwrap() =
-        Some(cancellation_scope_capability::ScopeCapability::native_v1());
+    worker.registered = Arc::new(AtomicBool::new(true));
     worker.register_workflow("late", move |ctx, _| {
         let after = after.clone();
         async move {
@@ -234,9 +232,7 @@ fn a_refused_step_fails_the_task_and_not_the_workflow() {
         let client = Client::new("http://unused.invalid").unwrap();
         let mut worker = Worker::new(client, "queue").cooperative_cancellation(scopes);
         if scopes {
-            worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-            *worker.cancellation_scopes.lock().unwrap() =
-                Some(cancellation_scope_capability::ScopeCapability::native_v1());
+            worker.registered = Arc::new(AtomicBool::new(true));
         }
         worker.register_workflow("refused", move |ctx, _| {
             let noted = Arc::clone(&noted);

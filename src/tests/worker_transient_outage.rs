@@ -372,6 +372,7 @@ fn outage_backoff_uses_full_jitter_up_to_four_seconds() {
 }
 
 const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
+const RENEW: &str = "/api/worker/activity-tasks/retry-task/renew-lease";
 const COMPLETE: &str = "/api/worker/activity-tasks/retry-task/complete";
 
 fn stamp(after: Duration) -> String {
@@ -446,7 +447,7 @@ fn never_delivered(path: &str, _body: &str, number: usize) -> Option<(&'static s
     match (path, number) {
         (ACTIVITY_POLL, 1) => Some(("200 OK", activity_delivery(Duration::from_millis(400)))),
         (ACTIVITY_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
-        (COMPLETE, _) => Some(storage_unavailable()),
+        (COMPLETE | RENEW, _) => Some(storage_unavailable()),
         _ => None,
     }
 }
@@ -628,7 +629,7 @@ async fn startup_cluster_info_failures_are_waited_out() {
         drop_request: Some(refused_second),
         ..MockWorkerBehavior::default()
     });
-    let mut worker = worker(&server).require_query_task_authority(true);
+    let mut worker = worker(&server);
     worker.register_query("counter", "current", |_ctx, _args| async move {
         Ok(Value::Null)
     });
@@ -680,7 +681,7 @@ async fn run_time_cluster_info_failures_are_waited_out() {
         .await
         .expect("the completion must get past the outage")
         .expect("a cluster-info outage must not stop the worker");
-    assert_eq!(server.request_count(CLUSTER_INFO), 3);
+    assert_eq!(server.request_count(CLUSTER_INFO), 4);
     assert_eq!(server.request_count(COMPLETE), 1);
 }
 
@@ -1085,7 +1086,10 @@ fn completion_failover(path: &str, _body: &str, number: usize) -> Option<(&'stat
         )),
         (WORKFLOW_COMPLETE, 2) => Some((unavailable_until_two_seconds_from_now(), String::new())),
         (WORKFLOW_COMPLETE, _) => Some(("200 OK", recorded())),
-        (ACTIVITY_POLL, 1) => Some(("200 OK", activity_delivery(Duration::from_secs(60)))),
+        (ACTIVITY_POLL, 1) => Some((
+            "200 OK",
+            activity_delivery(Duration::from_secs(60)).replace("retry-worker", "recover-worker"),
+        )),
         (ACTIVITY_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
         (COMPLETE, 1) => Some(plain_500()),
         (COMPLETE, 2) => Some((UNAVAILABLE_RETRY_AFTER_2, String::new())),

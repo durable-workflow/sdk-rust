@@ -304,7 +304,7 @@ fn close_replies(path: &str, can_continue: bool) -> Option<(&'static str, String
         HEARTBEAT => Some((
             "200 OK",
             json!({
-                "can_continue":can_continue,"cancel_requested":false,"heartbeat_recorded":false,
+                "can_continue":can_continue,"cancel_requested":false,"heartbeat_recorded":can_continue,
                 "reason":if can_continue { Value::Null } else { json!("run_closed") },
                 "run_closed_reason":if can_continue { Value::Null } else { json!("completed") },
             })
@@ -344,42 +344,26 @@ fn close_server(replies: RequestOverride) -> MockWorkerServer {
 }
 
 #[tokio::test]
-async fn run_closed_heartbeat_and_late_outcome_are_final_not_retried() {
-    for fails in [false, true] {
-        let server = close_server(cancelled_at_close_replies);
-        let stop_observed = Arc::new(AtomicBool::new(false));
-        let observed = Arc::clone(&stop_observed);
-        let mut worker = close_worker(&server);
-        worker.register_activity("CloseActivity", move |ctx, _args| {
-            let observed = Arc::clone(&observed);
-            async move {
-                let heartbeat = ctx.heartbeat(json!({"stage":"late"})).await?;
-                assert_eq!(heartbeat.reason.as_deref(), Some("run_closed"));
-                observed.store(heartbeat.should_stop(), Ordering::SeqCst);
-                if fails {
-                    return Err(Error::WorkerLoop("stopped after run close".into()));
-                }
-                Ok(json!({"late":true}))
-            }
-        });
+async fn a_heartbeat_after_the_run_closed_ends_the_activity() {
+    let server = close_server(cancelled_at_close_replies);
+    let mut worker = close_worker(&server);
+    worker.register_activity("CloseActivity", |ctx, _args| async move {
+        ctx.heartbeat(json!({"stage":"late"})).await?;
+        Ok(json!({"late":true}))
+    });
+    assert!(matches!(
+        worker
+            .poll_activity_once()
+            .await
+            .expect("run_closed settles the attempt"),
+        ManagedPollOutcome::Handled
+    ));
+    assert_eq!(server.request_count(COMPLETE), 0);
+    assert_eq!(server.request_count(FAIL), 0);
+}
 
-        assert!(matches!(
-            worker
-                .poll_activity_once()
-                .await
-                .expect("run_closed settles the attempt"),
-            ManagedPollOutcome::Handled
-        ));
-        assert!(stop_observed.load(Ordering::SeqCst));
-        let (reported, other) = if fails {
-            (FAIL, COMPLETE)
-        } else {
-            (COMPLETE, FAIL)
-        };
-        assert_eq!(server.request_count(reported), 1, "never retried");
-        assert_eq!(server.request_count(other), 0);
-    }
-
+#[tokio::test]
+async fn a_late_outcome_of_a_closed_run_is_final_not_retried() {
     let server = close_server(cancelled_at_close_replies);
     let client = close_worker(&server).client;
     let error = client

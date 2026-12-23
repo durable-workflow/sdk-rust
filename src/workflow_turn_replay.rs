@@ -22,15 +22,6 @@ pub(super) const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
 pub(super) struct Registration {
     pub(super) token: Arc<str>,
     pub(super) declared: Arc<BTreeSet<String>>,
-    /// The Server acknowledged `sdk_behavior_flags_reader` for this
-    /// registration, so flagged histories may reach it.
-    pub(super) flag_reader: bool,
-}
-
-/// What a registration offers once discovery advertises the turn profile.
-pub(super) struct Offer {
-    pub(super) declared: Arc<BTreeSet<String>>,
-    pub(super) flag_reader: bool,
 }
 
 pub(super) struct Claim {
@@ -49,39 +40,19 @@ pub(super) fn observed_replay(
     let registration = registration.ok_or_else(|| {
         Error::WorkerLoop("tracked workflow observation requires acknowledged protocol 1.24".into())
     })?;
-    Replay::from_observation(
-        events,
-        &observation,
-        &registration.declared,
-        registration.flag_reader,
-    )
-    .map(|replay| Some(Arc::new(replay)))
+    Replay::from_observation(events, &observation, &registration.declared)
+        .map(|replay| Some(Arc::new(replay)))
 }
 
-pub(super) fn supports_staged_turns(values: &Value) -> bool {
-    CAPABILITIES.iter().all(|&name| {
-        values[name]["supported"] == true
-            && values[name]["minimum_protocol_version"] == WORKER_PROTOCOL
-    })
-}
-
-/// Offer the tracked-turn profile and, when discovery advertised it, the SDK
-/// behavior flag reader. The reader is offered only with the turn profile.
-pub(super) fn add_registration_offer(
-    body: &mut Value,
-    change_ids: &BTreeSet<String>,
-    flag_reader: bool,
-) {
+/// Offer the tracked-turn profile and the reader of SDK behavior flags.
+pub(super) fn add_registration_offer(body: &mut Value, change_ids: &BTreeSet<String>) {
     for name in CAPABILITIES.into_iter().chain([GROUPED_INPUTS]) {
         body["capability_manifest"][name] = serde_json::json!({
             "supported": true,
             "minimum_protocol_version": WORKER_PROTOCOL,
         });
     }
-    if flag_reader {
-        body["capability_manifest"][sdk_behavior_flags::CAPABILITY] =
-            sdk_behavior_flags::descriptor();
-    }
+    body["capability_manifest"][sdk_behavior_flags::CAPABILITY] = sdk_behavior_flags::descriptor();
     body["supported_patch_ids"] = serde_json::json!(change_ids);
 }
 
@@ -102,8 +73,7 @@ impl Registration {
         namespace: &str,
         queue: &str,
         declared: Arc<BTreeSet<String>>,
-        offered_flag_reader: bool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         if response["registered"] != true
             || response["worker_id"] != worker_id
             || response["task_queue"] != queue
@@ -116,11 +86,6 @@ impl Registration {
                 "invalid staged workflow registration receipt".into(),
             ));
         }
-        if response["protocol_version"] != WORKER_PROTOCOL
-            || !supports_staged_turns(&response["server_capabilities"])
-        {
-            return Ok(None);
-        }
         let token = response["registration_token"]
             .as_str()
             .filter(|value| {
@@ -132,21 +97,10 @@ impl Registration {
             .ok_or_else(|| {
                 Error::WorkerLoop("invalid staged workflow registration token receipt".into())
             })?;
-        // A reader offer that the accepted registration does not acknowledge
-        // leaves the worker unable to tell flagged work from ordinary work.
-        if offered_flag_reader && !sdk_behavior_flags::advertised(&response["server_capabilities"])
-        {
-            return Err(Error::WorkerLoop(format!(
-                "{}: the Server accepted the workflow turn profile without acknowledging the offered {}",
-                sdk_behavior_flags::REGISTRATION_MISMATCH,
-                sdk_behavior_flags::CAPABILITY,
-            )));
-        }
-        Ok(Some(Self {
+        Ok(Self {
             token: Arc::from(token),
             declared,
-            flag_reader: offered_flag_reader,
-        }))
+        })
     }
 
     pub(super) async fn release_workflow(
@@ -358,7 +312,6 @@ impl Replay {
     pub(super) fn from_claim(
         history: &TrackedWorkflowTaskHistory,
         declared: &BTreeSet<String>,
-        flag_reader: bool,
     ) -> Result<Self> {
         // Flags are checked first: an unknown effective flag releases the
         // claim before anything else in this history is interpreted.
@@ -367,7 +320,6 @@ impl Replay {
             &history.turns,
             &history.current_turn,
             &history.effective_sdk_behavior_flags,
-            flag_reader,
         )?;
         let state = history
             .staged_patch_state
@@ -392,14 +344,12 @@ impl Replay {
     }
 
     /// A recorded snapshot: offline replay, a query or an update validation.
-    /// `flag_reader` is false only for a live registration without the reader.
     pub(super) fn from_observation(
         events: &[HistoryEvent],
         observation: &Observation,
         declared: &BTreeSet<String>,
-        flag_reader: bool,
     ) -> Result<Self> {
-        let flags = sdk_behavior_flags::check_snapshot(events, &observation.turns, flag_reader)?;
+        let flags = sdk_behavior_flags::check_snapshot(events, &observation.turns)?;
         let mut replay = Self::new(
             events,
             &observation.turns,
@@ -897,17 +847,17 @@ mod tests {
     fn an_unsupported_marked_change_is_distinct_from_replay_divergence() {
         let mut claim = marker_claim();
         assert!(matches!(
-            Replay::from_claim(&claim, &BTreeSet::new(), true),
+            Replay::from_claim(&claim, &BTreeSet::new()),
             Err(Error::UnsupportedStagedWorkflowPatch { change_id, recorded_version: 1 })
                 if change_id == "pricing-v2"
         ));
         let declared = BTreeSet::from(["pricing-v2".to_owned()]);
-        let replay = Replay::from_claim(&claim, &declared, true).unwrap();
+        let replay = Replay::from_claim(&claim, &declared).unwrap();
         assert!(replay.marker_is_in_current_turn(1));
 
         claim.events[1].payload["version"] = json!(0);
         assert!(matches!(
-            Replay::from_claim(&claim, &BTreeSet::new(), true),
+            Replay::from_claim(&claim, &BTreeSet::new()),
             Err(Error::NonDeterministicReplay(ReplayFailure {
                 sequence: Some(2),
                 ..
@@ -916,7 +866,7 @@ mod tests {
         claim.events[1].payload["version"] = json!(1);
         claim.turns[0].history_end_sequence = Some(1);
         assert!(matches!(
-            Replay::from_claim(&claim, &declared, true),
+            Replay::from_claim(&claim, &declared),
             Err(Error::NonDeterministicReplay(failure)) if failure.message.contains("authoring turn")
         ));
     }
@@ -929,7 +879,7 @@ mod tests {
             turn_sequence: 1,
         });
         assert!(matches!(
-            Replay::from_claim(&claim, &BTreeSet::new(), true),
+            Replay::from_claim(&claim, &BTreeSet::new()),
             Err(Error::NonDeterministicReplay(failure))
                 if failure.sequence == Some(1) && failure.message.contains("non-application")
         ));
@@ -965,7 +915,7 @@ mod tests {
             .states
             .insert("pricing-v2".into(), StagedPatchReadiness::Active);
         let declared = BTreeSet::from(["pricing-v2".to_owned()]);
-        let mut replay = Replay::from_claim(&claim, &declared, true).unwrap();
+        let mut replay = Replay::from_claim(&claim, &declared).unwrap();
         assert_eq!(replay.patch_decision("pricing-v2"), (-1, false));
         assert!(replay.verify_completion().is_err());
         replay.consume_condition(1).unwrap();
@@ -989,7 +939,7 @@ mod tests {
             history_sequence: 2,
             turn_sequence: 2,
         });
-        let mut pending = Replay::from_claim(&claim, &declared, true).unwrap();
+        let mut pending = Replay::from_claim(&claim, &declared).unwrap();
         assert_eq!(pending.patch_decision("pricing-v2"), (-1, false));
         pending.consume_signal(Some(2)).unwrap();
         assert_eq!(pending.patch_decision("pricing-v2"), (1, true));

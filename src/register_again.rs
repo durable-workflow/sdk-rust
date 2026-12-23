@@ -34,8 +34,7 @@ pub(crate) fn activity_unknown(error: &Error) -> bool {
     matches!(error, Error::ActivityTaskRejected(rejection) if rejection.reason == "task_not_found")
 }
 
-/// Servers before 3.76.0 answer a query poll like this at once, and also if
-/// they don't know the worker. The other polls or a heartbeat find out what is
+/// A query poll can be answered like this at once. The other polls or a heartbeat find out what is
 /// the case, so the worker only waits before its next query poll.
 pub(crate) async fn wait_after_stale_query_poll(stop: Option<&AtomicBool>) {
     let pause = tokio::time::sleep(Duration::from_secs(1));

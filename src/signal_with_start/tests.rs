@@ -6,19 +6,12 @@ use serde_json::{json, Value};
 use crate::update_outcome::tests::server;
 use crate::{ClosedRunPolicy, Error, OpenRunPolicy, SignalWithStartOptions, WorkflowStartOptions};
 
-fn cluster() -> (u16, Value) {
-    (
-        200,
-        json!({"version": "3.15.0", "capabilities": {"signal_with_start": true}}),
-    )
-}
-
 #[tokio::test]
 async fn one_request_carries_the_start_and_the_signal() {
     let receipt = json!({"workflow_id": "order 1", "run_id": "run-1", "command_id": "cmd-2",
         "start_command_id": "cmd-1", "start_outcome": "started_new", "outcome": "signal_received",
         "intake_group_id": "group-1", "request_id": "order-1:rev-1", "retained": false});
-    let (client, requests) = server(vec![cluster(), (201, receipt.clone())]).await;
+    let (client, requests) = server(vec![(201, receipt.clone())]).await;
 
     let answer = client
         .signal_with_start(
@@ -39,14 +32,13 @@ async fn one_request_carries_the_start_and_the_signal() {
 
     assert_eq!(answer, receipt);
     let requests = requests.await.unwrap();
-    assert_eq!(requests.len(), 2);
-    assert_eq!(requests[0].path, "/api/cluster/info");
-    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].method, "POST");
     assert_eq!(
-        requests[1].path,
+        requests[0].path,
         "/api/workflows/order%201/signal-with-start/changed"
     );
-    let body: Value = serde_json::from_str(&requests[1].body).unwrap();
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["workflow_type"], "orders.entity");
     assert_eq!(body["task_queue"], "orders");
     assert_eq!(body["request_id"], "order-1:rev-1");
@@ -61,10 +53,10 @@ async fn one_request_carries_the_start_and_the_signal() {
 
 #[tokio::test]
 async fn a_generated_key_is_sent_and_returned() {
-    let (client, requests) = server(vec![
-        cluster(),
-        (202, json!({"start_outcome": "returned_existing_active"})),
-    ])
+    let (client, requests) = server(vec![(
+        202,
+        json!({"start_outcome": "returned_existing_active"}),
+    )])
     .await;
 
     let answer = client
@@ -81,7 +73,7 @@ async fn a_generated_key_is_sent_and_returned() {
         .unwrap();
 
     let requests = requests.await.unwrap();
-    let body: Value = serde_json::from_str(&requests[1].body).unwrap();
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     let key = body["request_id"].as_str().unwrap();
     assert!(key.starts_with("sdk-rust-signal-with-start-"), "{key}");
     assert_eq!(answer["request_id"], key);
@@ -95,11 +87,7 @@ async fn a_generated_key_is_sent_and_returned() {
 
 #[tokio::test]
 async fn the_start_half_carries_the_memo_and_search_attributes() {
-    let (client, requests) = server(vec![
-        cluster(),
-        (201, json!({"start_outcome": "started_new"})),
-    ])
-    .await;
+    let (client, requests) = server(vec![(201, json!({"start_outcome": "started_new"}))]).await;
 
     client
         .signal_with_start(
@@ -123,7 +111,7 @@ async fn the_start_half_carries_the_memo_and_search_attributes() {
         .unwrap();
 
     let requests = requests.await.unwrap();
-    let body: Value = serde_json::from_str(&requests[1].body).unwrap();
+    let body: Value = serde_json::from_str(&requests[0].body).unwrap();
     assert_eq!(body["memo"], json!({"channel": "web"}));
     assert_eq!(body["search_attributes"], json!({"Region": "eu-west"}));
 }
@@ -174,7 +162,7 @@ async fn every_refusal_names_its_reason() {
     ] {
         let refusal = json!({"reason": reason, "workflow_id": "order-1", "retained_command_id": "cmd-2",
             "conflict": ["arguments"], "control_plane": {"operation": "signal_with_start"}});
-        let (client, requests) = server(vec![cluster(), (status, refusal)]).await;
+        let (client, requests) = server(vec![(status, refusal)]).await;
 
         let error = client
             .signal_with_start(
@@ -202,39 +190,7 @@ async fn every_refusal_names_its_reason() {
         if reason == "request_id_conflict" {
             assert_eq!(error.request_id().as_deref(), Some("k-1"));
         }
-        assert_eq!(requests.await.unwrap().len(), 2, "sent once: {reason}");
-    }
-}
-
-#[tokio::test]
-async fn a_server_without_the_capability_is_refused_before_any_write() {
-    for capabilities in [json!({}), json!({"signal_with_start": false})] {
-        let (client, requests) = server(vec![(
-            200,
-            json!({"version": "3.14.0", "capabilities": capabilities}),
-        )])
-        .await;
-
-        let error = client
-            .signal_with_start(
-                "orders.entity",
-                "orders",
-                "order-1",
-                "changed",
-                Vec::<i64>::new(),
-                vec![1],
-                SignalWithStartOptions::new(),
-            )
-            .await
-            .unwrap_err();
-
-        assert!(
-            matches!(error, Error::SignalWithStartUnavailable),
-            "{error}"
-        );
-        let requests = requests.await.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].method, "GET");
+        assert_eq!(requests.await.unwrap().len(), 1, "sent once: {reason}");
     }
 }
 

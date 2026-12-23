@@ -117,10 +117,7 @@ async fn replay(
     let shielded = name == "shielded";
     let (base, seen) = serve(run.clone(), refuse_opening);
     let client = Client::builder(base).build().unwrap();
-    let mut worker = Worker::new(client, "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+    let mut worker = Worker::new(client, "queue").cooperative_cancellation(true);
     worker.register_workflow("late-scope", move |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(shielded).await?;
         scope.context().sleep(Duration::from_secs(200)).await?;

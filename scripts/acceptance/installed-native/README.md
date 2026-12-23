@@ -17,12 +17,6 @@ It does the following:
    - The lockfile, crates.io and downloaded `.crate` SHA-256 values must agree.
    - The crate's VCS commit must equal the clean source tag.
    - Every packaged `src/` and `schema/` file must match that tag.
-   - The packaged per-major Server baseline map
-     (`supported-server-release-baselines`) is checked as `required` (equal to
-     `--expected-baselines`, default `{"2": "2.0.0", "3": "3.0.2"}`, with the
-     legacy scalar equal to its `2` entry) or `absent`.
-   - `--baselines-control` runs the required-map check on another `Cargo.toml`
-     as a positive control.
 4. **Lifecycle cell.** One managed worker process, using the published crate,
    runs these scenarios:
    - a regular workflow: activity, query, signal and an exact typed result;
@@ -178,12 +172,8 @@ python3 scripts/acceptance/installed-native/run.py \
   --server-index sha256:<index digest> \
   --expect-server-version 3.0.1 \
   --expect-release-tag native-3.0.1 --expect-revision <40-hex commit> \
-  --baselines required \
   --work-dir <new empty directory>
 ```
-
-For a crate published before the map existed (≤ 4.10.2), pass
-`--baselines absent --baselines-control Cargo.toml`.
 
 ### Pre-publication mode
 
@@ -201,7 +191,7 @@ python3 scripts/acceptance/installed-native/run.py \
   --platform linux/arm64 \
   --expect-server-version 3.0.5 \
   --expect-release-tag 3.0.5 --expect-revision bc24589db02161a21febbb30211309537fd1e24e \
-  --baselines required --container-prefix general \
+  --container-prefix general \
   --work-dir <new empty directory>
 ```
 
@@ -253,7 +243,7 @@ commit with the same tree) produces a different package and will not match.
 
 `summary.json` records `package` (commit, version, SHA-256, size, sorted file
 list and its digest, VCS record, Cargo version, Rust image identity) and
-`crate` (lock checksum and source, installed file count, baselines). Only a run
+`crate` (lock checksum and source, installed file count). Only a run
 whose checks and cleanup both pass writes `<work-dir>/approved-package.json`:
 
 ```json
@@ -356,7 +346,7 @@ written.
 
 | Input | Root | Rule |
 | --- | --- | --- |
-| `--package-from`, `--work-dir`, `--fixture-from`, `--baselines-control` | Operator-supplied root | The path is canonicalized. The harness refuses a NUL byte, a `..` component, or a path that is itself a symbolic link. |
+| `--package-from`, `--work-dir`, `--fixture-from` | Operator-supplied root | The path is canonicalized. The harness refuses a NUL byte, a `..` component, or a path that is itself a symbolic link. |
 | Paths the harness writes or reads below the work dir, such as unpacked and vendored members | `--work-dir` | Each is a `/`-separated relative path with no empty, `.`, `..`, NUL or backslash parts and no link at any component. Its canonical result must stay inside the root (`os.path.commonpath`). Files are created with `O_EXCL`/`O_NOFOLLOW`. |
 | `release_package.py --manifest`, `--changelog` | `--source-root` (the release checkout) | Relative, confined |
 | `release_package.py --archive` | `--archive-root` (Cargo's `target/package`, or the publisher's temporary directory) | Relative, confined |

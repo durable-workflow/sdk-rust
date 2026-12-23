@@ -2,8 +2,21 @@
 
 ## [Unreleased]
 
+**Update the Server to 3.77.0 first, then the workers.** A worker of this release doesn't
+start with an older Server and says which version it found:
+
+```text
+This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
+```
+
 ### Changed
 
+- A worker checks the Server's version once, when it starts, and ends with
+  `Error::UnsupportedServer` if the Server is too old. Before, it asked for each feature
+  separately, and a workflow could fail in the middle of a run because the Server lacked one.
+  A Server built from source, version `0.0.0`, passes the check.
+- The client no longer asks the Server for its features before a call. Signal-with-start,
+  requests to cancel a workflow, version usage and an update's outcome each save a request.
 - `ctx.replay_now()` follows one rule: it is the start of the run, then the time of the last
   recorded step that the workflow has waited for. The table in the
   [versioning guide](https://docs.rs/durable-workflow/latest/durable_workflow/guide/versioning/index.html)
@@ -16,6 +29,20 @@
 - Runs that 6.16.0 worked on go on with this release. A run whose last task was done by 6.15.0
   or earlier can read another time when it is replayed. Let such runs end first, or upgrade to
   6.16.0 before.
+
+### Removed
+
+- The errors for Servers that lack a feature: `WorkflowVersionUsageUnavailable`,
+  `WorkflowMemoUpdatesUnavailable`, `SignalExternalWorkflowUnavailable`,
+  `ChildWorkflowExplicitIdUnavailable`, `ServiceOperationsUnavailable`,
+  `UpdateOutcomeReadsUnavailable`, `SignalWithStartUnavailable`,
+  `ContinueAsNewTargetUnsupported` and `WorkflowStreamDirectivesUnavailable`. Remove the code
+  that handles them.
+- `WorkerProtocolVersion`, `ClientBuilder::worker_protocol_version` and
+  `Worker::require_query_task_authority`. A worker always speaks the current protocol, and
+  always checks that a query is still wanted before it answers.
+- `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported`.
+- The constant `WORKFLOW_VERSION_USAGE_CAPABILITY`.
 
 ### Fixed
 
@@ -2890,7 +2917,7 @@ list is sent and behavior is unchanged.
   cancellable scopes remain a disabled source preview. Portable local activities,
   worker sessions and sticky execution remain unsupported by this Rust profile.
 - This major release adds public cancellation fields and enum variants. Follow
-  the [v3 migration guide](https://github.com/durable-workflow/sdk-rust/blob/main/docs/migrating-to-v3.md)
+  the [v3 migration guide](https://github.com/durable-workflow/sdk-rust/blob/6.16.0/docs/migrating-to-v3.md)
   when updating struct literals and exhaustive matches. The wire protocol remains
   compatible with older same-major workers on a supporting Server.
 

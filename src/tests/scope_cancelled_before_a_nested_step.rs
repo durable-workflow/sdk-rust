@@ -21,9 +21,7 @@ fn recorded(events: usize) -> WorkflowTask {
 fn worker(wait_in_the_run: bool) -> Worker {
     let client = Client::new("http://unused.invalid").unwrap();
     let mut worker = Worker::new(client, "rust-workers").cooperative_cancellation(true);
-    worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-    *worker.cancellation_scopes.lock().unwrap() =
-        Some(cancellation_scope_capability::ScopeCapability::native_v1());
+    worker.registered = Arc::new(AtomicBool::new(true));
     worker.register_workflow("ne", move |ctx, _| async move {
         let outer = ctx.open_cancellation_scope(false).await?;
         outer.cancel_with_cleanup_timeout(Some("stop"), Duration::from_secs(600))?;

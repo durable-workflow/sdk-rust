@@ -196,26 +196,9 @@ duplicates, the original deadline and stale result refusal. Actions retains all
 three source identities and scenario history. This does not qualify a published
 Native image or package.
 
-## Rust API release boundary
-
-The candidate adds a variant to the existing exhaustive `ParentClosePolicy`
-enum and fields to the public `ChildWorkflowOptions` and `ActivityOptions`
-structs. It also adds a total-lifetime error category to the exhaustive public
-`ActivityOptionsErrorKind` enum. Existing struct
-literals and exhaustive matches need updates. The cooperative error variants
-also extend an existing exhaustive public enum. The maintainer approved Rust
-SDK 3.0.0 in the [October 3 release decision](https://github.com/durable-workflow/sdk-rust/pull/55#issuecomment-5966048960).
-The [migration and release proposal](migrating-to-v3.md) covers these source
-changes, historical defaults, upgrade order and rollback. Approval resolves the
-major-version decision. Source qualification, protocol freeze and the published
-mixed-language cancellation acceptance scenario remain release gates. The
-candidate does not change a published artifact.
-
 ## Native cancellation scopes
 
-Native Server advertises `server_capabilities.cancellation_scopes` version 1
-(durable-workflow/server#1800). A cooperative worker reads it at registration
-and refreshes it from each workflow poll. With it, workflow code opens scopes
+In a cooperative worker, workflow code opens scopes
 (`WorkflowContext::open_cancellation_scope`), starts activities, timers and
 child workflows in them, and requests a scope's cancellation with
 `CancellationScope::cancel`, which authors `request_scope_cancellation` at the
@@ -226,18 +209,14 @@ started with `WorkflowContext::start` is that boundary when it is awaited.
 Scoped children carry `cancellation_scope_id`. A delivery that Native holds with
 `cancellation_scope_child_completion_not_established` completes the turn
 without commands, and the child's close wakes the run for the next delivery.
-Local activities are refused in a scope before anything is sent, and so are
-`Abandon` activities unless `activity_cancellation_policies` lists `abandon`
-(Native 3.67.0, durable-workflow/server#1808, sdk-rust#600). Native's delivery
+Local activities are refused in a scope before anything is sent. Native's delivery
 leaves an `Abandon` activity running with an `abandoned` receipt and writes
 nothing for it. Awaiting it returns its outcome when history records the
 outcome before `CancellationScopeDelivered`, and the scope's cancellation
-otherwise; replay refuses a scope fence on an `Abandon` activity. Without the
-capability, scopes keep returning `cancellation_scope_execution_not_supported`.
+otherwise; replay refuses a scope fence on an `Abandon` activity. In a worker
+without cooperation, scopes return `cancellation_scope_execution_not_supported`.
 
-Signal and condition waits join a scope when `member_kinds` lists
-`signal_wait` and `condition_wait` (Native 3.63.0, durable-workflow/server#1808,
-sdk-rust#572); otherwise they are refused as above. `open_signal_wait` and
+Signal and condition waits join a scope. `open_signal_wait` and
 `open_condition_wait` carry `cancellation_scope_id`, and a condition wait's
 timeout timer joins the scope with it. A wait can be the delivery boundary
 (`call_kind` `signal` or `condition`), and the `deliver` response's

@@ -4,11 +4,10 @@
 //! A Server that ends a completion wait before the update handler finishes
 //! answers HTTP 202 with no result. That is a pending update, not a handler
 //! that returned null, so the client raises [`Error::UpdateStillPending`]
-//! instead of returning `Null`. On a Server that advertises
-//! `capabilities.update_outcome_reads`, [`Client::update_outcome`] reads the
-//! same update again by its id without submitting it again.
+//! instead of returning `Null`. [`Client::update_outcome`] reads the same
+//! update again by its id without submitting it again.
 
-use std::{fmt, sync::atomic::Ordering, time::Duration};
+use std::{fmt, time::Duration};
 
 use serde_json::Value;
 
@@ -16,9 +15,6 @@ use crate::waiting::{Outage, Outlasted};
 use crate::{
     path_segment, AvroValue, Boundary, Client, Error, RequestProtocol, Result, WorkflowHandle,
 };
-
-/// The cluster capability that advertises `GET /workflows/{id}/updates/{update_id}`.
-pub(crate) const UPDATE_OUTCOME_READS_CAPABILITY: &str = "update_outcome_reads";
 
 /// How long a wait without a timeout of its own outlasts an outage.
 const LONGEST_OUTAGE: Duration = Duration::from_secs(300);
@@ -50,11 +46,7 @@ impl UpdateWaitStage {
 /// An update the Server accepted that had not completed when the wait ended.
 ///
 /// It has no result yet: this is never a handler that returned null. Read it
-/// again by [`update_id`](Self::update_id) with [`Client::update_outcome`] on a
-/// Server that advertises `update_outcome_reads` (native 3.6.0 and later). On
-/// an older Server, call [`Client::update_workflow`] again with the same
-/// [`request_id`](Self::request_id): the Server returns the retained update
-/// instead of admitting a second one.
+/// again by [`update_id`](Self::update_id) with [`Client::update_outcome`].
 ///
 /// `run_id` names the run that owns the update now, which can be a
 /// continue-as-new successor. `receipt` is the Server's full answer.
@@ -118,11 +110,11 @@ impl fmt::Display for UpdatePending {
             ),
             (Some(id), Some(key)) => write!(
                 f,
-                " Read it again with update_outcome() and update id {id:?} on a Server that advertises update_outcome_reads, or call update_workflow() again with request_id {key:?}: the Server returns the retained update instead of admitting a second one."
+                " Read it again with update_outcome() and update id {id:?}, or call update_workflow() again with request_id {key:?}: the Server returns the retained update instead of admitting a second one."
             ),
             (Some(id), None) => write!(
                 f,
-                " Read it again with update_outcome() and update id {id:?} on a Server that advertises update_outcome_reads."
+                " Read it again with update_outcome() and update id {id:?}."
             ),
             (None, Some(key)) => write!(
                 f,
@@ -255,11 +247,6 @@ impl Client {
     /// unknown or pruned update id is 404 `update_not_found`
     /// ([`Error::is_update_not_found`]), which does not prove the update was
     /// never admitted.
-    ///
-    /// Needs a Server that advertises `capabilities.update_outcome_reads`
-    /// (native 3.6.0 and later). Any other Server is refused with
-    /// [`Error::UpdateOutcomeReadsUnavailable`] before anything is read: the
-    /// SDK never resubmits an update as a substitute for reading it.
     pub async fn update_outcome(
         &self,
         workflow_id: &str,
@@ -354,7 +341,6 @@ impl Client {
         wait_for: UpdateWaitStage,
         wait_timeout_seconds: Option<u64>,
     ) -> Result<Value> {
-        self.require_update_outcome_reads().await?;
         let mut query = Vec::new();
         if wait_for == UpdateWaitStage::Completed {
             query.push(format!("wait_for={}", wait_for.as_str()));
@@ -404,23 +390,6 @@ impl Client {
             return Err(unrecognized(workflow_id, update_id, receipt));
         }
         Ok(receipt)
-    }
-
-    /// Refuse a Server that does not advertise `update_outcome_reads`.
-    ///
-    /// Discovery runs until a Server advertises the capability; after that the
-    /// client remembers it.
-    async fn require_update_outcome_reads(&self) -> Result<()> {
-        if self.update_outcome_reads_supported.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let discovery = self.cluster_info().await?;
-        if discovery["capabilities"][UPDATE_OUTCOME_READS_CAPABILITY] != Value::Bool(true) {
-            return Err(Error::UpdateOutcomeReadsUnavailable);
-        }
-        self.update_outcome_reads_supported
-            .store(true, Ordering::SeqCst);
-        Ok(())
     }
 }
 

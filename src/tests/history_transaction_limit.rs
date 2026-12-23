@@ -81,7 +81,6 @@ async fn settle(worker: &Worker, task: &str) -> Result<ManagedPollOutcome> {
             Ok(WorkflowTaskDecision::without_message_streams(
                 fan_out_commands(),
             )),
-            false,
             None,
         )
         .await

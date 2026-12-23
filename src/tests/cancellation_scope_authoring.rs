@@ -200,8 +200,7 @@ fn cancellation_scope_authoring_invalid_tree_and_operation_membership_refuse_bef
         let calls = Arc::new(AtomicUsize::new(0));
         let factory_calls = Arc::clone(&calls);
         let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue")
-            .cooperative_cancellation(true)
-            .candidate_cancellation_scope_authoring(true);
+            .cooperative_cancellation(true);
         worker.register_workflow("scope-probe", move |_, _| {
             factory_calls.fetch_add(1, Ordering::SeqCst);
             async move { Ok(json!("unexpected")) }
@@ -269,43 +268,21 @@ fn cancellation_scope_authoring_timer_replay_checks_membership_and_consumes_open
     }
 }
 
-/// Server #1808: a signal or condition wait joins a scope only when the
-/// Server's `cancellation_scopes.member_kinds` lists it.
+/// A signal or condition wait joins a scope.
 #[test]
-fn cancellation_scope_authoring_admits_waits_only_when_the_server_lists_them() {
-    use crate::cancellation_scope_capability::ScopeCapability;
+fn cancellation_scope_authoring_admits_waits() {
     let ctx = context(vec![started(), opening(1, "outer", "root", false, 2)]);
     let mut scope = Box::pin(ctx.cancellation_scope(false, |scoped| async move { Ok(scoped) }));
     let Poll::Ready(Ok(scoped)) = poll(&mut scope) else {
         panic!("scope must replay");
     };
-    let waits = |scoped: &WorkflowContext| {
-        (
-            scoped.wait_signal("resume"),
-            scoped.wait_condition(
-                ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(60)),
-                || Ok(false),
-            ),
-        )
-    };
-    // Native before 3.63.0 lists neither wait.
-    ctx.state.lock().unwrap().cancellation_scopes =
-        Some(ScopeCapability::native_v1().without_wait_members());
-    let (mut signal, mut condition) = waits(&scoped);
-    assert!(poll(&mut signal).is_pending());
-    assert!(
-        matches!(refusal(&ctx), Error::CancellationScopeMemberRefused(detail)
-        if detail.contains("signal_wait"))
+    let (mut signal, mut condition) = (
+        scoped.wait_signal("resume"),
+        scoped.wait_condition(
+            ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(60)),
+            || Ok(false),
+        ),
     );
-    assert!(poll(&mut condition).is_pending());
-    assert!(
-        matches!(refusal(&ctx), Error::CancellationScopeMemberRefused(detail)
-        if detail.contains("condition_wait"))
-    );
-    assert!(ctx.take_commands().unwrap().is_empty());
-    // Native 3.63.0 lists both.
-    ctx.state.lock().unwrap().cancellation_scopes = Some(ScopeCapability::native_v1());
-    let (mut signal, mut condition) = waits(&scoped);
     assert!(poll(&mut signal).is_pending());
     assert!(poll(&mut condition).is_pending());
     let wire = ctx.take_commands().unwrap();
@@ -323,30 +300,7 @@ fn cancellation_scope_authoring_admits_waits_only_when_the_server_lists_them() {
 }
 
 #[test]
-fn cancellation_scope_authoring_unimplemented_delivery_and_closed_history_refuse() {
-    for kind in [
-        "CancellationScopeRequested",
-        "CancellationScopeDeliveryPrepared",
-        "CancellationScopeDelivered",
-        "CancellationScopeRequestConflicted",
-    ] {
-        assert!(matches!(
-            WorkflowState::new_with_identity_and_scopes(
-                vec![
-                    started(),
-                    opening(1, "outer", "root", false, 2),
-                    event(kind, json!({}), 3)
-                ],
-                None,
-                Some("run-one".into()),
-                "queue".into(),
-                DEFAULT_CODEC.into(),
-                None,
-                true
-            ),
-            Err(Error::CancellationScopeExecutionUnavailable)
-        ));
-    }
+fn cancellation_scope_authoring_refuses_a_closed_history() {
     for kind in [
         "WorkflowCompleted",
         "WorkflowFailed",
@@ -377,28 +331,6 @@ fn cancellation_scope_authoring_all_supported_operation_futures_keep_creation_co
     let mut timer = scoped.sleep(Duration::from_secs(1));
     assert!(poll(&mut activity).is_pending());
     assert!(poll(&mut timer).is_pending());
-    // Native's scope contract refuses waits before anything is sent, and a
-    // scoped child needs the advertised capability.
-    let mut signal = scoped.wait_signal("resume");
-    let mut condition = scoped
-        .wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
-            Ok(false)
-        });
-    assert!(poll(&mut signal).is_pending());
-    assert!(poll(&mut condition).is_pending());
-    assert!(matches!(
-        refusal(&ctx),
-        Error::CancellationScopeMemberRefused(_)
-    ));
-    let mut child =
-        scoped.start_child_workflow("child", ChildWorkflowOptions::new("queue"), json!([]));
-    assert!(poll(&mut child).is_pending());
-    assert!(matches!(
-        refusal(&ctx),
-        Error::CancellationScopeExecutionUnavailable
-    ));
-    ctx.state.lock().unwrap().cancellation_scopes =
-        Some(crate::cancellation_scope_capability::ScopeCapability::native_v1());
     let mut child =
         scoped.start_child_workflow("child", ChildWorkflowOptions::new("queue"), json!([]));
     assert!(poll(&mut child).is_pending());
@@ -414,8 +346,7 @@ fn cancellation_scope_authoring_all_supported_operation_futures_keep_creation_co
 #[test]
 fn cancellation_scope_authoring_worker_cannot_publish_after_ignoring_pending_opening() {
     let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true);
+        .cooperative_cancellation(true);
     worker.register_workflow("scope-probe", |ctx, _| async move {
         let mut opening = Box::pin(ctx.cancellation_scope(false, |_| async move {
             panic!("uncommitted scope cannot enter body");
@@ -436,21 +367,4 @@ fn cancellation_scope_authoring_worker_cannot_publish_after_ignoring_pending_ope
         matches!(worker.execute_workflow_task(task),Err(Error::NonDeterministicReplay(f))
         if f.reason == "cancellation_scope_pending_call_escaped")
     );
-}
-
-#[test]
-fn cancellation_scope_authoring_cannot_enable_protocol_or_delivery_implicitly() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let factory_calls = Arc::clone(&calls);
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue")
-        .candidate_cancellation_scope_authoring(true);
-    worker.register_workflow("scope-probe", move |_, _| {
-        factory_calls.fetch_add(1, Ordering::SeqCst);
-        async move { Ok(json!("unexpected")) }
-    });
-    assert!(matches!(
-        worker.execute_workflow_task(workflow_task("scope-probe", vec![started()], DEFAULT_CODEC)),
-        Err(Error::CancellationScopeExecutionUnavailable)
-    ));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

@@ -13,27 +13,8 @@ use super::{
     WorkflowContext, WorkflowIdentity,
 };
 
-pub(super) fn installed_cooperation(capabilities: &Value) -> bool {
-    capabilities["cooperative_cancellation"] == true
-        && capabilities["nexus_cooperative_cancellation"] == true
-        && capabilities["nexus_cooperative_cancellation_binding_kinds"]
-            .as_array()
-            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "workflow_run"))
-}
-
 /// The workflow-task command an authored Nexus call sends.
 const COMMAND: &str = "start_service_operation";
-
-/// Whether the connected Server lists the `start_service_operation`
-/// workflow-task command in its worker `server_capabilities`. Like the PHP and
-/// Python SDKs, only the command list counts: cluster-info
-/// `capabilities.nexus` covers more than this command (sdk-rust#522).
-pub(super) fn runtime_supports(capabilities: Option<&Value>) -> bool {
-    capabilities
-        .and_then(|capabilities| capabilities.get("supported_workflow_task_commands"))
-        .and_then(Value::as_array)
-        .is_some_and(|commands| commands.iter().any(|command| command == COMMAND))
-}
 
 /// The catalog operation's execution mode.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -474,7 +455,7 @@ impl NexusServiceCall {
         }
         if let Some(original) = &call.request {
             let arguments = self.arguments.take().unwrap_or(Ok(AvroValue::Null))?;
-            if !crate::avro_json_numbers::matches_recorded(original, &arguments) {
+            if *original != arguments {
                 return Err(history_error(sequence, "original service request changed"));
             }
         }
@@ -505,24 +486,6 @@ impl Future for NexusServiceCall {
             return state.end_step(Error::CancellationScopeExecutionUnavailable);
         }
         let cursor = state.command_cursor;
-        if !state.service_operations_supported
-            && !matches!(
-                state.recorded_commands.get(cursor),
-                Some(
-                    RecordedCommand::ServiceOperation { .. }
-                        | RecordedCommand::CancellationBoundary {
-                            call_kind: CancellationCallKind::ServiceOperation,
-                            ..
-                        }
-                )
-            )
-        {
-            // The Server would refuse the command on every attempt
-            // (server#1746). Nothing is sent and the cursor stays put, so a
-            // fallback path keeps the sequences the Server assigned it, even
-            // when its own recorded command sits at this position.
-            return Poll::Ready(Err(Error::ServiceOperationsUnavailable));
-        }
         let recorded = match state
             .cancellation_replay_command(cursor, CancellationCallKind::ServiceOperation)
         {

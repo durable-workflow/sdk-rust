@@ -330,9 +330,7 @@ async fn cancellation_scope_replay_worker_coordinates_original_claim_and_lost_ac
         let mut worker = Worker::new(scope_client(&server, case), "queue")
             .worker_id("original")
             .poll_timeout(Duration::ZERO)
-            .cooperative_cancellation(true)
-            .candidate_cancellation_scope_authoring(true)
-            .candidate_cancellation_scope_delivery(true);
+            .cooperative_cancellation(true);
         worker.register_workflow("scope", move |ctx, _| {
             let observed = Arc::clone(&observed);
             async move {

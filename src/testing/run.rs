@@ -341,7 +341,7 @@ impl<'a> Run<'a> {
                 self.signal_another_workflow(&command, sequence)?;
                 return Ok(false);
             }
-            crate::cancellation_scope_capability::REQUEST_COMMAND => {
+            crate::cancellation_scope::REQUEST_COMMAND => {
                 return Err(TestingError::ScopeCancellation.into());
             }
             _ => {

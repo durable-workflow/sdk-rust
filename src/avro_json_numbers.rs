@@ -7,7 +7,6 @@
 //! value nested deeper than any SDK decodes is refused before serializing it
 //! could overflow the stack (sdk-rust#579).
 use crate::avro_decode::{AvroDecodeLimits, NESTING_EXCEEDED};
-use crate::AvroValue;
 use serde::ser::{self, Error as _, Serialize, Serializer};
 
 const NUMBER: &str = "$serde_json::private::Number";
@@ -304,66 +303,9 @@ fn fractional(text: &str) -> bool {
     text.bytes().any(|byte| matches!(byte, b'.' | b'e' | b'E'))
 }
 
-/// The number that a recorded value holds in an old wire form: older Rust SDKs
-/// could store a JSON number as Serde's private one-field map. Only comparisons
-/// with recorded arguments accept it.
-pub(super) fn recorded_number(recorded: &AvroValue) -> Option<AvroValue> {
-    let AvroValue::Map(entries) = recorded else {
-        return None;
-    };
-    let (1, Some(AvroValue::String(text))) = (entries.len(), entries.get(NUMBER)) else {
-        return None;
-    };
-    let number = text.parse::<serde_json::Number>().ok()?;
-    if fractional(text) {
-        number.as_f64().map(AvroValue::Double)
-    } else {
-        number.as_i64().map(AvroValue::Long)
-    }
-}
-
-/// Match arguments recorded by exact-comparison replay paths.
-pub(super) fn matches_recorded(recorded: &AvroValue, current: &AvroValue) -> bool {
-    match (recorded, current) {
-        (AvroValue::Array(recorded), AvroValue::Array(current)) => {
-            recorded.len() == current.len()
-                && recorded
-                    .iter()
-                    .zip(current)
-                    .all(|(recorded, current)| matches_recorded(recorded, current))
-        }
-        (AvroValue::Map(recorded), AvroValue::Map(current)) => {
-            recorded.len() == current.len()
-                && recorded.iter().zip(current).all(
-                    |((recorded_key, recorded), (current_key, current))| {
-                        recorded_key == current_key && matches_recorded(recorded, current)
-                    },
-                )
-        }
-        (AvroValue::Map(recorded), AvroValue::Long(_) | AvroValue::Double(_))
-            if recorded.len() == 1 =>
-        {
-            let Some(AvroValue::String(text)) = recorded.get(NUMBER) else {
-                return false;
-            };
-            let Ok(number) = text.parse::<serde_json::Number>() else {
-                return false;
-            };
-            match current {
-                AvroValue::Long(value) if !fractional(text) => number.as_i64() == Some(*value),
-                AvroValue::Double(value) if fractional(text) => number
-                    .as_f64()
-                    .is_some_and(|previous| previous.to_bits() == value.to_bits()),
-                _ => false,
-            }
-        }
-        _ => recorded == current,
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{matches_recorded, NUMBER};
+    use super::NUMBER;
     use crate::{json, AvroValue, Error};
     use serde::Serialize;
     use std::collections::BTreeMap;
@@ -431,35 +373,5 @@ mod tests {
             assert!(matches!(AvroValue::from_serialize(&number),
                 Err(Error::Codec(reason)) if reason.starts_with("non_finite_float:")));
         }
-    }
-
-    #[test]
-    fn legacy_json_number_maps_match_only_the_same_avro_number_on_replay() {
-        let legacy = |text: &str| {
-            AvroValue::Array(vec![AvroValue::Map(BTreeMap::from([(
-                NUMBER.into(),
-                AvroValue::String(text.into()),
-            )]))])
-        };
-        assert!(matches_recorded(
-            &legacy("0"),
-            &AvroValue::Array(vec![AvroValue::Long(0)])
-        ));
-        assert!(matches_recorded(
-            &legacy("-0.0"),
-            &AvroValue::Array(vec![AvroValue::Double(-0.0)])
-        ));
-        assert!(!matches_recorded(
-            &legacy("-0.0"),
-            &AvroValue::Array(vec![AvroValue::Double(0.0)])
-        ));
-        assert!(!matches_recorded(
-            &legacy("0"),
-            &AvroValue::Array(vec![AvroValue::Double(0.0)])
-        ));
-        assert!(!matches_recorded(
-            &legacy("1"),
-            &AvroValue::Array(vec![AvroValue::Long(0)])
-        ));
     }
 }
