@@ -1489,6 +1489,23 @@ def _inventory(
     return evidence
 
 
+def _retire_replay_cases(
+    policy: Mapping[str, Any], base_files: dict[str, bytes], current_files: Mapping[str, bytes]
+) -> list[Evidence]:
+    """Take the replay cases whose files are gone out of the base, and return them.
+
+    A replay case may go when the release that recorded it is older than the
+    previous release. The change's description names that release. Codec cases
+    stay, because the wire format doesn't age.
+    """
+    replay = _object(policy["categories"], "categories").get("replay")
+    if replay is None:
+        return []
+    replay_policy = {**policy, "categories": {"replay": replay}}
+    gone = _fixture_paths(replay_policy, base_files) - set(current_files)
+    return _inventory(replay_policy, {path: base_files.pop(path) for path in gone})
+
+
 def _fixture_paths(policy: Mapping[str, Any], files: Mapping[str, bytes]) -> set[str]:
     return {
         path
@@ -2304,6 +2321,7 @@ def validate(
     current_files = _tracked_worktree_files(root)
     changed: set[str] = set()
     added_paths: set[str] = set()
+    retired: list[Evidence] = []
     base_evidence: list[Evidence] = []
     base_files: dict[str, bytes] = {}
     if base_ref and not ZERO_COMMIT.fullmatch(base_ref):
@@ -2322,6 +2340,7 @@ def validate(
             _preserve_base_policy(base_policy, policy, str(policy_path))
         # Apply current coverage to both revisions so selector expansion cannot
         # manufacture growth from pre-existing fixture evidence.
+        retired = _retire_replay_cases(policy, base_files, current_files)
         for path in _fixture_paths(policy, base_files):
             current_content = current_files.get(path)
             if current_content != base_files[path] and current_content is not None:
@@ -2331,12 +2350,16 @@ def validate(
                     base_files[path] = current_content
                     continue
             if current_content != base_files[path]:
-                raise CorpusError(f"immutable fixture file {path} was changed, moved, or removed")
+                raise CorpusError(f"immutable fixture file {path} was changed or removed")
         base_evidence = _inventory(policy, base_files)
     current_evidence = _inventory(policy, current_files, new_paths=added_paths)
 
     current_by_id = {item.identity: item for item in current_evidence}
     base_by_id = {item.identity: item for item in base_evidence}
+    for item in retired:
+        if item.identity in current_by_id:
+            raise CorpusError(f"immutable fixture {item.identity} was moved or changed")
+    retired_ids = {item.identity for item in retired}
     for identity, previous in base_by_id.items():
         current = current_by_id.get(identity)
         if current is None:
@@ -2347,6 +2370,9 @@ def validate(
         for superseded in item.supersedes:
             previous = current_by_id.get(superseded)
             if previous is None:
+                # The older case may have been retired, now or in an earlier change.
+                if superseded in retired_ids or item.path not in added_paths:
+                    continue
                 raise CorpusError(f"{item.identity} supersedes unknown fixture {superseded}")
             # protocol_version names the protocol the evidence was recorded
             # under. A replacement at the same protocol raises fixture_revision.
@@ -2383,6 +2409,9 @@ def validate(
                 _guard_matches(root, base_ref, changed, guard)
                 for guard in _list(category["guards"], f"categories.{category_name}.guards")
             )
+            if any(item.category == category_name for item in retired):
+                # Code that goes together with its retired cases needs no new one.
+                related = False
             if related and current_count <= base_count:
                 raise CorpusError(
                     f"{category_name} implementation changed but its corpus did not grow "

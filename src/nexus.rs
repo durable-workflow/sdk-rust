@@ -555,16 +555,15 @@ impl Future for NexusServiceCall {
                     Err(error) => return Poll::Ready(Err(error)),
                 }
             }
-            state.replay_clock.unavailable();
             state.command_cursor += 1;
             if !self.options.completion_wait() {
                 if let Some(admission) = call.admission {
-                    state.advance_cancellation_sequence(sequence, &[]);
+                    state.consume_replay_sequence(sequence, &[]);
                     return Poll::Ready(Ok(admission));
                 }
             }
             if let Some(outcome) = call.outcome {
-                state.advance_cancellation_sequence(sequence, &[]);
+                state.consume_replay_sequence(sequence, &[]);
                 return Poll::Ready(
                     outcome.map_err(|error| Error::NexusOperationFailed(Box::new(error))),
                 );

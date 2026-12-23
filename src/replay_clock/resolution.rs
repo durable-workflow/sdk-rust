@@ -3,12 +3,9 @@
 //! A signal-resumed workflow task can carry a candidate instant for one marked
 //! physical condition wait. When that wait returns satisfied, the worker
 //! confirms it and reads the candidate; the Server records the same object on
-//! `ConditionWaitSatisfied`, which replay reads. Evidence is cross-checked as
-//! Workflow Core does (`WorkflowFiberRunner::satisfiedConditionReplayClock`).
-use super::{
-    durable_event_sequence, parse, recorded_time, recorded_time_field, HashMap, HistoryEvent, Value,
-};
-use crate::wire_time::{self, Timestamp};
+//! `ConditionWaitSatisfied`, which replay reads.
+use super::{durable_event_sequence, parse, recorded_time, HashMap, HistoryEvent, Value};
+use crate::wire_time::Timestamp;
 use std::sync::{Arc, Mutex};
 
 /// The worker capability that receives candidates and authors the policy.
@@ -75,24 +72,10 @@ pub(crate) fn marked(payload: &Value) -> bool {
     payload.get(POLICY_FIELD).and_then(Value::as_str) == Some(POLICY)
 }
 
-/// The instant of a canonical v1 object: the schema, and a `resolved_at`
-/// that is exactly the UTC microsecond spelling of its instant.
 fn read(value: &Value) -> Option<Timestamp> {
-    let object = value.as_object()?;
-    if object.get("schema").and_then(Value::as_str) != Some(SCHEMA) {
-        return None;
-    }
-    let text = object.get("resolved_at")?.as_str()?;
-    let time = wire_time::parse_non_leap_instant(text)?;
-    (wire_time::format_micros(time) == text).then_some(time)
-}
-
-fn history_sequence(event: &HistoryEvent) -> Option<u64> {
-    event.raw.get("sequence").and_then(Value::as_u64)
-}
-
-fn reused(payload: &Value) -> bool {
-    payload.get("reused_recorded_at").is_some() || payload.get("reused_from_run_id").is_some()
+    (value["schema"] == SCHEMA)
+        .then(|| parse(value.get("resolved_at")))
+        .flatten()
 }
 
 fn wait_id(event: &HistoryEvent) -> Option<&str> {
@@ -103,74 +86,16 @@ fn wait_id(event: &HistoryEvent) -> Option<&str> {
         .filter(|wait| !wait.is_empty())
 }
 
-/// Core's cross-check of one clock against the one opening of its wait.
-/// `resolution` is the recorded `ConditionWaitSatisfied`, or `None` for the
-/// first execution, whose resolution is written after the opening.
-fn evidence(
-    opening: &HistoryEvent,
-    resolution: Option<&HistoryEvent>,
-    clock: &Value,
-) -> Option<Timestamp> {
-    let wait = wait_id(opening)?;
-    let opened = history_sequence(opening)?;
-    if let Some(resolution) = resolution {
-        if resolution
-            .payload
-            .get("condition_wait_id")
-            .and_then(Value::as_str)
-            != Some(wait)
-            || history_sequence(resolution).is_none_or(|resolved| resolved <= opened)
-            || reused(&resolution.payload)
-        {
-            return None;
-        }
-    }
-    if reused(&opening.payload)
-        || (crate::condition_input_order::marked(&opening.payload) && !marked(&opening.payload))
-    {
-        return None;
-    }
-    let opened_at = parse(recorded_time_field(opening))?;
-    read(clock).filter(|clock| *clock >= opened_at)
-}
-
-/// The recorded clock of each satisfied condition sequence that carries the
-/// field: `Some(time)` when it is valid evidence, `None` when it is not. A
-/// sequence without the field keeps the prior value and is absent here.
-pub(super) fn index(history: &[HistoryEvent]) -> HashMap<u64, Option<Timestamp>> {
-    let mut openings: HashMap<u64, Vec<&HistoryEvent>> = HashMap::new();
-    let mut settlements: HashMap<u64, usize> = HashMap::new();
-    let mut clocks: HashMap<u64, &HistoryEvent> = HashMap::new();
-    for event in history {
-        let kind = event.event_type.as_str();
-        if !matches!(
-            kind,
-            "ConditionWaitOpened" | "ConditionWaitSatisfied" | "ConditionWaitTimedOut"
-        ) {
-            continue;
-        }
-        let Some(sequence) = durable_event_sequence(event) else {
-            continue;
-        };
-        if kind == "ConditionWaitOpened" {
-            openings.entry(sequence).or_default().push(event);
-            continue;
-        }
-        *settlements.entry(sequence).or_default() += 1;
-        if kind == "ConditionWaitSatisfied" && event.payload.get(CLOCK).is_some() {
-            clocks.insert(sequence, event);
-        }
-    }
-    clocks
-        .into_iter()
-        .map(|(sequence, resolution)| {
-            let time = match openings.get(&sequence).map(Vec::as_slice) {
-                Some([opening]) if settlements.get(&sequence) == Some(&1) => {
-                    evidence(opening, Some(resolution), &resolution.payload[CLOCK])
-                }
-                _ => None,
-            };
-            (sequence, time)
+/// When each satisfied condition became true, for the waits that record it.
+pub(super) fn index(history: &[HistoryEvent]) -> HashMap<u64, Timestamp> {
+    history
+        .iter()
+        .filter(|event| event.event_type == "ConditionWaitSatisfied")
+        .filter_map(|event| {
+            Some((
+                durable_event_sequence(event)?,
+                read(event.payload.get(CLOCK)?)?,
+            ))
         })
         .collect()
 }
@@ -184,12 +109,12 @@ pub(crate) fn opening(history: &[HistoryEvent], sequence: u64) -> Option<&Histor
     openings.next().is_none().then_some(opening)
 }
 
-/// What a first execution reads after a marked wait it resolves satisfied:
-/// `None` keeps the prior value (no candidate for this wait), `Some(time)`
-/// replaces it, exactly as replay will read the recorded object.
-pub(crate) fn first_execution(claim: &Claim, opening: &HistoryEvent) -> Option<Option<Timestamp>> {
+/// When this task saw the marked wait become true, as replay will read it.
+pub(crate) fn first_execution(claim: &Claim, opening: &HistoryEvent) -> Option<Timestamp> {
     let (claimed, clock) = claim.candidate.as_ref()?;
-    (wait_id(opening) == Some(claimed.as_str())).then(|| evidence(opening, None, clock))
+    (wait_id(opening) == Some(claimed.as_str()))
+        .then(|| read(clock))
+        .flatten()
 }
 
 /// The reason of a Server refusal that names this contract
@@ -223,7 +148,7 @@ impl Probe<'_> {
         // An input with the same timestamp as the lease cannot prove it was
         // visible before that lease at the stored clock's precision.
         committing_task(event) == Some(self.task_id)
-            || recorded_time(event, false).is_some_and(|time| time < self.leased_at)
+            || recorded_time(event).is_some_and(|time| time < self.leased_at)
     }
 }
 

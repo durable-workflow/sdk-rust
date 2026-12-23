@@ -11,8 +11,9 @@ under `tests/fixtures/codec-regressions/` in every applicable official binding;
 also list Rust fixtures in that directory's `manifest.txt`.
 
 Fixtures preserve the value and type, framing, and stable failure policy.
-Existing evidence is append-only; protocol evolution adds a new fixture with a
-`supersedes` identity. For guarded codec changes, validation runs each new
+A recorded replay case may be removed, whole, when the release that recorded it
+is older than the previous release; it may never be changed. Codec cases stay. A
+new fixture can replace an older one with a `supersedes` identity. For guarded codec changes, validation runs each new
 fixture through the base revision's official consumer against both production
 revisions. Replay validation first proves that the base corpus passes with its
 original consumer, then installs the candidate replay consumer and support

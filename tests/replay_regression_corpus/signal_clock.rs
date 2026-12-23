@@ -27,6 +27,14 @@ fn worker(client: Client, queue: &str) -> Worker {
 }
 
 pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
+    replay_recording(fixture, worker)
+}
+
+/// Replay an exported run, and compare the commands and the result.
+pub(super) fn replay_recording(
+    fixture: &Value,
+    worker: fn(Client, &str) -> Worker,
+) -> Result<Value, String> {
     let queue = fixture["workflow"]["task_queue"]
         .as_str()
         .ok_or("the fixture names no recorded task queue")?;
@@ -43,6 +51,6 @@ pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
         commands.push(json!({"type": command["type"], "result": command["result"]}));
     }
     let actual = json!({"completed": replay.completed, "commands": commands});
-    fixture_matches(&fixture["expected"], &actual, "signal clock")?;
+    fixture_matches(&fixture["expected"], &actual, "recorded clock")?;
     Ok(actual)
 }

@@ -273,14 +273,16 @@ impl WorkflowHistory {
             .as_str()
             .or_else(|| started.and_then(|event| event.payload["task_queue"].as_str()))
             .map(str::to_string);
-        Self::build(
+        let mut history = Self::build(
             workflow_type,
             query.workflow_arguments,
             query.history_events,
             export["workflow"]["instance_id"].as_str(),
             export["workflow"]["run_id"].as_str(),
             queue,
-        )
+        )?;
+        history.replay_clock = crate::replay_clock::exported_entry(&export["workflow"]);
+        Ok(history)
     }
 
     /// Import all pages of the Server history API, supplying original input.
@@ -376,13 +378,12 @@ impl WorkflowHistory {
         self
     }
 
-    /// Supply the run's `replay_clock` entry carrier (`WorkerReplayClock` v1)
-    /// that Server sent on its workflow tasks, so a replayed body that reads
-    /// [`crate::WorkflowContext::replay_now`] at entry sees the same instant.
-    /// The carrier is validated now against this history's run ID: an
-    /// invalid carrier, or one for another run, is refused. Without one,
-    /// entry stays unavailable. [`Self::export`] does not include it. The
-    /// history of a run in a test environment has one.
+    /// Say when the run started, for a history that doesn't say it itself.
+    ///
+    /// Only needed after [`Self::from_history`], and only for a workflow that
+    /// reads [`crate::WorkflowContext::replay_now`] before its first step. An
+    /// export names the start itself. `carrier` is the `replay_clock` of one of
+    /// the run's workflow tasks. One of another run is refused.
     pub fn replay_clock(mut self, carrier: Value) -> Result<Self> {
         if crate::replay_clock::entry_for(Some(&carrier), self.task.run_id.as_deref()).is_none() {
             return Err(invalid(
@@ -393,7 +394,7 @@ impl WorkflowHistory {
         Ok(self)
     }
 
-    pub(super) fn replay_entry(&self) -> Option<crate::replay_clock::Entry> {
+    pub(super) fn replay_entry(&self) -> Option<crate::wire_time::Timestamp> {
         crate::replay_clock::entry_for(self.replay_clock.as_ref(), self.task.run_id.as_deref())
     }
 

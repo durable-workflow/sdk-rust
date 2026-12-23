@@ -885,7 +885,7 @@ impl Worker {
         let (workflow_type, update_name) = (workflow_type.to_string(), update_name.to_string());
         // Server 3.30.0 (server#1338) and later attest the run's entry
         // instant on validation tasks, as on query tasks.
-        let replay_entry = crate::replay_clock::attestation(&task);
+        let replay_entry = crate::replay_clock::entry(&task);
         let task = self
             .resolve_validation_payloads(task)
             .await

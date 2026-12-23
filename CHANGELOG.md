@@ -1,5 +1,28 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- `ctx.replay_now()` follows one rule: it is the start of the run, then the time of the last
+  recorded step that the workflow has waited for. The table in the
+  [versioning guide](https://docs.rs/durable-workflow/latest/durable_workflow/guide/versioning/index.html)
+  shows the time after each kind of step.
+  - After a side effect, a local activity or a version marker it no longer returns
+    `Error::ReplayClockUnavailable`. It keeps the time of the step before.
+  - After a condition it shows when the condition was met.
+  - It never goes back.
+  - `CancellationContext::remaining()` counts from the same time.
+- Runs that 6.16.0 worked on go on with this release. A run whose last task was done by 6.15.0
+  or earlier can read another time when it is replayed. Let such runs end first, or upgrade to
+  6.16.0 before.
+
+### Fixed
+
+- `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
+  reads the clock before its first step sees the same time as in the run itself. It could be a
+  millisecond off.
+
 ## [6.16.0] - 2026-12-23
 
 **A signal that leaves a condition false no longer breaks its race, and the clock moves on with

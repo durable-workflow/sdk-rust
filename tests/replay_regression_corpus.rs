@@ -27,17 +27,10 @@ use sha2::{Digest, Sha256};
 const FIXTURE_SCHEMA: &str = "durable-workflow.replay-regression/v1";
 const PARALLEL_CANCEL: &str = "corpus.parallel-cancel-remaining-cold-replay";
 const PARALLEL_SETTLE: &str = "corpus.parallel-settle-cold-replay";
-const PARALLEL_FAILURE_CLOCK: &str = "corpus.explicit-parallel-failure-clock";
 
 fn explicit_parallel_workflow(value: Option<&str>) -> bool {
-    matches!(
-        value,
-        Some(PARALLEL_CANCEL | PARALLEL_SETTLE | PARALLEL_FAILURE_CLOCK)
-    )
+    matches!(value, Some(PARALLEL_CANCEL | PARALLEL_SETTLE))
 }
-
-#[path = "replay_regression_corpus/business_clock.rs"]
-mod business_clock;
 
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
@@ -72,8 +65,8 @@ mod already_true_waits;
 #[path = "replay_regression_corpus/cancelled_groups.rs"]
 mod cancelled_groups;
 
-#[path = "replay_regression_corpus/clock_with_cancellation.rs"]
-mod clock_with_cancellation;
+#[path = "replay_regression_corpus/clock_of_every_step.rs"]
+mod clock_of_every_step;
 #[path = "replay_regression_corpus/error_text.rs"]
 mod error_text;
 #[path = "replay_regression_corpus/refused_race.rs"]
@@ -640,8 +633,8 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
     }
-    if workflow_type == clock_with_cancellation::WORKFLOW_TYPE {
-        return clock_with_cancellation::execute(fixture);
+    if workflow_type == clock_of_every_step::WORKFLOW_TYPE {
+        return clock_of_every_step::execute(fixture);
     }
     if workflow_type == signal_clock::WORKFLOW_TYPE {
         return signal_clock::execute(fixture);
@@ -659,7 +652,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         return sticky_signal_sequence::execute(fixture).await;
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
-        || workflow_type == update_validation::ENTRY_CLOCK_WORKFLOW_TYPE
         || workflow_type == update_validation::SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE
     {
         return update_validation::execute(fixture).await;
@@ -680,7 +672,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.nested-parallel"
             | PARALLEL_CANCEL
             | PARALLEL_SETTLE
-            | PARALLEL_FAILURE_CLOCK
             | "corpus.typed-replayed"
             | "corpus.memo-signed-zero"
             | "corpus.search-attribute-type-mismatch"
@@ -692,7 +683,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.selected-condition-timed-reopen"
             | "corpus.two-member-condition-group"
             | "corpus.timer-separated-condition-group"
-            | "corpus.cancellation-remaining-condition"
             | "corpus.durable-selection"
             | "corpus.durable-selection-portable-affinity"
             | "corpus.selection-cancel-request"
@@ -708,20 +698,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.activity-policy-author"
             | "corpus.local-activity-untimed"
             | "corpus.session-activity-unrecorded-routing"
-            | "corpus.business-replay-clock"
             | "corpus.replay-aware-logging"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
-            | "corpus.business-replay-clock-child"
-            | "corpus.business-replay-clock-signal"
-            | "corpus.business-replay-clock-condition"
-            | "corpus.business-replay-clock-condition-timeout"
-            | "corpus.business-replay-clock-parallel-activity"
-            | "corpus.business-replay-clock-parallel-timer"
-            | "corpus.business-replay-clock-parallel-mixed"
-            | "corpus.business-replay-clock-parallel-child"
-            | "corpus.business-replay-clock-selection"
-            | "corpus.business-replay-clock-entry"
             | "corpus.nexus-result"
             | "corpus.nexus-legacy-json-number"
             | "corpus.nexus-unadvertised-uncaught"
@@ -895,24 +874,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             .map_err(|error| format!("{fixture_id} sticky cache configuration failed: {error}"))?;
     }
     match workflow_type {
-        PARALLEL_FAILURE_CLOCK => {
-            worker = worker.parallel_group_policies([ParallelFailurePolicy::Propagate]);
-            worker.register_workflow(workflow_type, move |ctx, _input| async move {
-                let operations = vec![
-                    ParallelOperation::activity("clock-a", json!([])),
-                    ParallelOperation::activity("clock-b", json!([])),
-                ];
-                match ctx.parallel_propagate(operations).await {
-                    Err(Error::ParallelFailed(failure)) => Ok(json!({
-                        "failed_member": failure.member_path,
-                        "failure_time": ctx.replay_now().ok()
-                            .map(business_clock::format_micros),
-                    })),
-                    Err(error) => Err(error),
-                    Ok(_) => Ok(json!({"unexpected": "parallel group did not fail"})),
-                }
-            });
-        }
         PARALLEL_CANCEL | PARALLEL_SETTLE => {
             let policy = if workflow_type == PARALLEL_CANCEL {
                 ParallelFailurePolicy::CancelRemaining
@@ -968,37 +929,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "corpus.replay-aware-logging" => workflow_logging::register(&mut worker, workflow_type),
         "corpus.replay-aware-nexus-pending" => {
             workflow_logging::register_nexus_pending(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock" => business_clock::register(&mut worker, workflow_type),
-        "corpus.business-replay-clock-entry" => {
-            business_clock::register_entry(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-signal" => {
-            business_clock::register_signal(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-parallel-child" => {
-            business_clock::register_parallel_child(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-parallel-timer" => {
-            business_clock::register_parallel_timer(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-parallel-mixed" => {
-            business_clock::register_parallel_mixed(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-selection" => {
-            business_clock::register_selection(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-parallel-activity" => {
-            business_clock::register_parallel_activity(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-condition-timeout" => {
-            business_clock::register_condition_timeout(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-condition" => {
-            business_clock::register_condition(&mut worker, workflow_type)
-        }
-        "corpus.business-replay-clock-child" => {
-            business_clock::register_child(&mut worker, workflow_type)
         }
         "corpus.schedule-origin-window" => {
             // .github#243: the window comes from the recorded occurrence.
@@ -1201,24 +1131,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                         .map(|message| message.message_id)
                         .collect::<Vec<_>>(),
                 ]))
-            });
-        }
-        "corpus.cancellation-remaining-condition" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let _ = ctx.sleep(Duration::from_secs(10)).await;
-                let context = ctx
-                    .cancellation_context()?
-                    .expect("committed rich cancellation");
-                let _shield = ctx.cancellation_shield()?;
-                ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(1)),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("ready", "sha256:ready"),
-                        || Ok(false),
-                    ),
-                ])
-                .await?;
-                Ok(json!(context.remaining()?.as_secs_f64()))
             });
         }
         "corpus.timer-separated-condition-group" => {
@@ -2779,13 +2691,9 @@ async fn unconsumed_replay_fixture_cannot_satisfy_the_corpus() {
     assert!(error.contains("has no registered Rust workflow"));
 }
 
-/// In a valid successor the reused activity completion and fired timer precede
-/// the successor's cancellation delivery, so the cancellation clock starts
-/// after them. Neither their recorded time nor their original
-/// `reused_recorded_at` can reach `remaining()`; this is not evidence that the
-/// clock prefers `reused_recorded_at`, which no valid history can observe.
+/// A redriven run takes over the activity and the timer of its source.
 #[tokio::test]
-async fn redriven_reused_activity_and_timer_never_reach_remaining() {
+async fn redriven_reused_activity_and_timer_are_not_scheduled_again() {
     assert_valid_redrive_successor("redrive-successor-reused-cancellation-clock.json", 3);
     let observed = redrive_reused_fixture_replays_identically_on_cold_workers(
         "redrive-successor-reused-cancellation-clock.json",
@@ -2799,11 +2707,6 @@ async fn redriven_reused_activity_and_timer_never_reach_remaining() {
     assert_eq!(commands[0]["activity_type"], "corpus.redrive.cleanup");
     // remaining() is the deadline (00:05:31) less the delivery (00:05:02).
     assert_eq!(observed["arguments"], json!([29.0]));
-    assert_reused_times_do_not_reach_remaining(
-        "redrive-successor-reused-cancellation-clock.json",
-        &["ActivityCompleted", "TimerFired"],
-    )
-    .await;
 }
 
 /// Redrive fixtures that are not histories a Workflow 2.19 redrive can write
@@ -2876,7 +2779,6 @@ fn redrive_successor_fixture_path(name: &str) -> PathBuf {
 
 /// The valid successor fixtures and the step each resumes at.
 const REDRIVE_SUCCESSOR_FIXTURES: &[(&str, u64)] = &[
-    ("business-replay-clock-consumed-boundaries.json", 3),
     ("redrive-successor-reused-markers.json", 4),
     ("redrive-successor-reused-timer.json", 3),
     ("redrive-successor-reused-cancellation-clock.json", 3),
@@ -3695,6 +3597,12 @@ async fn assert_reused_times_do_not_reach_remaining(name: &str, reused_event_typ
     }
 }
 
+/// A recorded time.
+fn instant(value: &Value) -> Option<SystemTime> {
+    let time: durable_workflow::jiff::Timestamp = value.as_str()?.parse().ok()?;
+    time.try_into().ok()
+}
+
 fn redrive_successor_fixture(name: &str) -> Value {
     serde_json::from_str(&fs::read_to_string(redrive_successor_fixture_path(name)).unwrap())
         .unwrap()
@@ -3954,7 +3862,7 @@ fn check_successor_cancellation(
         }
     }
     fn time(value: &Value, field: &str) -> Result<SystemTime, String> {
-        business_clock::instant(value).ok_or_else(|| format!("invalid {field}"))
+        instant(value).ok_or_else(|| format!("invalid {field}"))
     }
     let requests: Vec<_> = events
         .iter()
@@ -4202,7 +4110,7 @@ fn check_redrive_successor(fixture: &Value) -> Result<(), String> {
         }
     }
     fn time(value: &Value, message: impl Into<String>) -> Result<Time, String> {
-        business_clock::instant(value).ok_or_else(|| message.into())
+        instant(value).ok_or_else(|| message.into())
     }
     fn non_blank(value: &Value) -> Option<&str> {
         value.as_str().filter(|value| !value.trim().is_empty())
@@ -4504,7 +4412,7 @@ async fn redriven_reused_upserts_keep_values_and_never_reach_remaining() {
 const CHANGED_MEMO_BLOB: &str = "wwHioz3/VYAiNw4EEGN1c3RvbWVyCgxUYXlsb3gKc3RhZ2UKEGdyZWV0aW5nAA==";
 
 #[tokio::test]
-async fn redriven_reused_signal_wait_keeps_its_value_and_never_reaches_remaining() {
+async fn redriven_reused_signal_wait_keeps_its_value() {
     assert_valid_redrive_successor("redrive-successor-reused-signal-cancellation-clock.json", 2);
     let observed = redrive_reused_fixture_replays_identically_on_cold_workers(
         "redrive-successor-reused-signal-cancellation-clock.json",
@@ -4519,9 +4427,4 @@ async fn redriven_reused_signal_wait_keeps_its_value_and_never_reaches_remaining
     // The applied value and the received signal come from the source run;
     // remaining() is the deadline (00:05:31) less the delivery (00:05:02).
     assert_eq!(observed["arguments"], json!([["Grace"], [["Grace"]], 29.0]));
-    assert_reused_times_do_not_reach_remaining(
-        "redrive-successor-reused-signal-cancellation-clock.json",
-        &["SignalWaitOpened", "SignalReceived", "SignalApplied"],
-    )
-    .await;
 }

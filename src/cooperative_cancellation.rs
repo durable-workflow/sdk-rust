@@ -1448,7 +1448,11 @@ impl WorkflowState {
 
     pub(super) fn cancellation_error(&mut self) -> Error {
         if self.cancellation_consumed {
-            self.start_cancellation_clock();
+            let event = self
+                .cancellation_history
+                .delivery_index
+                .and_then(|index| self.history_events.get(index).cloned());
+            self.observe_cancellation_delivery(event.as_ref());
         }
         match (
             &self.cancellation_history.request,
@@ -1456,9 +1460,9 @@ impl WorkflowState {
         ) {
             (Some(request), Some(delivery)) => {
                 let mut request = request.clone();
-                request.context = request.context.map(|context| {
-                    context.with_replay(cancellation_replay_clock::active_binding())
-                });
+                request.context = request
+                    .context
+                    .map(|context| context.with_replay(replay_clock::active_binding()));
                 Error::CooperativeCancellationRequested(Box::new(
                     CooperativeCancellationRequested {
                         request,

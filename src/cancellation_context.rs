@@ -361,16 +361,17 @@ impl CancellationContext {
         self.cause == Some(RecordedCause::Timeout)
     }
 
-    /// Remaining cleanup budget at the last blocking result consumed by this replay.
+    /// The time left for the cleanup, counted from the workflow's time
+    /// ([`crate::WorkflowContext::replay_now`]). Zero when it is over.
     ///
-    /// Never reads host time. Detached metadata, an ended replay, and a missing or
-    /// invalid committed timestamp return an explicit error. Expiry returns zero.
+    /// Every replay returns the same value. It is an error to call this after
+    /// the workflow has ended.
     pub fn remaining(&self) -> Result<Duration> {
         let state = self
             .replay
             .as_ref()
             .and_then(Weak::upgrade)
-            .filter(cancellation_replay_clock::is_active)
+            .filter(replay_clock::is_active)
             .ok_or_else(|| {
                 invalid_context("remaining() is available only in its active workflow replay")
             })?;
@@ -474,7 +475,7 @@ fn assert_context_keys(value: &Value, keys: &[&str]) -> Result<()> {
 }
 
 impl ScopedCancellationContext {
-    /// Remaining original scope authority at the last consumed durable result.
+    /// The time left for the scope's cleanup, counted from the workflow's time.
     #[doc(hidden)]
     pub fn remaining(&self) -> Result<Duration> {
         let state = self
@@ -482,7 +483,7 @@ impl ScopedCancellationContext {
             .replay
             .as_ref()
             .and_then(Weak::upgrade)
-            .filter(cancellation_replay_clock::is_active)
+            .filter(replay_clock::is_active)
             .ok_or_else(|| {
                 invalid_context("remaining() is available only in its active scope replay")
             })?;
