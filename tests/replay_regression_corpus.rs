@@ -658,7 +658,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == refused_race::WORKFLOW_TYPE {
         return refused_race::execute(fixture);
     }
-    if workflow_type == condition_waits::WORKFLOW_TYPE {
+    if [condition_waits::WORKFLOW_TYPE, condition_waits::THEN_SCOPE].contains(&workflow_type) {
         return condition_waits::execute(fixture);
     }
     if workflow_type == selection_pairs::WORKFLOW_TYPE {

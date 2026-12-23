@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const WORKFLOW_TYPE: &str = "corpus.condition-waits";
+pub const THEN_SCOPE: &str = "corpus.wait-then-scope";
 
 /// What replays saw that the first run hadn't.
 pub type Differences = Arc<Mutex<Vec<String>>>;
@@ -148,24 +149,64 @@ async fn waits(ctx: WorkflowContext, input: Value, differences: Differences) -> 
     Ok(json!(run.notes))
 }
 
-/// Registers the workflow and returns what its replays saw differently.
+/// Waits for a signal, or for a condition that a signal or an update makes
+/// true, and then at once opens a scope with a timer. Server 3.76.0 recorded
+/// the scope before the signal that ended the wait. The timer's length holds
+/// what the workflow saw, so a replay that sees something else fails.
+async fn wait_then_scope(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let reads = ctx.clone();
+    let seen = move || -> Result<(usize, usize)> {
+        Ok((reads.signals("vote")?.len(), reads.updates("edit")?.len()))
+    };
+    let options = || ConditionWaitOptions::new("seen", "v1").timeout(Duration::from_secs(3600));
+    let check = seen.clone();
+    match input[0].as_str().unwrap_or_default() {
+        "signal" => {
+            ctx.wait_signal("vote").await?;
+        }
+        "condition" => {
+            ctx.wait_condition(options(), move || Ok(check()?.0 > 0))
+                .await?;
+        }
+        _ => {
+            ctx.wait_condition(options(), move || Ok(check()?.1 > 0))
+                .await?;
+        }
+    }
+    let (votes, edits) = seen()?;
+    let scope = ctx.open_cancellation_scope(false).await?;
+    let length = input[1].as_u64().unwrap_or(20) + 10 * votes as u64 + edits as u64;
+    let slept = scope.context().sleep(Duration::from_secs(length)).await;
+    let cancelled = slept.is_err();
+    let _shield = match slept {
+        Err(error) if error.is_cancellation() => Some(ctx.cancellation_shield()?),
+        slept => slept.map(|()| None)?,
+    };
+    ctx.activity("echo", json!(["after"])).await?;
+    Ok(json!([votes, edits, cancelled]))
+}
+
+/// Registers the workflows and returns what the replays saw differently.
 pub fn register(worker: &mut Worker) -> Differences {
+    worker.register_workflow(THEN_SCOPE, wait_then_scope);
     let differences = Differences::default();
     let found = differences.clone();
     worker.register_workflow(WORKFLOW_TYPE, move |ctx, input| {
         waits(ctx, input, found.clone())
     });
-    worker.register_update(WORKFLOW_TYPE, "edit", |ctx, _| async move {
-        Ok(json!(ctx.signals("vote").len()))
-    });
-    worker.register_update(WORKFLOW_TYPE, "stop", |ctx, _| async move {
-        let scope = ctx.cancellation_scope_id().unwrap_or_default();
-        ctx.request_scope_cancellation(&scope, Some("stop"))?;
-        Ok(Value::Null)
-    });
-    worker
-        .declare_workflow_signals(WORKFLOW_TYPE, &["vote"])
-        .unwrap();
+    for workflow in [WORKFLOW_TYPE, THEN_SCOPE] {
+        worker.register_update(workflow, "edit", |ctx, _| async move {
+            Ok(json!(ctx.signals("vote").len()))
+        });
+        worker.register_update(workflow, "stop", |ctx, _| async move {
+            let scope = ctx.cancellation_scope_id().unwrap_or_default();
+            ctx.request_scope_cancellation(&scope, Some("stop"))?;
+            Ok(Value::Null)
+        });
+        worker
+            .declare_workflow_signals(workflow, &["vote"])
+            .unwrap();
+    }
     worker.register_activity("echo", |_, input| async move { Ok(input) });
     differences
 }

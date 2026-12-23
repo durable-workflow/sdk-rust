@@ -8,8 +8,8 @@ repo=$(cd -- "$here/../../.." && pwd)
 # The newest published crate runs the provisional matrix beside the source
 # candidate. Move it after each release, with the replay corpus pin;
 # test_release_pin.py refuses a release prep that leaves it behind.
-release_version=6.15.0
-release_checksum=638a96c18d2ad8bdabde7d1582c56c0a2a2d8a2eb0d80bd95536493938eb7bf9
+release_version=6.16.0
+release_checksum=f12d9b315a42b9f919b20b51c3465283cd856bb8ee981cc3a60c28d4b39ff855
 mkdir -p -- "$work_dir"
 for consumer in candidate release; do
   cp -R -- "$here/fixture" "$work_dir/$consumer"

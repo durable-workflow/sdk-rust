@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.17.0] - 2026-12-23
 
 **This release needs Durable Workflow Server 3.77.0. Update the Server first, then the workers**,
 and all workers of a task queue together. A worker doesn't start with an older Server and says

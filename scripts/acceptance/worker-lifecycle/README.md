@@ -17,7 +17,7 @@ fresh worker loads that history. The receipt includes all four observations and
 requires one accepted activity report with no scheduled retry.
 
 The credential-free Worker lifecycle workflow calls `check-drain.sh`. It
-builds the source candidate and the newest published crate (6.15.0), checks the
+builds the source candidate and the newest published crate (6.16.0), checks the
 published crate against its lockfile, then retains the results with the run. The candidate and the published crate
 both run with `--provisional-matrix`: `drain.py` refuses unless the worker
 negotiates provisional delivery, and `check-drain.sh` checks each receipt again
@@ -39,7 +39,7 @@ with a path to the SDK checkout. Use separate target directories for the two exe
 cargo +1.89.0 build --manifest-path fixture/Cargo.toml --jobs 2
 python3 drain.py --binary fixture/target/debug/worker-lifecycle-fixture \
   --corpus "$CORPUS_CHECKOUT" --sdk-artifact "$SDK_ARCHIVE" \
-  --sdk-version 6.15.0 --case sigterm_drain --receipt worker-lifecycle.json
+  --sdk-version 6.16.0 --case sigterm_drain --receipt worker-lifecycle.json
 ```
 
 For the source candidate, pass the candidate executable as `--sdk-artifact`
