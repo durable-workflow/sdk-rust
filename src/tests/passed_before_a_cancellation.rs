@@ -128,3 +128,82 @@ fn a_scope_request_keeps_its_place_when_replaced_waits_are_left_out() {
         );
     }
 }
+
+/// A run whose cancellation was delivered at its second call, and what the
+/// Server records when the cleanup opens a scope and starts an activity in it.
+fn cleanup(recorded: usize) -> WorkflowTask {
+    let mut task = task("run-cancelled-before-a-true-condition", |events| {
+        let delivered = "CooperativeCancellationDelivered";
+        let position = events
+            .iter()
+            .position(|event| event.event_type == delivered);
+        position.unwrap() + 1
+    });
+    let at = task.history_events.last().unwrap().raw["recorded_at"].clone();
+    let scope = "cleanup-scope";
+    let made = [
+        (
+            "CancellationScopeOpened",
+            json!({"schema": "durable-workflow.cancellation-scope/v1", "sequence": 3,
+                "workflow_run_id": task.run_id, "scope_id": scope, "parent_scope_id": "root",
+                "shield_parent": false}),
+        ),
+        (
+            "ActivityScheduled",
+            json!({"sequence": 4, "activity_type": "refund", "cancellation_scope_id": scope,
+                "activity_execution_id": "refund"}),
+        ),
+        (
+            "ActivityCompleted",
+            json!({"sequence": 4, "activity_type": "refund", "activity_execution_id": "refund",
+                "result": "wwHioz3/VYAiNwoIZG9uZQ==", "payload_codec": "avro"}),
+        ),
+    ];
+    for (kind, payload) in made.into_iter().take(recorded) {
+        let sequence = task.history_events.len() + 1;
+        task.history_events.push(
+            serde_json::from_value(
+                json!({"id": format!("made-{sequence}"), "sequence": sequence,
+                "event_type": kind, "recorded_at": at, "namespace": "default", "payload": payload}),
+            )
+            .unwrap(),
+        );
+    }
+    task
+}
+
+/// server#2073: a cleanup may open a scope, and the run's cancellation, which it
+/// already got, doesn't reach that scope.
+#[test]
+fn a_cleanup_opens_a_scope_and_works_in_it() {
+    for (shielded, shield_parent) in [(false, false), (false, true), (true, false)] {
+        let decide = |recorded| {
+            let client = Client::new("http://127.0.0.1:9").unwrap();
+            let mut worker = Worker::new(client, "queue");
+            worker.registered = Arc::new(AtomicBool::new(true));
+            worker.register_workflow("true-next", move |ctx, _| async move {
+                ctx.sleep(Duration::from_secs(3)).await?;
+                let options = ConditionWaitOptions::new("true", "v1");
+                let cancelled = ctx.wait_condition(options, || Ok(true)).await;
+                assert!(cancelled.unwrap_err().is_cancellation());
+                let _shield = match shielded {
+                    true => Some(ctx.cancellation_shield()?),
+                    false => None,
+                };
+                let scope = ctx.open_cancellation_scope(shield_parent).await?;
+                scope.context().activity("refund", json!([])).await
+            });
+            worker
+                .execute_workflow_task_decision(cleanup(recorded))
+                .unwrap()
+        };
+        let case = format!("{shielded}, {shield_parent}");
+        let opening = decide(0).cancellation_scope_opening.expect(&case);
+        assert_eq!(opening.parent_scope_id, "root", "{case}");
+        let commands = decide(1).commands;
+        assert_eq!(commands.len(), 1, "{case}");
+        assert_eq!(commands[0]["type"], "schedule_activity", "{case}");
+        assert_eq!(commands[0]["cancellation_scope_id"], "cleanup-scope");
+        assert_eq!(decide(3).commands[0]["type"], "complete_workflow", "{case}");
+    }
+}

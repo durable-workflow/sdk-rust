@@ -637,9 +637,6 @@ impl Future for ScopeOpeningCall {
                 return state.end_step(error);
             }
         }
-        if state.cancellation_consumed {
-            return Poll::Ready(Err(Error::CancellationScopeExecutionUnavailable));
-        }
         if state
             .cancellation_scope_opening
             .as_ref()
