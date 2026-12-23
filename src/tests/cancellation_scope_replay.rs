@@ -55,7 +55,11 @@ fn group_worker(cleanup: Arc<AtomicUsize>, nested: bool, changed: &'static str) 
                             let condition = ParallelOperation::condition(ConditionWaitOptions::new(
                         if changed == "condition" { "changed-key" } else { "ready" },
                         if changed == "predicate" { "sha256:changed" } else { "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433" })
-                        .timeout(Duration::from_secs(if changed == "condition_timeout" { 31 } else { 30 })), || panic!("committed cancellation must not evaluate the pending predicate"));
+                        .timeout(Duration::from_secs(if changed == "condition_timeout" { 31 } else { 30 })), move || {
+                            // Without the step before it, the group isn't the recorded one.
+                            assert_eq!(changed, "prefix", "a committed cancellation evaluates nothing");
+                            Ok(false)
+                        });
                             let mut group = if nested {
                                 vec![
                                     activity,

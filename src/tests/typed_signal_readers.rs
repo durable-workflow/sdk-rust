@@ -27,7 +27,7 @@ fn check_fault(result: Result<Vec<Value>>) {
 }
 
 #[test]
-fn typed_wait_uses_the_selected_signal_sequence_in_both_delivery_paths() {
+fn a_typed_wait_names_the_received_signal_that_it_cannot_read() {
     let arguments =
         encode_typed_envelope(&AvroValue::Array(vec![AvroValue::Long(42)]), DEFAULT_CODEC).unwrap();
     let open = sequenced_event(
@@ -40,50 +40,35 @@ fn typed_wait_uses_the_selected_signal_sequence_in_both_delivery_paths() {
         4,
         json!({"signal_id":"selected", "signal_name":SIGNAL, "arguments":arguments}),
     );
-    for applied in [true, false] {
-        let mut task = workflow_task(
-            WORKFLOW,
-            vec![open.clone(), received.clone()],
-            DEFAULT_CODEC,
-        );
-        if applied {
-            task.history_events.push(sequenced_event(
-                "SignalApplied",
-                5,
-                json!({
-                    "sequence":1, "signal_id":"selected", "signal_name":SIGNAL,
-                    "value":arguments,
-                }),
-            ));
-        } else {
-            task.workflow_signal_id = Some("selected".into());
-            task.signal_name = Some(SIGNAL.into());
-            task.signal_arguments = Some(arguments.clone());
-        }
+    let applied = sequenced_event(
+        "SignalApplied",
+        5,
+        json!({"sequence":1, "signal_id":"selected", "signal_name":SIGNAL}),
+    );
+    let task = workflow_task(WORKFLOW, vec![open, received, applied], DEFAULT_CODEC);
 
-        let mut incompatible = reader();
-        incompatible.register_workflow(WORKFLOW, |context, _| async move {
-            let error = context
-                .wait_signal_as::<(String,)>(SIGNAL)
-                .await
-                .expect_err("the recorded value is an Avro long");
-            assert!(matches!(error, Error::SignalReplayFault { .. }));
-            Ok(json!("handled"))
-        });
-        check_fault(incompatible.execute_workflow_task(task.clone()));
+    let mut incompatible = reader();
+    incompatible.register_workflow(WORKFLOW, |context, _| async move {
+        let error = context
+            .wait_signal_as::<(String,)>(SIGNAL)
+            .await
+            .expect_err("the recorded value is an Avro long");
+        assert!(matches!(error, Error::SignalReplayFault { .. }));
+        Ok(json!("handled"))
+    });
+    check_fault(incompatible.execute_workflow_task(task.clone()));
 
-        let mut compatible = reader();
-        compatible.register_workflow(WORKFLOW, |context, _| async move {
-            let (number,) = context.wait_signal_as::<(i64,)>(SIGNAL).await?;
-            Ok(json!(number))
-        });
-        let commands = compatible.execute_workflow_task(task).unwrap();
-        assert_eq!(commands[0]["type"], "complete_workflow");
-        assert_eq!(
-            decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
-            AvroValue::Long(42)
-        );
-    }
+    let mut compatible = reader();
+    compatible.register_workflow(WORKFLOW, |context, _| async move {
+        let (number,) = context.wait_signal_as::<(i64,)>(SIGNAL).await?;
+        Ok(json!(number))
+    });
+    let commands = compatible.execute_workflow_task(task).unwrap();
+    assert_eq!(commands[0]["type"], "complete_workflow");
+    assert_eq!(
+        decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+        AvroValue::Long(42)
+    );
 }
 
 #[test]
@@ -95,11 +80,18 @@ fn typed_history_reader_preserves_the_condition_signal_view_on_replay() {
     .unwrap();
     let task = workflow_task(
         WORKFLOW,
-        vec![sequenced_event(
-            "SignalReceived",
-            4,
-            json!({"signal_id":"selected", "signal_name":SIGNAL, "arguments":arguments}),
-        )],
+        vec![
+            sequenced_event(
+                "SignalReceived",
+                4,
+                json!({"signal_id":"selected", "signal_name":SIGNAL, "arguments":arguments}),
+            ),
+            sequenced_event(
+                "SignalApplied",
+                5,
+                json!({"signal_id":"selected", "signal_name":SIGNAL}),
+            ),
+        ],
         DEFAULT_CODEC,
     );
 
@@ -130,6 +122,7 @@ fn typed_history_reader_preserves_the_condition_signal_view_on_replay() {
         Ok(json!(context.signals_as::<(Vec<i64>,)>(SIGNAL)?))
     });
     let commands = compatible.execute_workflow_task(task).unwrap();
+    let commands = &commands[commands.len() - 1..];
     assert_eq!(commands[0]["type"], "complete_workflow");
     assert_eq!(
         decode_wire_avro_value(&commands[0]["result"], DEFAULT_CODEC)

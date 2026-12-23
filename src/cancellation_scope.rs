@@ -661,20 +661,18 @@ impl Future for ScopeOpeningCall {
                 "workflow authored commands after an uncommitted opening",
             )));
         }
-        let sequence = (state.command_cursor as u64)
-            .saturating_add(state.commands.len() as u64)
-            .saturating_add(1);
+        let sequence = match state.recorded_commands.get(state.command_cursor) {
+            Some(recorded) => recorded.sequence(),
+            None => state.next_sequence().unwrap_or(u64::MAX),
+        };
         if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
             return match recorded {
                 RecordedCommand::CancellationScope {
-                    sequence: original,
                     scope_id,
                     parent_scope_id,
                     shield_parent,
-                } if original == sequence
-                    && parent_scope_id == parent
-                    && shield_parent == self.shield_parent =>
-                {
+                    ..
+                } if parent_scope_id == parent && shield_parent == self.shield_parent => {
                     state.command_cursor += 1;
                     Poll::Ready(Ok(scope_id))
                 }

@@ -5,6 +5,7 @@ mod activity_delivery;
 mod activity_error;
 mod activity_lease;
 mod activity_retry;
+mod applied_messages;
 mod argument_comparison;
 mod avro_decode;
 mod avro_json;
@@ -15,12 +16,11 @@ mod cancellation_scope;
 mod cancellation_scope_history;
 mod cancellation_scope_replay;
 mod cancelled_scope;
-mod condition_input_order;
 mod console;
 mod cooperative_cancellation;
 mod decided_selection;
 mod deliver_on_stop;
-mod early_signal;
+mod earlier_histories;
 mod error_debug;
 mod external_signal;
 mod failure_causes;
@@ -33,7 +33,6 @@ pub mod metrics;
 mod namespaces;
 mod nexus;
 pub mod pagination;
-mod parallel_conditions;
 mod parallel_policy;
 pub use parallel_policy::ParallelFailurePolicy;
 
@@ -71,7 +70,6 @@ mod server_link;
 mod server_retry_after;
 mod server_version;
 mod signal_with_start;
-mod sticky_signal_sequence;
 mod sticky_worker;
 mod sticky_workflow_cache;
 mod stop_signal;
@@ -211,9 +209,6 @@ pub const PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION: &str = "1.18";
 pub const CONTROL_PLANE_VERSION: &str = "2";
 pub const DEFAULT_CODEC: &str = "avro";
 pub const SDK_VERSION: &str = concat!("durable-workflow-rust/", env!("CARGO_PKG_VERSION"));
-/// Worker-registration capability for authored condition-wait occurrence identity.
-pub const CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY: &str =
-    "condition_wait_occurrence_identity";
 /// Worker-registration capability for portable memo upserts.
 pub const MEMO_UPSERTS_CAPABILITY: &str = "memo_upserts";
 /// Worker-registration capability for server-routed read-only queries.
@@ -243,8 +238,6 @@ pub const MEMO_UPSERT_MINIMUM_WORKER_PROTOCOL_VERSION: &str = "1.14";
 pub const TYPED_SEARCH_ATTRIBUTES_MINIMUM_WORKER_PROTOCOL_VERSION: &str = "1.16";
 /// First additive worker protocol that defines external durable condition waits.
 pub const CONDITION_WAIT_MINIMUM_WORKER_PROTOCOL_VERSION: &str = "1.9";
-/// First additive worker protocol that preserves authored condition-wait occurrences.
-pub const CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION: &str = "1.17";
 /// First additive worker protocol that defines durable selection groups.
 pub const DURABLE_SELECTION_MINIMUM_WORKER_PROTOCOL_VERSION: &str = "1.19";
 
@@ -1156,8 +1149,6 @@ struct ValidatedConditionWaitOptions {
     predicate_identity: String,
     timeout_seconds: Option<u64>,
 }
-
-const CONDITION_WAIT_OCCURRENCE_PREFIX: &str = "rust:condition-wait:";
 
 /// Unambiguous terminal result of a durable condition wait.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -4086,26 +4077,6 @@ fn invalid_payload_envelope() -> Error {
     )
 }
 
-/// Whether the Server refused a completion only because it carried no
-/// command (.github#525): Native's request validation answers 422
-/// `validation_failed` with `errors.commands`, before any write. Rule 6 of
-/// server#1424 makes Native accept a bare confirmation instead.
-fn refuses_empty_completion(error: &Error) -> bool {
-    let Error::Http { status, body } = error else {
-        return false;
-    };
-    let Ok(body) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    *status == reqwest::StatusCode::UNPROCESSABLE_ENTITY
-        && (body["reason"] == "invalid_commands"
-            || (body["reason"] == "validation_failed"
-                && body
-                    .get("errors")
-                    .and_then(|errors| errors.get("commands"))
-                    .is_some()))
-}
-
 fn validate_workflow_task_commands(commands: &[Value]) -> Result<()> {
     for command in commands {
         let Some(command) = command.as_object() else {
@@ -4135,14 +4106,6 @@ fn validate_workflow_task_commands(commands: &[Value]) -> Result<()> {
 
 fn workflow_completion_protocol_version(commands: &[Value]) -> &'static str {
     if commands.iter().any(|command| {
-        command.get("type").and_then(Value::as_str) == Some("open_condition_wait")
-            && command
-                .get("condition_wait_occurrence_id")
-                .and_then(Value::as_str)
-                .is_some_and(|occurrence_id| !occurrence_id.is_empty())
-    }) {
-        CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION
-    } else if commands.iter().any(|command| {
         command.get("type").and_then(Value::as_str) == Some("upsert_search_attributes")
             && command.get("attribute_types").is_some()
     }) {
@@ -6334,7 +6297,7 @@ impl Client {
         timeout: Duration,
         poll_request_id: &str,
         transport_retries: usize,
-    ) -> Result<(PollWorkflowTaskResponse, condition_input_order::Claim)> {
+    ) -> Result<(PollWorkflowTaskResponse, replay_clock::TaskTimes)> {
         let body = json!({
             "worker_id": worker_id,
             "task_queue": task_queue,
@@ -6354,28 +6317,27 @@ impl Client {
         let ready_age = metrics::ready_age_from_poll(&wire);
         let claim =
             workflow_hydration::HydrationClaim::from_poll(&wire, worker_id, &self.namespace)?;
-        let ((data, pending_input), _) =
-            workflow_hydration::HydrationClaim::protect(claim, self, async {
-                let pending_input = condition_input_order::read_claim(&wire["task"])?;
-                self.resolve_runtime_payloads(
-                    &mut wire,
-                    "/worker/workflow-tasks/poll",
-                    RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
-                )
-                .await?;
-                let mut data: PollWorkflowTaskResponse = serde_json::from_value(wire)?;
-                if let Some(task) = data.task.as_mut() {
-                    self.fetch_remaining_workflow_history(worker_id, task)
-                        .await?;
-                }
-                Ok((data, pending_input))
-            })
+        let ((data, times), _) = workflow_hydration::HydrationClaim::protect(claim, self, async {
+            let times = replay_clock::TaskTimes::read(&wire["task"]);
+            self.resolve_runtime_payloads(
+                &mut wire,
+                "/worker/workflow-tasks/poll",
+                RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
+            )
             .await?;
+            let mut data: PollWorkflowTaskResponse = serde_json::from_value(wire)?;
+            if let Some(task) = data.task.as_mut() {
+                self.fetch_remaining_workflow_history(worker_id, task)
+                    .await?;
+            }
+            Ok((data, times))
+        })
+        .await?;
         if data.task.is_some() {
             self.worker_dispatch_metrics
                 .ready_age("workflow", task_queue, ready_age);
         }
-        Ok((data, pending_input))
+        Ok((data, times))
     }
 
     async fn fetch_remaining_workflow_history(
@@ -6455,7 +6417,6 @@ impl Client {
             lease_owner,
             workflow_task_attempt,
             commands,
-            None,
             Vec::new(),
             Vec::new(),
             None,
@@ -6471,7 +6432,6 @@ impl Client {
         lease_owner: &str,
         workflow_task_attempt: u64,
         mut commands: Vec<Value>,
-        condition_resolution_confirmation: Option<String>,
         message_stream_cursors: Vec<Value>,
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
@@ -6551,10 +6511,6 @@ impl Client {
         }
         if let Some(claim) = sticky_cache {
             body["sticky_cache"] = claim;
-        }
-        // .github#525: the marked condition wait this task resolved satisfied.
-        if let Some(wait) = condition_resolution_confirmation {
-            body[replay_clock::resolution::WAIT_ID] = json!(wait);
         }
         let path = format!("/worker/workflow-tasks/{task_id}/complete");
         self.request_json(
@@ -7939,16 +7895,6 @@ fn workflow_task_report_is_settled(
     let Ok(body) = serde_json::from_str::<Value>(body) else {
         return false;
     };
-    // The run went on after the history that this task was delivered, so the
-    // Server recorded nothing and put the task back in its queue (#647).
-    if matches!(
-        body.get("reason").and_then(Value::as_str),
-        Some("update_queued_behind_wake" | "signal_queued_behind_selection")
-    ) && body.get("recorded").and_then(Value::as_bool) == Some(false)
-        && body.get("task_id").and_then(Value::as_str) == Some(task_id)
-    {
-        return true;
-    }
     let Some(run_id) = run_id else {
         return false;
     };
@@ -8445,6 +8391,17 @@ fn is_promoted_build_refusal(error: &Error) -> bool {
                 && body.get("request_admitted") == Some(&Value::Bool(false))
                 && body.get("retryable") == Some(&Value::Bool(true))
         })
+}
+
+/// A message or the limit ended a condition's wait before this task resolved
+/// it. The Server recorded nothing and hands the task out again.
+fn condition_wait_ended(error: &Error) -> bool {
+    let Error::Http { status, body } = error else {
+        return false;
+    };
+    *status == reqwest::StatusCode::CONFLICT
+        && serde_json::from_str::<Value>(body)
+            .is_ok_and(|body| body["reason"] == "condition_wait_ended")
 }
 
 /// The Server refused a completion because a child's explicit workflow ID
@@ -9920,16 +9877,6 @@ pub struct WorkflowTask {
     #[serde(default = "default_workflow_task_attempt")]
     pub workflow_task_attempt: u64,
     #[serde(default)]
-    pub workflow_signal_id: Option<String>,
-    #[serde(default)]
-    pub signal_name: Option<String>,
-    #[serde(default)]
-    pub signal_arguments: Option<Value>,
-    #[serde(default)]
-    pub workflow_update_id: Option<String>,
-    #[serde(default)]
-    pub update_name: Option<String>,
-    #[serde(default)]
     pub lease_owner: Option<String>,
 }
 
@@ -10190,8 +10137,6 @@ fn argument_vector_contracts(names: &[String]) -> Vec<Value> {
 #[derive(Debug)]
 struct WorkflowTaskDecision {
     commands: Vec<Value>,
-    /// The marked condition wait this task confirmed satisfied (.github#525).
-    condition_resolution_confirmation: Option<String>,
     message_stream_cursors: Vec<Value>,
     message_stream_waits: Vec<Value>,
     cancellation_delivery: Option<CancellationDelivery>,
@@ -10209,25 +10154,9 @@ enum PreparedWorkflowTask {
 }
 
 impl WorkflowTaskDecision {
-    /// .github#525: a task that confirmed a marked wait and has no command
-    /// before its next mid-claim boundary (a scope opening, a scope delivery
-    /// or a cancellation delivery) settles the wait first with a bare
-    /// confirmation. The engines refuse that boundary while the wait is open,
-    /// and the follow-up claim replays the settled wait before it.
-    fn confirm_before_claim_boundary(&mut self) -> bool {
-        if self.condition_resolution_confirmation.is_none() || !self.commands.is_empty() {
-            return false;
-        }
-        self.cancellation_delivery = None;
-        self.cancellation_scope_opening = None;
-        self.cancellation_scope_delivery = None;
-        true
-    }
-
     fn without_message_streams(commands: Vec<Value>) -> Self {
         Self {
             commands,
-            condition_resolution_confirmation: None,
             message_stream_cursors: Vec::new(),
             message_stream_waits: Vec::new(),
             cancellation_delivery: None,
@@ -10368,9 +10297,7 @@ pub struct Worker {
     activity_delivery_registration: Arc<Mutex<Option<activity_delivery::Registration>>>,
     resource_capabilities: Vec<String>,
     sessions: Arc<Mutex<HashMap<String, WorkerSession>>>,
-    condition_input_order_supported: Arc<AtomicBool>,
-    condition_deadlines_supported: Arc<AtomicBool>,
-    ordered_condition_claim: condition_input_order::Claim,
+    task_times: replay_clock::TaskTimes,
     staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     staged_registration: Arc<Mutex<Option<workflow_turn_replay::Registration>>>,
     tracked_replay: Option<Arc<workflow_turn_replay::Replay>>,
@@ -10426,29 +10353,12 @@ impl Worker {
             activity_delivery_registration: Arc::new(Mutex::new(None)),
             resource_capabilities: Vec::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
-            condition_input_order_supported: Arc::new(AtomicBool::new(false)),
-            condition_deadlines_supported: Arc::new(AtomicBool::new(false)),
-            ordered_condition_claim: condition_input_order::Claim::default(),
+            task_times: replay_clock::TaskTimes::default(),
             staged_patch_ids: None,
             staged_registration: Arc::new(Mutex::new(None)),
             tracked_replay: None,
             interceptors: Arc::new([]),
         }
-    }
-
-    /// Record the workflow commands the polling Server advertises, so
-    /// workflow code can refuse an unadvertised command before submitting it.
-    fn observe_workflow_poll_capabilities(&self, capabilities: Option<&Value>) {
-        self.condition_input_order_supported.store(
-            capabilities.is_some_and(condition_input_order::marked),
-            Ordering::SeqCst,
-        );
-        self.condition_deadlines_supported.store(
-            capabilities.is_some_and(|capabilities| {
-                capabilities["condition_wait_occurrence_deadline"] == true
-            }),
-            Ordering::SeqCst,
-        );
     }
 
     pub fn worker_id(mut self, worker_id: impl Into<String>) -> Self {
@@ -11577,7 +11487,6 @@ impl Worker {
                 self.max_concurrent_workflow_tasks,
                 self.max_concurrent_activity_tasks,
                 [
-                    Some(CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY.to_string()),
                     Some("workflow_entry_arguments_validation".to_string()),
                     Some(DURABLE_SELECTION_CAPABILITY.to_string()),
                     Some(MEMO_UPSERTS_CAPABILITY.to_string()),
@@ -11618,8 +11527,6 @@ impl Worker {
                         .then(|| worker_payload::PROTECTED_UPDATE_TASKS.to_string()),
                     self.worker_uses_protected_signals()
                         .then(|| worker_payload::PROTECTED_SIGNAL_VALIDATION.to_string()),
-                    Some(condition_input_order::CAPABILITY.to_string()),
-                    Some(replay_clock::resolution::CAPABILITY.to_string()),
                     (!group_policies.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
                     (!self.client.protection_enabled()
                         && worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION))
@@ -12191,7 +12098,7 @@ impl Worker {
         if matches!(response, Err(Error::WorkflowHydrationFaultSettled)) {
             return Ok(ManagedPollOutcome::Handled);
         }
-        let Some((response, snapshot, pending_input, tracked)) =
+        let Some((response, snapshot, times, tracked)) =
             self.settle_worker_poll_response(response).await?
         else {
             return Ok(ManagedPollOutcome::Idle);
@@ -12203,7 +12110,6 @@ impl Worker {
             .server_capabilities
             .as_ref()
             .and_then(local_activity::failure_details_limit);
-        self.observe_workflow_poll_capabilities(response.server_capabilities.as_ref());
         let Some(task) = response.task else {
             return Ok(ManagedPollOutcome::Idle);
         };
@@ -12223,7 +12129,7 @@ impl Worker {
 
         let claimed = Box::pin(async {
             let mut claimed_worker = self.clone();
-            claimed_worker.ordered_condition_claim = pending_input;
+            claimed_worker.task_times = times;
             let tracked_replay = if let Some(claim) = tracked {
                 match claim.replay {
                     Ok(replay) => Ok(Some(Arc::new(replay))),
@@ -12405,51 +12311,16 @@ impl Worker {
                 ));
             }
             Ok(decision) if decision.commands.is_empty() && protocol.is_none() => {
-                // .github#525 (server#1424 rules 1, 6 and 10): the engines record
-                // a bare confirmation, so the next claim replays the settled
-                // wait. A Server that still requires a command refuses it with
-                // 422 `validation_failed` before any write; that task then
-                // waits like any other empty decision.
-                let bare = match decision.condition_resolution_confirmation {
-                    Some(wait) => match self
-                        .client
-                        .complete_workflow_task_with_message_streams(
-                            task_id,
-                            lease_owner,
-                            attempt,
-                            Vec::new(),
-                            Some(wait),
-                            Vec::new(),
-                            Vec::new(),
-                            None,
-                            None,
-                        )
-                        .await
-                    {
-                        Err(error) if refuses_empty_completion(&error) => None,
-                        result => Some(result),
-                    },
-                    None => None,
-                };
-                match bare {
-                    Some(result) => result,
-                    // A replay can consume a recorded pending durable command
-                    // without producing a new command. The standalone protocol
-                    // acknowledges that state through the typed waiting outcome;
-                    // an empty completion is rejected by servers that require at
-                    // least one executable command.
-                    None => {
-                        self.client
-                            .fail_workflow_task_with_type(
-                                task_id,
-                                lease_owner,
-                                attempt,
-                                WORKFLOW_TASK_WAITING_FOR_HISTORY_MESSAGE,
-                                WORKFLOW_TASK_WAITING_FOR_HISTORY_TYPE,
-                            )
-                            .await
-                    }
-                }
+                // The workflow waits for something that history already shows.
+                self.client
+                    .fail_workflow_task_with_type(
+                        task_id,
+                        lease_owner,
+                        attempt,
+                        WORKFLOW_TASK_WAITING_FOR_HISTORY_MESSAGE,
+                        WORKFLOW_TASK_WAITING_FOR_HISTORY_TYPE,
+                    )
+                    .await
             }
             Ok(decision) => {
                 let promoting = decision.commands.iter().any(|command| {
@@ -12467,7 +12338,6 @@ impl Worker {
                         lease_owner,
                         attempt,
                         decision.commands,
-                        decision.condition_resolution_confirmation,
                         decision.message_stream_cursors,
                         decision.message_stream_waits,
                         sticky_claim,
@@ -12599,18 +12469,13 @@ impl Worker {
         // task's non-recorded receipt.
         if let Err(error) = reported {
             self.discard_sticky_snapshot(snapshot.as_ref())?;
-            if let Some(reason) = replay_clock::resolution::refusal(&error) {
-                // .github#525: a resolution clock refusal concerns this one
-                // task. Abandon its claim, whose lease expires into a retry,
-                // and keep polling instead of stopping the worker.
-                tracing::warn!(
+            if condition_wait_ended(&error) {
+                tracing::debug!(
                     target: "durable_workflow::worker",
                     task_id,
                     workflow_task_attempt = attempt,
                     run_id,
-                    reason,
-                    error = %error,
-                    "the Server refused the workflow task's condition wait resolution clock; abandoning the claim"
+                    "a condition's wait ended while the task ran; the task comes again with the new history"
                 );
                 return Ok(ManagedPollOutcome::Handled);
             }
@@ -13743,7 +13608,6 @@ impl Worker {
                     context.run_id.clone(),
                     self.task_queue.clone(),
                     task.payload_codec,
-                    None,
                     CancellationScopeAllowance {
                         allowed: self.cooperative_cancellation_enabled,
                         history: cancellation_scope::HistorySource::Worker,
@@ -13800,24 +13664,6 @@ impl Worker {
                     let _clock = replay_clock::Guard::query(&workflow_context);
                     invocation.future.as_mut().poll(&mut cx)
                 };
-                {
-                    let replayed_state = workflow_context.state.lock().map_err(|_| {
-                        QueryTaskExecutionFailure::new(
-                            "query_workflow_state_unavailable",
-                            "workflow state poisoned",
-                            "QueryWorkflowStateUnavailable",
-                        )
-                    })?;
-                    if let Some(turn) = replayed_state.turn_replay.as_ref() {
-                        turn.verify_completion().map_err(|error| {
-                            QueryTaskExecutionFailure::new(
-                                "query_workflow_state_unavailable",
-                                error.to_string(),
-                                "QueryWorkflowStateUnavailable",
-                            )
-                        })?;
-                    }
-                }
                 let frontier = workflow_context.observation_frontier().map_err(|error| {
                     QueryTaskExecutionFailure::new(
                         "query_workflow_state_unavailable",
@@ -14054,20 +13900,8 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
-        let validated = self
-            .client
-            .project_workflow_claim(&mut task)
-            .and_then(|()| validate_workflow_task_payloads(&task));
-        if matches!(validated, Err(Error::UpdateArgumentDecode)) {
-            if let Some(update_id) = update_replay::claimed_id(&task) {
-                return Ok(PreparedWorkflowTask::Decision(
-                    WorkflowTaskDecision::without_message_streams(vec![
-                        update_replay::argument_decode_failure(update_id),
-                    ]),
-                ));
-            }
-        }
-        validated?;
+        self.client.project_workflow_claim(&mut task)?;
+        validate_workflow_task_payloads(&task)?;
         self.prepare_projected_workflow_task_execution(task, observation, scope_history)
     }
 
@@ -14100,29 +13934,27 @@ impl Worker {
         } else {
             None
         };
-        if let Some(update_id) = task
-            .workflow_update_id
-            .as_deref()
-            .filter(|update_id| !update_id.is_empty())
-        {
-            CancellationHistory::from_events(
-                &task.history_events,
-                task.run_id.as_deref().unwrap_or_default(),
-                None,
-            )?;
-            return self
-                .execute_update_task(&task, update_id, scopes)
-                .map(WorkflowTaskDecision::without_message_streams)
-                .map(PreparedWorkflowTask::Decision);
-        }
-
         let workflow = self
             .workflows
             .get(&task.workflow_type)
             .ok_or_else(|| Error::WorkflowNotRegistered(task.workflow_type.clone()))?;
-        let passed_marked_waits = self.passed_marked_waits(&task, observation, scope_history);
+        let mut update_answers = Vec::new();
+        // A replayed export has nobody to answer.
+        if matches!(scope_history, cancellation_scope::HistorySource::Worker) {
+            for (applied, update_id) in applied_messages::unanswered(&task.history_events) {
+                update_answers.extend(self.answer_update(&task, applied, update_id, scopes)?);
+            }
+        }
+        if update_answers
+            .iter()
+            .any(|command| command["type"] == cancellation_scope::REQUEST_COMMAND)
+        {
+            // The next task brings the cancellation, and the workflow goes on there.
+            return Ok(PreparedWorkflowTask::Decision(
+                WorkflowTaskDecision::without_message_streams(update_answers),
+            ));
+        }
         let input = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
-        let resume_signal = decode_resume_signal(&task)?;
         let history_budget = WorkflowHistoryBudget {
             event_count: task
                 .total_history_events
@@ -14143,29 +13975,19 @@ impl Worker {
             task.run_id.clone(),
             self.task_queue.clone(),
             task.payload_codec.clone(),
-            resume_signal,
             CancellationScopeAllowance {
                 allowed: scopes,
                 history: scope_history,
             },
         )?;
         workflow_state.authorize_parallel_policies(self.requested_parallel_policies)?;
-        workflow_state.adopt_replay_entry(self.ordered_condition_claim.replay_entry);
+        workflow_state.adopt_replay_entry(self.task_times.run_started_at);
+        workflow_state.task_started_at = self.task_times.started_at;
+        workflow_state.update_answers = update_answers;
         workflow_state.observation_namespace = Some(self.client.namespace.clone());
         workflow_state
             .argument_check
             .clone_from(&self.argument_check);
-        workflow_state.condition_input_order_supported =
-            self.condition_input_order_supported.load(Ordering::SeqCst);
-        workflow_state.condition_deadlines_supported =
-            self.condition_deadlines_supported.load(Ordering::SeqCst);
-        workflow_state.condition_wait_pending_input_sequence =
-            self.ordered_condition_claim.pending_input;
-        workflow_state.condition_wait_input_order_authoring =
-            self.ordered_condition_claim.authoring;
-        workflow_state.condition_resolution_claim =
-            self.ordered_condition_claim.resolution_clock.clone();
-        workflow_state.condition_resolution_passed = passed_marked_waits;
         workflow_state.turn_replay = self.tracked_replay.as_deref().cloned();
         workflow_state
             .staged_patch_ids
@@ -14195,102 +14017,6 @@ impl Worker {
         })
     }
 
-    /// .github#525 (server#1424 rule 4): the open marked waits that already
-    /// completed in an earlier task. Replay the history visible to that task
-    /// at lease time together with its committed output. A wait that completes
-    /// only with newly visible inputs can still confirm in the current task.
-    ///
-    /// The probe must reproduce committed work: if it would author anything
-    /// but a reopen of a recorded occurrence, it saw history no earlier task
-    /// ran on, and no wait is treated as passed. Its errors are ignored the
-    /// same way; the real replay reports them.
-    fn passed_marked_waits(
-        &self,
-        task: &WorkflowTask,
-        observation: Option<&CancellationRequest>,
-        scope_history: cancellation_scope::HistorySource,
-    ) -> HashSet<String> {
-        let claim = &self.ordered_condition_claim.resolution_clock;
-        if !claim.authoring || claim.probe || observation.is_some() {
-            return HashSet::new();
-        }
-        let Some(probe) = replay_clock::resolution::probe(&task.history_events, &task.task_id)
-        else {
-            return HashSet::new();
-        };
-        let mut prefix = task.clone();
-        prefix.history_events.truncate(probe.through + 1);
-        prefix.history_events.retain(|event| probe.includes(event));
-        prefix.total_history_events = None;
-        prefix.history_size_bytes = None;
-        prefix.continue_as_new_recommended = None;
-        prefix.history_budget_pressure = None;
-        prefix.next_history_page_token = None;
-        prefix.cancel_requested = false;
-        prefix.workflow_signal_id = None;
-        prefix.signal_name = None;
-        prefix.signal_arguments = None;
-        let mut probing = self.clone();
-        probing.ordered_condition_claim.pending_input = None;
-        probing.ordered_condition_claim.resolution_clock.probe = true;
-        let _observations = workflow_logging::ReconstructionGuard::enter();
-        let Ok(PreparedWorkflowTask::Execution {
-            context,
-            mut future,
-            ..
-        }) = probing.prepare_projected_workflow_task_execution(prefix, None, scope_history)
-        else {
-            return HashSet::new();
-        };
-        if !matches!(
-            Self::poll_workflow_future(&context, &mut future),
-            Ok(Poll::Pending)
-        ) || context.ensure_history_consumed().is_err()
-        {
-            return HashSet::new();
-        }
-        let Ok(state) = context.state.lock() else {
-            return HashSet::new();
-        };
-        if !state.local_activity_requests.is_empty()
-            || state.payload_binding_fault.is_some()
-            || state.step_fault.is_some()
-            || state.cancellation_delivery_intent.is_some()
-            || state.cancellation_scope_opening.is_some()
-            || state
-                .scope_delivery
-                .as_ref()
-                .is_some_and(|replay| replay.intent.is_some())
-        {
-            return HashSet::new();
-        }
-        let recorded_occurrences: HashSet<&str> = state
-            .history_events
-            .iter()
-            .filter(|event| event.event_type == "ConditionWaitOpened")
-            .filter_map(|event| {
-                event
-                    .payload
-                    .get("condition_wait_occurrence_id")
-                    .and_then(Value::as_str)
-            })
-            .collect();
-        let faithful = state.commands.iter().all(|command| {
-            command["type"] == "open_condition_wait"
-                && command["condition_wait_occurrence_id"]
-                    .as_str()
-                    .is_some_and(|occurrence| recorded_occurrences.contains(occurrence))
-        });
-        if !faithful {
-            return HashSet::new();
-        }
-        state
-            .condition_resolution_passed
-            .intersection(&probe.waits)
-            .cloned()
-            .collect()
-    }
-
     fn poll_workflow_future(
         ctx: &WorkflowContext,
         future: &mut WorkflowFuture,
@@ -14310,15 +14036,6 @@ impl Worker {
         // published, even when workflow code handled the binding error.
         if let Some(error) = ctx.take_payload_binding_fault()? {
             return Err(error);
-        }
-        if let Some(turn) = ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .turn_replay
-            .as_ref()
-        {
-            turn.verify_completion()?;
         }
         if !ctx
             .state
@@ -14441,7 +14158,7 @@ impl Worker {
             )));
         }
         let (message_stream_cursors, message_stream_waits) = ctx.message_stream_metadata()?;
-        let state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         let scope_delivery = state
             .scope_delivery
             .as_ref()
@@ -14482,9 +14199,11 @@ impl Worker {
                 "workflow code cannot publish work beyond an uncommitted cancellation boundary",
             ));
         }
+        // The answers come first and take no sequence.
+        let mut answered = std::mem::take(&mut state.update_answers);
+        answered.extend(commands);
         Ok(WorkflowTaskDecision {
-            commands,
-            condition_resolution_confirmation: state.condition_resolution_confirmation.clone(),
+            commands: answered,
             message_stream_cursors,
             message_stream_waits,
             cancellation_delivery: state.cancellation_delivery_intent.clone(),
@@ -14493,26 +14212,18 @@ impl Worker {
         })
     }
 
-    fn execute_update_task(
+    /// Run the handler of an update that this task has to answer. It sees the
+    /// history up to where the update was applied, the event at `applied`.
+    fn answer_update(
         &self,
         task: &WorkflowTask,
+        applied: usize,
         update_id: &str,
         scopes: bool,
     ) -> Result<Vec<Value>> {
-        if !self.workflows.contains_key(&task.workflow_type) {
-            return Err(Error::WorkflowNotRegistered(task.workflow_type.clone()));
-        }
-
-        let accepted = task.history_events.iter().rev().find_map(|event| {
-            (event.event_type == "UpdateAccepted"
-                && update_replay::event_id(event) == Some(update_id))
-            .then_some(&event.payload)
-        });
-        let update_name = accepted
-            .and_then(|payload| payload.get("update_name"))
-            .and_then(Value::as_str)
-            .or(task.update_name.as_deref())
-            .unwrap_or_default();
+        let history = &task.history_events[..=applied];
+        let accepted = &history[applied].payload;
+        let update_name = accepted["update_name"].as_str().unwrap_or_default();
         let Some(handler) = self
             .updates
             .get(&task.workflow_type)
@@ -14529,20 +14240,16 @@ impl Worker {
                 "non_retryable": true,
             })]);
         };
-        let arguments = accepted
-            .and_then(|payload| payload.get("arguments"))
-            .or(task.arguments.as_ref());
-        let arguments = if let Some(accepted) = accepted {
-            declared_payload_codec(accepted, "payload_codec").and_then(|codec| {
-                decode_task_avro_arguments(arguments, codec.unwrap_or(&task.payload_codec))
-            })
-        } else {
-            decode_task_avro_arguments(arguments, &task.payload_codec)
-        };
+        let arguments = declared_payload_codec(accepted, "payload_codec").and_then(|codec| {
+            decode_task_avro_arguments(
+                accepted.get("arguments"),
+                codec.unwrap_or(&task.payload_codec),
+            )
+        });
         let Ok(arguments) = arguments else {
             return Ok(vec![update_replay::argument_decode_failure(update_id)]);
         };
-        let mut context = update_replay::context(task, &task.history_events, update_id)?;
+        let mut context = update_replay::context(task, history, update_id)?;
         let scope_requests = update_scope::UpdateScopeRequests::new(scopes);
         context.update_scopes = Some(scope_requests.clone());
         let scope_read_failure = Arc::clone(&context.scope_read_failure);
@@ -15768,16 +15475,7 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         state
-            .history_events
-            .iter()
-            .filter(|event| {
-                event.event_type == "SignalReceived"
-                    && event.payload.get("signal_name").and_then(Value::as_str) == Some(signal_name)
-                    && state
-                        .condition_input_view
-                        .as_ref()
-                        .is_none_or(|view| view.includes(event))
-            })
+            .visible_signals(signal_name)
             .map(|event| read(event, &state.payload_codec))
             .collect()
     }
@@ -15856,7 +15554,7 @@ impl WorkflowContext {
     pub fn updates_avro_value(&self, update_name: &str) -> Result<Vec<Vec<AvroValue>>> {
         self.read_update_history(update_name, |event, codec| {
             decode_update_event_arguments(event, codec)
-                .map_err(|error| update_replay::payload_error(None, event, error))
+                .map_err(|error| update_replay::payload_error(event, error))
         })
     }
 
@@ -15869,7 +15567,7 @@ impl WorkflowContext {
     pub fn updates_as<T: DeserializeOwned>(&self, update_name: &str) -> Result<Vec<T>> {
         let updates = self.read_update_history(update_name, |event, codec| {
             let arguments = decode_update_event_arguments(event, codec)
-                .map_err(|error| update_replay::payload_error(None, event, error))?;
+                .map_err(|error| update_replay::payload_error(event, error))?;
             Ok((
                 recorded_history_sequence(event),
                 AvroValue::Array(arguments),
@@ -15902,31 +15600,21 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let mut seen = Vec::new();
+        let settled = update_replay::settled_arguments(&state.history_events);
         let mut updates = Vec::new();
-        let settled_updates = update_replay::settled_arguments(&state.history_events);
-        for event in state.history_events.iter() {
-            if !matches!(
-                event.event_type.as_str(),
-                "UpdateAccepted" | "UpdateApplied"
-            ) || event.payload.get("update_name").and_then(Value::as_str) != Some(update_name)
-                || update_replay::accepted_argument_disposition(event, &settled_updates)
-                    == Some(update_replay::SettledArguments::DecodeRefused)
-                || event.payload.get("arguments").is_none()
-                || state
-                    .condition_input_view
-                    .as_ref()
-                    .is_some_and(|view| !view.includes(event))
+        for event in state.visible_updates(update_name) {
+            let disposition = update_replay::accepted_argument_disposition(event, &settled);
+            if event.payload.get("arguments").is_none()
+                || disposition == Some(update_replay::SettledArguments::DecodeRefused)
             {
                 continue;
             }
-            if let Some(update_id) = event.payload.get("update_id").and_then(Value::as_str) {
-                if seen.iter().any(|recorded| recorded == update_id) {
-                    continue;
-                }
-                seen.push(update_id.to_string());
+            match read(event, &state.payload_codec) {
+                Ok(update) => updates.push(update),
+                // This task refuses the update.
+                Err(_) if disposition == Some(update_replay::SettledArguments::Unanswered) => {}
+                Err(error) => return Err(error),
             }
-            updates.push(read(event, &state.payload_codec)?);
         }
         Ok(updates)
     }
@@ -15953,9 +15641,9 @@ impl WorkflowContext {
             ctx: self.clone(),
             options,
             predicate: Box::new(predicate),
-            occurrence_id: None,
-            evaluated_open: false,
             opened_wait: false,
+            resolved: false,
+            lost: false,
             started_sequence: None,
             parallel_group_path: Vec::new(),
         }
@@ -16026,8 +15714,8 @@ impl WorkflowContext {
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
                     RecordedCommand::SideEffect { sequence, value }
-                        if early_signal::taken_id(&value).is_none()
-                            && !decided_selection::is_record(&value) =>
+                        if applied_messages::taken_id(&value).is_none()
+                            && earlier_histories::recorded_winner(&value).is_none() =>
                     {
                         state.command_cursor += 1;
                         value.deserialize().map_err(|error| {
@@ -16043,7 +15731,6 @@ impl WorkflowContext {
                     other => Err(command_mismatch(&other, "side effect")),
                 };
             }
-            state.reject_unrecorded_probe_side_effect()?;
             self.stop_observation_at_side_effect(&mut state)?;
         }
 
@@ -16074,8 +15761,8 @@ impl WorkflowContext {
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
                     RecordedCommand::SideEffect { value, .. }
-                        if early_signal::taken_id(&value).is_none()
-                            && !decided_selection::is_record(&value) =>
+                        if applied_messages::taken_id(&value).is_none()
+                            && earlier_histories::recorded_winner(&value).is_none() =>
                     {
                         state.command_cursor += 1;
                         Ok(value)
@@ -16083,7 +15770,6 @@ impl WorkflowContext {
                     other => Err(command_mismatch(&other, "side effect")),
                 };
             }
-            state.reject_unrecorded_probe_side_effect()?;
             self.stop_observation_at_side_effect(&mut state)?;
         }
 
@@ -16933,15 +16619,21 @@ struct WorkflowState {
     step_fault: Option<Error>,
     steps_after_delivery: cancelled_scope::StepsAfterDelivery,
     scope_delivery: Option<cancellation_scope_replay::ScopeReplay>,
-    resume_signal: Option<ResumeSignal>,
     recorded_commands: Vec<RecordedCommand>,
+    messages: applied_messages::Messages,
+    /// When the Server handed out this task: the workflow's time after a
+    /// condition that became true now.
+    task_started_at: Option<jiff::Timestamp>,
+    /// The answers to the updates that this task found open.
+    update_answers: Vec<Value>,
     selection_markers: Vec<SelectionMarker>,
     selection_marker_cursor: usize,
     cancelled_selection_members: Vec<SelectionCancellation>,
     recorded_continue_as_new: Option<RecordedContinueAsNew>,
     continue_as_new_consumed: bool,
     command_cursor: usize,
-    condition_wait_occurrence_counter: u64,
+    /// How many conditions the workflow reached. Only an earlier history names it.
+    condition_calls: u64,
     /// How many signals of each name `next_signal` has returned in this replay.
     next_signal_positions: HashMap<String, usize>,
     /// The newest signal of each name that `wait_signal` has returned.
@@ -16958,25 +16650,12 @@ struct WorkflowState {
     message_stream_cursors: HashMap<String, u64>,
     message_stream_waits: HashMap<String, u64>,
     argument_check: Option<argument_comparison::Check>,
-    condition_input_order_supported: bool,
-    /// The Server keeps the deadline of a condition's first opening.
-    condition_deadlines_supported: bool,
-    condition_wait_input_order_authoring: bool,
     parallel_policies: parallel_policy::Policies,
     recorded_parallel_policies: parallel_policy::Recorded,
     authored_parallel_policies: HashMap<String, ParallelFailurePolicy>,
-    condition_wait_pending_input_sequence: condition_input_order::PendingInput,
-    condition_input_view: Option<condition_input_order::View>,
-    /// This claim's condition wait resolution clock evidence (.github#525).
-    condition_resolution_claim: replay_clock::resolution::Claim,
     /// A query or update-validator replay reached a side effect past the
     /// recorded history and stopped there (sdk-rust#553).
     observation_frontier: bool,
-    /// The marked physical wait this execution confirmed satisfied.
-    condition_resolution_confirmation: Option<String>,
-    /// Open marked waits that already completed in history earlier tasks
-    /// committed; a probe replay records them here instead.
-    condition_resolution_passed: HashSet<String>,
     /// The first recorded payload that failed to bind to its declared type.
     /// It fails the task however the workflow handled the error.
     payload_binding_fault: Option<PayloadBindingFault>,
@@ -17075,13 +16754,12 @@ impl WorkflowState {
         &mut self,
         receipt: Option<u64>,
         parallel_path: &[ParallelGroupMetadata],
-    ) -> Result<()> {
+    ) {
         if parallel_path.is_empty() {
             if let Some(turn) = self.turn_replay.as_mut() {
-                turn.consume_signal(receipt)?;
+                turn.consume_signal(receipt);
             }
         }
-        Ok(())
     }
 
     fn record_version(&mut self, change_id: &str, version: i32, min: i32, max: i32) {
@@ -17124,20 +16802,8 @@ impl WorkflowState {
     }
 
     #[cfg(test)]
-    fn new(
-        history: Vec<HistoryEvent>,
-        task_queue: String,
-        payload_codec: String,
-        resume_signal: Option<ResumeSignal>,
-    ) -> Result<Self> {
-        Self::new_with_identity(
-            history,
-            None,
-            None,
-            task_queue,
-            payload_codec,
-            resume_signal,
-        )
+    fn new(history: Vec<HistoryEvent>, task_queue: String, payload_codec: String) -> Result<Self> {
+        Self::new_with_identity(history, None, None, task_queue, payload_codec)
     }
 
     #[cfg(test)]
@@ -17147,7 +16813,6 @@ impl WorkflowState {
         run_id: Option<String>,
         task_queue: String,
         payload_codec: String,
-        resume_signal: Option<ResumeSignal>,
     ) -> Result<Self> {
         Self::new_with_identity_and_scopes(
             history,
@@ -17155,7 +16820,6 @@ impl WorkflowState {
             run_id,
             task_queue,
             payload_codec,
-            resume_signal,
             false,
         )
     }
@@ -17167,7 +16831,6 @@ impl WorkflowState {
         run_id: Option<String>,
         task_queue: String,
         payload_codec: String,
-        resume_signal: Option<ResumeSignal>,
         scopes_allowed: bool,
     ) -> Result<Self> {
         Self::new_with_identity_and_scope_delivery(
@@ -17176,7 +16839,6 @@ impl WorkflowState {
             run_id,
             task_queue,
             payload_codec,
-            resume_signal,
             CancellationScopeAllowance {
                 allowed: scopes_allowed,
                 history: cancellation_scope::HistorySource::Worker,
@@ -17190,7 +16852,6 @@ impl WorkflowState {
         run_id: Option<String>,
         task_queue: String,
         payload_codec: String,
-        resume_signal: Option<ResumeSignal>,
         scopes: CancellationScopeAllowance,
     ) -> Result<Self> {
         let CancellationScopeAllowance {
@@ -17230,17 +16891,8 @@ impl WorkflowState {
         } else {
             None
         };
-        // A signal received for a scoped wait before its scope's fence is
-        // that wait's outcome, and Native applies it to that wait on its own
-        // task (Server #1882). The wait already returned the scope's
-        // cancellation, so the signal is not handed to a later wait.
-        let resume_signal = resume_signal.filter(|signal| {
-            !signal.wait_id.as_deref().is_some_and(|wait_id| {
-                scope_delivery
-                    .as_ref()
-                    .is_some_and(|replay| replay.keeps_signal_wait(wait_id))
-            })
-        });
+        // From here on, conditions have the form that Server 3.77.0 records.
+        let (history, earlier_history) = earlier_histories::conditions(history);
         let mut recorded_commands = cancellation_history.bind_commands(recorded_commands(
             &history,
             &payload_codec,
@@ -17292,19 +16944,7 @@ impl WorkflowState {
         if let Some(replay) = &scope_delivery {
             replay.bind_commands(&mut recorded_commands)?;
         }
-        let recorded_commands = group_condition_reopens_by_member(recorded_commands);
         let selection_markers = recorded_selection_markers(&history)?;
-        // A selection candidate (a child's close or, since Native 3.67.0, a
-        // timer's fire racing a receipt-ordered condition) must name its
-        // exact terminal event, whichever member then won.
-        for group in history
-            .iter()
-            .filter(|event| event.event_type == "SelectionCandidateReady")
-            .filter_map(|event| event.payload["selection_group_id"].as_str())
-            .collect::<BTreeSet<_>>()
-        {
-            condition_input_order::competing_selection(&history, group)?;
-        }
         let recorded_parallel_policies = parallel_policy::Recorded::read(&history)?;
         let cancelled_selection_members = recorded_selection_cancellations(&history)?;
         let recorded_continue_as_new = history
@@ -17332,11 +16972,9 @@ impl WorkflowState {
             .transpose()?;
         let mut message_stream_cursors = HashMap::new();
         for event in &history {
-            if !matches!(
-                event.event_type.as_str(),
-                "SignalReceived" | "SignalApplied"
-            ) || event.payload.get("signal_name").and_then(Value::as_str)
-                != Some(MESSAGE_STREAM_SIGNAL)
+            if event.event_type != "SignalReceived"
+                || event.payload.get("signal_name").and_then(Value::as_str)
+                    != Some(MESSAGE_STREAM_SIGNAL)
             {
                 continue;
             }
@@ -17370,9 +17008,10 @@ impl WorkflowState {
                 "WorkflowCancellationRequested" | "WorkflowCancelRequested"
             )
         });
+        let history_events = Arc::new(history);
         Ok(Self {
             observation_namespace: None,
-            observation_terminal: history.iter().any(|event| {
+            observation_terminal: history_events.iter().any(|event| {
                 matches!(
                     event.event_type.as_str(),
                     "WorkflowCompleted"
@@ -17390,8 +17029,7 @@ impl WorkflowState {
             run_id,
             task_queue,
             payload_codec,
-            replay_clock: replay_clock::Clock::new(&history, &recorded_commands),
-            history_events: Arc::new(history),
+            replay_clock: replay_clock::Clock::new(&history_events),
             history_budget: WorkflowHistoryBudget {
                 event_count,
                 ..WorkflowHistoryBudget::default()
@@ -17409,15 +17047,22 @@ impl WorkflowState {
             step_fault: None,
             steps_after_delivery: Default::default(),
             scope_delivery,
-            resume_signal,
+            messages: applied_messages::Messages::read(
+                &history_events,
+                &recorded_commands,
+                earlier_history,
+            ),
+            task_started_at: None,
+            update_answers: Vec::new(),
             recorded_commands,
             selection_markers,
             selection_marker_cursor: 0,
             cancelled_selection_members,
             recorded_continue_as_new,
             continue_as_new_consumed: false,
+            history_events,
             command_cursor: 0,
-            condition_wait_occurrence_counter: 0,
+            condition_calls: 0,
             next_signal_positions: HashMap::new(),
             taken_signals: HashMap::new(),
             matched_recorded_pending: false,
@@ -17430,18 +17075,10 @@ impl WorkflowState {
             message_stream_cursors,
             message_stream_waits: HashMap::new(),
             argument_check: None,
-            condition_input_order_supported: false,
-            condition_deadlines_supported: false,
-            condition_wait_input_order_authoring: false,
             parallel_policies: parallel_policy::Policies::default(),
             recorded_parallel_policies,
             authored_parallel_policies: HashMap::new(),
-            condition_wait_pending_input_sequence: None,
-            condition_input_view: None,
-            condition_resolution_claim: replay_clock::resolution::Claim::default(),
             observation_frontier: false,
-            condition_resolution_confirmation: None,
-            condition_resolution_passed: HashSet::new(),
             payload_binding_fault: None,
         })
     }
@@ -17570,12 +17207,14 @@ enum RecordedCommand {
     },
     ConditionWait {
         sequence: u64,
-        occurrence_id: String,
+        /// The sequence that `resolve_condition_wait` names.
+        sequence_to_resolve: u64,
+        /// The number of the call that opened the wait, in an earlier history.
+        occurrence: Option<u64>,
         condition_key: Option<String>,
         predicate_identity: String,
         timeout_seconds: Option<u64>,
         result: Option<ConditionWaitResult>,
-        ordered_wait: Option<condition_input_order::Wait>,
         parallel_group_path: Option<Vec<ParallelGroupMetadata>>,
     },
     SearchAttributes {
@@ -18242,14 +17881,6 @@ fn ensure_version_supported(
 }
 
 #[derive(Clone, Debug)]
-struct ResumeSignal {
-    signal_name: String,
-    arguments: SignalArguments,
-    /// The wait its `SignalReceived` named, when history records one.
-    wait_id: Option<String>,
-}
-
-#[derive(Clone, Debug)]
 struct SignalArguments {
     values: Vec<AvroValue>,
     history_sequence: Option<u64>,
@@ -18750,9 +18381,9 @@ fn parallel_leaf_call(
                 ctx: ctx.clone(),
                 options,
                 predicate,
-                occurrence_id: None,
-                evaluated_open: false,
                 opened_wait: false,
+                resolved: false,
+                lost: false,
                 started_sequence: None,
                 parallel_group_path,
             })
@@ -18802,8 +18433,8 @@ pub struct ParallelCall {
     shape: Option<ParallelShape>,
     /// The members that open in history, in declaration order.
     leaves: Vec<ParallelLeaf>,
-    /// The condition members that resolved without opening.
-    settled: Vec<parallel_conditions::Settled>,
+    /// The condition members that an earlier history has no record of.
+    settled: Vec<earlier_histories::Settled>,
     pending_scope_delivery: bool,
     worker_session: Option<WorkerSessionOptions>,
     failure_policy: Option<ParallelFailurePolicy>,
@@ -18845,31 +18476,27 @@ impl ParallelCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
-            if let Some(recorded) = state.recorded_commands.get(state.command_cursor) {
-                recorded.sequence()
-            } else {
-                let last = state.max_recorded_sequence();
-                last.checked_add(u64::try_from(state.commands.len()).unwrap_or(u64::MAX))
-                    .and_then(|sequence| sequence.checked_add(1))
-                    .ok_or_else(|| {
-                        Error::InvalidParallelGroup(ParallelGroupError {
-                            reason: "sequence_overflow",
-                            member_path: Vec::new(),
-                            message: "parallel group sequence identity overflowed u64".to_string(),
-                        })
-                    })?
+            match state.recorded_commands.get(state.command_cursor) {
+                Some(recorded) => recorded.sequence(),
+                None => state.next_sequence().ok_or_else(|| {
+                    Error::InvalidParallelGroup(ParallelGroupError {
+                        reason: "sequence_overflow",
+                        member_path: Vec::new(),
+                        message: "parallel group sequence identity overflowed u64".to_string(),
+                    })
+                })?,
             }
         };
 
         let descriptors = parallel_descriptors(operations, base_sequence)?;
-        let mut waits = self.replayed_conditions(descriptors, base_sequence)?;
-        parallel_conditions::take_occurrences(&self.ctx, std::mem::take(&mut waits.settled))?;
-        if waits.descriptors.is_empty() {
+        let (descriptors, settled) =
+            earlier_histories::settle_group(&self.ctx, descriptors, base_sequence)?;
+        self.settled = settled;
+        if descriptors.is_empty() {
             return Ok(());
         }
-        let descriptors = &waits.descriptors;
         let group = self.ctx.group_context(&descriptors[0].operation);
-        let authoring = {
+        {
             let mut state = self
                 .ctx
                 .state
@@ -18880,7 +18507,7 @@ impl ParallelCall {
                     return Err(Error::ParallelGroupPolicyUnavailable(policy));
                 }
             }
-            for descriptor in descriptors {
+            for descriptor in &descriptors {
                 if let Some(policy) = self.failure_policy {
                     validate_explicit_parallel_member(descriptor, policy)?;
                 }
@@ -18898,18 +18525,14 @@ impl ParallelCall {
             if state.recorded_commands.get(cursor).is_none() {
                 group.end_step_after_delivery(&mut state)?;
             }
-            if state.prepare_parallel_scope_cancellation(descriptors)? {
+            if state.prepare_parallel_scope_cancellation(&descriptors)? {
                 self.pending_scope_delivery = true;
                 return Ok(());
             }
-            state.expand_cancellation_group(descriptors)?;
-            state.prepare_group_cancellation(descriptors)?;
-            state.recorded_commands.get(cursor).is_none()
-        };
+            state.expand_cancellation_group(&descriptors)?;
+            state.prepare_group_cancellation(&descriptors)?;
+        }
         if let Some(policy) = self.failure_policy {
-            if authoring {
-                validate_new_parallel_conditions(descriptors)?;
-            }
             let root = &descriptors[0].group_path[0];
             self.ctx
                 .state
@@ -18918,17 +18541,7 @@ impl ParallelCall {
                 .authored_parallel_policies
                 .insert(root.parallel_group_id.clone(), policy);
         }
-        if authoring && self.failure_policy.is_none() {
-            waits = self.new_conditions(waits, base_sequence)?;
-        }
-        parallel_conditions::take_occurrences(
-            &self.ctx,
-            waits.settled + waits.opened.len() as u64,
-        )?;
-        let mut occurrences = waits.opened.into_iter();
-        let evaluated_open = waits.evaluated;
-        self.leaves = waits
-            .descriptors
+        self.leaves = descriptors
             .into_iter()
             .map(|descriptor| {
                 let mut call = parallel_leaf_call(
@@ -18940,10 +18553,6 @@ impl ParallelCall {
                     (&self.worker_session, &mut call)
                 {
                     activity.worker_session = Some(session.clone());
-                }
-                if let ParallelLeafCall::Condition(condition) = &mut call {
-                    condition.occurrence_id = occurrences.next();
-                    condition.evaluated_open = evaluated_open;
                 }
                 ParallelLeaf {
                     call,
@@ -18975,6 +18584,7 @@ impl ParallelCall {
 
         let mut failures = Vec::new();
         let mut pending = false;
+        let ctx = self.ctx.clone();
         for (index, leaf) in self.leaves.iter_mut().enumerate() {
             if leaf.result.is_some() || leaf.failure.is_some() {
                 continue;
@@ -18992,7 +18602,6 @@ impl ParallelCall {
         {
             return Poll::Ready(Err(failures.remove(position).1));
         }
-        let ctx = self.ctx.clone();
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         if state.cancellation_delivery_intent.is_some() {
             return Poll::Pending;
@@ -19052,11 +18661,17 @@ impl ParallelCall {
                 .leaves
                 .iter()
                 .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)));
-            if (timer_group || self.activity_only())
-                && !turn.consume_group_applications(&sequences)?
+            if (timer_group || self.activity_only()) && !turn.consume_group_applications(&sequences)
             {
                 return Poll::Pending;
             }
+        }
+        if self
+            .leaves
+            .iter()
+            .any(|leaf| matches!(leaf.call, ParallelLeafCall::Condition(_)))
+        {
+            state.consume_turn_condition(&[]);
         }
         state.consume_replay_group(&sequences, None);
         Poll::Ready(Ok(()))
@@ -19075,7 +18690,7 @@ impl ParallelCall {
                 && matches!(&cause, Error::ChildWorkflowFailed(failure)
                     if failure.kind == ChildWorkflowFailureKind::Cancelled));
         if let Some(turn) = state.turn_replay.as_mut().filter(|_| tracked_group) {
-            if !turn.consume_group_applications(&[failed.sequence])? {
+            if !turn.consume_group_applications(&[failed.sequence]) {
                 return Poll::Pending;
             }
         }
@@ -19102,7 +18717,7 @@ impl ParallelCall {
             })
             .chain(self.settled.iter().map(|settled| ParallelCompletion {
                 member_path: settled.member_path.clone(),
-                result: ParallelResult::Condition(settled.result),
+                result: ParallelResult::Condition(ConditionWaitResult::Satisfied),
             }))
             .collect::<Vec<_>>();
         completed.sort_by(|left, right| left.member_path.cmp(&right.member_path));
@@ -19148,7 +18763,7 @@ impl ParallelCall {
             .iter_mut()
             .map(|leaf| leaf.result.take().expect("completed parallel leaf"))
             .collect();
-        let mut flat_results = parallel_conditions::in_order(&self.settled, opened);
+        let mut flat_results = earlier_histories::in_order(&self.settled, opened);
         let results = parallel_results_for_shape(
             self.shape.as_ref().expect("initialized parallel shape"),
             &mut flat_results,
@@ -19196,23 +18811,6 @@ fn validate_explicit_parallel_member(
         return Err(invalid(
             "cancel_remaining requires non-blocking member cancellation",
         ));
-    }
-    Ok(())
-}
-
-fn validate_new_parallel_conditions(descriptors: &[ParallelDescriptor]) -> Result<()> {
-    for descriptor in descriptors {
-        let ParallelOperation::Condition { options, predicate } = &descriptor.operation else {
-            continue;
-        };
-        let _clock = replay_clock::Guard::unavailable();
-        if options.timeout.is_some_and(|timeout| timeout.is_zero()) || predicate()? {
-            return Err(Error::InvalidParallelGroup(ParallelGroupError {
-                reason: "parallel_group_condition_does_not_suspend",
-                member_path: descriptor.member_path.clone(),
-                message: "an explicit group condition must suspend when first evaluated".into(),
-            }));
-        }
     }
     Ok(())
 }
@@ -19533,8 +19131,10 @@ pub struct DurableOperationHandle {
     pub size: usize,
     pub selection_group_id: String,
     shape: ParallelShape,
-    /// Set if the selection was decided when it began and started nothing.
+    /// Set if the selection was decided when it began and started nothing else.
     unstarted: Option<decided_selection::UnstartedMember>,
+    /// The member's conditions whose waits ended with the selection.
+    lost: Option<decided_selection::LostConditions>,
 }
 
 impl std::fmt::Debug for DurableOperationHandle {
@@ -19621,7 +19221,8 @@ pub struct SelectCall {
     leaves: Vec<SelectionLeaf>,
     group_id: Option<String>,
     pending_scope_delivery: bool,
-    decided: Option<SelectionResult>,
+    /// The winner's position in a selection that was decided when it began.
+    decided: Option<(usize, Vec<DurableOperationHandle>)>,
 }
 
 impl SelectCall {
@@ -19645,27 +19246,20 @@ impl SelectCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
-            if let Some(sequence) = decided_selection::recorded_sequence(&state) {
-                sequence
-            } else if let Some(RecordedCommand::CancellationGroup { sequence, .. }) =
-                state.recorded_commands.get(state.command_cursor)
-            {
-                *sequence
-            } else if let Some(marker) = state.selection_markers.get(state.selection_marker_cursor)
-            {
-                marker.selection_group_base_sequence
-            } else if let Some(recorded) = state.recorded_commands.get(state.command_cursor) {
-                recorded.sequence()
-            } else {
-                let last = state.max_recorded_sequence();
-                last.checked_add(u64::try_from(state.commands.len()).unwrap_or(u64::MAX))
-                    .and_then(|sequence| sequence.checked_add(1))
-                    .ok_or(Error::TimerDurationOverflow)?
+            match state.recorded_commands.get(state.command_cursor) {
+                Some(recorded) => recorded.sequence(),
+                None => state.next_sequence().ok_or(Error::TimerDurationOverflow)?,
             }
         };
-        let (mut descriptors, members) = selection_descriptors(operations, base_sequence)?;
-        self.decided = self.recorded_decision(&mut descriptors, &members)?;
-        if self.decided.is_some() {
+        let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
+        if let Some((index, winner)) = self.earlier_decision(&descriptors, &members)? {
+            let mut handles = self.unstarted_handles(descriptors, &members);
+            handles[index].unstarted = Some(winner);
+            self.decided = Some((index, handles));
+            return Ok(());
+        }
+        if let Some(index) = self.recorded_member(&descriptors, &members)? {
+            self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
             return Ok(());
         }
         let group_id = format!("select-calls:{base_sequence}:{}", descriptors.len());
@@ -19701,23 +19295,9 @@ impl SelectCall {
                 && state.cancellation_delivery_intent.is_none()
         };
         if authoring {
-            match self.start(&mut descriptors, &members)? {
-                decided_selection::Start::Open => {}
-                decided_selection::Start::Decided(result) => {
-                    self.decided = Some(*result);
-                    return Ok(());
-                }
-                decided_selection::Start::Wait => {
-                    let mut state = self
-                        .ctx
-                        .state
-                        .lock()
-                        .map_err(|_| Error::WorkflowStatePoisoned)?;
-                    state.matched_recorded_pending = true;
-                    state.observation_pending = true;
-                    self.pending_scope_delivery = true;
-                    return Ok(());
-                }
+            if let Some(index) = self.newly_decided_member(&descriptors, &members)? {
+                self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
+                return Ok(());
             }
         }
         self.leaves = descriptors
@@ -19744,28 +19324,64 @@ impl Future for SelectCall {
                 return ended;
             }
         }
-        if let Some(result) = self.decided.take() {
-            return Poll::Ready(Ok(result));
+        if let Some((index, handles)) = &self.decided {
+            let winner = handles[*index].clone();
+            let member = winner.unstarted.as_ref().expect("a decided member");
+            let value = std::task::ready!(member.poll(&winner, cx))?;
+            let (_, handles) = self.decided.take().expect("matched decision");
+            return Poll::Ready(Ok(SelectionResult {
+                key: winner.key.clone(),
+                index: winner.index,
+                kind: winner.kind.clone(),
+                identity: winner.identity.clone(),
+                value: Some(value),
+                failure: None,
+                winner,
+                handles,
+            }));
         }
         if self.pending_scope_delivery {
             return Poll::Pending;
         }
 
-        for leaf in &mut self.leaves {
-            if leaf.outcome.is_some() {
-                continue;
-            }
-            if let Poll::Ready(outcome) = leaf.call.poll_avro_value(cx) {
-                if outcome
-                    .as_ref()
-                    .err()
-                    .is_some_and(workflow_task_integrity_error)
-                {
-                    return Poll::Ready(outcome.map(|_| unreachable!()));
+        // The member whose last condition this task found true. It wins.
+        let mut won = None;
+        let members = std::mem::take(&mut self.members);
+        for (position, member) in members.iter().enumerate() {
+            let mut resolved = None;
+            let leaves = &mut self.leaves[member.leaf_start..member.leaf_start + member.size];
+            for (sequence, leaf) in (member.base_sequence..).zip(leaves.iter_mut()) {
+                if leaf.outcome.is_some() {
+                    continue;
                 }
-                leaf.outcome = Some(outcome);
+                if let ParallelLeafCall::Condition(condition) = &mut leaf.call {
+                    condition.lost |= won.is_some();
+                }
+                if let Poll::Ready(outcome) = leaf.call.poll_avro_value(cx) {
+                    if outcome
+                        .as_ref()
+                        .err()
+                        .is_some_and(workflow_task_integrity_error)
+                    {
+                        return Poll::Ready(outcome.map(|_| unreachable!()));
+                    }
+                    leaf.outcome = Some(outcome);
+                }
+                if matches!(&leaf.call, ParallelLeafCall::Condition(condition) if condition.resolved)
+                {
+                    resolved = Some(sequence);
+                }
+            }
+            if let Some(sequence) = resolved.filter(|_| {
+                won.is_none()
+                    && leaves
+                        .iter()
+                        .all(|leaf| matches!(leaf.outcome, Some(Ok(_))))
+            }) {
+                won = Some((position, sequence));
             }
         }
+        self.members = members;
 
         if self
             .ctx
@@ -19793,6 +19409,10 @@ impl Future for SelectCall {
                     .pass_selection(member.base_sequence);
             }
             return Poll::Ready(cancelled.map(|_| unreachable!()));
+        }
+
+        if let Some((position, sequence)) = won {
+            return self.condition_won(position, sequence);
         }
 
         let all_members_terminal = self.leaves.iter().all(|leaf| leaf.outcome.is_some());
@@ -19871,36 +19491,7 @@ impl Future for SelectCall {
                 Ok(state) => state,
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
             };
-            let identities = self
-                .members
-                .iter()
-                .map(|candidate| {
-                    selection_operation_identity(
-                        &state,
-                        &candidate.kind,
-                        candidate.base_sequence,
-                        candidate.size,
-                    )
-                })
-                .collect::<Vec<_>>();
-            if let Some((position, missing)) = identities
-                .iter()
-                .enumerate()
-                .find(|(_, identity)| identity.is_empty())
-                .map(|(position, identity)| (position, identity.clone()))
-            {
-                let candidate = &self.members[position];
-                return Poll::Ready(Err(invalid_recorded_history(
-                    "selection_operation_identity_missing",
-                    candidate.base_sequence,
-                    &format!(
-                        "durable {} resource identity from scheduled/open history",
-                        candidate.kind
-                    ),
-                    &missing,
-                    "selection member history is missing its canonical durable identity",
-                )));
-            }
+            let identities = self.identities(&state)?;
             let expected_winner_identity = &identities[member_position];
             let resolution = match validated_selection_resolution(
                 &state,
@@ -19911,31 +19502,13 @@ impl Future for SelectCall {
                 Ok(sequence) => sequence,
                 Err(error) => return Poll::Ready(Err(error)),
             };
-            let handles = self
-                .members
-                .iter()
-                .zip(identities)
-                .map(|(member, identity)| DurableOperationHandle {
-                    ctx: self
-                        .ctx
-                        .in_scope(state.recorded_member_scope(member.base_sequence)),
-                    key: member.key.clone(),
-                    index: member.index,
-                    kind: member.kind.clone(),
-                    identity,
-                    base_sequence: member.base_sequence,
-                    size: member.size,
-                    selection_group_id: marker.selection_group_id.clone(),
-                    shape: member.shape.clone(),
-                    unstarted: None,
-                })
-                .collect::<Vec<_>>();
+            let handles = self.handles(&state, identities, &marker.selection_group_id);
             if let Err(error) = validate_selection_cancellations_for_handles(&state, &handles) {
                 return Poll::Ready(Err(error));
             }
             if member.kind == "timer" {
                 if let Some(turn) = &mut state.turn_replay {
-                    if !turn.consume_group_applications(&[resolution.sequence])? {
+                    if !turn.consume_group_applications(&[resolution.sequence]) {
                         return Poll::Pending;
                     }
                 }
@@ -20011,22 +19584,132 @@ impl Future for SelectCall {
         } else {
             None
         };
-        let winner = handles[member_position].clone();
-        self.ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .consume_replay_selection(&marker.selection_group_id);
-        Poll::Ready(Ok(SelectionResult {
+        {
+            let mut state = self
+                .ctx
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            if marker.resolution_event_type == "ConditionWaitSatisfied" {
+                state.consume_turn_condition(&[]);
+            }
+            state.consume_replay_selection(&marker.selection_group_id, Some(resolution.sequence));
+        }
+        Poll::Ready(Ok(self.result(
+            member_position,
+            handles,
+            value,
+            winner_failure,
+        )))
+    }
+}
+
+impl SelectCall {
+    /// A condition of an open selection became true in this task: its member
+    /// wins, and the workflow goes on.
+    fn condition_won(&mut self, position: usize, sequence: u64) -> Poll<Result<SelectionResult>> {
+        let member = self.members[position].clone();
+        let group_id = self.group_id.clone().unwrap_or_default();
+        let ctx = self.ctx.clone();
+        let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        let identities = self.identities(&state)?;
+        let handles = self.handles(&state, identities, &group_id);
+        let mut results = self.leaves[member.leaf_start..member.leaf_start + member.size]
+            .iter_mut()
+            .filter_map(|leaf| leaf.outcome.take()?.ok());
+        let value = parallel_results_for_shape(&member.shape, &mut results).into_json_result()?;
+        state.consume_turn_condition(&[]);
+        state.consume_replay_selection(&group_id, Some(sequence));
+        drop(state);
+        Poll::Ready(Ok(self.result(position, handles, Some(value), None)))
+    }
+
+    fn identities(&self, state: &WorkflowState) -> Result<Vec<String>> {
+        self.members
+            .iter()
+            .map(|member| {
+                let identity = selection_operation_identity(
+                    state,
+                    &member.kind,
+                    member.base_sequence,
+                    member.size,
+                );
+                if identity.is_empty() {
+                    return Err(invalid_recorded_history(
+                        "selection_operation_identity_missing",
+                        member.base_sequence,
+                        &format!(
+                            "durable {} resource identity from scheduled/open history",
+                            member.kind
+                        ),
+                        &identity,
+                        "selection member history is missing its canonical durable identity",
+                    ));
+                }
+                Ok(identity)
+            })
+            .collect()
+    }
+
+    fn handles(
+        &self,
+        state: &WorkflowState,
+        identities: Vec<String>,
+        group_id: &str,
+    ) -> Vec<DurableOperationHandle> {
+        self.members
+            .iter()
+            .zip(identities)
+            .map(|(member, identity)| DurableOperationHandle {
+                ctx: self
+                    .ctx
+                    .in_scope(state.recorded_member_scope(member.base_sequence)),
+                key: member.key.clone(),
+                index: member.index,
+                kind: member.kind.clone(),
+                identity,
+                base_sequence: member.base_sequence,
+                size: member.size,
+                selection_group_id: group_id.to_owned(),
+                shape: member.shape.clone(),
+                unstarted: None,
+                lost: None,
+            })
+            .collect()
+    }
+
+    fn result(
+        &mut self,
+        winner: usize,
+        mut handles: Vec<DurableOperationHandle>,
+        value: Option<ParallelResult>,
+        failure: Option<Error>,
+    ) -> SelectionResult {
+        let mut leaves = std::mem::take(&mut self.leaves).into_iter();
+        for (position, handle) in handles.iter_mut().enumerate() {
+            let waits = (handle.base_sequence..)
+                .zip(leaves.by_ref().take(handle.size))
+                .filter_map(|(sequence, leaf)| match leaf {
+                    SelectionLeaf {
+                        call: ParallelLeafCall::Condition(call),
+                        outcome: None,
+                    } if position != winner => Some((sequence, call.anew())),
+                    _ => None,
+                })
+                .collect();
+            handle.lost = decided_selection::LostConditions::new(waits);
+        }
+        let winner = handles[winner].clone();
+        SelectionResult {
             key: winner.key.clone(),
             index: winner.index,
             kind: winner.kind.clone(),
             identity: winner.identity.clone(),
             value,
-            failure: winner_failure,
+            failure,
             winner,
             handles,
-        }))
+        }
     }
 }
 
@@ -20122,7 +19805,7 @@ fn validated_selection_resolution(
     let mut candidates = Vec::new();
     let member_commands = (member.base_sequence
         ..member.base_sequence.saturating_add(member.size as u64))
-        .filter_map(|sequence| selection_member_recorded_command(state, sequence))
+        .filter_map(|sequence| recorded_command(state, sequence))
         .map(|command| (command.sequence(), command))
         .collect::<BTreeMap<_, _>>();
     let mut resolved_conditions = BTreeSet::new();
@@ -20136,20 +19819,11 @@ fn validated_selection_resolution(
         if !terminal_types.contains(&event.event_type.as_str()) {
             continue;
         }
-        if let RecordedCommand::ConditionWait { ordered_wait, .. } = command {
-            if !(matches!(
-                event.event_type.as_str(),
-                "ConditionWaitSatisfied" | "ConditionWaitTimedOut"
-            ) || (ordered_wait.is_none()
-                && event.event_type == "TimerFired"
-                && event.payload.get("timer_kind").and_then(Value::as_str)
-                    == Some("condition_timeout")))
-            {
-                continue;
-            }
-            if !resolved_conditions.insert(sequence) {
-                continue;
-            }
+        // The first end of a condition's wait counts.
+        if matches!(command, RecordedCommand::ConditionWait { .. })
+            && !resolved_conditions.insert(sequence)
+        {
+            continue;
         }
         let event_id = event
             .raw
@@ -20201,39 +19875,19 @@ fn validated_selection_resolution(
     Ok(resolution)
 }
 
-fn selection_member_recorded_command(
-    state: &WorkflowState,
-    authored_sequence: u64,
-) -> Option<&RecordedCommand> {
-    let original = state
-        .recorded_commands
-        .iter()
-        .find(|command| command.sequence() == authored_sequence)?;
-    let RecordedCommand::ConditionWait {
-        occurrence_id,
-        parallel_group_path: Some(_),
-        ..
-    } = original
-    else {
-        return Some(original);
-    };
-    // Decoding proves each physical reopen has the same authored identity and
-    // group path after a satisfied predecessor. Only its latest wait can make
-    // this logical member terminal.
+fn recorded_command(state: &WorkflowState, sequence: u64) -> Option<&RecordedCommand> {
     state
         .recorded_commands
         .iter()
-        .filter(|command| {
-            matches!(command, RecordedCommand::ConditionWait {
-                occurrence_id: candidate, ..
-            } if candidate == occurrence_id)
-        })
-        .max_by_key(|command| command.sequence())
+        .find(|command| command.sequence() == sequence)
 }
 
+/// The outcome of a selection's member. `waited` has the results of the
+/// conditions that the workflow waited for anew.
 fn recorded_selection_member_outcome(
     state: &WorkflowState,
     handle: &DurableOperationHandle,
+    waited: &BTreeMap<u64, ConditionWaitResult>,
 ) -> Result<Option<ParallelResult>> {
     for event in state.history_events.iter() {
         let Some(sequence) = durable_event_sequence(event) else {
@@ -20275,7 +19929,7 @@ fn recorded_selection_member_outcome(
 
     let mut results = Vec::with_capacity(handle.size);
     for sequence in handle.base_sequence..handle.base_sequence.saturating_add(handle.size as u64) {
-        let Some(command) = selection_member_recorded_command(state, sequence) else {
+        let Some(command) = recorded_command(state, sequence) else {
             return Ok(None);
         };
         let result = match command {
@@ -20299,10 +19953,12 @@ fn recorded_selection_member_outcome(
                 Some(value) => ParallelAvroResult::Signal(value.values.clone()),
                 None => return Ok(None),
             },
-            RecordedCommand::ConditionWait { result, .. } => match result {
-                Some(result) => ParallelAvroResult::Condition(*result),
-                None => return Ok(None),
-            },
+            RecordedCommand::ConditionWait { result, .. } => {
+                match waited.get(&sequence).or(result.as_ref()) {
+                    Some(result) => ParallelAvroResult::Condition(*result),
+                    None => return Ok(None),
+                }
+            }
             other => {
                 return Err(command_mismatch(
                     other,
@@ -20325,7 +19981,7 @@ fn recorded_selection_member_is_terminal(
     let mut completed = 0usize;
     let mut all_completed = true;
     for sequence in handle.base_sequence..handle.base_sequence.saturating_add(handle.size as u64) {
-        let Some(command) = selection_member_recorded_command(state, sequence) else {
+        let Some(command) = recorded_command(state, sequence) else {
             all_completed = false;
             continue;
         };
@@ -20450,6 +20106,12 @@ impl Future for DurableOperationAwaitCall {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
+        // The selection ended this condition's wait. Awaiting it is a new wait.
+        if let Some(lost) = self.handle.lost_condition(&state)? {
+            drop(state);
+            let waited = std::task::ready!(lost.poll(cx))?;
+            return self.poll_lost(waited);
+        }
         // A scoped selection's handle takes only its scope's cancellation
         // (Server #1808); the run's reaches it as a scope request.
         let delivery = if self.handle.ctx.cancellation_scope_id != "root" {
@@ -20483,15 +20145,73 @@ impl Future for DurableOperationAwaitCall {
                 )));
             }
         }
-        match recorded_selection_member_outcome(&state, &self.handle) {
+        let outcome = recorded_selection_member_outcome(&state, &self.handle, &BTreeMap::new());
+        if let (Ok(None), Some(lost)) = (&outcome, &self.handle.lost) {
+            drop(state);
+            let waited = std::task::ready!(lost.poll(cx))?;
+            return self.poll_lost(waited);
+        }
+        state.settle_handle(&self.handle, outcome)
+    }
+}
+
+impl DurableOperationAwaitCall {
+    /// The conditions of a member that lost have ended now, or were cancelled.
+    fn poll_lost(
+        &self,
+        waited: Option<BTreeMap<u64, ConditionWaitResult>>,
+    ) -> Poll<Result<ParallelResult>> {
+        let Some(waited) = waited else {
+            return Poll::Ready(Err(decided_selection::cancelled(&self.handle)));
+        };
+        let mut state = self
+            .handle
+            .ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let outcome = recorded_selection_member_outcome(&state, &self.handle, &waited);
+        state.settle_handle(&self.handle, outcome)
+    }
+}
+
+impl DurableOperationHandle {
+    /// The member's conditions, if nothing else is left of it.
+    fn lost_condition(
+        &self,
+        state: &WorkflowState,
+    ) -> Result<Option<decided_selection::LostConditions>> {
+        let Some(lost) = self.lost.as_ref().filter(|lost| lost.len() == self.size) else {
+            return Ok(None);
+        };
+        // Delete this in the first release after the one for Server 3.77.0: a
+        // cancellation that reached the workflow at this handle.
+        let delivered = matches!(
+            state.recorded_commands.get(state.command_cursor),
+            Some(RecordedCommand::CancellationBoundary {
+                call_kind: CancellationCallKind::SelectionHandle,
+                ..
+            })
+        );
+        Ok((!delivered && !selection_cancellation_for_handle(state, self)?).then(|| lost.clone()))
+    }
+}
+
+impl WorkflowState {
+    fn settle_handle(
+        &mut self,
+        handle: &DurableOperationHandle,
+        outcome: Result<Option<ParallelResult>>,
+    ) -> Poll<Result<ParallelResult>> {
+        match outcome {
             Ok(Some(result)) => {
-                state.consume_replay_handle(&self.handle, false);
+                self.consume_replay_handle(handle, false);
                 Poll::Ready(Ok(result))
             }
             Ok(None) => Poll::Pending,
             Err(error) => {
                 if !workflow_task_integrity_error(&error) {
-                    state.consume_replay_handle(&self.handle, true);
+                    self.consume_replay_handle(handle, true);
                 }
                 Poll::Ready(Err(error))
             }
@@ -20577,16 +20297,21 @@ impl Future for CancelDurableOperationCall {
         match selection_cancellation_for_handle(&state, &self.handle) {
             Err(error) => return Poll::Ready(Err(error)),
             Ok(true) => {
-                state.consume_replay_receipt(
-                    &self.handle.selection_group_id,
-                    self.handle.base_sequence,
-                );
+                // The request took no time when it was made.
+                state.observation_pending = false;
                 return Poll::Ready(Ok(()));
             }
             Ok(false) => {}
         }
         if recorded_selection_member_is_terminal(&state, &self.handle) {
             return Poll::Ready(Ok(()));
+        }
+        if let Some(lost) = &self.handle.lost {
+            lost.cancel()?;
+            // The selection ended the waits of its conditions itself.
+            if lost.len() == self.handle.size {
+                return Poll::Ready(Ok(()));
+            }
         }
         if !self.emitted {
             state.commands.push(json!({
@@ -21049,9 +20774,7 @@ impl ActivityCall {
                         && !matches!(&outcome, Some(Err(failure)) if failure.kind == ActivityFailureKind::Cancelled)
                     {
                         if let Some(turn) = state.turn_replay.as_mut() {
-                            if let Err(error) = turn.consume_activity(sequence) {
-                                return Poll::Ready(Err(error));
-                            }
+                            turn.consume_activity(sequence);
                         }
                     }
                     if !abandoned_outcome {
@@ -21287,9 +21010,7 @@ impl TimerCall {
                     }
                     if fired && self.parallel_group_path.is_empty() {
                         if let Some(turn) = state.turn_replay.as_mut() {
-                            if let Err(error) = turn.consume_timer(sequence) {
-                                return Poll::Ready(Err(error));
-                            }
+                            turn.consume_timer(sequence);
                         }
                     }
                     state.command_cursor += 1;
@@ -21355,10 +21076,11 @@ pub struct ConditionWaitCall {
     ctx: WorkflowContext,
     options: ConditionWaitOptions,
     predicate: Box<dyn Fn() -> Result<bool> + Send + 'static>,
-    occurrence_id: Option<String>,
-    /// Its group already evaluated the predicate for this open: it was false.
-    evaluated_open: bool,
     opened_wait: bool,
+    /// This task found the condition true and ends its wait.
+    resolved: bool,
+    /// Another member of its selection has won.
+    lost: bool,
     /// A scoped wait's recorded open sequence, while it stays open in this
     /// replay. Awaiting it again is a scope delivery boundary (Server #1808).
     started_sequence: Option<u64>,
@@ -21378,327 +21100,144 @@ impl Future for ConditionWaitCall {
             return Poll::Pending;
         }
 
-        let mut options = match self.options.validate() {
+        let options = match self.options.validate() {
             Ok(options) => options,
             Err(error) => return Poll::Ready(Err(Error::InvalidConditionWaitOptions(error))),
         };
-        if !self.opened_wait {
-            self.ctx.leave_cancelled_scope();
-        }
+        self.ctx.leave_cancelled_scope();
         let ctx = self.ctx.clone();
-        let occurrence_id = match self.occurrence_id.as_ref() {
-            Some(occurrence_id) => occurrence_id.clone(),
-            None => {
-                let mut state = match ctx.state.lock() {
-                    Ok(state) => state,
-                    Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-                };
-                let ordinal = state.condition_wait_occurrence_counter;
-                state.condition_wait_occurrence_counter = match ordinal.checked_add(1) {
-                    Some(next) => next,
-                    None => {
-                        return Poll::Ready(Err(Error::WorkerLoop(
-                            "condition wait occurrence counter overflowed".to_string(),
-                        )))
-                    }
-                };
-                let occurrence_id = format!("{CONDITION_WAIT_OCCURRENCE_PREFIX}{ordinal}");
-                drop(state);
-                self.occurrence_id = Some(occurrence_id.clone());
-                occurrence_id
-            }
-        };
-
-        let (recorded_result, ordered_wait, recorded_sequence) = {
-            let mut state = match ctx.state.lock() {
-                Ok(state) => state,
-                Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-            };
-            let initial_cursor = state.command_cursor;
-            if self.parallel_group_path.is_empty()
-                && state
-                    .recorded_commands
-                    .get(initial_cursor)
-                    .is_some_and(|recorded| {
-                        recorded_command_follows_unrecorded_condition(recorded, &occurrence_id)
-                    })
-            {
-                // A wait that was satisfied when first evaluated recorded no
-                // command, so the command at the cursor belongs to later code,
-                // and so do its scope and any cancellation delivered there.
-                let delivering = state.cancellation_delivery_pending();
-                drop(state);
-                if delivering {
-                    self.opened_wait = true;
-                    return Poll::Pending;
-                }
-                return self.poll_unrecorded_condition(options);
-            }
-            if let Err(error) = ctx.validate_scope_membership(&mut state, initial_cursor) {
-                return state.end_step(error);
-            }
-            let recorded = match state
-                .cancellation_replay_command(initial_cursor, CancellationCallKind::Condition)
-            {
-                Ok(recorded) => recorded,
-                Err(error) => return Poll::Ready(Err(error)),
-            };
-            let Some(recorded) = recorded else {
-                drop(state);
-                return self.poll_new_condition(options);
-            };
-            if !matches!(recorded, RecordedCommand::ConditionWait { .. }) {
-                return Poll::Ready(Err(command_mismatch(&recorded, "condition wait")));
-            }
-
-            let mut cursor = state.command_cursor;
-            let mut result = None;
-            let mut ordered_wait = None;
-            let mut pending_delivery = false;
-            let mut first_sequence = None;
-            let mut latest_timeout_seconds = None;
-            let mut previous_sequence = None;
-            loop {
-                if cursor > initial_cursor
-                    && matches!(
-                        state.recorded_commands.get(cursor),
-                        Some(RecordedCommand::CancellationBoundary { original: None, .. })
-                    )
-                {
-                    break;
-                }
-                let recorded = match state
-                    .cancellation_replay_command(cursor, CancellationCallKind::Condition)
-                {
-                    Ok(recorded) => recorded,
-                    Err(error) => return Poll::Ready(Err(error)),
-                };
-                let Some(RecordedCommand::ConditionWait {
-                    sequence,
-                    occurrence_id: ref recorded_occurrence_id,
-                    ref condition_key,
-                    ref predicate_identity,
-                    timeout_seconds,
-                    result: recorded_result,
-                    ordered_wait: recorded_ordered_wait,
-                    ref parallel_group_path,
-                    ..
-                }) = recorded
-                else {
-                    break;
-                };
-
-                if cursor > initial_cursor && recorded_occurrence_id != &occurrence_id {
-                    break;
-                }
-                if let Err(error) = ensure_parallel_path_matches(
-                    sequence,
-                    parallel_group_path.as_deref(),
-                    &self.parallel_group_path,
-                ) {
-                    return Poll::Ready(Err(error));
-                }
-                if let Err(error) = validate_recorded_condition_wait(
-                    RecordedConditionWait {
-                        sequence,
-                        occurrence_id: recorded_occurrence_id,
-                        key: condition_key.as_deref(),
-                        predicate_identity,
-                        timeout_seconds,
-                    },
-                    &occurrence_id,
-                    &options,
-                    cursor > initial_cursor,
-                ) {
-                    return Poll::Ready(Err(error));
-                }
-                first_sequence.get_or_insert(sequence);
-                latest_timeout_seconds = timeout_seconds;
-                if result == Some(ConditionWaitResult::TimedOut)
-                    && !previous_sequence.is_some_and(|previous| {
-                        condition_wait_opened_before_timeout(
-                            &state.history_events,
-                            &occurrence_id,
-                            previous,
-                            sequence,
-                        )
-                    })
-                {
-                    return Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure::new(
-                        "condition_wait_reopened_after_timeout",
-                        Some(sequence),
-                        Some("timed-out condition is terminal".to_string()),
-                        Some("another physical wait-open".to_string()),
-                        "condition history reopened one logical wait after its durable timeout",
-                    ))));
-                }
-                if let Err(error) =
-                    state.replay_cancellation_at(cursor, CancellationCallKind::Condition)
-                {
-                    return Poll::Ready(Err(error));
-                }
-                match state.prepare_scalar_cancellation(
-                    cursor,
-                    CancellationCallKind::Condition,
-                    &self.parallel_group_path,
-                ) {
-                    Ok(pending) => pending_delivery |= pending,
-                    Err(error) => return Poll::Ready(Err(error)),
-                }
-                if state
-                    .recorded_parallel_policies
-                    .failure(sequence)
-                    .is_some_and(|outcome| outcome.sibling_cancellation)
-                {
-                    if let (Some(result), Some(previous)) = (result, previous_sequence) {
-                        state.consume_condition_result(
-                            previous,
-                            result == ConditionWaitResult::Satisfied,
-                            &self.parallel_group_path,
-                        );
-                    }
-                    state.command_cursor = cursor + 1;
-                    return Poll::Pending;
-                }
-                result = recorded_result;
-                ordered_wait = recorded_ordered_wait;
-                previous_sequence = Some(sequence);
-                cursor += 1;
-            }
-            // A scope's delivery cancelled the latest physical wait (Server
-            // #1808). It is never reopened or evaluated again: awaiting it
-            // returns the scope's cancellation once replay has consumed that
-            // delivery, and it stays open until then.
-            if let (None, Some(sequence)) = (result, previous_sequence) {
-                let cancelled = ctx.scope_cancelled_wait(&state, sequence);
-                // While its scope holds an undelivered request, an open
-                // scoped wait is neither evaluated nor reopened: the request
-                // is delivered where the workflow awaits it.
-                let requested = cancelled.is_none()
-                    && !pending_delivery
-                    && state.cancellation_shield_depth == 0
-                    && self.parallel_group_path.is_empty()
-                    && match state.scope_request_pending(&ctx.cancellation_scope_id) {
-                        Ok(requested) => requested,
-                        Err(error) => return Poll::Ready(Err(error)),
-                    };
-                if cancelled.is_some() || requested {
-                    state.command_cursor = cursor;
-                    if let Some(Err(error)) = cancelled {
-                        return Poll::Ready(Err(error));
-                    }
-                    state.matched_recorded_pending = true;
-                    state.observation_pending = true;
-                    self.opened_wait = true;
-                    self.started_sequence = self.parallel_group_path.is_empty().then_some(sequence);
-                    return Poll::Pending;
-                }
-            }
-            // Only the logical wait's final physical result moves the replay
-            // clock; an orphaned earlier timeout in a reopen chain does not.
-            if let (Some(result), Some(sequence)) = (result, previous_sequence) {
-                if !pending_delivery && self.parallel_group_path.is_empty() {
-                    if let Some(turn) = state.turn_replay.as_mut() {
-                        if let Err(error) = turn.consume_condition(sequence) {
-                            return Poll::Ready(Err(error));
-                        }
-                    }
-                }
-                state.consume_condition_result(
-                    sequence,
-                    result == ConditionWaitResult::Satisfied,
-                    &self.parallel_group_path,
-                );
-            }
-            state.command_cursor = cursor;
-            if pending_delivery {
+        let alone = self.parallel_group_path.is_empty();
+        let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        let number = state.condition_calls;
+        state.condition_calls += 1;
+        // Delete this in the first release after the one for Server 3.77.0.
+        if alone && earlier_histories::follows_true_condition(&state, number) {
+            // The next recorded step belongs to later code, and so do its scope
+            // and any cancellation delivered there.
+            if state.cancellation_delivery_pending() {
                 self.opened_wait = true;
                 return Poll::Pending;
             }
-            let result = match (result, first_sequence) {
-                // A grouped (parallel or select) reopen keeps the authored
-                // timeout while the history does: the PHP Server accepts a
-                // grouped reopen only when its timeout equals both the original
-                // and the latest open (#189), so the remaining time would stall
-                // the run. A history that already recorded a shorter grouped
-                // reopen came from a Server that accepts them; keep its
-                // convention.
-                // A first open with a fixed deadline takes the remaining time
-                // (sdk-rust#702).
-                (None, Some(first_sequence))
-                    if !self.parallel_group_path.is_empty()
-                        && latest_timeout_seconds == options.timeout_seconds
-                        && condition_deadline_budget(&state.history_events, first_sequence)
-                            .is_none() =>
-                {
-                    None
-                }
-                (None, Some(first_sequence)) if ordered_wait.is_none() => {
-                    // The logical wait stays open: its deadline is fixed at the
-                    // first physical open, not reset by a wake that left the
-                    // predicate false.
-                    options.timeout_seconds = condition_reopen_timeout(
-                        &state.history_events,
-                        first_sequence,
-                        &occurrence_id,
-                        options.timeout_seconds,
-                    );
-                    None
-                }
-                (result, _) => result,
-            };
-            (result, ordered_wait, previous_sequence)
-        };
-
-        if let Some(result) = recorded_result {
-            return Poll::Ready(Ok(result));
-        }
-
-        if let Some(wait) = ordered_wait {
-            return self.poll_ordered_condition(wait, recorded_sequence);
-        }
-
-        if recorded_sequence.is_some() && self.selection_resolved()? {
-            // The selection already has its winner, so this open condition
-            // lost (a timer beats a condition since Native 3.67.0, Server
-            // #1808). It stays open: Native records nothing for a repeated
-            // open of a live grouped wait, so replay neither evaluates nor
-            // reopens it.
-            let mut state = self
-                .ctx
-                .state
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?;
-            state.matched_recorded_pending = true;
             drop(state);
-            self.opened_wait = true;
+            return self.poll_unrecorded_condition(&options);
+        }
+        let cursor = state.command_cursor;
+        if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
+            return state.end_step(error);
+        }
+        let Some(recorded) =
+            state.cancellation_replay_command(cursor, CancellationCallKind::Condition)?
+        else {
+            drop(state);
+            return self.poll_new_condition(&options);
+        };
+        let RecordedCommand::ConditionWait {
+            sequence,
+            sequence_to_resolve,
+            condition_key,
+            predicate_identity,
+            timeout_seconds,
+            result,
+            parallel_group_path,
+            ..
+        } = recorded
+        else {
+            return Poll::Ready(Err(command_mismatch(&recorded, "condition wait")));
+        };
+        ensure_parallel_path_matches(
+            sequence,
+            parallel_group_path.as_deref(),
+            &self.parallel_group_path,
+        )?;
+        validate_recorded_condition_wait(
+            sequence,
+            condition_key,
+            predicate_identity,
+            timeout_seconds,
+            &options,
+        )?;
+        state.replay_cancellation_at(cursor, CancellationCallKind::Condition)?;
+        let delivering = state.prepare_scalar_cancellation(
+            cursor,
+            CancellationCallKind::Condition,
+            &self.parallel_group_path,
+        )?;
+        state.command_cursor = cursor + 1;
+        if state
+            .recorded_parallel_policies
+            .failure(sequence)
+            .is_some_and(|outcome| outcome.sibling_cancellation)
+        {
             return Poll::Pending;
         }
-
-        self.poll_open_condition(options, recorded_sequence)
+        if let Some(result) = result {
+            state.consume_condition_result(
+                sequence,
+                result == ConditionWaitResult::Satisfied,
+                &self.parallel_group_path,
+            );
+            if delivering {
+                self.opened_wait = true;
+                return Poll::Pending;
+            }
+            state.consume_turn_condition(&self.parallel_group_path);
+            return Poll::Ready(Ok(result));
+        }
+        self.opened_wait = true;
+        // A scope's delivery cancelled the wait (Server #1808): awaiting it
+        // returns the scope's cancellation once replay has consumed that
+        // delivery, and it stays open until then. While its scope holds an
+        // undelivered request, the wait isn't evaluated: the request is
+        // delivered where the workflow awaits it.
+        let cancelled = ctx.scope_cancelled_wait(&state, sequence);
+        if let Some(Err(error)) = cancelled {
+            return Poll::Ready(Err(error));
+        }
+        if delivering && cancelled.is_none() {
+            return Poll::Pending;
+        }
+        state.matched_recorded_pending = true;
+        let requested = state.cancellation_shield_depth == 0
+            && alone
+            && state.scope_request_pending(&ctx.cancellation_scope_id)?;
+        let lost = self.lost || self.selection_resolved(&state);
+        if !lost {
+            state.observation_pending = true;
+        }
+        self.started_sequence = (ctx.cancellation_scope_id != "root" && alone).then_some(sequence);
+        // A query sees the run as its last task left it.
+        if cancelled.is_some()
+            || requested
+            || lost
+            || state.observation_terminal
+            || replay_clock::observation_mode(&ctx) == Some(true)
+        {
+            return Poll::Pending;
+        }
+        drop(state);
+        if !applied_messages::evaluate(&ctx, self.predicate.as_ref(), true)? {
+            return Poll::Pending;
+        }
+        ctx.state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .resolve_condition(sequence, sequence_to_resolve, &self.parallel_group_path);
+        self.resolved = true;
+        Poll::Ready(Ok(ConditionWaitResult::Satisfied))
     }
 }
 
 impl ConditionWaitCall {
     /// Whether this wait is a selection member whose selection has a
     /// recorded winner.
-    fn selection_resolved(&self) -> Result<bool> {
-        let Some(entry) = self
-            .parallel_group_path
-            .first()
-            .filter(|entry| entry.parallel_group_mode.as_deref() == Some("select"))
-        else {
-            return Ok(false);
-        };
-        let state = self
-            .ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        Ok(state
-            .selection_markers
-            .iter()
-            .any(|marker| marker.selection_group_id == entry.parallel_group_id))
+    fn selection_resolved(&self, state: &WorkflowState) -> bool {
+        self.parallel_group_path.first().is_some_and(|entry| {
+            entry.parallel_group_mode.as_deref() == Some("select")
+                && state
+                    .selection_markers
+                    .iter()
+                    .any(|marker| marker.selection_group_id == entry.parallel_group_id)
+        })
     }
 }
 
@@ -21763,18 +21302,14 @@ impl NextSignalCall {
     /// opened when it first ran. A call that found its signal in history
     /// recorded nothing, and the next recorded wait belongs to a later call.
     fn recorded_wait_is_this_call(state: &WorkflowState, options: &ConditionWaitOptions) -> bool {
-        let occurrence_id = format!(
-            "{CONDITION_WAIT_OCCURRENCE_PREFIX}{}",
-            state.condition_wait_occurrence_counter
-        );
         matches!(
             state.recorded_commands.get(state.command_cursor),
             Some(RecordedCommand::ConditionWait {
-                occurrence_id: recorded_occurrence_id,
+                occurrence,
                 condition_key: Some(condition_key),
                 predicate_identity,
                 ..
-            }) if *recorded_occurrence_id == occurrence_id
+            }) if occurrence.is_none_or(|number| number == state.condition_calls)
                 && *condition_key == options.condition_key
                 && *predicate_identity == options.predicate_identity
         )
@@ -21901,383 +21436,56 @@ impl Future for NextSignalTimeoutCall {
     }
 }
 
-/// Whether the physical wait at `next` was opened while the one at `previous`
-/// was still open, so that a later timeout of `previous` belongs to an orphaned
-/// duplicate open rather than ending the logical wait (#192, sdk-php#283). A
-/// Server can record a second open of a still-open wait (server#1015); the
-/// first wait's timer then fires after the chain has moved on.
-fn condition_wait_opened_before_timeout(
-    history: &[HistoryEvent],
-    occurrence_id: &str,
-    previous: u64,
-    next: u64,
-) -> bool {
-    let opened = |sequence: u64| {
-        history.iter().position(|event| {
-            event.event_type == "ConditionWaitOpened"
-                && event.payload.get("sequence").and_then(Value::as_u64) == Some(sequence)
-                && event
-                    .payload
-                    .get("condition_wait_occurrence_id")
-                    .and_then(Value::as_str)
-                    == Some(occurrence_id)
-        })
-    };
-    let (Some(previous_open), Some(next_open)) = (opened(previous), opened(next)) else {
-        return false;
-    };
-    let previous_wait_id = history[previous_open]
-        .payload
-        .get("condition_wait_id")
-        .cloned();
-    let timed_out = history
-        .iter()
-        .position(|event| match event.event_type.as_str() {
-            "ConditionWaitTimedOut" => {
-                event.payload.get("sequence").and_then(Value::as_u64) == Some(previous)
-                    && event
-                        .payload
-                        .get("condition_wait_occurrence_id")
-                        .and_then(Value::as_str)
-                        == Some(occurrence_id)
-            }
-            "TimerFired" => {
-                event.payload.get("timer_kind").and_then(Value::as_str) == Some("condition_timeout")
-                    && previous_wait_id.is_some()
-                    && event.payload.get("condition_wait_id") == previous_wait_id.as_ref()
-            }
-            _ => false,
-        });
-    timed_out.is_some_and(|timed_out| next_open < timed_out)
-}
-
-/// The time limit of a condition wait whose opening fixed its deadline.
-fn condition_deadline_budget(history: &[HistoryEvent], sequence: u64) -> Option<u64> {
-    let opened = history.iter().find(|event| {
-        event.event_type == "ConditionWaitOpened"
-            && event.payload.get("sequence").and_then(Value::as_u64) == Some(sequence)
-    })?;
-    (opened
-        .payload
-        .get("deadline_policy")
-        .and_then(Value::as_str)
-        == Some("occurrence"))
-    .then(|| {
-        opened
-            .payload
-            .get("condition_wait_timeout_budget_seconds")?
-            .as_u64()
-    })
-    .flatten()
-}
-
-/// The timeout for reopening a recorded logical condition wait: the authored
-/// timeout less the time from its first physical open to the latest recorded
-/// history event, rounded up and clamped to `0..=authored`. Without both
-/// times, the authored timeout is kept.
-fn condition_reopen_timeout(
-    history: &[HistoryEvent],
-    first_sequence: u64,
-    occurrence_id: &str,
-    authored: Option<u64>,
-) -> Option<u64> {
-    let authored = authored?;
-    let wall_time = |event: &HistoryEvent| {
-        event
-            .raw
-            .get("timestamp")
-            .filter(|value| !value.is_null())
-            .or_else(|| event.raw.get("recorded_at"))
-            .and_then(Value::as_str)
-            .and_then(wire_time::parse_instant)
-    };
-    let opened_at = history
-        .iter()
-        .find(|event| {
-            event.event_type == "ConditionWaitOpened"
-                && event.payload.get("sequence").and_then(Value::as_u64) == Some(first_sequence)
-                && event
-                    .payload
-                    .get("condition_wait_occurrence_id")
-                    .and_then(Value::as_str)
-                    == Some(occurrence_id)
-        })
-        .and_then(wall_time);
-    let latest = history.iter().filter_map(wall_time).max();
-    let (Some(opened_at), Some(latest)) = (opened_at, latest) else {
-        return Some(authored);
-    };
-    let elapsed_ms = latest.duration_since(opened_at).as_millis().max(0);
-    let remaining_ms = i128::from(authored) * 1000 - elapsed_ms;
-    if remaining_ms <= 0 {
-        return Some(0);
-    }
-    let remaining = (remaining_ms + 999) / 1000;
-    Some(u64::try_from(remaining).map_or(authored, |remaining| remaining.min(authored)))
-}
-
 impl ConditionWaitCall {
-    fn poll_ordered_condition(
+    /// The same condition for a new wait on its own.
+    fn anew(self) -> Self {
+        Self {
+            opened_wait: false,
+            resolved: false,
+            lost: false,
+            started_sequence: None,
+            parallel_group_path: Vec::new(),
+            ..self
+        }
+    }
+
+    /// The workflow reaches a condition that history doesn't record yet.
+    fn poll_new_condition(
         mut self: Pin<&mut Self>,
-        wait: condition_input_order::Wait,
-        recorded_sequence: Option<u64>,
+        options: &ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
         let ctx = self.ctx.clone();
-        let selection = self
-            .parallel_group_path
-            .first()
-            .filter(|entry| entry.parallel_group_mode.as_deref() == Some("select"));
-        let competing = {
-            let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-            if !state.condition_input_order_supported {
-                return Poll::Ready(Err(Error::WorkerLoop(
-                    "Server did not negotiate ordered condition input replay".into(),
-                )));
-            }
-            if selection.is_some_and(|entry| {
-                state
-                    .selection_markers
-                    .iter()
-                    .any(|marker| marker.selection_group_id == entry.parallel_group_id)
-            }) {
-                state.matched_recorded_pending = true;
-                return Poll::Pending;
-            }
-            selection
-                .map(|entry| {
-                    condition_input_order::competing_selection(
-                        &state.history_events,
-                        &entry.parallel_group_id,
-                    )
-                })
-                .transpose()?
-                .flatten()
-        };
-        let decision = wait.evaluate(&ctx.state, &*self.predicate, competing.as_ref())?;
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        if let Some(decision) = decision {
-            let satisfied = decision["satisfied"] == true;
-            state.commands.push(decision);
-            if selection.is_none() {
-                if let Some(sequence) = recorded_sequence.filter(|_| satisfied) {
-                    // The explicit positive resolution of a marked wait.
-                    state.resolve_marked_condition(sequence, false);
-                }
-                let result = if satisfied {
-                    ConditionWaitResult::Satisfied
-                } else {
-                    ConditionWaitResult::TimedOut
-                };
-                return Poll::Ready(Ok(result));
-            }
-        }
-        state.matched_recorded_pending = true;
-        state.observation_pending = true;
-        self.opened_wait = true;
-        Poll::Pending
-    }
-
-    fn poll_new_condition(
-        self: Pin<&mut Self>,
-        options: ValidatedConditionWaitOptions,
-    ) -> Poll<Result<ConditionWaitResult>> {
-        let over = match self.ctx.state.lock() {
-            Ok(state) => self.ctx.scope_is_over(&state),
-            Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-        };
-        if over && self.parallel_group_path.is_empty() {
+        if ctx.scope_is_over(&state) && self.parallel_group_path.is_empty() {
+            drop(state);
             return self.poll_unrecorded_condition(options);
         }
-        self.poll_open_condition(options, None)
-    }
-
-    /// Take a cancellation delivered at this wait's cursor, which every scalar
-    /// condition does before it evaluates its predicate. `None` means none was.
-    fn poll_scalar_cancellation(
-        mut self: Pin<&mut Self>,
-    ) -> Option<Poll<Result<ConditionWaitResult>>> {
-        let ctx = self.ctx.clone();
-        let mut state = match ctx.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Some(Poll::Ready(Err(Error::WorkflowStatePoisoned))),
-        };
         let cursor = state.command_cursor;
-        match state.prepare_scalar_cancellation(
+        if state.prepare_scalar_cancellation(
             cursor,
             CancellationCallKind::Condition,
             &self.parallel_group_path,
-        ) {
-            Ok(true) => {
-                self.opened_wait = true;
-                Some(Poll::Pending)
-            }
-            Ok(false) => None,
-            Err(error) => Some(Poll::Ready(Err(error))),
+        )? {
+            self.opened_wait = true;
+            return Poll::Pending;
         }
-    }
-
-    /// Replay a scalar wait that recorded no command when it first ran, which
-    /// happens only when it resolved at once: satisfied, or timed out with a
-    /// zero timeout. It must resolve the same way now, because opening a wait
-    /// here would contradict the recorded command at the cursor.
-    fn poll_unrecorded_condition(
-        self: Pin<&mut Self>,
-        options: ValidatedConditionWaitOptions,
-    ) -> Poll<Result<ConditionWaitResult>> {
-        let predicate_result = {
-            let _clock = replay_clock::Guard::unavailable();
-            (self.predicate)()
-        };
-        match predicate_result {
-            Ok(true) => Poll::Ready(Ok(ConditionWaitResult::Satisfied)),
-            Ok(false) if options.timeout_seconds == Some(0) => {
-                Poll::Ready(Ok(ConditionWaitResult::TimedOut))
-            }
-            Ok(false) => {
-                let mut state = match self.ctx.state.lock() {
-                    Ok(state) => state,
-                    Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-                };
-                match self.ctx.end_step_after_delivery(&mut state) {
-                    Ok(()) => Poll::Ready(Err(parallel_conditions::unrecorded_wait_is_false(
-                        &options.condition_key,
-                    ))),
-                    Err(error) => state.end_step(error),
-                }
-            }
-            Err(error) => Poll::Ready(Err(error)),
-        }
-    }
-
-    /// Evaluate a new wait, or the latest physical wait of a recorded one
-    /// (`recorded_sequence`), and open or reopen it while its predicate is false.
-    fn poll_open_condition(
-        mut self: Pin<&mut Self>,
-        options: ValidatedConditionWaitOptions,
-        recorded_sequence: Option<u64>,
-    ) -> Poll<Result<ConditionWaitResult>> {
-        let recorded_wait = recorded_sequence.is_some();
-        if let Some(poll) = self.as_mut().poll_scalar_cancellation() {
-            return poll;
-        }
-        let initial_group_condition = {
-            let ctx = self.ctx.clone();
-            let state = match ctx.state.lock() {
-                Ok(state) => state,
-                Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-            };
-            !recorded_wait
-                && self.parallel_group_path.first().is_some_and(|root| {
-                    state
-                        .authored_parallel_policies
-                        .contains_key(&root.parallel_group_id)
-                })
-        };
-        let selection_member = self
-            .parallel_group_path
-            .first()
-            .is_some_and(|entry| entry.parallel_group_mode.as_deref() == Some("select"));
-        let predicate_result = if initial_group_condition || (self.evaluated_open && !recorded_wait)
-        {
-            // The group already evaluated every new condition before emitting commands.
-            Ok(false)
-        } else {
-            // This predicate inspects the full signal/update view; the current
-            // executor does not retain its exact triggering event prefix.
-            let _clock = replay_clock::Guard::unavailable();
-            (self.predicate)()
-        };
-        match predicate_result {
-            Ok(true) if !selection_member || recorded_wait => {
-                if let Some(sequence) = recorded_sequence.filter(|_| !selection_member) {
-                    // A wake that satisfies a marked wait confirms it (.github#525).
-                    let mut state = match self.ctx.state.lock() {
-                        Ok(state) => state,
-                        Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-                    };
-                    if self.parallel_group_path.is_empty() {
-                        state.resolve_marked_condition(sequence, true);
-                    }
-                }
-                return Poll::Ready(Ok(ConditionWaitResult::Satisfied));
-            }
-            Ok(_) => {}
-            Err(error) => return Poll::Ready(Err(error)),
-        }
-        // A recorded wait reopened after its deadline still opens, with a zero
-        // timeout, so the Server resolves its wait and timer as timed out.
-        // So does a group's: its result has to come from history, because a
-        // later signal can make the predicate hold on replay.
-        if options.timeout_seconds == Some(0)
-            && self.parallel_group_path.is_empty()
-            && !recorded_wait
-        {
-            return Poll::Ready(Ok(ConditionWaitResult::TimedOut));
-        }
-
-        let ctx = self.ctx.clone();
-        let mut state = match ctx.state.lock() {
-            Ok(state) => state,
-            Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
-        };
+        drop(state);
+        // A query sees the run as its last task left it.
+        let held = !self.lost
+            && replay_clock::observation_mode(&ctx) != Some(true)
+            && applied_messages::evaluate(&ctx, self.predicate.as_ref(), true)?;
+        let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        let sequence = state.next_sequence().ok_or(Error::TimerDurationOverflow)?;
         let mut command = serde_json::Map::from_iter([
             ("type".to_string(), json!("open_condition_wait")),
-            (
-                "condition_wait_occurrence_id".to_string(),
-                json!(self.occurrence_id.as_deref().unwrap_or_default()),
-            ),
             ("condition_key".to_string(), json!(options.condition_key)),
             (
                 "condition_definition_fingerprint".to_string(),
                 json!(options.predicate_identity),
             ),
         ]);
-        // .github#525: a lease that may author v1 marks a new root wait. A
-        // reopen keeps the policy its recorded occurrence chose.
-        let marked = match recorded_sequence {
-            Some(sequence) => replay_clock::resolution::opening(&state.history_events, sequence)
-                .is_some_and(|opening| replay_clock::resolution::marked(&opening.payload)),
-            None => {
-                state.condition_resolution_claim.authoring
-                    && self.parallel_group_path.is_empty()
-                    && self.ctx.cancellation_scope_id == "root"
-            }
-        };
-        if marked {
-            command.insert(
-                replay_clock::resolution::POLICY_FIELD.into(),
-                json!(replay_clock::resolution::POLICY),
-            );
-        }
         if let Some(timeout_seconds) = options.timeout_seconds {
             command.insert("timeout_seconds".to_string(), json!(timeout_seconds));
-            let ordered = !recorded_wait
-                && state.condition_input_order_supported
-                && state.condition_wait_input_order_authoring;
-            if ordered {
-                command.insert(
-                    condition_input_order::CAPABILITY.into(),
-                    json!(condition_input_order::ORDER),
-                );
-            }
-            // In a group, the Server gives a repeated open its full time again
-            // unless the first one fixed the deadline.
-            let budget = match recorded_sequence {
-                Some(sequence) if !self.parallel_group_path.is_empty() => {
-                    condition_deadline_budget(&state.history_events, sequence)
-                }
-                Some(_) => None,
-                None => (ordered
-                    || !self.parallel_group_path.is_empty() && state.condition_deadlines_supported)
-                    .then_some(timeout_seconds),
-            };
-            if let Some(budget) = budget {
-                command.insert("deadline_policy".into(), json!("occurrence"));
-                command.insert(
-                    "condition_wait_timeout_budget_seconds".into(),
-                    json!(budget),
-                );
-            }
         }
         state.apply_parallel_group_path(&mut command, &self.parallel_group_path);
         if let Err(error) = ctx.apply_scope_membership(
@@ -22288,85 +21496,82 @@ impl ConditionWaitCall {
             return state.end_step(error);
         }
         state.commands.push(Value::Object(command));
-        drop(state);
         self.opened_wait = true;
-        Poll::Pending
-    }
-}
-
-/// Whether the recorded command at a scalar condition's replay cursor belongs
-/// to code after that condition, so the condition itself recorded nothing.
-///
-/// Every scalar condition takes the next occurrence number when first polled,
-/// including one that resolves at once without a command. A recorded wait with
-/// a later occurrence, or a recorded non-condition command, therefore follows
-/// an unrecorded condition. A recorded wait with an earlier or unparseable
-/// occurrence keeps its existing checks.
-fn recorded_command_follows_unrecorded_condition(
-    recorded: &RecordedCommand,
-    occurrence_id: &str,
-) -> bool {
-    let ordinal = |id: &str| {
-        id.strip_prefix(CONDITION_WAIT_OCCURRENCE_PREFIX)
-            .and_then(|ordinal| ordinal.parse::<u64>().ok())
-    };
-    match recorded {
-        RecordedCommand::ConditionWait {
-            occurrence_id: recorded_occurrence_id,
-            ..
-        } => matches!(
-            (ordinal(recorded_occurrence_id), ordinal(occurrence_id)),
-            (Some(recorded), Some(current)) if recorded > current
-        ),
-        RecordedCommand::CancellationBoundary {
-            original: Some(original),
-            ..
-        } => recorded_command_follows_unrecorded_condition(original, occurrence_id),
-        // Without its operation, a boundary names only the kind of call that
-        // took the cancellation.
-        RecordedCommand::CancellationBoundary { call_kind, .. } => {
-            *call_kind != CancellationCallKind::Condition
+        if !held {
+            return Poll::Pending;
         }
-        _ => true,
+        state.resolve_condition(sequence, sequence, &self.parallel_group_path);
+        self.resolved = true;
+        Poll::Ready(Ok(ConditionWaitResult::Satisfied))
+    }
+
+    /// A condition without a wait of its own: in a scope that is over, or
+    /// (until the first release after the one for Server 3.77.0) one that an
+    /// earlier history doesn't record because it was decided at once.
+    fn poll_unrecorded_condition(
+        self: Pin<&mut Self>,
+        options: &ValidatedConditionWaitOptions,
+    ) -> Poll<Result<ConditionWaitResult>> {
+        if applied_messages::evaluate(&self.ctx, self.predicate.as_ref(), false)? {
+            return Poll::Ready(Ok(ConditionWaitResult::Satisfied));
+        }
+        if options.timeout_seconds == Some(0) {
+            return Poll::Ready(Ok(ConditionWaitResult::TimedOut));
+        }
+        let mut state = self
+            .ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        match self.ctx.end_step_after_delivery(&mut state) {
+            Ok(()) => Poll::Ready(Err(earlier_histories::unrecorded_wait_is_false(
+                &options.condition_key,
+            ))),
+            Err(error) => state.end_step(error),
+        }
     }
 }
 
-/// The identity recorded for one condition wait.
-struct RecordedConditionWait<'a> {
-    sequence: u64,
-    occurrence_id: &'a str,
-    key: Option<&'a str>,
-    predicate_identity: &'a str,
-    timeout_seconds: Option<u64>,
+impl WorkflowState {
+    /// End the wait of a condition that is true, and go on with the workflow.
+    fn resolve_condition(
+        &mut self,
+        sequence: u64,
+        sequence_to_resolve: u64,
+        path: &[ParallelGroupMetadata],
+    ) {
+        self.commands
+            .push(json!({"type": "resolve_condition_wait", "sequence": sequence_to_resolve}));
+        self.condition_became_true(sequence);
+        self.consume_condition_result(sequence, true, path);
+        self.consume_turn_condition(path);
+    }
+
+    fn consume_turn_condition(&mut self, path: &[ParallelGroupMetadata]) {
+        let next = self.next_step().and_then(|index| {
+            self.history_events[index]
+                .raw
+                .get("sequence")
+                .and_then(Value::as_u64)
+        });
+        if let Some(turn) = self.turn_replay.as_mut().filter(|_| path.is_empty()) {
+            turn.consume_condition(next);
+        }
+    }
 }
 
 fn validate_recorded_condition_wait(
-    recorded: RecordedConditionWait<'_>,
-    current_occurrence_id: &str,
+    sequence: u64,
+    recorded_key: Option<String>,
+    recorded_predicate_identity: String,
+    recorded_timeout_seconds: Option<u64>,
     current: &ValidatedConditionWaitOptions,
-    physical_reopen: bool,
 ) -> Result<()> {
-    let RecordedConditionWait {
-        sequence,
-        occurrence_id: recorded_occurrence_id,
-        key: recorded_key,
-        predicate_identity: recorded_predicate_identity,
-        timeout_seconds: recorded_timeout_seconds,
-    } = recorded;
-    if recorded_occurrence_id != current_occurrence_id {
-        return Err(Error::NonDeterministicReplay(ReplayFailure::new(
-            "condition_wait_occurrence_mismatch",
-            Some(sequence),
-            Some(recorded_occurrence_id.to_string()),
-            Some(current_occurrence_id.to_string()),
-            "recorded condition occurrence differs from the current authored wait position",
-        )));
-    }
-    if recorded_key != Some(current.condition_key.as_str()) {
+    if recorded_key.as_deref() != Some(current.condition_key.as_str()) {
         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
             "condition_wait_key_mismatch",
             Some(sequence),
-            recorded_key.map(str::to_string),
+            recorded_key,
             Some(current.condition_key.clone()),
             "recorded condition identity differs from the current workflow wait",
         )));
@@ -22375,18 +21580,12 @@ fn validate_recorded_condition_wait(
         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
             "condition_wait_predicate_mismatch",
             Some(sequence),
-            Some(recorded_predicate_identity.to_string()),
+            Some(recorded_predicate_identity),
             Some(current.predicate_identity.clone()),
             "recorded condition predicate behavior differs from current workflow code",
         )));
     }
-    // A physical reopen carries the remaining time of the first open, so it may
-    // record less than the authored timeout, never more.
-    let timeout_matches = match (recorded_timeout_seconds, current.timeout_seconds) {
-        (Some(recorded), Some(authored)) if physical_reopen => recorded <= authored,
-        (recorded, authored) => recorded == authored,
-    };
-    if !timeout_matches {
+    if recorded_timeout_seconds != current.timeout_seconds {
         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
             "condition_wait_timeout_mismatch",
             Some(sequence),
@@ -22828,11 +22027,8 @@ impl SignalCall {
                     }
                     state.command_cursor += 1;
                     if let Some(value) = value {
-                        if let Err(error) = state
-                            .consume_turn_signal(value.history_sequence, &self.parallel_group_path)
-                        {
-                            return Poll::Ready(Err(error));
-                        }
+                        state
+                            .consume_turn_signal(value.history_sequence, &self.parallel_group_path);
                         state.consume_signal_delivery(
                             value.history_sequence,
                             &self.parallel_group_path,
@@ -22840,30 +22036,6 @@ impl SignalCall {
                         state.signal_taken(&self.signal_name, &value);
                         return Poll::Ready(Ok(value));
                     }
-                    if !scope_cancelled
-                        && state
-                            .resume_signal
-                            .as_ref()
-                            .is_some_and(|signal| signal.signal_name == self.signal_name)
-                    {
-                        let signal = state
-                            .resume_signal
-                            .take()
-                            .expect("matching resume signal is present");
-                        if let Err(error) = state.consume_turn_signal(
-                            signal.arguments.history_sequence,
-                            &self.parallel_group_path,
-                        ) {
-                            return Poll::Ready(Err(error));
-                        }
-                        state.consume_signal_delivery(
-                            signal.arguments.history_sequence,
-                            &self.parallel_group_path,
-                        );
-                        state.signal_taken(&self.signal_name, &signal.arguments);
-                        return Poll::Ready(Ok(signal.arguments));
-                    }
-
                     state.matched_recorded_pending = true;
                     state.observation_pending = true;
                     self.opened_wait = true;
@@ -22874,16 +22046,14 @@ impl SignalCall {
                     return Poll::Pending;
                 }
                 other => {
-                    if self.takes_early_signals() {
-                        match state.recorded_early_signal(&self.signal_name, &other) {
-                            Ok(Some((signal, own_record))) => {
-                                if own_record {
-                                    state.command_cursor += 1;
-                                }
+                    if let RecordedCommand::SideEffect { value, .. } = &other {
+                        if let Some(id) =
+                            applied_messages::taken_id(value).filter(|_| self.takes_early_signals())
+                        {
+                            if let Some(signal) = state.untaken_signal(&self.signal_name, id)? {
+                                state.command_cursor += 1;
                                 return Poll::Ready(self.take_early(&mut state, signal.arguments));
                             }
-                            Ok(None) => {}
-                            Err(error) => return Poll::Ready(Err(error)),
                         }
                     }
                     return Poll::Ready(Err(command_mismatch(
@@ -22894,10 +22064,6 @@ impl SignalCall {
             }
         }
 
-        let delivered = state
-            .resume_signal
-            .as_ref()
-            .is_some_and(|signal| signal.signal_name == self.signal_name);
         let early = if self.opened_wait || !self.takes_early_signals() {
             Ok(None)
         } else {
@@ -22907,7 +22073,7 @@ impl SignalCall {
             Ok(early) => early,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        if !self.opened_wait && !delivered && early.is_none() {
+        if !self.opened_wait && early.is_none() {
             if let Err(error) = ctx.end_step_after_delivery(&mut state) {
                 return state.end_step(error);
             }
@@ -22926,20 +22092,10 @@ impl SignalCall {
             Err(error) => return Poll::Ready(Err(error)),
         }
 
-        match state.early_signal_of_closed_run(&self.signal_name) {
-            Ok(Some(signal)) if early.is_some() => {
-                return Poll::Ready(self.take_early(&mut state, signal.arguments));
-            }
-            Ok(_) => {}
-            Err(error) => return Poll::Ready(Err(error)),
-        }
         // A query sees the run as its last task left it, so it takes nothing.
         if let Some(signal) = early.filter(|_| replay_clock::observation_mode(&ctx) != Some(true)) {
-            if let Err(error) = state.reject_unrecorded_probe_side_effect() {
-                return Poll::Ready(Err(error));
-            }
             let result = match encode_typed_envelope(
-                &early_signal::record(&signal.id),
+                &applied_messages::take_record(&signal.id),
                 &state.payload_codec,
             ) {
                 Ok(result) => result,
@@ -22949,27 +22105,6 @@ impl SignalCall {
                 .commands
                 .push(json!({"type": "record_side_effect", "result": result}));
             return Poll::Ready(self.take_early(&mut state, signal.arguments));
-        }
-
-        if state
-            .resume_signal
-            .as_ref()
-            .is_some_and(|signal| signal.signal_name == self.signal_name)
-        {
-            let signal = state
-                .resume_signal
-                .take()
-                .expect("matching resume signal is present");
-            if let Err(error) = state
-                .consume_turn_signal(signal.arguments.history_sequence, &self.parallel_group_path)
-            {
-                return Poll::Ready(Err(error));
-            }
-            state.consume_signal_delivery(
-                signal.arguments.history_sequence,
-                &self.parallel_group_path,
-            );
-            return Poll::Ready(Ok(signal.arguments));
         }
 
         if !self.opened_wait {
@@ -23157,42 +22292,7 @@ fn decode_task_avro_arguments(value: Option<&Value>, codec: &str) -> Result<Avro
     }
 }
 
-fn decode_resume_signal(task: &WorkflowTask) -> Result<Option<ResumeSignal>> {
-    let Some(signal_name) = task
-        .signal_name
-        .as_deref()
-        .filter(|value| !value.is_empty())
-    else {
-        return Ok(None);
-    };
-    let decoded = decode_task_avro_arguments(task.signal_arguments.as_ref(), &task.payload_codec)?;
-    let AvroValue::Array(arguments) = decoded else {
-        unreachable!("normalize_avro_arguments always returns an array");
-    };
-
-    let received = task.workflow_signal_id.as_deref().and_then(|signal_id| {
-        task.history_events
-            .iter()
-            .find(|event| received_signal_id(event) == Some(signal_id))
-    });
-    Ok(Some(ResumeSignal {
-        signal_name: signal_name.to_string(),
-        arguments: SignalArguments {
-            values: arguments,
-            history_sequence: received.and_then(recorded_history_sequence),
-        },
-        wait_id: received
-            .and_then(|event| event.payload.get("signal_wait_id"))
-            .and_then(Value::as_str)
-            .map(str::to_owned),
-    }))
-}
-
-fn workflow_history_payload_error(
-    claimed_update: Option<&str>,
-    event: &HistoryEvent,
-    error: Error,
-) -> Error {
+fn workflow_history_payload_error(event: &HistoryEvent, error: Error) -> Error {
     if matches!(
         event.event_type.as_str(),
         "SignalReceived" | "SignalApplied"
@@ -23207,7 +22307,7 @@ fn workflow_history_payload_error(
             value_kind_mismatch: false,
         };
     }
-    update_replay::payload_error(claimed_update, event, error)
+    update_replay::payload_error(event, error)
 }
 
 fn signal_replay_task_failure(sequence: Option<u64>) -> Value {
@@ -23295,21 +22395,23 @@ fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
     validate_optional_inbound_payload(task.arguments.as_ref(), &task.payload_codec)?;
     let settled_updates = update_replay::settled_arguments(&task.history_events);
     for event in &task.history_events {
-        if update_replay::accepted_argument_disposition(event, &settled_updates)
-            == Some(update_replay::SettledArguments::DecodeRefused)
-        {
+        // Nothing depends on arguments that no worker could decode, and an
+        // update without an answer gets one that says so.
+        if matches!(
+            update_replay::accepted_argument_disposition(event, &settled_updates),
+            Some(
+                update_replay::SettledArguments::DecodeRefused
+                    | update_replay::SettledArguments::Unanswered
+            )
+        ) {
             continue;
         }
         update_replay::require_committed_payload(event, &settled_updates)?;
         if let Err(error) = validate_history_event_payloads(event, &task.payload_codec) {
-            return Err(workflow_history_payload_error(
-                update_replay::claimed_id(task),
-                event,
-                error,
-            ));
+            return Err(workflow_history_payload_error(event, error));
         }
     }
-    validate_optional_inbound_payload(task.signal_arguments.as_ref(), &task.payload_codec)
+    Ok(())
 }
 
 fn validate_activity_task_payloads(task: &ActivityTask) -> Result<()> {
@@ -23761,14 +22863,12 @@ fn recorded_commands(
     parent: WorkflowIdentity,
 ) -> Result<Vec<RecordedCommand>> {
     let mut events_by_sequence: BTreeMap<u64, Vec<&HistoryEvent>> = BTreeMap::new();
-    let mut signal_sequences = HashMap::new();
+    let mut received_signals = HashMap::new();
     let mut last_new_sequence = None;
 
     for event in events {
         if let Some(id) = received_signal_id(event) {
-            if let Some(sequence) = recorded_history_sequence(event) {
-                signal_sequences.entry(id).or_insert(sequence);
-            }
+            received_signals.entry(id).or_insert(event);
         }
         let is_activity = matches!(
             event.event_type.as_str(),
@@ -24201,11 +23301,16 @@ fn recorded_commands(
                 let value = applied
                     .first()
                     .map(|event| {
-                        let history_sequence = event.payload["signal_id"]
+                        // Only its `SignalReceived` has the arguments.
+                        let received = event.payload["signal_id"]
                             .as_str()
-                            .and_then(|id| signal_sequences.get(id).copied())
-                            .or_else(|| recorded_history_sequence(event));
-                        SignalArguments::from_event(event, fallback_codec, history_sequence)
+                            .and_then(|id| received_signals.get(id).copied())
+                            .unwrap_or(event);
+                        SignalArguments::from_event(
+                            received,
+                            fallback_codec,
+                            recorded_history_sequence(received),
+                        )
                     })
                     .transpose()?;
                 return Ok(RecordedCommand::SignalWait {
@@ -24503,130 +23608,47 @@ fn recorded_commands(
     Ok(commands)
 }
 
-/// Within a run of commands from one parallel group, move each physical
-/// condition reopen directly after the earlier waits of the same member; other
-/// leaves keep their place.
-///
-/// Members replay in order from one shared cursor, and a member's chain reads
-/// only adjacent commands. When several members are woken in one task, the
-/// Server records their reopens after all originals (a1, b1, a2, b2), so each
-/// chain would stop at its sibling and leave reopens unconsumed (#191).
-/// Outcomes are looked up by sequence and occurrence, so only consumption order
-/// changes.
-fn group_condition_reopens_by_member(commands: Vec<RecordedCommand>) -> Vec<RecordedCommand> {
-    // Every leaf of a group belongs to the run; a condition member is keyed by
-    // its occurrence so its reopens join it, any other leaf by its sequence so
-    // it keeps its place (#194: a timer between condition members).
-    fn grouped_member(command: &RecordedCommand) -> Option<(String, String)> {
-        let (path, member) = match command {
-            RecordedCommand::ConditionWait {
-                occurrence_id,
-                parallel_group_path: Some(path),
-                ..
-            } => (path, format!("condition:{occurrence_id}")),
-            RecordedCommand::Activity {
-                parallel_group_path: Some(path),
-                ..
-            }
-            | RecordedCommand::Timer {
-                parallel_group_path: Some(path),
-                ..
-            }
-            | RecordedCommand::ChildWorkflow {
-                parallel_group_path: Some(path),
-                ..
-            }
-            | RecordedCommand::SignalWait {
-                parallel_group_path: Some(path),
-                ..
-            } => (path, format!("leaf:{}", command.sequence())),
-            _ => return None,
-        };
-        path.first()
-            .map(|entry| (entry.parallel_group_id.clone(), member))
-    }
-    let mut ordered = Vec::with_capacity(commands.len());
-    let mut run: Vec<RecordedCommand> = Vec::new();
-    let mut run_group: Option<String> = None;
-    let flush = |run: &mut Vec<RecordedCommand>, ordered: &mut Vec<RecordedCommand>| {
-        let mut members: Vec<(String, Vec<RecordedCommand>)> = Vec::new();
-        for command in run.drain(..) {
-            let occurrence = grouped_member(&command)
-                .map(|(_, occurrence)| occurrence)
-                .unwrap_or_default();
-            match members.iter_mut().find(|(member, _)| *member == occurrence) {
-                Some((_, chain)) => chain.push(command),
-                None => members.push((occurrence, vec![command])),
-            }
-        }
-        ordered.extend(members.into_iter().flat_map(|(_, chain)| chain));
-    };
-    for command in commands {
-        match grouped_member(&command) {
-            Some((group, _)) if run_group.as_deref() == Some(group.as_str()) => run.push(command),
-            Some((group, _)) => {
-                flush(&mut run, &mut ordered);
-                run_group = Some(group);
-                run.push(command);
-            }
-            None => {
-                flush(&mut run, &mut ordered);
-                run_group = None;
-                ordered.push(command);
-            }
-        }
-    }
-    flush(&mut run, &mut ordered);
-    ordered
-}
-
-/// A two-member condition group where only member `a` was reopened:
-/// a1 (seq 1), b1 (seq 2), a1 satisfied, a2 (seq 3). Replay consumes it as
-/// a1, a2, b1, so the last recorded command is not the highest sequence.
-#[cfg(test)]
-fn one_sided_grouped_reopen_history(extra: Vec<HistoryEvent>) -> Vec<HistoryEvent> {
-    let member = |event_type: &str, sequence: u64, index: u64, key: &str| HistoryEvent {
-        event_type: event_type.to_string(),
-        payload: json!({
-            "sequence": sequence,
-            "condition_wait_id": format!("condition:{sequence}"),
-            "condition_wait_occurrence_id": format!("rust:condition-wait:{index}"),
-            "condition_key": key,
-            "condition_definition_fingerprint": format!("sha256:{key}-v1"),
-            "timeout_seconds": 300,
-            "parallel_group_id": "parallel-calls:1:2",
-            "parallel_group_kind": "condition",
-            "parallel_group_base_sequence": 1,
-            "parallel_group_size": 2,
-            "parallel_group_index": index,
-        }),
-        raw: HashMap::new(),
-    };
-    let mut history = vec![
-        member("ConditionWaitOpened", 1, 0, "votes"),
-        member("ConditionWaitOpened", 2, 1, "approvals"),
-        member("ConditionWaitSatisfied", 1, 0, "votes"),
-        member("ConditionWaitOpened", 3, 0, "votes"),
-    ];
-    history.extend(extra);
-    history
-}
-
 impl WorkflowState {
-    /// The highest recorded durable sequence. Recorded commands are consumed in
-    /// replay order, which is not always sequence order (grouped condition
-    /// reopens are ordered by member, #191), so the next authored sequence must
-    /// not be read from the last command.
+    /// The highest recorded durable sequence.
     fn max_recorded_sequence(&self) -> u64 {
         self.recorded_commands
             .iter()
-            .map(RecordedCommand::sequence)
+            .map(|command| match command {
+                RecordedCommand::ConditionWait {
+                    sequence_to_resolve,
+                    ..
+                } => *sequence_to_resolve,
+                command => command.sequence(),
+            })
             // An update handler's scope request isn't a step of the workflow
             // code, but it took a sequence all the same.
             .chain(update_scope::update_request_sequences(&self.history_events))
             .max()
             .unwrap_or(0)
     }
+
+    /// The sequence of the next step that this task sends.
+    fn next_sequence(&self) -> Option<u64> {
+        self.max_recorded_sequence()
+            .checked_add(steps(&self.commands))?
+            .checked_add(1)
+    }
+}
+
+/// How many of the commands take a sequence of their own.
+fn steps(commands: &[Value]) -> u64 {
+    let steps = commands.iter().filter(|command| {
+        !matches!(
+            command["type"].as_str(),
+            Some(
+                "resolve_condition_wait"
+                    | "complete_update"
+                    | "fail_update"
+                    | "cancel_selection_operation"
+            )
+        )
+    });
+    steps.count() as u64
 }
 
 fn required_version_i32(payload: &Value, field: &str, sequence: u64) -> Result<i32> {
@@ -24645,13 +23667,14 @@ fn required_version_i32(payload: &Value, field: &str, sequence: u64) -> Result<i
         })
 }
 
+/// The step that an event belongs to. An event that belongs to no step, such
+/// as a signal that no wait took, has none: the `sequence` beside its payload
+/// is its position in the history.
 fn durable_event_sequence(event: &HistoryEvent) -> Option<u64> {
     event
         .payload
         .get("sequence")
         .or_else(|| event.payload.get("workflow_sequence"))
-        .or_else(|| event.raw.get("sequence"))
-        .or_else(|| event.raw.get("workflow_sequence"))
         .and_then(value_as_u64)
 }
 
@@ -24689,6 +23712,7 @@ fn is_recorded_condition_wait_event(event: &HistoryEvent) -> bool {
     )
 }
 
+/// One condition wait: its opening, and the first event that ended it.
 fn recorded_condition_wait(
     sequence: u64,
     condition_events: &[&HistoryEvent],
@@ -24699,7 +23723,7 @@ fn recorded_condition_wait(
         .copied()
         .filter(|event| event.event_type == "ConditionWaitOpened")
         .collect::<Vec<_>>();
-    if opened.len() != 1 {
+    let [opened] = opened[..] else {
         return Err(invalid_recorded_history(
             "condition_wait_open_missing_or_duplicate",
             sequence,
@@ -24707,351 +23731,40 @@ fn recorded_condition_wait(
             &format!("{} ConditionWaitOpened events", opened.len()),
             "condition replay requires exactly one canonical wait-open event",
         ));
-    }
-    let terminal = condition_events
-        .iter()
-        .copied()
-        .filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "ConditionWaitSatisfied" | "ConditionWaitTimedOut"
-            )
-        })
-        .collect::<Vec<_>>();
-    if terminal.len() > 1 {
-        return Err(invalid_recorded_history(
-            "duplicate_condition_wait_terminal_event",
-            sequence,
-            "at most one condition terminal event",
-            "multiple condition terminal events",
-            "condition history settles one durable wait more than once",
-        ));
-    }
-
-    let opened = opened[0];
+    };
     let condition_wait_id = required_condition_wait_id(opened, sequence)?;
-    let occurrence_id = required_condition_wait_occurrence_id(opened, sequence)?;
-    for event in condition_events
-        .iter()
-        .copied()
-        .filter(|event| !std::ptr::eq(*event, opened))
-    {
-        let event_wait_id = required_condition_wait_id(event, sequence)?;
-        if event_wait_id != condition_wait_id {
-            return Err(invalid_recorded_history(
-                "condition_wait_id_mismatch",
-                sequence,
-                &condition_wait_id,
-                &event_wait_id,
-                "condition lifecycle events at one sequence disagree on wait identity",
-            ));
-        }
-        let event_occurrence_id = required_condition_wait_occurrence_id(event, sequence)?;
-        if event_occurrence_id != occurrence_id {
-            return Err(invalid_recorded_history(
-                "condition_wait_occurrence_history_mismatch",
-                sequence,
-                &occurrence_id,
-                &event_occurrence_id,
-                "condition lifecycle events at one sequence disagree on authored occurrence identity",
-            ));
-        }
-    }
-
-    let condition_key = optional_non_empty_history_string(opened, "condition_key");
-    let predicate_identity = opened
-        .payload
-        .get("condition_definition_fingerprint")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            invalid_recorded_history(
-                "condition_wait_predicate_fingerprint_missing",
-                sequence,
-                "non-empty condition_definition_fingerprint",
-                &opened.event_type,
-                "canonical condition history is missing its predicate identity",
-            )
-        })?;
-    let timeout_seconds = optional_history_u64(opened, "timeout_seconds", sequence)?;
-    for event in condition_events
-        .iter()
-        .copied()
-        .filter(|event| !std::ptr::eq(*event, opened))
-    {
-        for (field, opened_value) in [
-            ("condition_key", condition_key.as_deref()),
-            (
-                "condition_definition_fingerprint",
-                Some(predicate_identity.as_str()),
-            ),
-        ] {
-            if let Some(value) = optional_non_empty_history_string(event, field) {
-                if opened_value.is_some_and(|opened_value| opened_value != value) {
-                    return Err(invalid_recorded_history(
-                        "condition_wait_definition_history_mismatch",
-                        sequence,
-                        opened_value.unwrap_or_default(),
-                        &value,
-                        "condition lifecycle events disagree on the recorded definition",
-                    ));
-                }
-            }
-        }
-        if let Some(event_timeout) = optional_history_u64(event, "timeout_seconds", sequence)? {
-            if timeout_seconds.is_some_and(|opened_timeout| opened_timeout != event_timeout) {
-                return Err(invalid_recorded_history(
-                    "condition_wait_definition_history_mismatch",
+    let predicate_identity =
+        optional_non_empty_history_string(opened, "condition_definition_fingerprint").ok_or_else(
+            || {
+                invalid_recorded_history(
+                    "condition_wait_predicate_fingerprint_missing",
                     sequence,
-                    &format!("{}s", timeout_seconds.unwrap_or_default()),
-                    &format!("{event_timeout}s"),
-                    "condition lifecycle events disagree on the recorded timeout",
-                ));
-            }
-        }
-    }
-
-    let timeout_timer_events = all_events
+                    "non-empty condition_definition_fingerprint",
+                    &opened.event_type,
+                    "canonical condition history is missing its predicate identity",
+                )
+            },
+        )?;
+    let result = all_events
         .iter()
         .filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "TimerScheduled" | "TimerCancelled" | "TimerFired"
-            ) && event.payload.get("timer_kind").and_then(Value::as_str)
-                == Some("condition_timeout")
-                && event
-                    .payload
-                    .get("condition_wait_id")
-                    .and_then(Value::as_str)
-                    == Some(condition_wait_id.as_str())
+            event.payload["condition_wait_id"].as_str() == Some(condition_wait_id.as_str())
         })
-        .collect::<Vec<_>>();
-    let scheduled = timeout_timer_events
-        .iter()
-        .copied()
-        .filter(|event| event.event_type == "TimerScheduled")
-        .collect::<Vec<_>>();
-    let fired = timeout_timer_events
-        .iter()
-        .copied()
-        .filter(|event| event.event_type == "TimerFired")
-        .collect::<Vec<_>>();
-    if scheduled.len() > 1 || fired.len() > 1 || (!fired.is_empty() && scheduled.len() != 1) {
-        return Err(invalid_recorded_history(
-            "condition_wait_timeout_history_invalid",
-            sequence,
-            "one timeout schedule and at most one fire",
-            &format!("{} schedules and {} fires", scheduled.len(), fired.len()),
-            "condition timeout history has a missing or duplicate lifecycle event",
-        ));
-    }
-    if let Some(scheduled) = scheduled.first() {
-        let timer_id = required_history_string(scheduled, "timer_id", sequence)?;
-        let delay_seconds = required_history_u64(scheduled, "delay_seconds", sequence)?;
-        if timeout_seconds.is_some_and(|timeout| timeout != delay_seconds) {
-            return Err(invalid_recorded_history(
-                "condition_wait_timeout_delay_mismatch",
-                sequence,
-                &format!("{}s", timeout_seconds.unwrap_or_default()),
-                &format!("{delay_seconds}s"),
-                "condition timeout timer differs from the wait definition",
-            ));
-        }
-        if let Some(fired) = fired.first() {
-            let fired_timer_id = required_history_string(fired, "timer_id", sequence)?;
-            let fired_delay = required_history_u64(fired, "delay_seconds", sequence)?;
-            if fired_timer_id != timer_id || fired_delay != delay_seconds {
-                return Err(invalid_recorded_history(
-                    "condition_wait_timeout_identity_mismatch",
-                    sequence,
-                    &format!("{timer_id}:{delay_seconds}s"),
-                    &format!("{fired_timer_id}:{fired_delay}s"),
-                    "condition timeout fire does not match its durable schedule",
-                ));
-            }
-        }
-    }
-
-    let result = terminal.first().map(|event| {
-        if event.event_type == "ConditionWaitTimedOut" {
-            ConditionWaitResult::TimedOut
-        } else {
-            ConditionWaitResult::Satisfied
-        }
-    });
-    let ordered_wait = if condition_input_order::marked(&opened.payload) {
-        let wait = condition_input_order::Wait::read(
-            opened,
-            scheduled.first().copied(),
-            fired.first().copied(),
-            &condition_wait_id,
-            sequence,
-        )?;
-        if let Some(terminal) = terminal.first() {
-            wait.verify_terminal(terminal, sequence)?;
-        }
-        Some(wait)
-    } else {
-        None
-    };
-    let result = if !fired.is_empty() && ordered_wait.is_none() {
-        if result == Some(ConditionWaitResult::Satisfied) {
-            return Err(invalid_recorded_history(
-                "condition_wait_terminal_conflict",
-                sequence,
-                "one satisfied or timed-out outcome",
-                "satisfied event and fired timeout",
-                "condition history records conflicting terminal outcomes",
-            ));
-        }
-        Some(ConditionWaitResult::TimedOut)
-    } else {
-        result
-    };
-
+        .find_map(|event| match event.event_type.as_str() {
+            "ConditionWaitSatisfied" => Some(ConditionWaitResult::Satisfied),
+            "TimerFired" | "ConditionWaitTimedOut" => Some(ConditionWaitResult::TimedOut),
+            _ => None,
+        });
     Ok(RecordedCommand::ConditionWait {
         sequence,
-        occurrence_id,
-        condition_key,
+        sequence_to_resolve: earlier_histories::sequence_to_resolve(opened, sequence),
+        occurrence: earlier_histories::occurrence(opened),
+        condition_key: optional_non_empty_history_string(opened, "condition_key"),
         predicate_identity,
-        timeout_seconds,
+        timeout_seconds: optional_history_u64(opened, "timeout_seconds", sequence)?,
         result,
-        ordered_wait,
-        parallel_group_path: recorded_condition_group_path(condition_events, all_events, sequence)?,
+        parallel_group_path: recorded_parallel_group_path(&[opened], sequence)?,
     })
-}
-
-fn recorded_condition_group_path(
-    condition_events: &[&HistoryEvent],
-    all_events: &[HistoryEvent],
-    sequence: u64,
-) -> Result<Option<Vec<ParallelGroupMetadata>>> {
-    let opened = condition_events
-        .iter()
-        .copied()
-        .find(|event| event.event_type == "ConditionWaitOpened")
-        .expect("canonical condition opener is validated first");
-    let occurrence = required_condition_wait_occurrence_id(opened, sequence)?;
-    let previous_events = all_events
-        .iter()
-        .take_while(|event| !std::ptr::eq(*event, opened))
-        .collect::<Vec<_>>();
-    let originals = previous_events
-        .iter()
-        .copied()
-        .filter(|event| event.event_type == "ConditionWaitOpened")
-        .filter(|event| {
-            event
-                .payload
-                .get("condition_wait_occurrence_id")
-                .and_then(Value::as_str)
-                == Some(occurrence.as_str())
-        })
-        .collect::<Vec<_>>();
-    let Some(original) = originals.first().copied() else {
-        return recorded_parallel_group_path(condition_events, sequence);
-    };
-    let authored_sequence = required_history_u64(original, "sequence", sequence)?;
-    if authored_sequence == sequence {
-        return recorded_parallel_group_path(condition_events, sequence);
-    }
-    let original_path = recorded_parallel_group_path(&[original], authored_sequence)?;
-    if original_path.is_none() {
-        return recorded_parallel_group_path(condition_events, sequence);
-    }
-    let reopened_path = recorded_parallel_group_path(condition_events, authored_sequence)?;
-    // A reopen carries the time remaining since the original open (#187), so
-    // its timeout may be smaller than the original's, never larger.
-    let timeout_matches = match (
-        opened
-            .payload
-            .get("timeout_seconds")
-            .filter(|value| !value.is_null()),
-        original
-            .payload
-            .get("timeout_seconds")
-            .filter(|value| !value.is_null()),
-    ) {
-        (None, None) => true,
-        (Some(reopened), Some(original)) => reopened
-            .as_u64()
-            .zip(original.as_u64())
-            .is_some_and(|(reopened, original)| reopened <= original),
-        _ => false,
-    };
-    let identity_matches = timeout_matches
-        && ["condition_key", "condition_definition_fingerprint"]
-            .iter()
-            .all(|field| opened.payload.get(*field) == original.payload.get(*field));
-    let previous = originals
-        .iter()
-        .copied()
-        .filter(|event| durable_event_sequence(event).is_some_and(|physical| physical < sequence))
-        .max_by_key(|event| durable_event_sequence(event));
-    let previously_satisfied = previous.is_some_and(|previous| {
-        previous_events.iter().any(|event| {
-            event.event_type == "ConditionWaitSatisfied"
-                && event.payload.get("condition_wait_id")
-                    == previous.payload.get("condition_wait_id")
-                && event.payload.get("condition_wait_occurrence_id")
-                    == previous.payload.get("condition_wait_occurrence_id")
-                && durable_event_sequence(event) == durable_event_sequence(previous)
-        })
-    });
-    // The PHP Server also accepts a grouped re-send of a member whose latest
-    // wait is still open, and records it as a new physical open without
-    // resolving the earlier one (#191). That predecessor was unresolved when
-    // this wait opened: it is a repeated open of the same logical member.
-    let previously_unresolved = previous.is_some_and(|previous| {
-        !previous_events
-            .iter()
-            .any(|event| match event.event_type.as_str() {
-                "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
-                    event.payload.get("condition_wait_id")
-                        == previous.payload.get("condition_wait_id")
-                        && durable_event_sequence(event) == durable_event_sequence(previous)
-                }
-                "TimerFired" => {
-                    event.payload.get("timer_kind").and_then(Value::as_str)
-                        == Some("condition_timeout")
-                        && event.payload.get("condition_wait_id")
-                            == previous.payload.get("condition_wait_id")
-                }
-                _ => false,
-            })
-    });
-    if !identity_matches
-        || reopened_path != original_path
-        || !(previously_satisfied || previously_unresolved)
-    {
-        return Err(invalid_recorded_history(
-            "condition_wait_group_reopen_mismatch",
-            sequence,
-            "same authored condition and group path after a satisfied physical wait",
-            &opened.payload.to_string(),
-            "grouped condition reopen has no matching recorded predecessor",
-        ));
-    }
-    Ok(reopened_path)
-}
-
-fn required_condition_wait_occurrence_id(event: &HistoryEvent, sequence: u64) -> Result<String> {
-    event
-        .payload
-        .get("condition_wait_occurrence_id")
-        .and_then(Value::as_str)
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .ok_or_else(|| {
-            invalid_recorded_history(
-                "condition_wait_occurrence_id_missing",
-                sequence,
-                "non-empty condition_wait_occurrence_id",
-                &event.event_type,
-                "condition history is missing authored occurrence identity",
-            )
-        })
 }
 
 fn required_condition_wait_id(event: &HistoryEvent, sequence: u64) -> Result<String> {
@@ -25116,16 +23829,11 @@ fn required_signal_wait_name(event: &HistoryEvent, sequence: u64) -> Result<Stri
 }
 
 fn is_recorded_signal_wait_event(event: &HistoryEvent) -> bool {
-    // Applying a buffered control-plane signal has no authored call sequence.
-    // Its outer sequence orders history events and must not become a wait.
+    // A signal that no wait took names no step.
     if event.event_type == "SignalApplied"
-        && event
-            .payload
-            .get("signal_wait_id")
-            .and_then(Value::as_str)
-            .is_some_and(|id| id.starts_with("signal-command:"))
-        && event.payload.get("sequence").is_none()
-        && event.payload.get("workflow_sequence").is_none()
+        && ["sequence", "workflow_sequence"]
+            .iter()
+            .all(|field| event.payload.get(*field).is_none_or(Value::is_null))
     {
         return false;
     }
@@ -26044,7 +24752,8 @@ fn history_signal_events(
                     applied == expected
                         || applied == AvroValue::Array(original.avro_arguments.clone())
                 } else {
-                    original.avro_arguments == avro_arguments
+                    // Only its `SignalReceived` has the arguments.
+                    raw_arguments.is_none() || original.avro_arguments == avro_arguments
                 }
             } else {
                 original.avro_arguments == avro_arguments
@@ -26155,7 +24864,6 @@ mod tests {
     mod child_workflow_policies;
     mod completion_limits;
     mod condition_fingerprint;
-    mod condition_resolution_clock;
     mod continue_as_new_target;
     mod cooperative_cancellation;
     mod decided_selection;
@@ -26336,10 +25044,9 @@ mod tests {
         assert_eq!(
             workflow_completion_protocol_version(&[json!({
                 "type": "open_condition_wait",
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
                 "condition_key": "ready",
             })]),
-            CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION
+            CONDITION_WAIT_MINIMUM_WORKER_PROTOCOL_VERSION
         );
         assert_eq!(
             workflow_completion_protocol_version_with_message_streams(
@@ -26352,12 +25059,11 @@ mod tests {
             workflow_completion_protocol_version_with_message_streams(
                 &[json!({
                     "type": "open_condition_wait",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
                     "condition_key": "ready",
                 })],
                 true,
             ),
-            CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION
+            MESSAGE_STREAMS_MINIMUM_WORKER_PROTOCOL_VERSION
         );
     }
 
@@ -26564,7 +25270,6 @@ mod tests {
                     None,
                     "rust-workers".to_string(),
                     payload_codec.to_string(),
-                    None,
                 )
                 .expect("valid workflow history"),
             )),
@@ -27071,31 +25776,6 @@ mod tests {
     }
 
     #[test]
-    fn explicit_parallel_cannot_submit_a_partial_group_for_an_immediate_condition() {
-        let ctx = workflow_context(Vec::new());
-        ctx.state
-            .lock()
-            .unwrap()
-            .authorize_parallel_policies(parallel_policy::Policies::requested([
-                ParallelFailurePolicy::Settle,
-            ]))
-            .unwrap();
-        let operations = vec![
-            ParallelOperation::timer(Duration::from_secs(5)),
-            ParallelOperation::condition(
-                ConditionWaitOptions::new("ready", "condition-v1"),
-                || Ok(true),
-            ),
-        ];
-        let mut call = Box::pin(ctx.parallel_settled(operations));
-        let mut waker = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(call.as_mut().poll(&mut waker),
-            Poll::Ready(Err(Error::InvalidParallelGroup(error)))
-                if error.reason == "parallel_group_condition_does_not_suspend" && error.member_path == [1]));
-        assert!(ctx.take_commands().unwrap().is_empty());
-    }
-
-    #[test]
     fn parallel_schedules_every_nested_mixed_leaf_with_stable_metadata() {
         let ctx = workflow_context(Vec::new());
         let mut call = Box::pin(ctx.parallel(nested_parallel_operations()));
@@ -27487,7 +26167,6 @@ mod tests {
                     None,
                     "rust-workers".to_string(),
                     DEFAULT_CODEC.to_string(),
-                    None,
                 ),
                 Err(Error::NonDeterministicReplay(_))
             ));
@@ -27667,29 +26346,35 @@ mod tests {
     }
 
     #[test]
-    fn a_condition_member_opens_a_durable_wait_only_if_it_is_false() {
+    fn a_true_condition_wins_before_the_other_members_start() {
         for predicate_satisfied in [true, false] {
             let ctx = workflow_context(Vec::new());
             let mut selection = Box::pin(ctx.select_keyed(vec![(
-                "condition",
-                ParallelOperation::condition(
-                    ConditionWaitOptions::new("ready", "sha256:ready-v1").timeout(Duration::ZERO),
-                    move || Ok(predicate_satisfied),
-                ),
-            )]));
+                    "condition",
+                    ParallelOperation::condition(
+                        ConditionWaitOptions::new("ready", "sha256:ready-v1")
+                            .timeout(Duration::from_secs(5)),
+                        move || Ok(predicate_satisfied),
+                    ),
+                )]));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
             let first = selection.as_mut().poll(&mut task_context);
             let commands = ctx.take_commands().expect("condition selection command");
-            assert_eq!(commands.len(), 1);
             if predicate_satisfied {
                 assert!(matches!(first, Poll::Ready(Ok(_))));
-                assert_eq!(commands[0]["type"], json!("record_side_effect"));
+                assert_eq!(commands.len(), 2);
+                assert!(commands[0].get("parallel_group_path").is_none());
+                assert_eq!(
+                    commands[1],
+                    json!({"type": "resolve_condition_wait", "sequence": 1})
+                );
                 continue;
             }
             assert!(matches!(first, Poll::Pending));
+            assert_eq!(commands.len(), 1);
             assert_eq!(commands[0]["type"], json!("open_condition_wait"));
-            assert_eq!(commands[0]["timeout_seconds"], json!(0));
+            assert_eq!(commands[0]["timeout_seconds"], json!(5));
             assert_eq!(
                 commands[0]["parallel_group_path"][0]["parallel_group_mode"],
                 json!("select")
@@ -28323,11 +27008,6 @@ mod tests {
             history_events,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         }
     }
@@ -28826,7 +27506,6 @@ mod tests {
                 history,
                 "rust-workers".to_string(),
                 DEFAULT_CODEC.to_string(),
-                None,
             )
             .expect_err("malformed history must fail");
             assert!(matches!(
@@ -28964,7 +27643,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("duplicate side effect");
         assert!(matches!(
@@ -28989,7 +27667,6 @@ mod tests {
             vec![marker(1, 1), marker(3, -1)],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("conflicting marker");
         assert!(matches!(
@@ -29014,9 +27691,8 @@ mod tests {
                 "version_marker_history_range_invalid",
             ),
         ] {
-            let error =
-                WorkflowState::new(history, "rust-workers".into(), DEFAULT_CODEC.into(), None)
-                    .expect_err("invalid historical alias");
+            let error = WorkflowState::new(history, "rust-workers".into(), DEFAULT_CODEC.into())
+                .expect_err("invalid historical alias");
             assert!(matches!(error,
                 Error::NonDeterministicReplay(ReplayFailure { reason, .. })
                     if reason == expected_reason));
@@ -29067,7 +27743,6 @@ mod tests {
             Vec::new(),
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect("workflow state");
         state.workflow_command_identity = "command-7".to_string();
@@ -29106,7 +27781,6 @@ mod tests {
             vec![recorded],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect("replay state");
         replay_state.workflow_command_identity = "command-7".to_string();
@@ -29251,11 +27925,6 @@ mod tests {
                 history_budget_pressure: None,
                 next_history_page_token: None,
                 workflow_task_attempt: 1,
-                workflow_signal_id: None,
-                signal_name: None,
-                signal_arguments: None,
-                workflow_update_id: None,
-                update_name: None,
                 lease_owner: Some("rust-worker".to_string()),
             }
         }
@@ -29820,7 +28489,7 @@ mod tests {
                     }),
                 ),
                 history_event(
-                    "UpdateAccepted",
+                    "UpdateApplied",
                     json!({
                         "update_id": "update-original", "update_name": "inspect", "arguments": update_envelope.clone(),
                     }),
@@ -29830,8 +28499,6 @@ mod tests {
         );
         task.arguments =
             Some(encode_typed_envelope(&workflow_input, DEFAULT_CODEC).expect("workflow input"));
-        task.workflow_update_id = Some("update-original".into());
-        task.update_name = Some("inspect".into());
         let query = QueryTask {
             query_task_id: "query-snapshot".into(),
             observability_context: None,
@@ -29979,7 +28646,7 @@ mod tests {
         let mut task = workflow_task(
             "snapshot",
             vec![history_event(
-                "UpdateAccepted",
+                "UpdateApplied",
                 json!({
                     "update_id": "update-original", "update_name": "inspect",
                     "arguments": encode_value_envelope(&json!([3]), DEFAULT_CODEC).expect("update input"),
@@ -29987,8 +28654,6 @@ mod tests {
             )],
             DEFAULT_CODEC,
         );
-        task.workflow_update_id = Some("update-original".into());
-        task.update_name = Some("inspect".into());
         let mut bad_input = task.clone();
         bad_input.arguments = Some(json!({"codec": DEFAULT_CODEC, "blob": "invalid"}));
         assert!(worker.execute_workflow_task(bad_input).is_err());
@@ -30086,10 +28751,10 @@ mod tests {
             arguments
         );
 
-        let mut update = workflow_task(
+        let update = workflow_task(
             "typed.echo",
             vec![history_event(
-                "UpdateAccepted",
+                "UpdateApplied",
                 json!({
                     "update_id": "update-typed",
                     "update_name": "replace",
@@ -30098,8 +28763,6 @@ mod tests {
             )],
             DEFAULT_CODEC,
         );
-        update.workflow_update_id = Some("update-typed".to_string());
-        update.update_name = Some("replace".to_string());
         let commands = worker
             .execute_workflow_task(update)
             .expect("typed update task");
@@ -30110,21 +28773,28 @@ mod tests {
             arguments
         );
 
-        let mut signal = workflow_task(
+        let signal = workflow_task(
             "typed.signal",
-            vec![history_event(
-                "SignalReceived",
-                json!({
-                    "signal_id": "signal-typed",
-                    "signal_name": "changed",
-                    "arguments": envelope.clone(),
-                }),
-            )],
+            vec![
+                history_event(
+                    "SignalWaitOpened",
+                    json!({"sequence": 1, "signal_name": "changed"}),
+                ),
+                history_event(
+                    "SignalReceived",
+                    json!({
+                        "signal_id": "signal-typed",
+                        "signal_name": "changed",
+                        "arguments": envelope,
+                    }),
+                ),
+                history_event(
+                    "SignalApplied",
+                    json!({"sequence": 1, "signal_id": "signal-typed", "signal_name": "changed"}),
+                ),
+            ],
             DEFAULT_CODEC,
         );
-        signal.workflow_signal_id = Some("signal-typed".to_string());
-        signal.signal_name = Some("changed".to_string());
-        signal.signal_arguments = Some(envelope);
         let commands = worker
             .execute_workflow_task(signal)
             .expect("typed signal resume");
@@ -30428,14 +29098,6 @@ mod tests {
             decode_task_avro_arguments(Some(&Value::Null), DEFAULT_CODEC).expect("null arguments"),
             AvroValue::Array(Vec::new())
         );
-
-        let mut signal = workflow_task("missing", Vec::new(), DEFAULT_CODEC);
-        signal.signal_name = Some("empty-signal".to_string());
-        signal.signal_arguments = None;
-        let decoded = decode_resume_signal(&signal)
-            .expect("valid Avro signal")
-            .expect("named signal resumes the workflow");
-        assert!(decoded.arguments.values.is_empty());
     }
 
     #[tokio::test]
@@ -30673,10 +29335,8 @@ mod tests {
         assert!(error.to_string().contains("unsupported_payload_codec"));
 
         let mut update = workflow_task("codec.workflow", Vec::new(), DEFAULT_CODEC);
-        update.workflow_update_id = Some("update-invalid-codec".to_string());
-        update.update_name = Some("known".to_string());
         update.history_events.push(history_event(
-            "UpdateAccepted",
+            "UpdateApplied",
             json!({
                 "update_id": "update-invalid-codec",
                 "update_name": "known",
@@ -30685,13 +29345,12 @@ mod tests {
         ));
         let commands = worker
             .execute_workflow_task(update)
-            .expect("a claimed update with an invalid codec is settled locally");
+            .expect("an update with an invalid codec is answered");
         assert_eq!(
-            commands,
-            vec![update_replay::argument_decode_failure(
-                "update-invalid-codec"
-            )]
+            commands[0],
+            update_replay::argument_decode_failure("update-invalid-codec")
         );
+        assert_eq!(commands[1]["type"], "complete_workflow");
 
         let query: QueryTask = serde_json::from_value(json!({
             "query_task_id": "query-invalid-codec",
@@ -30737,7 +29396,8 @@ mod tests {
             .expect_err("exported history codec must be checked before query invocation");
         assert_eq!(failure.reason, "query_payload_decode_failed");
         assert!(failure.message.contains("unsupported_payload_codec"));
-        assert_eq!(handler_calls.load(Ordering::SeqCst), 0);
+        // The workflow alone, after the answer to the update.
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 1);
 
         let mut unknown_workflow = workflow_task("missing", Vec::new(), DEFAULT_CODEC);
         unknown_workflow.arguments = None;
@@ -30779,8 +29439,6 @@ mod tests {
         let mut unknown_update = workflow_task("codec.workflow", Vec::new(), DEFAULT_CODEC);
         unknown_update.payload_codec = "json".to_string();
         unknown_update.arguments = None;
-        unknown_update.workflow_update_id = Some("update-unknown".to_string());
-        unknown_update.update_name = Some("missing".to_string());
         let error = worker
             .execute_workflow_task(unknown_update)
             .expect_err("codec must precede fail_update shortcut");
@@ -30876,7 +29534,6 @@ mod tests {
                     Some("run-parent".to_string()),
                     "rust-workers".to_string(),
                     DEFAULT_CODEC.to_string(),
-                    None,
                 )
                 .expect("workflow state"),
             )),
@@ -31454,7 +30111,7 @@ mod tests {
     fn activity_history_rejects_conflicting_local_execution_markers() {
         let mut history = completed_retry_activity_history();
         history.last_mut().unwrap().payload["local_activity"] = json!(true);
-        let error = WorkflowState::new(history, "queue".into(), DEFAULT_CODEC.into(), None)
+        let error = WorkflowState::new(history, "queue".into(), DEFAULT_CODEC.into())
             .expect_err("remote schedule cannot become a local completion");
         assert!(
             matches!(error, Error::NonDeterministicReplay(ReplayFailure { reason, sequence: Some(1), .. })
@@ -31729,121 +30386,6 @@ mod tests {
     }
 
     #[test]
-    fn ordered_condition_wait_requires_the_current_claim_to_author_new_history() {
-        for authoring in [false, true] {
-            let ctx = workflow_context(Vec::new());
-            {
-                let mut state = ctx.state.lock().unwrap();
-                state.condition_input_order_supported = true;
-                state.condition_wait_input_order_authoring = authoring;
-            }
-            let mut wait = Box::pin(
-                ctx.wait_condition(
-                    ConditionWaitOptions::new("approval", "approval-v1")
-                        .timeout(Duration::from_secs(2)),
-                    || Ok(false),
-                ),
-            );
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            assert!(wait.as_mut().poll(&mut task_context).is_pending());
-            let commands = ctx.take_commands().unwrap();
-            assert_eq!(commands[0]["type"], "open_condition_wait");
-            assert_eq!(condition_input_order::marked(&commands[0]), authoring);
-        }
-    }
-
-    #[test]
-    fn ordered_condition_wait_keeps_the_first_applied_prefix_on_cold_replay() {
-        let identity = json!({
-            "sequence": 1,
-            "condition_wait_id": "wait",
-            "condition_wait_occurrence_id": "rust:condition-wait:0",
-            "condition_key": "approval",
-            "condition_definition_fingerprint": "approval-v1",
-            "condition_wait_input_order": "durable_receipt_order",
-        });
-        let mut opened = identity.clone();
-        opened["timeout_seconds"] = json!(2);
-        let mut timer = identity.clone();
-        timer["timer_kind"] = json!("condition_timeout");
-        timer["timer_id"] = json!("timer");
-        timer["delay_seconds"] = json!(2);
-        let event = |sequence, kind, payload| {
-            let mut event = history_event(kind, payload);
-            event.raw.insert("sequence".into(), json!(sequence));
-            event
-        };
-        let mut history = vec![
-            event(3, "ConditionWaitOpened", opened),
-            event(4, "TimerScheduled", timer.clone()),
-            event(
-                5,
-                "SignalReceived",
-                json!({"workflow_command_id":"approve","signal_name":"approval","arguments":fixture_envelope(json!([true]))}),
-            ),
-            event(
-                6,
-                "SignalReceived",
-                json!({"workflow_command_id":"withdraw","signal_name":"approval","arguments":fixture_envelope(json!([false]))}),
-            ),
-            event(7, "TimerFired", timer),
-            event(
-                8,
-                "SignalApplied",
-                json!({"workflow_command_id":"approve","signal_wait_id":"signal-command:approve"}),
-            ),
-            event(
-                9,
-                "SignalApplied",
-                json!({"workflow_command_id":"withdraw","signal_wait_id":"signal-command:withdraw"}),
-            ),
-        ];
-        let ctx = workflow_context(history.clone());
-        {
-            let mut state = ctx.state.lock().unwrap();
-            state.condition_input_order_supported = true;
-            state.condition_wait_pending_input_sequence = Some(None);
-        }
-        let options =
-            || ConditionWaitOptions::new("approval", "approval-v1").timeout(Duration::from_secs(2));
-        let reads = ctx.clone();
-        let mut wait = Box::pin(ctx.wait_condition(options(), move || {
-            Ok(reads
-                .signals("approval")?
-                .last()
-                .and_then(|values| values[0].as_bool())
-                .unwrap_or(false))
-        }));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(
-            wait.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-        assert_eq!(
-            ctx.take_commands().unwrap(),
-            [json!({
-                "type":"resolve_condition_wait", "condition_wait_id":"wait", "satisfied":true,
-                "input_receipt_sequence":5,
-            })]
-        );
-        assert_eq!(ctx.signals("approval").unwrap().last().unwrap()[0], false);
-
-        let mut outcome = identity;
-        outcome["input_receipt_sequence"] = json!(5);
-        outcome["timer_fired_sequence"] = json!(7);
-        outcome["timer_id"] = json!("timer");
-        history.push(event(10, "ConditionWaitSatisfied", outcome));
-        let ctx = workflow_context(history);
-        let mut wait =
-            Box::pin(ctx.wait_condition(options(), || panic!("the recorded outcome owns replay")));
-        assert!(matches!(
-            wait.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-        assert!(ctx.take_commands().unwrap().is_empty());
-    }
-
-    #[test]
     fn workflow_condition_wait_emits_published_identity_and_timeout_contract() {
         let ctx = workflow_context(Vec::new());
         let mut wait = Box::pin(
@@ -31867,1162 +30409,11 @@ mod tests {
             ctx.take_commands().expect("condition command"),
             vec![json!({
                 "type": "open_condition_wait",
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
                 "condition_key": "approval.ready",
                 "condition_definition_fingerprint": "sha256:approval-v1",
                 "timeout_seconds": 61,
             })]
         );
-    }
-
-    #[test]
-    fn workflow_condition_wait_returns_explicit_immediate_results_without_commands() {
-        let ctx = workflow_context(Vec::new());
-        let mut satisfied = Box::pin(wait_condition!(ctx, "already-ready", || Ok(true)));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(
-            satisfied.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-
-        let mut timed_out = Box::pin(wait_condition!(
-            ctx,
-            "no-wait",
-            timeout: Duration::ZERO,
-            || Ok(false),
-        ));
-        assert!(matches!(
-            timed_out.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::TimedOut))
-        ));
-        assert!(ctx.take_commands().expect("commands").is_empty());
-    }
-
-    #[test]
-    fn signal_and_update_history_reevaluate_open_conditions_after_restart() {
-        let signal_history = vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 4,
-                    "condition_wait_id": "condition:4",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approval",
-                    "condition_definition_fingerprint": "sha256:approval-v1",
-                    "timeout_seconds": 30,
-                }),
-            ),
-            history_event(
-                "SignalReceived",
-                json!({
-                    "workflow_sequence": 4,
-                    "signal_name": "approve",
-                    "arguments": fixture_envelope(json!(["Ada"])),
-                }),
-            ),
-        ];
-        for _worker_before_or_after_restart in 0..2 {
-            let ctx = workflow_context(signal_history.clone());
-            let predicate_ctx = ctx.clone();
-            let mut wait = Box::pin(
-                ctx.wait_condition(
-                    ConditionWaitOptions::new("approval", "sha256:approval-v1")
-                        .timeout(Duration::from_secs(30)),
-                    move || Ok(!predicate_ctx.signals("approve")?.is_empty()),
-                ),
-            );
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            assert!(matches!(
-                wait.as_mut().poll(&mut task_context),
-                Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-            ));
-            assert!(ctx.take_commands().expect("commands").is_empty());
-            ctx.ensure_history_consumed().expect("condition consumed");
-        }
-
-        let update_history = vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 7,
-                    "condition_wait_id": "condition:7",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "update-approval",
-                    "condition_definition_fingerprint": "sha256:update-approval-v1",
-                }),
-            ),
-            history_event(
-                "UpdateApplied",
-                json!({
-                    "sequence": 7,
-                    "update_id": "update-1",
-                    "update_name": "approve",
-                    "arguments": fixture_envelope(json!([true])),
-                }),
-            ),
-        ];
-        let ctx = workflow_context(update_history);
-        let predicate_ctx = ctx.clone();
-        let mut wait = Box::pin(ctx.wait_condition(
-            ConditionWaitOptions::new("update-approval", "sha256:update-approval-v1"),
-            move || {
-                Ok(predicate_ctx
-                    .updates("approve")?
-                    .first()
-                    .and_then(|arguments| arguments.first())
-                    .and_then(Value::as_bool)
-                    == Some(true))
-            },
-        ));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(
-            wait.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-        assert!(ctx.take_commands().expect("commands").is_empty());
-        ctx.ensure_history_consumed().expect("condition consumed");
-    }
-
-    #[test]
-    fn condition_wait_preserves_open_satisfied_and_timed_out_replay_states() {
-        let open_history = vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 3,
-                    "condition_wait_id": "condition:3",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "two-votes",
-                    "condition_definition_fingerprint": "sha256:two-votes-v1",
-                    "timeout_seconds": 120,
-                }),
-            ),
-            history_event(
-                "SignalReceived",
-                json!({
-                    "workflow_sequence": 3,
-                    "signal_name": "vote",
-                    "arguments": fixture_envelope(json!(["first"])),
-                }),
-            ),
-        ];
-        for _worker_before_or_after_restart in 0..2 {
-            let ctx = workflow_context(open_history.clone());
-            let predicate_ctx = ctx.clone();
-            let mut wait = Box::pin(
-                ctx.wait_condition(
-                    ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                        .timeout(Duration::from_secs(120)),
-                    move || Ok(predicate_ctx.signals("vote")?.len() >= 2),
-                ),
-            );
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            assert!(matches!(
-                wait.as_mut().poll(&mut task_context),
-                Poll::Pending
-            ));
-            assert_eq!(
-                ctx.take_commands().expect("reopened condition"),
-                vec![json!({
-                    "type": "open_condition_wait",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "two-votes",
-                    "condition_definition_fingerprint": "sha256:two-votes-v1",
-                    "timeout_seconds": 120,
-                })]
-            );
-        }
-
-        let satisfied_ctx = workflow_context(vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 5,
-                    "condition_wait_id": "condition:5",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approval",
-                    "condition_definition_fingerprint": "sha256:approval-v1",
-                }),
-            ),
-            history_event(
-                "ConditionWaitSatisfied",
-                json!({
-                    "sequence": 5,
-                    "condition_wait_id": "condition:5",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approval",
-                    "condition_definition_fingerprint": "sha256:approval-v1",
-                }),
-            ),
-        ]);
-        let mut satisfied = Box::pin(satisfied_ctx.wait_condition(
-            ConditionWaitOptions::new("approval", "sha256:approval-v1"),
-            || Ok(false),
-        ));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(
-            satisfied.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-
-        let timed_out_ctx = workflow_context(vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 8,
-                    "condition_wait_id": "condition:8",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approval-timeout",
-                    "condition_definition_fingerprint": "sha256:approval-timeout-v1",
-                    "timeout_seconds": 5,
-                }),
-            ),
-            history_event(
-                "TimerScheduled",
-                json!({
-                    "sequence": 9,
-                    "timer_id": "condition-timer:9",
-                    "timer_kind": "condition_timeout",
-                    "condition_wait_id": "condition:8",
-                    "delay_seconds": 5,
-                }),
-            ),
-            history_event(
-                "TimerFired",
-                json!({
-                    "sequence": 9,
-                    "timer_id": "condition-timer:9",
-                    "timer_kind": "condition_timeout",
-                    "condition_wait_id": "condition:8",
-                    "delay_seconds": 5,
-                }),
-            ),
-        ]);
-        let mut timed_out = Box::pin(
-            timed_out_ctx.wait_condition(
-                ConditionWaitOptions::new("approval-timeout", "sha256:approval-timeout-v1")
-                    .timeout(Duration::from_secs(5)),
-                || Ok(true),
-            ),
-        );
-        assert!(matches!(
-            timed_out.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::TimedOut))
-        ));
-    }
-
-    #[test]
-    fn satisfied_reopened_selection_condition_waits_for_its_canonical_winner() {
-        let ctx = workflow_context(reopened_selection_condition_history());
-        {
-            let state = ctx.state.lock().unwrap();
-            assert!(matches!(
-                selection_member_recorded_command(&state, 2),
-                Some(RecordedCommand::ConditionWait {
-                    sequence: 3,
-                    result: None,
-                    ..
-                })
-            ));
-        }
-        let mut selected = Box::pin(ctx.select_keyed(vec![
-            ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-            (
-                "votes",
-                ParallelOperation::condition(
-                    ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1"),
-                    || Ok(true),
-                ),
-            ),
-        ]));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        assert!(selected.as_mut().poll(&mut task_context).is_pending());
-        assert!(
-            ctx.take_commands().unwrap().is_empty(),
-            "true predicate must not reopen the recorded wait"
-        );
-        ctx.ensure_history_consumed()
-            .expect("physical reopens are consumed while canonical selection is pending");
-    }
-
-    #[test]
-    fn reopened_selection_condition_replays_its_latest_physical_winner() {
-        for (terminal_type, acknowledge_timeout) in [
-            ("ConditionWaitSatisfied", false),
-            ("ConditionWaitTimedOut", false),
-            ("TimerFired", false),
-            ("TimerFired", true),
-        ] {
-            let mut history = reopened_selection_condition_history();
-            let original_identity = history[1].payload["condition_wait_id"].clone();
-            let uses_timer = terminal_type == "TimerFired";
-            let mut resolution_payload = history[3].payload.clone();
-            if uses_timer {
-                for event in &mut history[1..] {
-                    event.payload["timeout_seconds"] = json!(3);
-                }
-                resolution_payload = history[3].payload.clone();
-                resolution_payload["timer_kind"] = json!("condition_timeout");
-                resolution_payload["timer_id"] = json!("condition-timeout-3");
-                resolution_payload["delay_seconds"] = json!(3);
-                history.push(history_event("TimerScheduled", resolution_payload.clone()));
-            }
-            let mut resolution = history_event(terminal_type, resolution_payload.clone());
-            resolution
-                .raw
-                .insert("id".into(), json!("latest-condition-resolution"));
-            history.push(resolution);
-            history.push(history_event(
-                "SelectionResolved",
-                json!({
-                    "selection_group_id": "select-calls:1:2",
-                    "selection_group_base_sequence": 1,
-                    "selection_group_size": 2,
-                    "member_key": "votes",
-                    "member_index": 1,
-                    "member_base_sequence": 2,
-                    "member_size": 1,
-                    "operation_kind": "condition",
-                    "operation_identity": original_identity,
-                    "outcome": "completed",
-                    "resolution_event_id": "latest-condition-resolution",
-                    "resolution_event_type": terminal_type,
-                }),
-            ));
-            if acknowledge_timeout {
-                history.push(history_event("ConditionWaitTimedOut", resolution_payload));
-            }
-            let ctx = workflow_context(history);
-            let mut selected = Box::pin(ctx.select_keyed(vec![
-                ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-                (
-                    "votes",
-                    ParallelOperation::condition(
-                        if uses_timer {
-                            ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                                .timeout(Duration::from_secs(3))
-                        } else {
-                            ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                        },
-                        || Ok(true),
-                    ),
-                ),
-            ]));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            match selected.as_mut().poll(&mut task_context) {
-                Poll::Ready(Ok(result)) => {
-                    assert_eq!(result.key, SelectionKey::Name("votes".into()));
-                    let expected = if terminal_type == "ConditionWaitSatisfied" {
-                        ConditionWaitResult::Satisfied
-                    } else {
-                        ConditionWaitResult::TimedOut
-                    };
-                    assert_eq!(result.value, Some(ParallelResult::Condition(expected)));
-                }
-                other => panic!("latest physical winner must replay: {other:?}"),
-            }
-            assert!(ctx.take_commands().unwrap().is_empty());
-            ctx.ensure_history_consumed()
-                .expect("winner history consumed");
-        }
-    }
-
-    fn reopened_selection_condition_history() -> Vec<HistoryEvent> {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/replay-regressions/grouped-condition-physical-reopen.json"
-        ))
-        .expect("grouped condition fixture");
-        fixture["history"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|event| {
-                let mut payload = event["payload"].clone();
-                let index = payload["parallel_group_index"].as_u64().unwrap();
-                payload["parallel_group_id"] = json!("select-calls:1:2");
-                payload["parallel_group_mode"] = json!("select");
-                payload["selection_member_key"] = json!(if index == 0 { "timer" } else { "votes" });
-                payload["selection_member_index"] = json!(index);
-                payload["selection_member_base_sequence"] = json!(index + 1);
-                payload["selection_member_size"] = json!(1);
-                payload["selection_member_kind"] =
-                    json!(if index == 0 { "timer" } else { "condition" });
-                history_event(event["event_type"].as_str().unwrap(), payload)
-            })
-            .collect()
-    }
-
-    fn grouped_wait(sequence: u64, base: u64, size: usize, index: usize) -> RecordedCommand {
-        RecordedCommand::ConditionWait {
-            sequence,
-            occurrence_id: format!("rust:condition-wait:{base}-{index}"),
-            condition_key: Some(format!("member-{index}")),
-            predicate_identity: format!("sha256:member-{index}"),
-            timeout_seconds: Some(300),
-            result: None,
-            ordered_wait: None,
-            parallel_group_path: Some(vec![parallel_group_entry(base, size, index, "condition")]),
-        }
-    }
-
-    fn order(commands: Vec<RecordedCommand>) -> Vec<u64> {
-        group_condition_reopens_by_member(commands)
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect()
-    }
-
-    // #191: reorder only within a contiguous run of one group's condition
-    // waits, member by member, keeping each member's own order.
-    #[test]
-    fn grouped_reopens_are_ordered_by_member_only_within_one_contiguous_group_run() {
-        // Three members with unequal reopen counts: a1 b1 c1 a2 c2 a3.
-        assert_eq!(
-            order(vec![
-                grouped_wait(1, 1, 3, 0),
-                grouped_wait(2, 1, 3, 1),
-                grouped_wait(3, 1, 3, 2),
-                grouped_wait(4, 1, 3, 0),
-                grouped_wait(5, 1, 3, 2),
-                grouped_wait(6, 1, 3, 0),
-            ]),
-            vec![1, 4, 6, 2, 3, 5]
-        );
-
-        // Another command between members ends the run: nothing moves across it.
-        assert_eq!(
-            order(vec![
-                grouped_wait(1, 1, 2, 0),
-                RecordedCommand::Timer {
-                    sequence: 2,
-                    delay_seconds: 5,
-                    fired: false,
-                    parallel_group_path: None,
-                },
-                grouped_wait(3, 1, 2, 1),
-                grouped_wait(4, 1, 2, 0),
-            ]),
-            vec![1, 2, 3, 4]
-        );
-
-        // A timer of the same group between condition members keeps its place
-        // while each condition member's reopens join it (#194):
-        // a1 t b1 a2 b2 -> a1 a2 t b1 b2.
-        assert_eq!(
-            order(vec![
-                grouped_wait(1, 1, 3, 0),
-                RecordedCommand::Timer {
-                    sequence: 2,
-                    delay_seconds: 5,
-                    fired: false,
-                    parallel_group_path: Some(vec![parallel_group_entry(1, 3, 1, "condition")]),
-                },
-                grouped_wait(3, 1, 3, 2),
-                grouped_wait(4, 1, 3, 0),
-                grouped_wait(5, 1, 3, 2),
-            ]),
-            vec![1, 4, 2, 3, 5]
-        );
-
-        // Two different groups interleaved never merge into one run.
-        assert_eq!(
-            order(vec![
-                grouped_wait(1, 1, 2, 0),
-                grouped_wait(10, 10, 2, 0),
-                grouped_wait(2, 1, 2, 1),
-                grouped_wait(11, 10, 2, 1),
-            ]),
-            vec![1, 10, 2, 11]
-        );
-
-        // Ungrouped waits and an already member-ordered run are unchanged.
-        let ungrouped = |sequence| RecordedCommand::ConditionWait {
-            sequence,
-            occurrence_id: "rust:condition-wait:0".into(),
-            condition_key: Some("approval".into()),
-            predicate_identity: "sha256:approval".into(),
-            timeout_seconds: Some(30),
-            result: None,
-            ordered_wait: None,
-            parallel_group_path: None,
-        };
-        assert_eq!(order(vec![ungrouped(1), ungrouped(2)]), vec![1, 2]);
-        assert_eq!(
-            order(vec![
-                grouped_wait(1, 1, 2, 0),
-                grouped_wait(3, 1, 2, 0),
-                grouped_wait(2, 1, 2, 1),
-            ]),
-            vec![1, 3, 2]
-        );
-    }
-
-    // General's #193 review: after a one-sided grouped reopen, recorded commands
-    // are consumed out of sequence order, so a new group must start after the
-    // highest recorded sequence, not after the last consumed command.
-    #[test]
-    fn a_group_after_a_one_sided_grouped_reopen_starts_after_the_highest_sequence() {
-        let signals = vec![
-            approval_signal("vote", "v1", "2026-11-04T03:55:13.000000+00:00"),
-            approval_signal("vote", "v2", "2026-11-04T03:55:30.000000+00:00"),
-            approval_signal("approve", "a1", "2026-11-04T03:55:30.100000+00:00"),
-        ];
-        for select in [false, true] {
-            let ctx = workflow_context(one_sided_grouped_reopen_history(signals.clone()));
-            let workflow = {
-                let ctx = ctx.clone();
-                async move {
-                    let votes = ctx.clone();
-                    let approvals = ctx.clone();
-                    ctx.parallel(vec![
-                        ParallelOperation::condition(
-                            ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                                .timeout(Duration::from_secs(300)),
-                            move || Ok(votes.signals("vote")?.len() >= 2),
-                        ),
-                        ParallelOperation::condition(
-                            ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                                .timeout(Duration::from_secs(300)),
-                            move || Ok(!approvals.signals("approve")?.is_empty()),
-                        ),
-                    ])
-                    .await?;
-                    if select {
-                        ctx.select_keyed(vec![
-                            ("a", ParallelOperation::timer(Duration::from_secs(5))),
-                            ("b", ParallelOperation::timer(Duration::from_secs(6))),
-                        ])
-                        .await
-                        .map(|_| ())
-                    } else {
-                        ctx.parallel(vec![
-                            ParallelOperation::timer(Duration::from_secs(5)),
-                            ParallelOperation::timer(Duration::from_secs(6)),
-                        ])
-                        .await
-                        .map(|_| ())
-                    }
-                }
-            };
-            let mut workflow = Box::pin(workflow);
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            assert!(matches!(
-                workflow.as_mut().poll(&mut task_context),
-                Poll::Pending
-            ));
-            let commands = ctx.take_commands().expect("commands");
-            assert_eq!(commands.len(), 2, "select {select}: {commands:?}");
-            for command in &commands {
-                assert_eq!(command["type"], json!("start_timer"));
-                assert_eq!(
-                    command["parallel_group_base_sequence"],
-                    json!(4),
-                    "select {select}: {command}"
-                );
-            }
-        }
-    }
-
-    // #194: a timer member between two condition members. The Server reopens
-    // both condition members (votes 1, timer 2, approvals 3, votes 4,
-    // approvals 5); each member must still consume its own reopen.
-    #[test]
-    fn a_timer_between_grouped_condition_members_does_not_strand_their_reopens() {
-        let group = |index: u64| {
-            json!({
-                "parallel_group_id": "parallel-calls:1:3",
-                "parallel_group_kind": "mixed",
-                "parallel_group_base_sequence": 1,
-                "parallel_group_size": 3,
-                "parallel_group_index": index,
-            })
-        };
-        let member = |event_type: &str, sequence: u64, index: u64, key: &str, at: &str| {
-            let mut payload = group(index);
-            payload["sequence"] = json!(sequence);
-            payload["condition_wait_id"] = json!(format!("condition:{sequence}"));
-            payload["condition_wait_occurrence_id"] = json!(format!(
-                "rust:condition-wait:{}",
-                if index == 0 { 0 } else { 1 }
-            ));
-            payload["condition_key"] = json!(key);
-            payload["condition_definition_fingerprint"] = json!(format!("sha256:{key}-v1"));
-            payload["timeout_seconds"] = json!(300);
-            timed_event(event_type, at, payload)
-        };
-        let timer = |event_type: &str, at: &str| {
-            let mut payload = group(1);
-            payload["sequence"] = json!(2);
-            payload["timer_id"] = json!("timer-2");
-            payload["delay_seconds"] = json!(5);
-            timed_event(event_type, at, payload)
-        };
-        let history = vec![
-            member(
-                "ConditionWaitOpened",
-                1,
-                0,
-                "votes",
-                "2026-11-04T03:55:10.900000+00:00",
-            ),
-            timer("TimerScheduled", "2026-11-04T03:55:10.901000+00:00"),
-            member(
-                "ConditionWaitOpened",
-                3,
-                2,
-                "approvals",
-                "2026-11-04T03:55:10.902000+00:00",
-            ),
-            timer("TimerFired", "2026-11-04T03:55:15.901000+00:00"),
-            approval_signal("vote", "v1", "2026-11-04T03:55:16.000000+00:00"),
-            member(
-                "ConditionWaitSatisfied",
-                1,
-                0,
-                "votes",
-                "2026-11-04T03:55:16.100000+00:00",
-            ),
-            member(
-                "ConditionWaitOpened",
-                4,
-                0,
-                "votes",
-                "2026-11-04T03:55:16.101000+00:00",
-            ),
-            member(
-                "ConditionWaitOpened",
-                5,
-                2,
-                "approvals",
-                "2026-11-04T03:55:16.102000+00:00",
-            ),
-            approval_signal("vote", "v2", "2026-11-04T03:55:30.000000+00:00"),
-            approval_signal("approve", "a1", "2026-11-04T03:55:30.100000+00:00"),
-        ];
-        let ctx = workflow_context(history);
-        let votes = ctx.clone();
-        let approvals = ctx.clone();
-        let mut group = Box::pin(ctx.parallel(vec![
-            ParallelOperation::condition(
-                ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                    .timeout(Duration::from_secs(300)),
-                move || Ok(votes.signals("vote")?.len() >= 2),
-            ),
-            ParallelOperation::timer(Duration::from_secs(5)),
-            ParallelOperation::condition(
-                ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                    .timeout(Duration::from_secs(300)),
-                move || Ok(!approvals.signals("approve")?.is_empty()),
-            ),
-        ]));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let poll = group.as_mut().poll(&mut task_context);
-        let Poll::Ready(Ok(results)) = poll else {
-            panic!("the group must complete: {poll:?}");
-        };
-        assert_eq!(results.len(), 3);
-        ctx.ensure_history_consumed()
-            .expect("every member consumes its own reopen");
-        assert!(ctx.take_commands().expect("commands").is_empty());
-    }
-
-    // #191: the PHP Server 2.11.8 history for two condition members woken by
-    // one signal. It satisfies only the resume task's member (seq 2) but
-    // records a reopen of the other, still-open member (seq 3 after seq 1).
-    fn two_member_condition_history(extra_signals: &[(&str, &str)]) -> Vec<HistoryEvent> {
-        let member = |event_type: &str, seq: u64, index: u64, key: &str, at: &str| {
-            let occurrence = format!("rust:condition-wait:{index}");
-            timed_event(
-                event_type,
-                at,
-                json!({
-                    "sequence": seq,
-                    "condition_wait_id": format!("condition:{seq}"),
-                    "condition_wait_occurrence_id": occurrence,
-                    "condition_key": key,
-                    "condition_definition_fingerprint": format!("sha256:{key}-v1"),
-                    "timeout_seconds": 300,
-                    "parallel_group_id": "parallel-calls:1:2",
-                    "parallel_group_kind": "condition",
-                    "parallel_group_base_sequence": 1,
-                    "parallel_group_size": 2,
-                    "parallel_group_index": index,
-                }),
-            )
-        };
-        let mut history = vec![
-            member(
-                "ConditionWaitOpened",
-                1,
-                0,
-                "votes",
-                "2026-11-04T03:55:10.900000+00:00",
-            ),
-            member(
-                "ConditionWaitOpened",
-                2,
-                1,
-                "approvals",
-                "2026-11-04T03:55:10.901000+00:00",
-            ),
-            approval_signal("vote", "v1", "2026-11-04T03:55:13.000000+00:00"),
-            member(
-                "ConditionWaitSatisfied",
-                2,
-                1,
-                "approvals",
-                "2026-11-04T03:55:13.100000+00:00",
-            ),
-            member(
-                "ConditionWaitOpened",
-                3,
-                0,
-                "votes",
-                "2026-11-04T03:55:13.101000+00:00",
-            ),
-            member(
-                "ConditionWaitOpened",
-                4,
-                1,
-                "approvals",
-                "2026-11-04T03:55:13.102000+00:00",
-            ),
-        ];
-        for (index, (name, at)) in extra_signals.iter().enumerate() {
-            history.push(approval_signal(name, &format!("x{index}"), at));
-        }
-        history
-    }
-
-    fn poll_two_member_group(
-        history: Vec<HistoryEvent>,
-    ) -> (Poll<Result<Vec<ParallelResult>>>, Vec<Value>) {
-        let ctx = workflow_context(history);
-        let votes = ctx.clone();
-        let approvals = ctx.clone();
-        let mut group = Box::pin(ctx.parallel(vec![
-            ParallelOperation::condition(
-                ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                    .timeout(Duration::from_secs(300)),
-                move || Ok(votes.signals("vote")?.len() >= 2),
-            ),
-            ParallelOperation::condition(
-                ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                    .timeout(Duration::from_secs(300)),
-                move || Ok(!approvals.signals("approve")?.is_empty()),
-            ),
-        ]));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let poll = group.as_mut().poll(&mut task_context);
-        if matches!(poll, Poll::Ready(Ok(_))) {
-            // Interleaved reopens (votes 1, approvals 2, votes 3, approvals 4)
-            // must all be consumed by their own members.
-            ctx.ensure_history_consumed()
-                .expect("every physical reopen is consumed");
-        }
-        (poll, ctx.take_commands().expect("commands"))
-    }
-
-    #[test]
-    fn two_grouped_condition_members_replay_the_servers_reopen_of_a_still_open_member() {
-        // The task after the false wake decodes and keeps both members waiting.
-        let (poll, _) = poll_two_member_group(two_member_condition_history(&[]));
-        assert!(matches!(poll, Poll::Pending), "{poll:?}");
-
-        // A second vote and an approval satisfy both members: the group completes.
-        let (poll, commands) = poll_two_member_group(two_member_condition_history(&[
-            ("vote", "2026-11-04T03:55:30.000000+00:00"),
-            ("approve", "2026-11-04T03:55:30.100000+00:00"),
-        ]));
-        let Poll::Ready(Ok(results)) = poll else {
-            panic!("both satisfied members must complete the group: {poll:?}");
-        };
-        assert_eq!(
-            results,
-            vec![
-                ParallelResult::Condition(ConditionWaitResult::Satisfied),
-                ParallelResult::Condition(ConditionWaitResult::Satisfied),
-            ]
-        );
-        assert!(commands.is_empty(), "{commands:?}");
-    }
-
-    // #189: the PHP Server accepts a grouped reopen only with the authored
-    // timeout, so a parallel or select member reopens with it, not with the
-    // remaining time an ungrouped wait uses.
-    #[test]
-    fn grouped_condition_reopen_sends_the_authored_timeout() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/replay-regressions/grouped-condition-physical-reopen.json"
-        ))
-        .expect("grouped condition fixture");
-        let base = fixture["history"].as_array().expect("fixture history")[..2].to_vec();
-        for mode in ["parallel", "select"] {
-            let mut history = base
-                .iter()
-                .map(|event| {
-                    let mut payload = event["payload"].clone();
-                    if mode == "select" {
-                        let index = payload["parallel_group_index"].as_u64().unwrap();
-                        payload["parallel_group_id"] = json!("select-calls:1:2");
-                        payload["parallel_group_mode"] = json!("select");
-                        payload["selection_member_key"] =
-                            json!(if index == 0 { "timer" } else { "votes" });
-                        payload["selection_member_index"] = json!(index);
-                        payload["selection_member_base_sequence"] = json!(index + 1);
-                        payload["selection_member_size"] = json!(1);
-                        payload["selection_member_kind"] =
-                            json!(if index == 0 { "timer" } else { "condition" });
-                    }
-                    if event["event_type"] == "ConditionWaitOpened" {
-                        payload["timeout_seconds"] = json!(300);
-                    }
-                    timed_event(
-                        event["event_type"].as_str().unwrap(),
-                        "2026-11-04T02:36:05.000000+00:00",
-                        payload,
-                    )
-                })
-                .collect::<Vec<_>>();
-            history.push(approval_signal(
-                "vote",
-                "v1",
-                "2026-11-04T02:36:17.000000+00:00",
-            ));
-            let ctx = workflow_context(history);
-            let condition = ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                .timeout(Duration::from_secs(300));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            let poll = if mode == "parallel" {
-                let mut group = Box::pin(ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(300)),
-                    ParallelOperation::condition(condition, || Ok(false)),
-                ]));
-                group
-                    .as_mut()
-                    .poll(&mut task_context)
-                    .map(|result| result.map(|_| ()))
-            } else {
-                let mut group = Box::pin(ctx.select_keyed(vec![
-                    ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-                    (
-                        "votes",
-                        ParallelOperation::condition(condition, || Ok(false)),
-                    ),
-                ]));
-                group
-                    .as_mut()
-                    .poll(&mut task_context)
-                    .map(|result| result.map(|_| ()))
-            };
-            assert!(matches!(poll, Poll::Pending), "{mode}: {poll:?}");
-            let commands = ctx.take_commands().expect("commands");
-            let reopens = commands
-                .iter()
-                .filter(|command| command["type"] == "open_condition_wait")
-                .collect::<Vec<_>>();
-            assert_eq!(reopens.len(), 1, "{mode}: {commands:?}");
-            assert_eq!(
-                reopens[0]["condition_wait_occurrence_id"],
-                json!("rust:condition-wait:0"),
-                "{mode}"
-            );
-            assert_eq!(reopens[0]["timeout_seconds"], json!(300), "{mode}");
-        }
-    }
-
-    // #187: a grouped reopen carries the remaining time, so the next task must
-    // accept a smaller recorded timeout and still refuse a larger or missing one.
-    #[test]
-    fn grouped_condition_reopen_accepts_a_remaining_time_timeout() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/replay-regressions/grouped-condition-physical-reopen.json"
-        ))
-        .expect("grouped condition fixture");
-        let mut original = fixture["history"]
-            .as_array()
-            .expect("fixture history")
-            .clone();
-        for index in [1, 2, 3] {
-            original[index]["payload"]["timeout_seconds"] = json!(30);
-        }
-        let decode = |events: &[Value]| {
-            let history = events
-                .iter()
-                .map(|event| {
-                    history_event(
-                        event["event_type"].as_str().unwrap(),
-                        event["payload"].clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            recorded_commands(
-                &history,
-                DEFAULT_CODEC,
-                WorkflowIdentity {
-                    workflow_id: None,
-                    run_id: None,
-                },
-            )
-        };
-        // The same history as select members, as reopened_selection_condition_history builds it.
-        let selection = original
-            .iter()
-            .map(|event| {
-                let mut event = event.clone();
-                let payload = &mut event["payload"];
-                let index = payload["parallel_group_index"].as_u64().unwrap();
-                payload["parallel_group_id"] = json!("select-calls:1:2");
-                payload["parallel_group_mode"] = json!("select");
-                payload["selection_member_key"] = json!(if index == 0 { "timer" } else { "votes" });
-                payload["selection_member_index"] = json!(index);
-                payload["selection_member_base_sequence"] = json!(index + 1);
-                payload["selection_member_size"] = json!(1);
-                payload["selection_member_kind"] =
-                    json!(if index == 0 { "timer" } else { "condition" });
-                event
-            })
-            .collect::<Vec<_>>();
-        for (mode, history) in [("parallel", &original), ("select", &selection)] {
-            assert!(
-                decode(history).is_ok(),
-                "{mode}: full-timeout reopen still replays"
-            );
-            for (reopen, accepted) in [
-                (json!(18), true),
-                (json!(0), true),
-                (json!(31), false),
-                (Value::Null, false),
-            ] {
-                let mut changed = history.clone();
-                changed[3]["payload"]["timeout_seconds"] = reopen.clone();
-                let result = decode(&changed);
-                assert_eq!(
-                    result.is_ok(),
-                    accepted,
-                    "{mode} reopen timeout {reopen}: {result:?}"
-                );
-                if let Err(Error::NonDeterministicReplay(failure)) = result {
-                    assert_eq!(failure.reason, "condition_wait_group_reopen_mismatch");
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn grouped_condition_replay_rejects_unproven_physical_reopens() {
-        let fixture: Value = serde_json::from_str(include_str!(
-            "../tests/fixtures/replay-regressions/grouped-condition-physical-reopen.json"
-        ))
-        .expect("grouped condition fixture");
-        let original = fixture["history"].as_array().expect("fixture history");
-        let decode = |events: &[Value]| {
-            let history = events
-                .iter()
-                .map(|event| {
-                    history_event(
-                        event["event_type"].as_str().unwrap(),
-                        event["payload"].clone(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            recorded_commands(
-                &history,
-                DEFAULT_CODEC,
-                WorkflowIdentity {
-                    workflow_id: None,
-                    run_id: None,
-                },
-            )
-        };
-        assert!(decode(original).is_ok());
-        for field in [
-            "condition_wait_occurrence_id",
-            "condition_key",
-            "condition_definition_fingerprint",
-            "timeout_seconds",
-            "parallel_group_id",
-            "parallel_group_size",
-            "parallel_group_index",
-        ] {
-            let mut changed = original.clone();
-            changed[3]["payload"][field] = match field {
-                "timeout_seconds" | "parallel_group_size" => json!(30),
-                "parallel_group_index" => json!(0),
-                _ => json!("changed"),
-            };
-            assert!(
-                decode(&changed).is_err(),
-                "reopen must reject changed {field}"
-            );
-        }
-        // #191: the PHP Server records a grouped re-send of a still-open member
-        // as a new physical open. A predecessor that was unresolved when the
-        // reopen opened (never resolved, or resolved only later) is the same
-        // logical member, decided by the state at that open.
-        let mut unsettled = original.clone();
-        unsettled.remove(2);
-        assert!(
-            decode(&unsettled).is_ok(),
-            "an unresolved predecessor is a repeated open"
-        );
-        let mut late_resolution = original.clone();
-        late_resolution.swap(2, 3);
-        assert!(
-            decode(&late_resolution).is_ok(),
-            "a predecessor resolved after the reopen was still open when it opened"
-        );
-        let mut timed_out = original.clone();
-        timed_out[2]["event_type"] = json!("ConditionWaitTimedOut");
-        assert!(decode(&timed_out).is_err(), "timeout is terminal");
-    }
-
-    #[test]
-    fn condition_wait_replays_repeated_physical_opens_as_one_logical_wait() {
-        let history = vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 3,
-                    "condition_wait_id": "condition:3",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "two-votes",
-                    "condition_definition_fingerprint": "sha256:two-votes-v1",
-                }),
-            ),
-            history_event(
-                "SignalReceived",
-                json!({
-                    "workflow_sequence": 3,
-                    "signal_name": "vote",
-                    "arguments": fixture_envelope(json!(["first"])),
-                }),
-            ),
-            history_event(
-                "ConditionWaitSatisfied",
-                json!({
-                    "sequence": 3,
-                    "condition_wait_id": "condition:3",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "two-votes",
-                    "condition_definition_fingerprint": "sha256:two-votes-v1",
-                }),
-            ),
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 5,
-                    "condition_wait_id": "condition:5",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "two-votes",
-                    "condition_definition_fingerprint": "sha256:two-votes-v1",
-                }),
-            ),
-            history_event(
-                "SignalReceived",
-                json!({
-                    "workflow_sequence": 5,
-                    "signal_name": "vote",
-                    "arguments": fixture_envelope(json!(["second"])),
-                }),
-            ),
-            history_event(
-                "ConditionWaitSatisfied",
-                json!({
-                    "sequence": 5,
-                    "condition_wait_id": "condition:5",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "two-votes",
-                    "condition_definition_fingerprint": "sha256:two-votes-v1",
-                }),
-            ),
-        ];
-        for _cold_worker_or_restart in 0..2 {
-            let ctx = workflow_context(history.clone());
-            let predicate_ctx = ctx.clone();
-            let mut wait = Box::pin(ctx.wait_condition(
-                ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1"),
-                move || Ok(predicate_ctx.signals("vote")?.len() >= 2),
-            ));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-
-            assert!(matches!(
-                wait.as_mut().poll(&mut task_context),
-                Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-            ));
-            assert!(ctx.take_commands().expect("commands").is_empty());
-            ctx.ensure_history_consumed()
-                .expect("every physical wait-open is consumed");
-        }
-    }
-
-    #[test]
-    fn condition_wait_replays_update_driven_physical_opens_as_one_occurrence() {
-        let history = vec![
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 3,
-                    "condition_wait_id": "condition:3",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approved",
-                    "condition_definition_fingerprint": "sha256:approved-v1",
-                }),
-            ),
-            history_event(
-                "UpdateApplied",
-                json!({
-                    "sequence": 3,
-                    "update_id": "update-1",
-                    "update_name": "approve",
-                    "arguments": fixture_envelope(json!([false])),
-                }),
-            ),
-            history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 5,
-                    "condition_wait_id": "condition:5",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approved",
-                    "condition_definition_fingerprint": "sha256:approved-v1",
-                }),
-            ),
-            history_event(
-                "UpdateApplied",
-                json!({
-                    "sequence": 5,
-                    "update_id": "update-2",
-                    "update_name": "approve",
-                    "arguments": fixture_envelope(json!([true])),
-                }),
-            ),
-        ];
-
-        for _cold_worker_or_restart in 0..2 {
-            let ctx = workflow_context(history.clone());
-            let predicate_ctx = ctx.clone();
-            let mut wait = Box::pin(ctx.wait_condition(
-                ConditionWaitOptions::new("approved", "sha256:approved-v1"),
-                move || {
-                    Ok(predicate_ctx
-                        .updates("approve")?
-                        .last()
-                        .and_then(|arguments| arguments.first())
-                        .and_then(Value::as_bool)
-                        == Some(true))
-                },
-            ));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-
-            assert!(matches!(
-                wait.as_mut().poll(&mut task_context),
-                Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-            ));
-            assert!(ctx.take_commands().expect("commands").is_empty());
-            ctx.ensure_history_consumed()
-                .expect("every update-driven reopen is consumed");
-        }
     }
 
     #[test]
@@ -33183,420 +30574,6 @@ mod tests {
         }
     }
 
-    fn timed_event(event_type: &str, at: &str, payload: Value) -> HistoryEvent {
-        let mut event = history_event(event_type, payload);
-        event.raw.insert("timestamp".into(), json!(at));
-        event
-    }
-
-    fn approval_wait_open(sequence: u64, at: &str, timeout_seconds: u64) -> HistoryEvent {
-        timed_event(
-            "ConditionWaitOpened",
-            at,
-            json!({
-                "sequence": sequence,
-                "condition_wait_id": format!("condition:{sequence}"),
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
-                "condition_key": "approval",
-                "condition_definition_fingerprint": "sha256:approval-v1",
-                "timeout_seconds": timeout_seconds,
-            }),
-        )
-    }
-
-    fn approval_signal(name: &str, id: &str, at: &str) -> HistoryEvent {
-        timed_event(
-            "SignalReceived",
-            at,
-            json!({
-                "signal_id": id,
-                "workflow_command_id": format!("command-{id}"),
-                "signal_name": name,
-                "arguments": encode_value_envelope(&json!(["proposal-1"]), DEFAULT_CODEC)
-                    .expect("signal input"),
-            }),
-        )
-    }
-
-    fn poll_approval_wait(
-        history: Vec<HistoryEvent>,
-    ) -> (Poll<Result<ConditionWaitResult>>, Vec<Value>) {
-        let ctx = workflow_context(history);
-        let predicate_ctx = ctx.clone();
-        let mut wait = Box::pin(
-            ctx.wait_condition(
-                ConditionWaitOptions::new("approval", "sha256:approval-v1")
-                    .timeout(Duration::from_secs(300)),
-                move || Ok(!predicate_ctx.signals("approve")?.is_empty()),
-            ),
-        );
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let poll = wait.as_mut().poll(&mut task_context);
-        (poll, ctx.take_commands().expect("commands"))
-    }
-
-    fn approval_wait_open_at(
-        sequence: u64,
-        occurrence: u64,
-        at: &str,
-        timeout_seconds: u64,
-    ) -> HistoryEvent {
-        let mut event = approval_wait_open(sequence, at, timeout_seconds);
-        event.payload["condition_wait_occurrence_id"] =
-            json!(format!("rust:condition-wait:{occurrence}"));
-        event
-    }
-
-    fn approval_wait_timed_out(sequence: u64, at: &str) -> HistoryEvent {
-        timed_event(
-            "ConditionWaitTimedOut",
-            at,
-            json!({
-                "sequence": sequence,
-                "condition_wait_id": format!("condition:{sequence}"),
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
-                "condition_key": "approval",
-                "condition_definition_fingerprint": "sha256:approval-v1",
-            }),
-        )
-    }
-
-    /// `if wait(300) { approved } else if wait(grace) { late } else { expired }`,
-    /// both waits on the same key and predicate. Returns the outcome so far and
-    /// any new commands.
-    fn poll_grace_wait(
-        history: Vec<HistoryEvent>,
-        grace_seconds: u64,
-    ) -> (Poll<Result<&'static str>>, Vec<Value>) {
-        let ctx = workflow_context(history);
-        let wait = |seconds| {
-            let predicate_ctx = ctx.clone();
-            ctx.wait_condition(
-                ConditionWaitOptions::new("approval", "sha256:approval-v1")
-                    .timeout(Duration::from_secs(seconds)),
-                move || Ok(!predicate_ctx.signals("approve")?.is_empty()),
-            )
-        };
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let mut first = Box::pin(wait(300));
-        let poll = match first.as_mut().poll(&mut task_context) {
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied)) => Poll::Ready(Ok("approved")),
-            Poll::Ready(Ok(ConditionWaitResult::TimedOut)) => {
-                let mut grace = Box::pin(wait(grace_seconds));
-                match grace.as_mut().poll(&mut task_context) {
-                    Poll::Ready(Ok(ConditionWaitResult::Satisfied)) => Poll::Ready(Ok("late")),
-                    Poll::Ready(Ok(ConditionWaitResult::TimedOut)) => Poll::Ready(Ok("expired")),
-                    Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-                    Poll::Pending => Poll::Pending,
-                }
-            }
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Pending => Poll::Pending,
-        };
-        (poll, ctx.take_commands().expect("commands"))
-    }
-
-    fn decision_history(reopen: u64, orphan_fires_before_reopen: bool) -> Vec<HistoryEvent> {
-        let wait = |seq: u64, at: &str, timeout: u64| {
-            timed_event(
-                "ConditionWaitOpened",
-                at,
-                json!({
-                    "sequence": seq,
-                    "condition_wait_id": format!("condition:{seq}"),
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "decision-1",
-                    "condition_definition_fingerprint": "sha256:decision-v1",
-                    "timeout_seconds": timeout,
-                }),
-            )
-        };
-        let timer = |kind: &str, seq: u64, at: &str, delay: u64| {
-            timed_event(
-                kind,
-                at,
-                json!({
-                    "sequence": seq,
-                    "timer_id": format!("condition-timer:{seq}"),
-                    "timer_kind": "condition_timeout",
-                    "condition_wait_id": format!("condition:{seq}"),
-                    "delay_seconds": delay,
-                }),
-            )
-        };
-        let orphan_fire = timer("TimerFired", 1, "2026-11-04T04:12:36.956000+00:00", 300);
-        let mut history = vec![
-            wait(1, "2026-11-04T04:07:36.890000+00:00", 300),
-            timer("TimerScheduled", 1, "2026-11-04T04:07:36.891000+00:00", 300),
-        ];
-        if orphan_fires_before_reopen {
-            // Control: the first wait really timed out before the next open.
-            history.push(orphan_fire.clone());
-        }
-        history.extend([
-            wait(2, "2026-11-04T04:07:36.908000+00:00", 300),
-            timer("TimerScheduled", 2, "2026-11-04T04:07:36.909000+00:00", 300),
-            approval_signal("decision", "s1", "2026-11-04T04:09:36.979000+00:00"),
-            timed_event(
-                "ConditionWaitSatisfied",
-                "2026-11-04T04:09:37.008000+00:00",
-                json!({
-                    "sequence": 2,
-                    "condition_wait_id": "condition:2",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "decision-1",
-                    "condition_definition_fingerprint": "sha256:decision-v1",
-                }),
-            ),
-            timer("TimerCancelled", 2, "2026-11-04T04:09:37.009000+00:00", 300),
-            wait(3, "2026-11-04T04:09:37.010000+00:00", reopen),
-            timer(
-                "TimerScheduled",
-                3,
-                "2026-11-04T04:09:37.011000+00:00",
-                reopen,
-            ),
-        ]);
-        if !orphan_fires_before_reopen {
-            history.push(orphan_fire);
-        }
-        history
-    }
-
-    fn poll_decision_wait(
-        history: Vec<HistoryEvent>,
-    ) -> (Poll<Result<ConditionWaitResult>>, Vec<Value>) {
-        let ctx = workflow_context(history);
-        let mut wait = Box::pin(
-            ctx.wait_condition(
-                ConditionWaitOptions::new("decision-1", "sha256:decision-v1")
-                    .timeout(Duration::from_secs(300)),
-                || Ok(false),
-            ),
-        );
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let poll = wait.as_mut().poll(&mut task_context);
-        (poll, ctx.take_commands().expect("commands"))
-    }
-
-    // #192 (sdk-php#283 shape): a duplicate open left the first wait orphaned;
-    // its timer firing later must not end the logical wait, because the next
-    // same-occurrence wait opened while it was still open.
-    #[test]
-    fn an_orphaned_duplicate_wait_timing_out_later_does_not_end_the_logical_wait() {
-        for reopen in [300, 180] {
-            // Only the orphan's timer has fired: the chain continues, and the
-            // deadline from the first open has passed, so it reopens with 0.
-            let (poll, commands) = poll_decision_wait(decision_history(reopen, false));
-            assert!(matches!(poll, Poll::Pending), "reopen {reopen}: {poll:?}");
-            assert_eq!(commands.len(), 1, "reopen {reopen}: {commands:?}");
-            assert_eq!(commands[0]["type"], json!("open_condition_wait"));
-            assert_eq!(commands[0]["timeout_seconds"], json!(0), "reopen {reopen}");
-
-            // The reopened wait's own timer fires as well: the logical wait
-            // times out, as the workflow intended.
-            let mut history = decision_history(reopen, false);
-            history.push(timed_event(
-                "TimerFired",
-                "2026-11-04T04:12:37.216000+00:00",
-                json!({
-                    "sequence": 3,
-                    "timer_id": "condition-timer:3",
-                    "timer_kind": "condition_timeout",
-                    "condition_wait_id": "condition:3",
-                    "delay_seconds": reopen,
-                }),
-            ));
-            let (poll, commands) = poll_decision_wait(history);
-            assert!(
-                matches!(poll, Poll::Ready(Ok(ConditionWaitResult::TimedOut))),
-                "reopen {reopen}: {poll:?}"
-            );
-            assert!(commands.is_empty());
-        }
-
-        // A genuine timeout before the next open still ends the wait: reopening
-        // it is non-deterministic.
-        let (poll, _) = poll_decision_wait(decision_history(300, true));
-        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) = poll else {
-            panic!("a reopen after a real timeout must fail replay: {poll:?}");
-        };
-        assert_eq!(failure.reason, "condition_wait_reopened_after_timeout");
-        assert_eq!(failure.sequence, Some(2));
-    }
-
-    // A separate wait after a timed-out one is its own logical wait: it
-    // measures from its own open and never inherits the earlier deadline
-    // (General's sdk-php#271 review vectors).
-    #[test]
-    fn a_wait_after_a_timed_out_wait_measures_from_its_own_open() {
-        let timed_out_first = || {
-            vec![
-                approval_wait_open_at(1, 0, "2026-11-04T02:36:05.000000+00:00", 300),
-                approval_wait_timed_out(1, "2026-11-04T02:41:05.000000+00:00"),
-            ]
-        };
-        for (label, grace, signal, expected) in [
-            ("grace wait, wrong signal", 60, "reject", 31),
-            ("equal-timeout wait, wrong signal", 300, "reject", 271),
-        ] {
-            let mut history = timed_out_first();
-            history.push(approval_wait_open_at(
-                2,
-                1,
-                "2026-11-04T02:41:05.500000+00:00",
-                grace,
-            ));
-            history.push(approval_signal(
-                signal,
-                "s1",
-                "2026-11-04T02:41:35.000000+00:00",
-            ));
-            let (poll, commands) = poll_grace_wait(history, grace);
-            assert!(matches!(poll, Poll::Pending), "{label}: {poll:?}");
-            assert_eq!(commands.len(), 1, "{label}: {commands:?}");
-            assert_eq!(
-                commands[0]["condition_wait_occurrence_id"],
-                json!("rust:condition-wait:1"),
-                "{label}"
-            );
-            assert_eq!(commands[0]["timeout_seconds"], json!(expected), "{label}");
-        }
-
-        let mut history = timed_out_first();
-        history.push(approval_wait_open_at(
-            2,
-            1,
-            "2026-11-04T02:41:05.500000+00:00",
-            60,
-        ));
-        history.push(approval_signal(
-            "approve",
-            "a1",
-            "2026-11-04T02:41:35.000000+00:00",
-        ));
-        let (poll, commands) = poll_grace_wait(history, 60);
-        assert!(
-            matches!(poll, Poll::Ready(Ok("late"))),
-            "grace wait, approve: {poll:?}"
-        );
-        assert!(commands.is_empty());
-    }
-
-    // The same vectors as sdk-php#271 (#187): a false wake satisfies the Server's
-    // wait, and the reopen keeps the deadline of the first open.
-    #[test]
-    fn reopened_condition_wait_keeps_its_first_opening_deadline() {
-        let opened = || approval_wait_open(1, "2026-11-04T02:36:05.295000+00:00", 300);
-        let satisfied = || {
-            timed_event(
-                "ConditionWaitSatisfied",
-                "2026-11-04T02:38:05.397000+00:00",
-                json!({
-                    "sequence": 1,
-                    "condition_wait_id": "condition:1",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approval",
-                    "condition_definition_fingerprint": "sha256:approval-v1",
-                }),
-            )
-        };
-        let reopened = |timeout| approval_wait_open(2, "2026-11-04T02:38:05.402000+00:00", timeout);
-        let wrong = |id, at| approval_signal("reject", id, at);
-        for (label, history, expected) in [
-            (
-                "first false wake",
-                vec![opened(), wrong("w1", "2026-11-04T02:38:05.345000+00:00")],
-                180,
-            ),
-            (
-                "second false wake after a full-timeout reopen",
-                vec![
-                    opened(),
-                    wrong("w1", "2026-11-04T02:38:05.345000+00:00"),
-                    satisfied(),
-                    reopened(300),
-                    wrong("w2", "2026-11-04T02:40:05.000000+00:00"),
-                ],
-                61,
-            ),
-            (
-                "second false wake after a remaining-time reopen",
-                vec![
-                    opened(),
-                    wrong("w1", "2026-11-04T02:38:05.345000+00:00"),
-                    satisfied(),
-                    reopened(180),
-                    wrong("w2", "2026-11-04T02:40:05.000000+00:00"),
-                ],
-                61,
-            ),
-            (
-                "false wake after the deadline",
-                vec![opened(), wrong("w1", "2026-11-04T02:41:06.000000+00:00")],
-                0,
-            ),
-        ] {
-            let (poll, commands) = poll_approval_wait(history);
-            assert!(matches!(poll, Poll::Pending), "{label}: {poll:?}");
-            assert_eq!(commands.len(), 1, "{label}: {commands:?}");
-            assert_eq!(commands[0]["type"], json!("open_condition_wait"), "{label}");
-            assert_eq!(commands[0]["condition_key"], json!("approval"), "{label}");
-            assert_eq!(
-                commands[0]["condition_wait_occurrence_id"],
-                json!("rust:condition-wait:0"),
-                "{label}"
-            );
-            assert_eq!(commands[0]["timeout_seconds"], json!(expected), "{label}");
-        }
-
-        let (poll, commands) = poll_approval_wait(vec![
-            opened(),
-            wrong("w1", "2026-11-04T02:38:05.345000+00:00"),
-            satisfied(),
-            reopened(180),
-            approval_signal("approve", "a1", "2026-11-04T02:39:00.000000+00:00"),
-        ]);
-        assert!(
-            matches!(poll, Poll::Ready(Ok(ConditionWaitResult::Satisfied))),
-            "a true wake after a remaining-time reopen completes: {poll:?}"
-        );
-        assert!(commands.is_empty());
-
-        // Without recorded times the authored timeout is kept, as before.
-        let mut untimed = vec![opened(), wrong("w1", "2026-11-04T02:38:05.345000+00:00")];
-        for event in &mut untimed {
-            event.raw.remove("timestamp");
-        }
-        let (_, commands) = poll_approval_wait(untimed);
-        assert_eq!(commands[0]["timeout_seconds"], json!(300));
-    }
-
-    #[test]
-    fn a_reopen_longer_than_the_authored_timeout_is_not_the_same_wait() {
-        let history = vec![
-            approval_wait_open(1, "2026-11-04T02:36:05.295000+00:00", 300),
-            timed_event(
-                "ConditionWaitSatisfied",
-                "2026-11-04T02:38:05.397000+00:00",
-                json!({
-                    "sequence": 1,
-                    "condition_wait_id": "condition:1",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": "approval",
-                    "condition_definition_fingerprint": "sha256:approval-v1",
-                }),
-            ),
-            approval_wait_open(2, "2026-11-04T02:38:05.402000+00:00", 301),
-        ];
-        let (poll, _) = poll_approval_wait(history);
-        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) = poll else {
-            panic!("a longer reopen must fail replay: {poll:?}");
-        };
-        assert_eq!(failure.reason, "condition_wait_timeout_mismatch");
-        assert_eq!(failure.sequence, Some(2));
-    }
-
     #[test]
     fn condition_wait_replay_rejects_identity_predicate_and_timeout_changes() {
         let history = vec![history_event(
@@ -33654,7 +30631,6 @@ mod tests {
             )],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("condition history without a predicate fingerprint must fail");
 
@@ -33662,31 +30638,6 @@ mod tests {
             error,
             Error::NonDeterministicReplay(ReplayFailure { ref reason, .. })
                 if reason == "condition_wait_predicate_fingerprint_missing"
-        ));
-    }
-
-    #[test]
-    fn condition_wait_history_requires_authored_occurrence_identity() {
-        let error = WorkflowState::new(
-            vec![history_event(
-                "ConditionWaitOpened",
-                json!({
-                    "sequence": 12,
-                    "condition_wait_id": "condition:12",
-                    "condition_key": "approval",
-                    "condition_definition_fingerprint": "sha256:approval-v1",
-                }),
-            )],
-            "rust-workers".to_string(),
-            DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect_err("condition history without occurrence identity must fail");
-
-        assert!(matches!(
-            error,
-            Error::NonDeterministicReplay(ReplayFailure { ref reason, .. })
-                if reason == "condition_wait_occurrence_id_missing"
         ));
     }
 
@@ -33792,7 +30743,6 @@ mod tests {
             )],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("unsupported search-attribute type metadata must fail");
         assert!(matches!(
@@ -33858,7 +30808,6 @@ mod tests {
             )],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("TimerFired requires TimerScheduled");
         assert!(matches!(
@@ -33880,7 +30829,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("fire must match scheduled timer identity");
         assert!(matches!(
@@ -33906,7 +30854,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("a durable timer cannot fire twice");
         assert!(matches!(
@@ -33928,7 +30875,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("timer schedule and fire delays must agree");
         assert!(matches!(
@@ -33992,22 +30938,31 @@ mod tests {
         );
     }
 
-    fn next_signal_received(sequence: u64, name: &str, value: &str) -> HistoryEvent {
-        let mut event = history_event(
-            "SignalReceived",
-            json!({
-                "signal_name": name,
-                "arguments": fixture_envelope(json!([value])),
-            }),
-        );
-        event.raw.insert("sequence".into(), json!(sequence));
-        event
+    /// A signal, and its application by the Server.
+    fn next_signal_received(sequence: u64, name: &str, value: &str) -> [HistoryEvent; 2] {
+        let id = format!("signal-{sequence}");
+        let arguments = fixture_envelope(json!([value]));
+        [
+            json!({"signal_name": name, "signal_id": id, "arguments": arguments}),
+            json!({"signal_name": name, "signal_id": id}),
+        ]
+        .map(|payload| {
+            let applied = payload.get("arguments").is_none();
+            let kind = if applied {
+                "SignalApplied"
+            } else {
+                "SignalReceived"
+            };
+            let mut event = history_event(kind, payload);
+            let position = sequence * 2 + u64::from(applied);
+            event.raw.insert("sequence".into(), json!(position));
+            event
+        })
     }
 
     fn next_signal_wait_opened(
         ctx_for_identity: &WorkflowContext,
         sequence: u64,
-        occurrence: u64,
         name: &str,
         position: usize,
         timeout_seconds: Option<u64>,
@@ -34020,7 +30975,6 @@ mod tests {
         let mut payload = json!({
             "sequence": sequence,
             "condition_wait_id": format!("condition:{sequence}"),
-            "condition_wait_occurrence_id": format!("rust:condition-wait:{occurrence}"),
             "condition_key": options.condition_key,
             "condition_definition_fingerprint": options.predicate_identity,
         });
@@ -34056,112 +31010,56 @@ mod tests {
         (values, pending, ctx.take_commands().expect("commands"))
     }
 
+    fn vote_wait(position: usize) -> Value {
+        let ctx = workflow_context(Vec::new());
+        let options = ctx.next_signal("vote").condition_options(position);
+        json!({
+            "type": "open_condition_wait",
+            "condition_key": "next_signal:vote",
+            "condition_definition_fingerprint": options.validate().unwrap().predicate_identity,
+        })
+    }
+
+    fn resolved(sequence: u64) -> Value {
+        json!({"type": "resolve_condition_wait", "sequence": sequence})
+    }
+
+    fn values(values: Vec<Result<Vec<Value>>>) -> Vec<Vec<Value>> {
+        values.into_iter().map(Result::unwrap).collect()
+    }
+
     #[test]
     fn next_signal_returns_signals_delivered_before_the_call_in_order() {
-        let history = vec![
+        let history = [
             next_signal_received(1, "vote", "first"),
             next_signal_received(2, "other", "ignored"),
             next_signal_received(3, "vote", "second"),
         ];
-        let (values, pending, commands) = poll_next_signals(history, "vote", 3);
-
-        let values: Vec<_> = values.into_iter().map(|value| value.unwrap()).collect();
-        assert_eq!(values, vec![vec![json!("first")], vec![json!("second")]]);
+        let (seen, pending, commands) = poll_next_signals(history.concat(), "vote", 3);
+        assert_eq!(values(seen), [vec![json!("first")], vec![json!("second")]]);
         assert!(pending, "the third call waits for a third vote");
-        let shadow = workflow_context(Vec::new());
-        let options = shadow
-            .next_signal("vote")
-            .condition_options(2)
-            .validate()
-            .unwrap();
-        assert_eq!(
-            commands,
-            vec![json!({
-                "type": "open_condition_wait",
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
-                "condition_key": "next_signal:vote",
-                "condition_definition_fingerprint": options.predicate_identity,
-            })]
-        );
+        assert_eq!(commands, [vote_wait(2)]);
     }
 
     #[test]
-    fn next_signal_replays_an_immediate_read_before_a_recorded_wait() {
+    fn next_signal_ends_its_recorded_wait_and_reads_on() {
         let shadow = workflow_context(Vec::new());
-        // First execution: one vote was already in history, so the first call
-        // returned it without a command, and the second call opened a wait.
-        let mut history = vec![
-            next_signal_received(1, "vote", "early"),
-            // The immediate read recorded no command, so this is command 1.
-            next_signal_wait_opened(&shadow, 1, 0, "vote", 1, None),
-        ];
-        let (values, pending, commands) = poll_next_signals(history.clone(), "vote", 2);
-        assert_eq!(
-            values
-                .into_iter()
-                .map(|value| value.unwrap())
-                .collect::<Vec<_>>(),
-            vec![vec![json!("early")]]
-        );
-        assert!(pending);
-        // The second call matched the recorded wait for position 1 and keeps
-        // it open, as any pending recorded condition does. Position 0 opened
-        // nothing.
-        let options = shadow
-            .next_signal("vote")
-            .condition_options(1)
-            .validate()
-            .unwrap();
-        assert_eq!(
-            commands,
-            vec![json!({
-                "type": "open_condition_wait",
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
-                "condition_key": "next_signal:vote",
-                "condition_definition_fingerprint": options.predicate_identity,
-            })]
-        );
-
-        history.push(next_signal_received(3, "vote", "late"));
-        let (values, pending, commands) = poll_next_signals(history, "vote", 2);
-        assert_eq!(
-            values
-                .into_iter()
-                .map(|value| value.unwrap())
-                .collect::<Vec<_>>(),
-            vec![vec![json!("early")], vec![json!("late")]]
-        );
+        // The first call opened a wait. Two votes arrived later.
+        let mut history = vec![next_signal_wait_opened(&shadow, 1, "vote", 0, None)];
+        history.extend(next_signal_received(2, "vote", "one"));
+        history.extend(next_signal_received(3, "vote", "two"));
+        let (seen, pending, commands) = poll_next_signals(history, "vote", 2);
+        assert_eq!(values(seen), [vec![json!("one")], vec![json!("two")]]);
         assert!(!pending);
-        assert!(commands.is_empty(), "{commands:?}");
-    }
-
-    #[test]
-    fn next_signal_replays_a_recorded_wait_after_later_signals_arrive() {
-        let shadow = workflow_context(Vec::new());
-        // First execution: no vote yet, so the first call opened a wait. Two
-        // votes arrived later. Replay must match that wait, not skip it.
-        let history = vec![
-            next_signal_wait_opened(&shadow, 1, 0, "vote", 0, None),
-            next_signal_received(2, "vote", "one"),
-            next_signal_received(3, "vote", "two"),
-        ];
-        let (values, pending, commands) = poll_next_signals(history, "vote", 2);
-        assert_eq!(
-            values
-                .into_iter()
-                .map(|value| value.unwrap())
-                .collect::<Vec<_>>(),
-            vec![vec![json!("one")], vec![json!("two")]]
-        );
-        assert!(!pending);
-        assert!(commands.is_empty(), "{commands:?}");
+        // A vote that is already there needs no wait.
+        assert_eq!(commands, [resolved(1)]);
     }
 
     #[test]
     fn next_signal_rejects_a_changed_recorded_wait() {
         let shadow = workflow_context(Vec::new());
         // History recorded a wait for another signal name at this position.
-        let history = vec![next_signal_wait_opened(&shadow, 1, 0, "approve", 0, None)];
+        let history = vec![next_signal_wait_opened(&shadow, 1, "approve", 0, None)];
         let (values, _, _) = poll_next_signals(history, "vote", 1);
         assert!(
             matches!(&values[..], [Err(Error::NonDeterministicReplay(failure))] if failure.reason == "condition_wait_key_mismatch"),
@@ -34172,25 +31070,20 @@ mod tests {
     #[test]
     fn timed_out_next_signal_consumes_nothing() {
         let shadow = workflow_context(Vec::new());
-        let options = shadow
-            .next_signal("vote")
-            .condition_options(0)
-            .validate()
-            .unwrap();
-        let history = vec![
-            next_signal_wait_opened(&shadow, 1, 0, "vote", 0, Some(5)),
+        let mut history = vec![
+            next_signal_wait_opened(&shadow, 1, "vote", 0, Some(5)),
             history_event(
-                "ConditionWaitTimedOut",
+                "TimerFired",
                 json!({
                     "sequence": 1,
+                    "timer_id": "timer:1",
+                    "timer_kind": "condition_timeout",
                     "condition_wait_id": "condition:1",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
-                    "condition_key": options.condition_key,
-                    "condition_definition_fingerprint": options.predicate_identity,
+                    "delay_seconds": 5,
                 }),
             ),
-            next_signal_received(2, "vote", "after the deadline"),
         ];
+        history.extend(next_signal_received(2, "vote", "after the deadline"));
         let ctx = workflow_context(history);
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
         let mut timed = Box::pin(ctx.next_signal("vote").timeout(Duration::from_secs(5)));
@@ -34203,18 +31096,6 @@ mod tests {
             panic!("the later vote is still unread");
         };
         assert_eq!(value, vec![json!("after the deadline")]);
-        assert!(ctx.take_commands().unwrap().is_empty());
-    }
-
-    #[test]
-    fn next_signal_timeout_returns_an_available_signal_without_a_wait() {
-        let ctx = workflow_context(vec![next_signal_received(1, "vote", "ready")]);
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let mut call = Box::pin(ctx.next_signal("vote").timeout(Duration::from_secs(5)));
-        let Poll::Ready(Ok(Some(value))) = call.as_mut().poll(&mut task_context) else {
-            panic!("an available vote returns immediately");
-        };
-        assert_eq!(value, vec![json!("ready")]);
         assert!(ctx.take_commands().unwrap().is_empty());
     }
 
@@ -34233,7 +31114,7 @@ mod tests {
     #[test]
     fn wait_signal_opens_a_wait_for_a_signal_that_is_not_applied() {
         // The Server gives the wait this signal when it takes the command.
-        let ctx = workflow_context(vec![next_signal_received(1, "finish", "early")]);
+        let ctx = workflow_context(vec![next_signal_received(1, "finish", "early")[0].clone()]);
         let mut wait = Box::pin(ctx.wait_signal("finish"));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
         assert!(matches!(
@@ -34244,13 +31125,6 @@ mod tests {
             ctx.take_commands().unwrap(),
             vec![json!({"type": "open_signal_wait", "signal_name": "finish"})]
         );
-    }
-
-    fn approve_received() -> HistoryEvent {
-        history_event(
-            "SignalReceived",
-            json!({"signal_name": "approve", "arguments": fixture_envelope(json!(["Ada"]))}),
-        )
     }
 
     fn condition_opened(sequence: u64, occurrence: u64, key: &str) -> HistoryEvent {
@@ -34272,53 +31146,6 @@ mod tests {
             ConditionWaitOptions::new(key, format!("sha256:{key}-v1")),
             move || Ok(!reads.signals("approve")?.is_empty()),
         ))
-    }
-
-    #[test]
-    fn immediately_satisfied_condition_replays_before_a_later_recorded_wait() {
-        // First execution: the approval was in history, so `first` was satisfied
-        // without a command, and `second` opened occurrence 1 as command 1.
-        let history = vec![approve_received(), condition_opened(1, 1, "second")];
-        let ctx = workflow_context(history);
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let mut first = approved_condition(&ctx, "first");
-        assert!(matches!(
-            first.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-        let mut second = approved_condition(&ctx, "second");
-        assert!(matches!(
-            second.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-        assert!(ctx.take_commands().unwrap().is_empty());
-        ctx.ensure_history_consumed()
-            .expect("the recorded wait is consumed by `second`");
-    }
-
-    #[test]
-    fn immediately_satisfied_condition_replays_before_another_recorded_command() {
-        let history = vec![
-            approve_received(),
-            history_event(
-                "SideEffectRecorded",
-                json!({"sequence": 1, "result": fixture_envelope(json!(7))}),
-            ),
-        ];
-        let ctx = workflow_context(history);
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let mut first = approved_condition(&ctx, "first");
-        assert!(matches!(
-            first.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::Satisfied))
-        ));
-        let recorded: i64 = ctx
-            .side_effect(|| -> i64 { panic!("the recorded side effect replays") })
-            .unwrap();
-        assert_eq!(recorded, 7);
-        assert!(ctx.take_commands().unwrap().is_empty());
-        ctx.ensure_history_consumed()
-            .expect("the side effect is consumed");
     }
 
     #[test]
@@ -34349,25 +31176,6 @@ mod tests {
         assert!(matches!(
             first.as_mut().poll(&mut task_context),
             Poll::Ready(Ok(ConditionWaitResult::TimedOut))
-        ));
-    }
-
-    #[test]
-    fn a_recorded_wait_with_an_earlier_occurrence_still_mismatches() {
-        // The recorded occurrence is earlier than the current position, so it
-        // cannot follow an unrecorded condition.
-        let history = vec![condition_opened(1, 0, "first")];
-        let ctx = workflow_context(history);
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let _ = ctx
-            .state
-            .lock()
-            .map(|mut state| state.condition_wait_occurrence_counter = 1);
-        let mut later = approved_condition(&ctx, "first");
-        assert!(matches!(
-            later.as_mut().poll(&mut task_context),
-            Poll::Ready(Err(Error::NonDeterministicReplay(ref failure)))
-                if failure.reason == "condition_wait_occurrence_mismatch"
         ));
     }
 
@@ -34426,319 +31234,26 @@ mod tests {
             )
         }
 
-        fn applied(sequence: u64, delivery: Value) -> HistoryEvent {
-            history_event(
-                "SignalApplied",
-                json!({
-                    "sequence": sequence,
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                    "value": fixture_envelope(json!([delivery])),
-                }),
-            )
-        }
-
-        fn received(delivery: Value) -> HistoryEvent {
-            history_event(
-                "SignalReceived",
-                json!({
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                    "arguments": fixture_envelope(json!([delivery])),
-                    "payload_codec": DEFAULT_CODEC,
-                }),
-            )
-        }
-
-        let client = Client::new("http://127.0.0.1:8080").expect("client");
-        let mut worker = Worker::new(client, "rust-workers");
-        worker.register_workflow("rust.message-stream-batch", |ctx, _input| async move {
-            let messages = ctx.message_stream("orders")?.receive(2).await?;
-            Ok(json!(messages
-                .into_iter()
-                .map(|message| message.message_id)
-                .collect::<Vec<_>>()))
-        });
-
-        let first = delivery("message-1", 1, "one");
-        let second = delivery("message-2", 2, "two");
-        let batch = worker
-            .execute_workflow_task_decision(workflow_task(
-                "rust.message-stream-batch",
-                vec![
-                    opened(1),
-                    received(first.clone()),
-                    applied(1, first.clone()),
-                    received(first.clone()),
-                    received(second),
-                ],
-                DEFAULT_CODEC,
-            ))
-            .expect("worker task consumes the available batch");
-
-        assert_eq!(batch.commands.len(), 1);
-        assert_eq!(batch.commands[0]["type"], "complete_workflow");
-        assert_eq!(
-            decode_wire_value(&batch.commands[0]["result"], DEFAULT_CODEC)
-                .expect("workflow result"),
-            json!(["message-1", "message-2"])
-        );
-        assert_eq!(
-            batch.message_stream_cursors,
-            vec![json!({"stream_name": "orders", "through_position": 2})]
-        );
-        assert!(batch.message_stream_waits.is_empty());
-
-        let partial = worker
-            .execute_workflow_task_decision(workflow_task(
-                "rust.message-stream-batch",
-                vec![opened(1), received(first.clone()), applied(1, first)],
-                DEFAULT_CODEC,
-            ))
-            .expect("worker task returns without waiting for a missing second item");
-        assert_eq!(partial.commands.len(), 1);
-        assert_eq!(partial.commands[0]["type"], "complete_workflow");
-        assert_eq!(
-            decode_wire_value(&partial.commands[0]["result"], DEFAULT_CODEC)
-                .expect("workflow result"),
-            json!(["message-1"])
-        );
-        assert_eq!(
-            partial.message_stream_cursors,
-            vec![json!({"stream_name": "orders", "through_position": 1})]
-        );
-        assert!(partial.message_stream_waits.is_empty());
-    }
-
-    #[test]
-    fn message_stream_replay_preserves_partial_batch_boundary_before_later_wait() {
-        fn delivery(message_id: &str, position: u64, value: &str) -> Value {
-            let payload = encode_avro_value(&AvroValue::Array(vec![AvroValue::String(
-                value.to_string(),
-            )]))
-            .expect("message payload");
-            json!({
-                "schema": MESSAGE_STREAM_SCHEMA,
-                "stream_name": "orders",
-                "message_id": message_id,
-                "position": position,
-                "payload_envelope": payload,
-            })
-        }
-
-        fn opened(sequence: u64) -> HistoryEvent {
-            history_event(
-                "SignalWaitOpened",
-                json!({
-                    "sequence": sequence,
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                }),
-            )
-        }
-
-        fn received(delivery: Value) -> HistoryEvent {
-            history_event(
-                "SignalReceived",
-                json!({
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                    "arguments": fixture_envelope(json!([delivery])),
-                    "payload_codec": DEFAULT_CODEC,
-                }),
-            )
-        }
-
-        fn applied(sequence: u64, delivery: Value) -> HistoryEvent {
-            history_event(
-                "SignalApplied",
-                json!({
-                    "sequence": sequence,
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                    "value": fixture_envelope(json!([delivery])),
-                }),
-            )
-        }
-
-        let client = Client::new("http://127.0.0.1:8080").expect("client");
-        let mut worker = Worker::new(client, "rust-workers");
-        worker.register_workflow(
-            "rust.message-stream-partial-batches",
-            |ctx, _input| async move {
-                let stream = ctx.message_stream("orders")?;
-                let first = stream.receive(10).await?;
-                let second = stream.receive(10).await?;
-                Ok(json!([
-                    first
-                        .into_iter()
-                        .map(|message| message.message_id)
-                        .collect::<Vec<_>>(),
-                    second
-                        .into_iter()
-                        .map(|message| message.message_id)
-                        .collect::<Vec<_>>(),
-                ]))
-            },
-        );
-
-        let first = delivery("message-1", 1, "one");
-        let second = delivery("message-2", 2, "two");
-        let decision = worker
-            .execute_workflow_task_decision(workflow_task(
-                "rust.message-stream-partial-batches",
-                vec![
-                    opened(1),
-                    received(first.clone()),
-                    applied(1, first),
-                    opened(2),
-                    received(second.clone()),
-                    applied(2, second),
-                ],
-                DEFAULT_CODEC,
-            ))
-            .expect("cold replay preserves both authored receive boundaries");
-
-        assert_eq!(decision.commands.len(), 1);
-        assert_eq!(decision.commands[0]["type"], "complete_workflow");
-        assert_eq!(
-            decode_wire_value(&decision.commands[0]["result"], DEFAULT_CODEC)
-                .expect("workflow result"),
-            json!([["message-1"], ["message-2"]])
-        );
-        assert_eq!(
-            decision.message_stream_cursors,
-            vec![json!({"stream_name": "orders", "through_position": 2})]
-        );
-        assert!(decision.message_stream_waits.is_empty());
-    }
-
-    #[test]
-    fn empty_message_stream_opens_internal_signal_wait_and_reports_position() {
-        let ctx = workflow_context(Vec::new());
-        let stream = ctx.message_stream("orders").expect("message stream");
-        let mut receive = Box::pin(stream.receive(10));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-
-        assert!(matches!(
-            receive.as_mut().poll(&mut task_context),
-            Poll::Pending
-        ));
-        assert_eq!(
-            ctx.take_commands().expect("message-stream wait command"),
-            vec![json!({
-                "type": "open_signal_wait",
-                "signal_name": MESSAGE_STREAM_SIGNAL,
-            })]
-        );
-        let (cursors, waits) = ctx.message_stream_metadata().expect("stream metadata");
-        assert!(cursors.is_empty());
-        assert_eq!(
-            waits,
-            vec![json!({"stream_name": "orders", "after_position": 0})]
-        );
-    }
-
-    #[test]
-    fn continue_as_new_cursor_checkpoint_preserves_global_pending_position() {
-        let ctx = workflow_context(vec![history_event(
-            "SignalReceived",
-            json!({
-                "signal_name": MESSAGE_STREAM_SIGNAL,
-                "arguments": fixture_envelope(json!([{
-                    "schema": MESSAGE_STREAM_CURSOR_SCHEMA,
-                    "stream_name": "orders",
-                    "through_position": 2,
-                }])),
-                "payload_codec": DEFAULT_CODEC,
-            }),
-        )]);
-        let stream = ctx.message_stream("orders").expect("message stream");
-        let mut receive = Box::pin(stream.receive(10));
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-
-        assert!(matches!(
-            receive.as_mut().poll(&mut task_context),
-            Poll::Pending
-        ));
-        let (cursors, waits) = ctx.message_stream_metadata().expect("stream metadata");
-        assert_eq!(
-            cursors,
-            vec![json!({"stream_name": "orders", "through_position": 2})]
-        );
-        assert_eq!(
-            waits,
-            vec![json!({"stream_name": "orders", "after_position": 2})]
-        );
-    }
-
-    #[test]
-    fn message_stream_delivery_preserves_typed_avro_arguments_across_replay() {
-        let mut empty_map = BTreeMap::new();
-        let mut nested = BTreeMap::new();
-        nested.insert(
-            "value".to_string(),
-            AvroValue::Array(vec![AvroValue::Bytes(b"nested".to_vec())]),
-        );
-        let values = vec![
-            AvroValue::Bytes(vec![0, 255]),
-            AvroValue::Long(1),
-            AvroValue::Double(1.0),
-            AvroValue::Array(Vec::new()),
-            AvroValue::Map(std::mem::take(&mut empty_map)),
-            AvroValue::Map(nested),
-        ];
-        let payload = encode_avro_value(&AvroValue::Array(values.clone())).expect("payload");
-        let transport = vec![json!({
-            "schema": MESSAGE_STREAM_SCHEMA,
-            "stream_name": "orders",
-            "message_id": "message-1",
-            "position": 1,
-            "payload_envelope": payload,
-        })];
-
-        for _ in 0..2 {
-            let Some(MessageStreamDelivery::Message(message)) =
-                decode_message_stream_delivery(transport.clone()).expect("delivery")
-            else {
-                panic!("message delivery expected");
-            };
-            assert_eq!(message.arguments, values);
-            assert!(matches!(message.arguments[1], AvroValue::Long(1)));
-            assert!(matches!(message.arguments[2], AvroValue::Double(1.0)));
-        }
-    }
-
-    #[test]
-    fn cold_worker_replacement_consumes_message_stream_wait_arrivals_once_in_order() {
-        fn delivery(message_id: &str, position: u64, value: &str) -> Value {
-            let payload = encode_avro_value(&AvroValue::Array(vec![AvroValue::String(
-                value.to_string(),
-            )]))
-            .expect("message payload");
-            json!({
-                "schema": MESSAGE_STREAM_SCHEMA,
-                "stream_name": "orders",
-                "message_id": message_id,
-                "position": position,
-                "payload_envelope": payload,
-            })
-        }
-
-        fn opened(sequence: u64) -> HistoryEvent {
-            history_event(
-                "SignalWaitOpened",
-                json!({
-                    "sequence": sequence,
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                }),
-            )
-        }
-
-        fn applied(sequence: u64, delivery: Value) -> HistoryEvent {
-            history_event(
-                "SignalApplied",
-                json!({
-                    "sequence": sequence,
-                    "signal_name": MESSAGE_STREAM_SIGNAL,
-                    "value": fixture_envelope(json!([delivery])),
-                }),
-            )
+        fn arrived(sequence: u64, delivery: Value) -> [HistoryEvent; 2] {
+            let id = format!("signal-{sequence}");
+            [
+                history_event(
+                    "SignalReceived",
+                    json!({
+                        "signal_id": id,
+                        "signal_name": MESSAGE_STREAM_SIGNAL,
+                        "arguments": fixture_envelope(json!([delivery])),
+                    }),
+                ),
+                history_event(
+                    "SignalApplied",
+                    json!({
+                        "sequence": sequence,
+                        "signal_id": id,
+                        "signal_name": MESSAGE_STREAM_SIGNAL,
+                    }),
+                ),
+            ]
         }
 
         fn worker() -> Worker {
@@ -34753,11 +31268,16 @@ mod tests {
             worker
         }
 
-        fn task_with_resume(history: Vec<HistoryEvent>, delivery: Value) -> WorkflowTask {
-            let mut task = workflow_task("rust.message-stream", history, DEFAULT_CODEC);
-            task.signal_name = Some(MESSAGE_STREAM_SIGNAL.to_string());
-            task.signal_arguments = Some(fixture_envelope(json!([delivery])));
-            task
+        fn task(history: Vec<HistoryEvent>) -> WorkflowTask {
+            let history = history
+                .into_iter()
+                .zip(1..)
+                .map(|(mut event, position)| {
+                    event.raw.insert("sequence".into(), json!(position));
+                    event
+                })
+                .collect();
+            workflow_task("rust.message-stream", history, DEFAULT_CODEC)
         }
 
         let waiting = worker()
@@ -34782,9 +31302,8 @@ mod tests {
 
         let first_delivery = delivery("message-1", 1, "one");
         let first_arrival = worker()
-            .execute_workflow_task_decision(task_with_resume(
-                vec![opened(1)],
-                first_delivery.clone(),
+            .execute_workflow_task_decision(task(
+                [vec![opened(1)], arrived(1, first_delivery.clone()).to_vec()].concat(),
             ))
             .expect("replacement worker consumes the first arrival");
         assert_eq!(
@@ -34804,12 +31323,15 @@ mod tests {
         );
 
         let second_delivery = delivery("message-2", 2, "two");
-        let first_applied = applied(1, first_delivery);
+        let replay_history = [
+            vec![opened(1)],
+            arrived(1, first_delivery).to_vec(),
+            vec![opened(2)],
+            arrived(2, second_delivery).to_vec(),
+        ]
+        .concat();
         let completed = worker()
-            .execute_workflow_task_decision(task_with_resume(
-                vec![opened(1), first_applied.clone(), opened(2)],
-                second_delivery.clone(),
-            ))
+            .execute_workflow_task_decision(task(replay_history.clone()))
             .expect("next replacement worker consumes the second arrival");
         assert_eq!(completed.commands.len(), 1);
         assert_eq!(completed.commands[0]["type"], "complete_workflow");
@@ -34824,19 +31346,9 @@ mod tests {
         );
         assert!(completed.message_stream_waits.is_empty());
 
-        let replay_history = vec![
-            opened(1),
-            first_applied,
-            opened(2),
-            applied(2, second_delivery),
-        ];
         for _cold_worker_or_restart in 0..2 {
             let replayed = worker()
-                .execute_workflow_task_decision(workflow_task(
-                    "rust.message-stream",
-                    replay_history.clone(),
-                    DEFAULT_CODEC,
-                ))
+                .execute_workflow_task_decision(task(replay_history.clone()))
                 .expect("cold worker replays each logical message exactly once");
             assert_eq!(replayed.commands.len(), 1);
             assert_eq!(
@@ -35035,7 +31547,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("one workflow sequence cannot schedule two timers");
         assert!(matches!(
@@ -35057,7 +31568,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("one workflow sequence cannot identify two command kinds");
         assert!(matches!(
@@ -35079,7 +31589,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("one workflow sequence cannot open two signal waits");
         assert!(matches!(
@@ -35116,7 +31625,6 @@ mod tests {
             )],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("durable command sequences must be positive");
         assert!(matches!(
@@ -35144,7 +31652,6 @@ mod tests {
             ],
             "rust-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect_err("new durable commands must remain strictly ordered");
         let Error::NonDeterministicReplay(failure) = descending else {
@@ -35421,11 +31928,6 @@ mod tests {
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         };
 
@@ -35623,11 +32125,6 @@ mod tests {
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         };
 
@@ -35907,11 +32404,6 @@ mod tests {
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         };
 
@@ -35963,11 +32455,6 @@ mod tests {
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         };
 
@@ -35992,7 +32479,6 @@ mod tests {
                     Some("run-parent".to_string()),
                     "parent-workers".to_string(),
                     DEFAULT_CODEC.to_string(),
-                    None,
                 )
                 .expect("workflow state"),
             )),
@@ -36040,7 +32526,6 @@ mod tests {
             Some("run-parent".to_string()),
             "parent-workers".to_string(),
             DEFAULT_CODEC.to_string(),
-            None,
         )
         .expect("workflow state");
         WorkflowContext {
@@ -36294,11 +32779,6 @@ mod tests {
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         }
     }
@@ -36515,7 +32995,7 @@ mod tests {
     }
 
     #[test]
-    fn rust_hello_world_uses_signal_arguments_from_resume_payload() {
+    fn a_signal_wait_returns_the_arguments_of_the_received_signal() {
         let client = Client::new("http://127.0.0.1:8080").expect("client");
         let mut worker = Worker::new(client, "rust-workers");
 
@@ -36546,25 +33026,29 @@ mod tests {
             cancel_requested: false,
             payload_codec: DEFAULT_CODEC.to_string(),
             arguments: Some(encode_value_envelope(&json!([]), DEFAULT_CODEC).expect("input")),
-            history_events: vec![HistoryEvent {
-                event_type: "SignalReceived".to_string(),
-                payload: json!({
-                    "signal_id": "sig-rust-1",
-                    "signal_name": "start"
-                }),
-                raw: HashMap::new(),
-            }],
-            total_history_events: Some(1),
+            history_events: vec![
+                history_event(
+                    "SignalWaitOpened",
+                    json!({"sequence": 1, "signal_name": "start"}),
+                ),
+                history_event(
+                    "SignalReceived",
+                    json!({
+                        "signal_id": "sig-rust-1", "signal_name": "start",
+                        "arguments": signal_arguments,
+                    }),
+                ),
+                history_event(
+                    "SignalApplied",
+                    json!({"sequence": 1, "signal_id": "sig-rust-1", "signal_name": "start"}),
+                ),
+            ],
+            total_history_events: Some(3),
             history_size_bytes: None,
             continue_as_new_recommended: None,
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: Some("sig-rust-1".to_string()),
-            signal_name: Some("start".to_string()),
-            signal_arguments: Some(signal_arguments),
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         };
 
@@ -36604,11 +33088,6 @@ mod tests {
             history_budget_pressure: None,
             next_history_page_token: Some("MQ==".to_string()),
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: Some("rust-worker".to_string()),
         };
 
@@ -42456,7 +38935,6 @@ mod tests {
         assert_eq!(
             server.request_body("/api/worker/register")["capabilities"],
             json!([
-                CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY,
                 "workflow_entry_arguments_validation",
                 DURABLE_SELECTION_CAPABILITY,
                 MEMO_UPSERTS_CAPABILITY,
@@ -42465,8 +38943,6 @@ mod tests {
                 activity_checkpoint::CAPABILITY,
                 QUERY_TASKS_CAPABILITY,
                 WORKFLOW_UPDATES_CAPABILITY,
-                condition_input_order::CAPABILITY,
-                replay_clock::resolution::CAPABILITY,
                 MESSAGE_STREAMS_CAPABILITY,
                 lease_credential::CAPABILITY
             ])
@@ -43918,6 +40394,10 @@ mod tests {
                             "arguments": encode_value_envelope(&json!([]), DEFAULT_CODEC)
                                 .expect("Avro finish signal envelope")
                         }
+                    }));
+                    history_events.push(json!({
+                        "event_type": "SignalApplied",
+                        "payload": {"signal_id": "finish", "signal_name": "finish", "sequence": 1}
                     }));
                     (
                         "finish".to_string(),

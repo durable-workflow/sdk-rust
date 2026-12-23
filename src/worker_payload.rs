@@ -155,7 +155,6 @@ impl Client {
             return Ok(());
         }
         self.project_required_input(&mut task.arguments, Boundary::WorkflowInput)?;
-        let claimed_update = task.workflow_update_id.as_deref();
         use crate::update_replay::{self, SettledArguments};
 
         let settled_updates = update_replay::settled_arguments(&task.history_events);
@@ -174,14 +173,14 @@ impl Client {
                     }
                     continue;
                 }
-                return Err(crate::workflow_history_payload_error(
-                    claimed_update,
-                    event,
-                    error,
-                ));
+                // Its answer says that the arguments can't be read.
+                if disposition == Some(SettledArguments::Unanswered) {
+                    continue;
+                }
+                return Err(crate::workflow_history_payload_error(event, error));
             }
         }
-        project_optional(self, task.signal_arguments.as_mut(), Boundary::SignalInput)
+        Ok(())
     }
 
     pub(super) fn project_activity_claim(&self, task: &mut ActivityTask) -> Result<()> {

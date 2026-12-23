@@ -82,7 +82,6 @@ fn context(history: Vec<HistoryEvent>) -> WorkflowContext {
         Some("run-1".into()),
         "tests".into(),
         DEFAULT_CODEC.into(),
-        None,
     )
     .unwrap();
     state.observation_namespace = Some("shipping".into());
@@ -591,7 +590,6 @@ fn canonical_cancellation_is_replayed_until_its_authored_delivery_is_consumed() 
         Some("regression-corpus-run".into()),
         "tests".into(),
         DEFAULT_CODEC.into(),
-        None,
     )
     .unwrap();
     let ctx = WorkflowContext {

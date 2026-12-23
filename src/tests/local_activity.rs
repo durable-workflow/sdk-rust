@@ -614,10 +614,9 @@ async fn local_registration_belongs_to_one_worker_id() {
     assert!(worker.registered.load(Ordering::SeqCst));
 }
 
-/// .github#525: the first task past a marked wait keeps its confirmation
-/// while it resolves inline local work on the same claim.
+/// A condition that became true, then local work: one completion carries both.
 #[tokio::test]
-async fn marked_wait_confirmation_survives_inline_local_work() {
+async fn local_work_follows_a_condition_in_the_same_task() {
     let (_server, mut worker, mut task) = setup("clock");
     worker.register_workflow("local.workflow", |ctx, _| async move {
         let reads = ctx.clone();
@@ -629,35 +628,38 @@ async fn marked_wait_confirmation_survives_inline_local_work() {
         ctx.local_activity("echo", json!(["after"])).await
     });
     worker.register_activity("echo", |_ctx, args| async move { Ok(args) });
-    worker.ordered_condition_claim = condition_input_order::read_claim(
-        &json!({"condition_wait_resolution_clock_authoring":true}),
-    )
-    .unwrap();
-    let mut opened = history_event(
-        "ConditionWaitOpened",
-        json!({"sequence":1,"condition_wait_id":"wait-0",
-            "condition_wait_occurrence_id":"rust:condition-wait:0","condition_key":"ready",
-            "condition_definition_fingerprint":"sha256:ready",
-            "condition_wait_resolution_clock_policy":"task_start_v1"}),
-    );
-    opened.raw.insert("sequence".into(), json!(1));
-    opened
-        .raw
-        .insert("workflow_task_id".into(), json!("earlier-task"));
-    let mut signal = history_event(
-        "SignalReceived",
-        json!({"signal_name":"ready","arguments":fixture_envelope(json!([]))}),
-    );
-    signal.raw.insert("sequence".into(), json!(2));
-    task.history_events = vec![opened, signal];
+    task.history_events = vec![
+        history_event(
+            "ConditionWaitOpened",
+            json!({"sequence":1,"condition_wait_id":"wait-0","condition_key":"ready",
+                "condition_definition_fingerprint":"sha256:ready"}),
+        ),
+        history_event(
+            "SignalReceived",
+            json!({"signal_id":"signal-0","signal_name":"ready",
+                "arguments":fixture_envelope(json!([]))}),
+        ),
+        history_event(
+            "SignalApplied",
+            json!({"signal_id":"signal-0","signal_name":"ready"}),
+        ),
+    ];
     let decision = worker
         .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
+    let kinds: Vec<_> = decision
+        .commands
+        .iter()
+        .map(|command| &command["type"])
+        .collect();
     assert_eq!(
-        decision.condition_resolution_confirmation.as_deref(),
-        Some("wait-0")
+        kinds,
+        [
+            "resolve_condition_wait",
+            "record_local_activity",
+            "complete_workflow"
+        ]
     );
-    assert_eq!(decision.commands[0]["type"], "record_local_activity");
 }

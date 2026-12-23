@@ -62,7 +62,6 @@ impl HydrationClaim {
         cooperative_cancellation::cancellation_claim(&task)?;
         // Keep only authority, not another copy of application/history data.
         task.arguments = None;
-        task.signal_arguments = None;
         task.history_events.clear();
         let pending = match wire["task"].get("cancellation_request") {
             None | Some(Value::Null) => None,

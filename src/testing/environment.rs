@@ -269,7 +269,7 @@ impl WorkflowEnvironment {
         if let Some(queue) = &history.task_queue {
             worker.task_queue = queue.clone();
         }
-        worker.ordered_condition_claim.replay_entry = history.replay_entry();
+        worker.task_times.run_started_at = history.replay_entry();
         worker.tracked_replay = history.tracked_replay();
         let scope_history = if worker.tracked_replay.is_some() || history.export_bundle {
             crate::cancellation_scope::HistorySource::PortableExport

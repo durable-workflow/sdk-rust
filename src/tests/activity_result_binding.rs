@@ -443,7 +443,7 @@ fn golden_map() -> AvroValue {
 fn worker_call() -> ActivityCall {
     let ctx = WorkflowContext {
         state: Arc::new(Mutex::new(
-            WorkflowState::new(Vec::new(), "orders".into(), DEFAULT_CODEC.into(), None).unwrap(),
+            WorkflowState::new(Vec::new(), "orders".into(), DEFAULT_CODEC.into()).unwrap(),
         )),
         cancellation_scope_id: "root".into(),
     };

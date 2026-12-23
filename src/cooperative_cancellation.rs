@@ -94,7 +94,7 @@ pub struct WorkflowTaskHeartbeat {
 #[derive(Clone, Debug)]
 pub struct CooperativeWorkflowTask {
     task: WorkflowTask,
-    ordered_condition_claim: condition_input_order::Claim,
+    times: replay_clock::TaskTimes,
     cancellation_request: Option<CancellationRequest>,
     sticky_snapshot: Option<sticky_worker::StickySnapshot>,
     verified_payloads: runtime_payloads::VerifiedPayloads,
@@ -133,15 +133,14 @@ impl<'a> ScopePrefix<'a> {
         let commands = &decision.commands;
         if commands.is_empty()
             || commands.len() > 100
-            || decision.condition_resolution_confirmation.is_some()
             || !decision.message_stream_cursors.is_empty()
             || !decision.message_stream_waits.is_empty()
-            || !commands.iter().all(scope_prefix_command)
+            || !scope_prefix(commands)
         {
             return None;
         }
         let start = boundary
-            .checked_sub(commands.len() as u64)
+            .checked_sub(steps(commands))
             .filter(|start| *start > 0)?;
         Some(Self {
             start,
@@ -234,24 +233,27 @@ impl<'a> ScopePrefix<'a> {
     }
 }
 
-/// Commands the checkpoint route commits under a retained claim: not a
-/// terminal command, a wait, a local report, a selection cancellation, a
-/// scope request, a child start turn or an external signal, which belong to
-/// the task's completion.
-fn scope_prefix_command(command: &Value) -> bool {
-    let kind = command["type"].as_str().unwrap_or_default();
-    !matches!(
-        kind,
-        "" | "record_local_activity"
-            | "open_condition_wait"
-            | "open_signal_wait"
-            | "complete_workflow"
-            | "fail_workflow"
-            | "continue_as_new"
-            | "cancel_selection_operation"
-            | "signal_external_workflow"
-            | cancellation_scope::REQUEST_COMMAND
-    ) && !(kind == "start_child_workflow" && command["await"] == "started")
+/// Whether the checkpoint route commits these commands under a retained claim:
+/// no terminal command, selection cancellation, scope request, child start
+/// turn or external signal, which belong to the task's completion. A wait does
+/// too, unless the workflow has already gone on after one.
+fn scope_prefix(commands: &[Value]) -> bool {
+    let resolves = commands
+        .iter()
+        .any(|command| command["type"] == "resolve_condition_wait");
+    commands.iter().all(|command| {
+        let kind = command["type"].as_str().unwrap_or_default();
+        !(matches!(
+            kind,
+            "" | "complete_workflow"
+                | "fail_workflow"
+                | "continue_as_new"
+                | "cancel_selection_operation"
+                | "signal_external_workflow"
+                | cancellation_scope::REQUEST_COMMAND
+        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
+            || kind == "start_child_workflow" && command["await"] == "started")
+    })
 }
 
 struct StagedScopePrefix<'a> {
@@ -279,7 +281,6 @@ impl<'a> StagedScopePrefix<'a> {
         let frozen = tracked.history.staged_patch_state.as_ref()?;
         if commands.is_empty()
             || commands.len() > 100
-            || decision.condition_resolution_confirmation.is_some()
             || !decision.message_stream_cursors.is_empty()
             || !decision.message_stream_waits.is_empty()
             || commands.iter().any(|command| {
@@ -804,7 +805,6 @@ pub struct CancellationHistory {
     pub request_index: usize,
     pub delivery_index: Option<usize>,
     resolved_before_request: BTreeSet<u64>,
-    latest_condition_sequences_before_request: BTreeMap<u64, u64>,
     failed_before_request: BTreeSet<u64>,
     selected_before_request: BTreeSet<(u64, u64)>,
 }
@@ -845,32 +845,6 @@ impl CancellationHistory {
                     original,
                 },
             );
-            // Physical condition reopens retain the group's authored identity
-            // but can lie beyond its original sequence span. Bind unresolved
-            // reopens as well, so replay consumes the latest wait at delivery.
-            for command in &mut commands[index + 1..] {
-                let RecordedCommand::ConditionWait {
-                    sequence,
-                    parallel_group_path: Some(path),
-                    ..
-                } = command
-                else {
-                    continue;
-                };
-                if self.resolved_before_request.contains(sequence)
-                    || !path.first().is_some_and(|group| {
-                        group.parallel_group_base_sequence == delivery.sequence
-                            && group.parallel_group_size as u64 == delivery.sequence_span
-                    })
-                {
-                    continue;
-                }
-                *command = RecordedCommand::CancellationBoundary {
-                    sequence: *sequence,
-                    call_kind: CancellationCallKind::Condition,
-                    original: Some(Box::new(command.clone())),
-                };
-            }
             return Ok(commands);
         }
         if !matches!(
@@ -965,7 +939,6 @@ impl CancellationHistory {
             request_index: events.len(),
             delivery_index: None,
             resolved_before_request: BTreeSet::new(),
-            latest_condition_sequences_before_request: BTreeMap::new(),
             failed_before_request: BTreeSet::new(),
             selected_before_request: BTreeSet::new(),
         };
@@ -1096,6 +1069,7 @@ impl CancellationHistory {
             return Ok(state);
         }
         let mut condition_occurrences = BTreeMap::new();
+        let mut last_openings = BTreeMap::new();
         for event in &events[..state.request_index] {
             if matches!(
                 event.event_type.as_str(),
@@ -1123,8 +1097,8 @@ impl CancellationHistory {
             else {
                 continue;
             };
-            // Groups deliver at their original authored span. Scalar condition
-            // delivery already names the pending physical sequence directly.
+            // Delete this in the first release after the one for Server 3.77.0:
+            // a group's condition that opened again is one member.
             if event.event_type == "ConditionWaitOpened"
                 && (event.payload["parallel_group_id"].is_string()
                     || event.payload["parallel_group_path"]
@@ -1133,9 +1107,7 @@ impl CancellationHistory {
             {
                 if let Some(occurrence) = event.payload["condition_wait_occurrence_id"].as_str() {
                     let authored = *condition_occurrences.entry(occurrence).or_insert(sequence);
-                    state
-                        .latest_condition_sequences_before_request
-                        .insert(authored, sequence);
+                    last_openings.insert(authored, sequence);
                 }
             }
             if matches!(
@@ -1173,6 +1145,11 @@ impl CancellationHistory {
                 }
             }
         }
+        for (member, last) in last_openings {
+            if !state.resolved_before_request.contains(&last) {
+                state.resolved_before_request.remove(&member);
+            }
+        }
         if let Some(delivery) = &state.delivery {
             let (base, span) = delivery.range();
             if !state.range_eligible(base, span) {
@@ -1188,13 +1165,8 @@ impl CancellationHistory {
         (1..=1000).contains(&span)
             && sequence > 0
             && sequence <= MAX_SEQUENCE - span
-            && !(sequence..sequence + span).all(|sequence| {
-                let latest = self
-                    .latest_condition_sequences_before_request
-                    .get(&sequence)
-                    .unwrap_or(&sequence);
-                self.resolved_before_request.contains(latest)
-            })
+            && !(sequence..sequence + span)
+                .all(|sequence| self.resolved_before_request.contains(&sequence))
             && !(sequence..sequence + span)
                 .any(|sequence| self.failed_before_request.contains(&sequence))
             && !self.selected_before_request.contains(&(sequence, span))
@@ -1210,9 +1182,7 @@ impl WorkflowState {
     fn next_cancellation_sequence(&self) -> Result<u64> {
         self.recorded_commands.get(self.command_cursor).map_or_else(
             || {
-                self.max_recorded_sequence()
-                    .checked_add(self.commands.len() as u64)
-                    .and_then(|sequence| sequence.checked_add(1))
+                self.next_sequence()
                     .filter(|sequence| *sequence < MAX_SEQUENCE)
                     .ok_or_else(|| invalid("authored cancellation sequence overflowed"))
             },
@@ -1841,12 +1811,7 @@ impl Client {
                 };
                 let mut claim = CooperativeWorkflowTask {
                     task,
-                    ordered_condition_claim: condition_input_order::read_claim(&value["task"])
-                        .map_err(|_| {
-                            invalid(
-                                "cooperative poll returned an invalid condition admission snapshot",
-                            )
-                        })?,
+                    times: replay_clock::TaskTimes::read(&value["task"]),
                     cancellation_request,
                     sticky_snapshot: None,
                     verified_payloads,
@@ -2562,7 +2527,6 @@ impl Worker {
         if response.outcome.should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
-        self.observe_workflow_poll_capabilities(response.server_capabilities.as_ref());
         let Some(claim) = response.task else {
             return Ok(ManagedPollOutcome::Idle);
         };
@@ -2729,7 +2693,7 @@ impl Worker {
         registration: Option<&workflow_turn_replay::Registration>,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let mut worker = self.clone();
-        worker.ordered_condition_claim = claim.ordered_condition_claim.clone();
+        worker.task_times = claim.times;
         let mut verified_payloads = claim.verified_payloads.clone();
         let (owner, run_id) = cancellation_claim(&claim.task)?;
         if owner != self.worker_id {
@@ -2767,9 +2731,6 @@ impl Worker {
                 )?,
                 None => worker.execute_workflow_task_decision(task.clone())?,
             };
-            if decision.confirm_before_claim_boundary() {
-                return Ok(Some(decision));
-            }
             if let (None, Some(tracked)) = (observation, tracked.as_mut()) {
                 if let Some(prefix) = StagedScopePrefix::before_boundary(&decision, tracked) {
                     let history = prefix.checkpoint(&self.client, &task, tracked).await?;
@@ -3385,42 +3346,12 @@ impl WorkflowHandle {
 }
 
 #[cfg(test)]
-mod reopen_order_tests {
-    use super::*;
-
-    // #193 review: the next authored sequence follows the highest recorded
-    // sequence even when grouped reopens are consumed out of sequence order.
-    #[test]
-    fn next_sequence_follows_the_highest_recorded_sequence() {
-        let mut state = WorkflowState::new(
-            crate::one_sided_grouped_reopen_history(Vec::new()),
-            "rust-workers".to_string(),
-            crate::DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect("one-sided grouped reopen history");
-        let consumed = state
-            .recorded_commands
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(consumed, vec![1, 3, 2]);
-        state.command_cursor = state.recorded_commands.len();
-        assert_eq!(
-            state.next_cancellation_sequence().expect("next sequence"),
-            4
-        );
-    }
-}
-
-#[cfg(test)]
 mod scope_prefix_tests {
     use super::*;
 
     fn decision(commands: Vec<Value>, opening_sequence: u64) -> WorkflowTaskDecision {
         WorkflowTaskDecision {
             commands,
-            condition_resolution_confirmation: None,
             message_stream_cursors: Vec::new(),
             message_stream_waits: Vec::new(),
             cancellation_delivery: None,
@@ -3454,7 +3385,6 @@ mod scope_prefix_tests {
         for command in [
             json!({"type":"open_signal_wait","signal_name":"go"}),
             json!({"type":"open_condition_wait"}),
-            json!({"type":"record_local_activity"}),
             json!({"type":"request_scope_cancellation","scope_id":"s"}),
             json!({"type":"cancel_selection_operation"}),
             json!({"type":"signal_external_workflow"}),

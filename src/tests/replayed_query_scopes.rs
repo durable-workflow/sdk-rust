@@ -263,7 +263,7 @@ fn update_task(mut history: Vec<Value>) -> WorkflowTask {
     history.push(json!({
         "id": "01m47mzw00000000000000update",
         "sequence": 6,
-        "event_type": "UpdateAccepted",
+        "event_type": "UpdateApplied",
         "namespace": "sdk-root-scopes",
         "payload": {
             "update_id": "update-one",
@@ -272,10 +272,7 @@ fn update_task(mut history: Vec<Value>) -> WorkflowTask {
         },
         "recorded_at": "2026-10-04T00:00:01.123456Z",
     }));
-    let mut task = workflow_task(history);
-    task.workflow_update_id = Some("update-one".into());
-    task.update_name = Some("waiting_in".into());
-    task
+    workflow_task(history)
 }
 
 #[test]

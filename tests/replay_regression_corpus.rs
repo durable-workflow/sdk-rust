@@ -68,6 +68,8 @@ mod cancelled_groups;
 
 #[path = "replay_regression_corpus/clock_of_every_step.rs"]
 mod clock_of_every_step;
+#[path = "replay_regression_corpus/condition_waits.rs"]
+mod condition_waits;
 #[path = "replay_regression_corpus/error_text.rs"]
 mod error_text;
 #[path = "replay_regression_corpus/refused_race.rs"]
@@ -77,9 +79,6 @@ mod signal_clock;
 
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
-
-#[path = "replay_regression_corpus/sticky_signal_sequence.rs"]
-mod sticky_signal_sequence;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TypedReplayContract {
@@ -659,11 +658,11 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == refused_race::WORKFLOW_TYPE {
         return refused_race::execute(fixture);
     }
+    if workflow_type == condition_waits::WORKFLOW_TYPE {
+        return condition_waits::execute(fixture);
+    }
     if workflow_type == selection_pairs::WORKFLOW_TYPE {
         return selection_pairs::execute(fixture);
-    }
-    if workflow_type == sticky_signal_sequence::WORKFLOW_TYPE {
-        return sticky_signal_sequence::execute(fixture).await;
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
         || workflow_type == update_validation::SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE
@@ -690,13 +689,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.memo-signed-zero"
             | "corpus.search-attribute-type-mismatch"
             | "corpus.condition-search"
-            | "corpus.recorded-ordered-condition"
-            | "corpus.condition-search-adjacent"
             | "corpus.grouped-condition-reopen"
-            | "corpus.grouped-condition-timed-reopen"
-            | "corpus.selected-condition-timed-reopen"
-            | "corpus.two-member-condition-group"
-            | "corpus.timer-separated-condition-group"
             | "corpus.durable-selection"
             | "corpus.durable-selection-portable-affinity"
             | "corpus.selection-cancel-request"
@@ -727,7 +720,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.signal-external-applied-value"
             | typed_signals::WORKFLOW
             | typed_children::WORKFLOW
-            | "corpus.next-signal"
             | "corpus.wait-signal"
             | "corpus.decided-race"
             | "corpus.condition-immediate"
@@ -1112,78 +1104,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 ]))
             });
         }
-        "corpus.timer-separated-condition-group" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let votes = ctx.clone();
-                let approvals = ctx.clone();
-                ctx.parallel(vec![
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(votes.signals("vote")?.len() >= 2),
-                    ),
-                    ParallelOperation::timer(Duration::from_secs(5)),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(!approvals.signals("approve")?.is_empty()),
-                    ),
-                ])
-                .await?;
-                Ok(json!("both"))
-            });
-        }
-        "corpus.two-member-condition-group" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let votes = ctx.clone();
-                let approvals = ctx.clone();
-                ctx.parallel(vec![
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(votes.signals("vote")?.len() >= 2),
-                    ),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(!approvals.signals("approve")?.is_empty()),
-                    ),
-                ])
-                .await?;
-                Ok(json!("both"))
-            });
-        }
-        "corpus.selected-condition-timed-reopen" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.select_keyed(vec![
-                    ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-                    (
-                        "votes",
-                        ParallelOperation::condition(
-                            ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                                .timeout(Duration::from_secs(30)),
-                            || Ok(false),
-                        ),
-                    ),
-                ])
-                .await?;
-                Ok(Value::Null)
-            });
-        }
-        "corpus.grouped-condition-timed-reopen" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(300)),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                            .timeout(Duration::from_secs(30)),
-                        || Ok(false),
-                    ),
-                ])
-                .await?;
-                Ok(Value::Null)
-            });
-        }
         "corpus.grouped-condition-reopen" => {
             worker.register_workflow(workflow_type, |ctx, _| async move {
                 ctx.parallel(vec![
@@ -1491,18 +1411,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 Ok(json!("unreachable"))
             });
         }
-        "corpus.recorded-ordered-condition" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let outcome = ctx
-                    .wait_condition(
-                        ConditionWaitOptions::new("approval", "approval-v1")
-                            .timeout(Duration::from_secs(2)),
-                        || Ok(false),
-                    )
-                    .await?;
-                Ok(json!(outcome == ConditionWaitResult::Satisfied))
-            });
-        }
         "corpus.condition-immediate" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 let wait = |key: &'static str, signal: &'static str| {
@@ -1560,13 +1468,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 Ok(json!(winners))
             });
         }
-        "corpus.next-signal" => {
-            worker.register_workflow(workflow_type, |ctx, _input| async move {
-                let first = ctx.next_signal("vote").await?;
-                let second = ctx.next_signal("vote").await?;
-                Ok(json!({"votes": [first, second]}))
-            });
-        }
         "corpus.condition-search" => {
             worker.register_workflow(workflow_type, move |ctx, _input| async move {
                 let predicate_ctx = ctx.clone();
@@ -1587,41 +1488,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                         .bool("NeedsAttention", outcome.is_timed_out())?,
                 )?;
                 Ok(json!({"status": status}))
-            });
-        }
-        "corpus.condition-search-adjacent" => {
-            worker.register_workflow(workflow_type, move |ctx, _input| async move {
-                let mut outcomes = Vec::new();
-                for occurrence in 0..2 {
-                    let predicate_ctx = ctx.clone();
-                    outcomes.push(
-                        ctx.wait_condition(
-                            ConditionWaitOptions::new("approval", "sha256:corpus-approval-v1")
-                                .timeout(Duration::from_secs(30)),
-                            move || {
-                                Ok(
-                                    occurrence == 0
-                                        && !predicate_ctx.signals("approve")?.is_empty(),
-                                )
-                            },
-                        )
-                        .await?,
-                    );
-                }
-                let status = if outcomes
-                    .first()
-                    .is_some_and(|outcome| outcome.is_satisfied())
-                {
-                    "approved"
-                } else {
-                    "approval_timed_out"
-                };
-                ctx.upsert_search_attributes(
-                    SearchAttributeUpdate::new()
-                        .keyword("OrderStatus", status)?
-                        .bool("NeedsAttention", status != "approved")?,
-                )?;
-                Ok(json!({"status": status, "waits": outcomes}))
             });
         }
         "corpus.durable-selection"
@@ -2457,24 +2323,6 @@ async fn workflow_stream_task_identity_is_stable_across_cold_worker_redelivery()
         .await
         .expect("replacement ordinary task delivery");
     assert_eq!(first, restarted);
-}
-
-#[tokio::test]
-async fn adjacent_condition_wait_occurrences_are_deterministic_across_cold_workers() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay-regressions/condition-wait-occurrence-adjacent-cold-replay-avro.json");
-    let fixture: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path).expect("read checked-in condition replay fixture"),
-    )
-    .expect("parse checked-in condition replay fixture");
-    let first = execute_fixture(&fixture)
-        .await
-        .expect("first condition replay fixture must execute");
-    let second = execute_fixture(&fixture)
-        .await
-        .expect("cold condition replay fixture must execute");
-
-    assert_eq!(first, second);
 }
 
 #[tokio::test]

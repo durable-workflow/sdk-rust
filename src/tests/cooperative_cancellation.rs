@@ -679,14 +679,6 @@ fn cancellation_remaining_parallel_reads_no_time_recorded_with_the_answer() {
     history.push(event("ConditionWaitOpened", condition.clone()));
     history.push(remaining_event(
         "ConditionWaitSatisfied",
-        condition.clone(),
-        "2026-10-01T00:00:12Z",
-    ));
-    condition["sequence"] = json!(4);
-    condition["condition_wait_id"] = json!("condition-4");
-    history.push(event("ConditionWaitOpened", condition.clone()));
-    history.push(remaining_event(
-        "ConditionWaitSatisfied",
         condition,
         "2026-10-01T00:00:25Z",
     ));
@@ -2104,10 +2096,6 @@ fn cooperative_replay_consumes_reopened_condition_once_at_its_physical_delivery(
             panic!("reopened condition must receive canonical cancellation")
         };
         assert_eq!(cancellation.delivery.sequence, 2);
-        assert_eq!(
-            ctx.state.lock().unwrap().condition_wait_occurrence_counter,
-            1
-        );
         ctx.ensure_history_consumed().unwrap();
         assert!(ctx.take_commands().unwrap().is_empty());
     }
@@ -2213,10 +2201,6 @@ fn cooperative_replay_keeps_adjacent_condition_occurrences_and_cleanup_scopes_se
         second.as_mut().poll(&mut cx),
         Poll::Ready(Err(Error::CooperativeCancellationRequested(_)))
     ));
-    assert_eq!(
-        ctx.state.lock().unwrap().condition_wait_occurrence_counter,
-        2
-    );
     ctx.ensure_history_consumed().unwrap();
 }
 

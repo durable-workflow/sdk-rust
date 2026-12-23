@@ -29,7 +29,7 @@ fn long_max() -> AvroValue {
 }
 
 #[test]
-fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
+fn an_update_with_unreadable_arguments_is_refused_without_poisoning_later_tasks() {
     let fixture = fixture();
     let update_id = fixture["input"]["bad_input_update"].as_str().unwrap();
     let expected = &fixture["expected"]["claimed_input"];
@@ -45,20 +45,20 @@ fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
         json!({"codec":"synthetic-unsupported", "blob":"AA=="}),
         encode_typed_envelope(&AvroValue::Array(vec![long_max()]), DEFAULT_CODEC).unwrap(),
     ] {
-        let accepted = update_event(
-            "UpdateAccepted",
+        let applied = update_event(
+            "UpdateApplied",
             4,
             json!({
                 "update_id": update_id, "update_name":"record", "arguments":arguments,
             }),
         );
-        let mut task = workflow_task(WORKFLOW, vec![accepted.clone()], DEFAULT_CODEC);
-        task.workflow_update_id = Some(update_id.to_owned());
+        let task = workflow_task(WORKFLOW, vec![applied.clone()], DEFAULT_CODEC);
         let commands = worker.execute_workflow_task(task).unwrap();
         assert_eq!(
-            commands,
-            [update_replay::argument_decode_failure(update_id)]
+            commands[0],
+            update_replay::argument_decode_failure(update_id)
         );
+        assert_eq!(commands[1]["type"], "complete_workflow");
         assert_eq!(commands[0]["type"], expected["command"]);
         assert_eq!(commands[0]["exception_type"], expected["exception_type"]);
 
@@ -70,7 +70,7 @@ fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
                 "exception_type":"update_argument_decode_failed",
             }),
         );
-        let ordinary_task = workflow_task(WORKFLOW, vec![accepted, failed], DEFAULT_CODEC);
+        let ordinary_task = workflow_task(WORKFLOW, vec![applied, failed], DEFAULT_CODEC);
         let commands = worker.execute_workflow_task(ordinary_task).unwrap();
         assert_eq!(commands[0]["type"], "complete_workflow");
         assert_eq!(
@@ -84,7 +84,7 @@ fn a_claimed_update_refuses_bad_arguments_without_poisoning_later_tasks() {
 fn replay_keeps_the_readable_arguments_of_an_application_update_failure() {
     let events = vec![
         update_event(
-            "UpdateAccepted",
+            "UpdateApplied",
             4,
             json!({
                 "update_id":"application-failure", "update_name":"record",
@@ -109,28 +109,48 @@ fn replay_keeps_the_readable_arguments_of_an_application_update_failure() {
 }
 
 #[test]
-fn claimed_update_handler_sees_signals_recorded_after_admission() {
-    let update_id = "claimed-update";
-    let arguments = encode_typed_envelope(&AvroValue::Array(vec![]), DEFAULT_CODEC).unwrap();
-    let signal = encode_typed_envelope(
-        &AvroValue::Array(vec![AvroValue::String("after admission".into())]),
-        DEFAULT_CODEC,
-    )
-    .unwrap();
+fn an_update_handler_sees_the_signals_applied_before_its_update() {
+    let empty = encode_typed_envelope(&AvroValue::Array(vec![]), DEFAULT_CODEC).unwrap();
+    let signal = |text: &str| {
+        encode_typed_envelope(
+            &AvroValue::Array(vec![AvroValue::String(text.into())]),
+            DEFAULT_CODEC,
+        )
+        .unwrap()
+    };
     let events = vec![
         update_event(
-            "UpdateAccepted",
+            "SignalReceived",
             4,
-            json!({"update_id":update_id, "update_name":"record", "arguments":arguments}),
+            json!({"signal_id":"first", "signal_name":"changed", "arguments":signal("before")}),
+        ),
+        update_event(
+            "UpdateAccepted",
+            5,
+            json!({"update_id":"update", "update_name":"record", "arguments":empty}),
         ),
         update_event(
             "SignalReceived",
-            5,
-            json!({"signal_id":"later-signal", "signal_name":"changed", "arguments":signal}),
+            6,
+            json!({"signal_id":"second", "signal_name":"changed", "arguments":signal("after")}),
+        ),
+        update_event(
+            "SignalApplied",
+            7,
+            json!({"signal_id":"first", "signal_name":"changed"}),
+        ),
+        update_event(
+            "UpdateApplied",
+            8,
+            json!({"update_id":"update", "update_name":"record", "arguments":empty}),
+        ),
+        update_event(
+            "SignalApplied",
+            9,
+            json!({"signal_id":"second", "signal_name":"changed"}),
         ),
     ];
-    let mut task = workflow_task(WORKFLOW, events, DEFAULT_CODEC);
-    task.workflow_update_id = Some(update_id.into());
+    let task = workflow_task(WORKFLOW, events, DEFAULT_CODEC);
     let mut worker = test_worker();
     worker.register_update(WORKFLOW, "record", |context, _| async move {
         Ok(json!(context.signals("changed")))
@@ -143,7 +163,7 @@ fn claimed_update_handler_sees_signals_recorded_after_admission() {
             .unwrap()
             .into_json()
             .unwrap(),
-        json!([["after admission"]])
+        json!([["before"]])
     );
 }
 

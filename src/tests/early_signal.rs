@@ -51,7 +51,8 @@ fn wait_opened(position: u64, sequence: u64, task: &str) -> HistoryEvent {
 }
 
 fn taken(position: u64, sequence: u64, id: &str) -> HistoryEvent {
-    let result = json!({"codec": "avro", "blob": encode_fixture(crate::early_signal::record(id))});
+    let result =
+        json!({"codec": "avro", "blob": encode_fixture(crate::applied_messages::take_record(id))});
     event(
         position,
         "SideEffectRecorded",
@@ -79,17 +80,6 @@ fn returns(ctx: &WorkflowContext, id: &str) {
     }
 }
 
-pub(super) fn resumed_by(ctx: &WorkflowContext, id: &str, position: u64) {
-    ctx.state.lock().unwrap().resume_signal = Some(ResumeSignal {
-        signal_name: "go".into(),
-        arguments: SignalArguments {
-            values: vec![AvroValue::String(id.into())],
-            history_sequence: Some(position),
-        },
-        wait_id: None,
-    });
-}
-
 fn records(ctx: &WorkflowContext) -> Vec<String> {
     ctx.take_commands()
         .unwrap()
@@ -99,7 +89,9 @@ fn records(ctx: &WorkflowContext) -> Vec<String> {
                 return command["type"].as_str().unwrap().to_owned();
             }
             let value = decode_wire_avro_value(&command["result"], DEFAULT_CODEC).unwrap();
-            crate::early_signal::taken_id(&value).unwrap().to_owned()
+            crate::applied_messages::taken_id(&value)
+                .unwrap()
+                .to_owned()
         })
         .collect()
 }
@@ -120,8 +112,8 @@ fn signals_come_in_the_order_the_run_received_them() {
         applied(3, "a", "t1"),
         received(4, "c"),
         applied(5, "b", "t2"),
+        applied(6, "c", "t3"),
     ]);
-    resumed_by(&ctx, "c", 4);
     returns(&ctx, "a");
     returns(&ctx, "b");
     returns(&ctx, "c");
@@ -148,19 +140,6 @@ fn replay_returns_the_recorded_signal() {
     returns(&ctx, "a");
     assert!(wait(&ctx).is_pending());
     assert_eq!(records(&ctx), Vec::<String>::new());
-}
-
-#[test]
-fn a_run_of_an_earlier_release_that_recorded_nothing_goes_on() {
-    // The first event has the position that the step has as its number.
-    let ctx = workflow_context(vec![
-        event(1, "WorkflowStarted", "", json!({})),
-        received(2, "a"),
-        applied(3, "a", "t1"),
-        step(4, 1, "t1"),
-    ]);
-    returns(&ctx, "a");
-    assert_eq!(ctx.state.lock().unwrap().command_cursor, 0);
 }
 
 #[test]
@@ -197,17 +176,6 @@ fn a_wait_that_an_earlier_release_opened_stays_as_recorded() {
     // The skipped signal is older than the returned one. It doesn't come back.
     assert!(wait(&answered).is_pending());
     assert_eq!(records(&answered), ["open_signal_wait"]);
-}
-
-#[test]
-fn a_closed_run_of_an_earlier_release_replays_without_a_new_step() {
-    let ctx = workflow_context(vec![
-        received(1, "a"),
-        applied(2, "a", "t1"),
-        event(3, "WorkflowCompleted", "t1", json!({})),
-    ]);
-    returns(&ctx, "a");
-    assert_eq!(records(&ctx), Vec::<String>::new());
 }
 
 #[test]

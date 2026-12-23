@@ -282,7 +282,6 @@ fn child_context() -> WorkflowContext {
                 Some("run-parent".to_string()),
                 "parent-workers".to_string(),
                 DEFAULT_CODEC.to_string(),
-                None,
             )
             .expect("workflow state"),
         )),

@@ -133,7 +133,7 @@ async fn replay(
     observation["history_refresh_page_token"] = json!("page");
     let claim = CooperativeWorkflowTask {
         task,
-        ordered_condition_claim: Default::default(),
+        times: Default::default(),
         cancellation_request: Some(CancellationRequest::from_observation(&observation).unwrap()),
         sticky_snapshot: None,
         verified_payloads: Default::default(),

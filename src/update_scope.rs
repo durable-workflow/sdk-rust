@@ -9,7 +9,7 @@ use crate::{
     json, Error, HistoryEvent, QueryContext, QueryTaskExecutionFailure, Result, Value,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -209,35 +209,27 @@ impl QueryContext {
     }
 }
 
-/// Sequences of `ScopeCancellationRequested` steps an update handler made:
-/// each shares its workflow task with an `UpdateApplied` or
-/// `UpdateCompleted` event. Workflow code never authors them, so replay
-/// leaves them out of its recorded commands.
+/// Sequences of `ScopeCancellationRequested` steps an update handler made: the
+/// answer to its update follows in the same workflow task. Workflow code never
+/// authors them, so replay leaves them out of its recorded commands.
 pub(crate) fn update_request_sequences(events: &[HistoryEvent]) -> BTreeSet<u64> {
-    let task = |event: &HistoryEvent| {
-        event
-            .raw
-            .get("workflow_task_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-    };
-    let update_tasks: BTreeSet<String> = events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "UpdateApplied" | "UpdateCompleted"
-            )
-        })
-        .filter_map(task)
-        .collect();
-    events
-        .iter()
-        .filter(|event| event.event_type == "ScopeCancellationRequested")
-        .filter(|event| task(event).is_some_and(|id| update_tasks.contains(&id)))
-        .filter_map(|event| event.payload["sequence"].as_u64())
-        .collect()
+    let mut requested: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    let mut sequences = BTreeSet::new();
+    for event in events {
+        let task = event.raw.get("workflow_task_id").and_then(Value::as_str);
+        let Some(task) = task.filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        match event.event_type.as_str() {
+            "ScopeCancellationRequested" => requested
+                .entry(task)
+                .or_default()
+                .extend(event.payload["sequence"].as_u64()),
+            "UpdateCompleted" => sequences.extend(requested.remove(task).unwrap_or_default()),
+            _ => {}
+        }
+    }
+    sequences
 }
 
 #[cfg(test)]

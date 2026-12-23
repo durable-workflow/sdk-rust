@@ -385,29 +385,6 @@ impl ScopeReplay {
         })
     }
 
-    /// Whether a committed scope delivery froze this signal wait (Server
-    /// #1808). A signal applied to it afterwards is the one the fence kept as
-    /// the wait's outcome; the wait itself returned the scope's cancellation.
-    pub(super) fn keeps_signal_wait(&self, wait_id: &str) -> bool {
-        self.canonical.deliveries.values().any(|delivery| {
-            let Some(prepared) = self.canonical.preparations.get(delivery.context.scope_id())
-            else {
-                return false;
-            };
-            let payload = &prepared.event.payload;
-            std::iter::once(payload)
-                .chain(
-                    payload["descendant_members"]
-                        .as_array()
-                        .into_iter()
-                        .flatten(),
-                )
-                .filter_map(|projection| projection["wait_members"].as_array())
-                .flatten()
-                .any(|member| member["kind"] == "signal" && member["wait_id"] == wait_id)
-        })
-    }
-
     pub(super) fn consumed_delivery_for_scope(&self, scope: &str) -> Option<&ScopeBoundary> {
         self.canonical.deliveries.values().find(|delivery| {
             self.consumed.contains(&delivery.boundary.sequence)
@@ -535,12 +512,12 @@ impl WorkflowState {
                     matches!(descriptor.operation, ParallelOperation::Condition { .. })
                 })
                 .count() as u64;
-            self.condition_wait_occurrence_counter = self
-                .condition_wait_occurrence_counter
-                .checked_add(conditions)
-                .ok_or_else(|| {
-                    invalid(sequence, "scoped condition occurrence counter overflowed")
-                })?;
+            self.condition_calls =
+                self.condition_calls
+                    .checked_add(conditions)
+                    .ok_or_else(|| {
+                        invalid(sequence, "scoped condition occurrence counter overflowed")
+                    })?;
             self.recorded_commands.splice(index..=index, original);
             return self
                 .replay_scope_cancellation_at(index, CancellationCallKind::Parallel)
@@ -895,7 +872,7 @@ impl WorkflowState {
                     && durable_event_sequence(event)
                         .is_some_and(|sequence| range.contains(&sequence))
             });
-            match recorded_selection_member_outcome(self, handle) {
+            match recorded_selection_member_outcome(self, handle, &BTreeMap::new()) {
                 Ok(Some(_)) => return Ok(false),
                 Err(error) if workflow_task_integrity_error(&error) => return Err(error),
                 Err(_) if !fenced => return Ok(false),
@@ -1100,9 +1077,7 @@ impl WorkflowState {
     }
 
     fn next_scope_cancellation_sequence(&self) -> Result<u64> {
-        self.max_recorded_sequence()
-            .checked_add(self.commands.len() as u64)
-            .and_then(|sequence| sequence.checked_add(1))
+        self.next_sequence()
             .filter(|sequence| *sequence < i64::MAX as u64)
             .ok_or_else(|| invalid(0, "scope cancellation authored sequence overflowed"))
     }
@@ -1423,63 +1398,4 @@ fn scoped_group_end(
             .skip(index)
             .take_while(|command| owned(command))
             .count()
-}
-
-#[cfg(test)]
-mod reopen_order_tests {
-    use super::*;
-
-    // #193 review: the next authored sequence follows the highest recorded
-    // sequence even when grouped reopens are consumed out of sequence order.
-    #[test]
-    fn next_sequence_follows_the_highest_recorded_sequence() {
-        let mut state = WorkflowState::new(
-            crate::one_sided_grouped_reopen_history(Vec::new()),
-            "rust-workers".to_string(),
-            crate::DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect("one-sided grouped reopen history");
-        let consumed = state
-            .recorded_commands
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(consumed, vec![1, 3, 2]);
-        state.command_cursor = state.recorded_commands.len();
-        assert_eq!(
-            state
-                .next_scope_cancellation_sequence()
-                .expect("next sequence"),
-            4
-        );
-    }
-
-    // #194: with a one-sided reopen consumed as a1, a2, b1, a pending scope
-    // cancellation selects the originals a1 and b1 by sequence and moves past
-    // all three of the group's commands.
-    #[test]
-    fn scoped_group_selection_follows_sequence_not_position() {
-        let state = WorkflowState::new(
-            crate::one_sided_grouped_reopen_history(Vec::new()),
-            "rust-workers".to_string(),
-            crate::DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect("one-sided grouped reopen history");
-        let originals = scoped_group_originals(&state.recorded_commands, 1, 2)
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(originals, vec![1, 2]);
-        assert_eq!(
-            scoped_group_end(&state.recorded_commands, 0, 1, 2, "parallel-calls:1:2"),
-            3
-        );
-        // A command of another group ends the scoped group's commands.
-        assert_eq!(
-            scoped_group_end(&state.recorded_commands, 0, 1, 2, "parallel-calls:9:2"),
-            1
-        );
-    }
 }

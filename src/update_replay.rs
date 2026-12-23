@@ -1,7 +1,7 @@
 use crate::{
-    decode_task_avro_arguments, durable_event_sequence, history_signal_events, json, replay_clock,
-    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result, UpdateHandler, Value,
-    WorkflowTask,
+    applied_messages, decode_task_avro_arguments, durable_event_sequence, history_signal_events,
+    json, replay_clock, value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result,
+    UpdateHandler, Value, WorkflowTask,
 };
 use futures_util::task::noop_waker_ref;
 use std::{
@@ -11,12 +11,6 @@ use std::{
 };
 
 pub(super) const ARGUMENT_DECODE_FAILED: &str = "update_argument_decode_failed";
-
-pub(super) fn claimed_id(task: &WorkflowTask) -> Option<&str> {
-    task.workflow_update_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-}
 
 pub(super) fn event_id(event: &HistoryEvent) -> Option<&str> {
     event.payload["update_id"]
@@ -29,36 +23,53 @@ pub(super) enum SettledArguments {
     Succeeded,
     DecodeRefused,
     ProtectedFailure,
+    /// No worker has answered the update yet.
+    Unanswered,
 }
 
 pub(super) fn settled_arguments(events: &[HistoryEvent]) -> HashMap<String, SettledArguments> {
-    events
-        .iter()
-        .filter(|event| event.event_type == "UpdateCompleted")
-        .filter_map(|event| {
-            let id = event_id(event)?;
-            let exception_type = &event.payload["exception_type"];
-            let disposition = if event.payload["failure_id"].is_null() {
-                SettledArguments::Succeeded
-            } else if exception_type == ARGUMENT_DECODE_FAILED {
-                SettledArguments::DecodeRefused
-            } else if exception_type.is_null()
-                && event.payload["exception_class"] == "ProtectedUpdateFailed"
-            {
-                SettledArguments::ProtectedFailure
-            } else {
-                return None;
-            };
-            Some((id.to_owned(), disposition))
-        })
-        .collect()
+    let mut settled = HashMap::new();
+    for event in events {
+        let Some(id) = event_id(event) else { continue };
+        match event.event_type.as_str() {
+            "UpdateAccepted" | "UpdateApplied" => {
+                settled
+                    .entry(id.to_owned())
+                    .or_insert(SettledArguments::Unanswered);
+            }
+            "UpdateCompleted" => {
+                match answered_arguments(&event.payload) {
+                    Some(arguments) => settled.insert(id.to_owned(), arguments),
+                    None => settled.remove(id),
+                };
+            }
+            _ => {}
+        }
+    }
+    settled
+}
+
+fn answered_arguments(answer: &Value) -> Option<SettledArguments> {
+    let exception_type = &answer["exception_type"];
+    if answer["failure_id"].is_null() {
+        Some(SettledArguments::Succeeded)
+    } else if exception_type == ARGUMENT_DECODE_FAILED {
+        Some(SettledArguments::DecodeRefused)
+    } else if exception_type.is_null() && answer["exception_class"] == "ProtectedUpdateFailed" {
+        Some(SettledArguments::ProtectedFailure)
+    } else {
+        None
+    }
 }
 
 pub(super) fn accepted_argument_disposition(
     event: &HistoryEvent,
     settled: &HashMap<String, SettledArguments>,
 ) -> Option<SettledArguments> {
-    if event.event_type == "UpdateAccepted" {
+    if matches!(
+        event.event_type.as_str(),
+        "UpdateAccepted" | "UpdateApplied"
+    ) {
         return event_id(event).and_then(|id| settled.get(id).copied());
     }
     None
@@ -81,11 +92,8 @@ pub(super) fn require_committed_payload(
     Ok(())
 }
 
-pub(super) fn payload_error(claimed: Option<&str>, event: &HistoryEvent, error: Error) -> Error {
+pub(super) fn payload_error(event: &HistoryEvent, error: Error) -> Error {
     match event.event_type.as_str() {
-        "UpdateAccepted" if claimed.is_some_and(|id| event_id(event) == Some(id)) => {
-            Error::UpdateArgumentDecode
-        }
         "UpdateAccepted" | "UpdateApplied" | "UpdateCompleted" => replay_fault(event),
         _ => error,
     }
@@ -132,7 +140,17 @@ pub(super) fn context(
     let workflow_input_avro_value =
         decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
     let workflow_input = workflow_input_avro_value.clone().into_json()?;
-    let signal_events = history_signal_events(history, None, &task.payload_codec)?;
+    let unapplied = applied_messages::unapplied(history);
+    let applied: Vec<HistoryEvent> = history
+        .iter()
+        .filter(|event| {
+            event.payload["signal_id"]
+                .as_str()
+                .is_none_or(|id| !unapplied.contains(id))
+        })
+        .cloned()
+        .collect();
+    let signal_events = history_signal_events(&applied, None, &task.payload_codec)?;
     Ok(QueryContext {
         workflow_id: task.workflow_id.clone(),
         run_id: task.run_id.clone(),

@@ -30,7 +30,6 @@ fn context(history: Vec<HistoryEvent>) -> WorkflowContext {
                 Some("run-one".into()),
                 "queue".into(),
                 DEFAULT_CODEC.into(),
-                None,
                 true,
             )
             .unwrap(),
@@ -141,22 +140,17 @@ fn cancellation_scope_authoring_prefix_does_not_enter_body_and_keeps_sequence() 
 }
 
 #[test]
-fn cancellation_scope_authoring_changed_parent_shield_or_position_cannot_enter_body() {
-    for (parent, shield, sequence) in [("root", true, 1), ("root", false, 2)] {
-        let ctx = context(vec![
-            started(),
-            opening(sequence, "outer", parent, shield, 2),
-        ]);
-        let mut scope = Box::pin(ctx.cancellation_scope(false, |_| async move {
-            panic!("changed opening cannot enter body");
-            #[allow(unreachable_code)]
-            Ok(())
-        }));
-        assert!(
-            matches!(poll(&mut scope), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
-            if f.reason == "cancellation_scope_opening_changed")
-        );
-    }
+fn cancellation_scope_authoring_changed_parent_or_shield_cannot_enter_body() {
+    let ctx = context(vec![started(), opening(1, "outer", "root", true, 2)]);
+    let mut scope = Box::pin(ctx.cancellation_scope(false, |_| async move {
+        panic!("changed opening cannot enter body");
+        #[allow(unreachable_code)]
+        Ok(())
+    }));
+    assert!(
+        matches!(poll(&mut scope), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
+        if f.reason == "cancellation_scope_opening_changed")
+    );
     let ctx = context(vec![
         started(),
         opening(1, "outer", "root", false, 2),
@@ -292,10 +286,6 @@ fn cancellation_scope_authoring_admits_waits() {
     assert_eq!(wire[1]["timeout_seconds"], 60);
     for command in &wire {
         assert_eq!(command["cancellation_scope_id"], "outer");
-        // A scoped wait never uses the task-start resolution clock.
-        assert!(command
-            .get(crate::replay_clock::resolution::POLICY_FIELD)
-            .is_none());
     }
 }
 

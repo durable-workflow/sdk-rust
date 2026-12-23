@@ -37,11 +37,6 @@ impl WorkflowTask {
             history_budget_pressure: None,
             next_history_page_token: None,
             workflow_task_attempt: 1,
-            workflow_signal_id: None,
-            signal_name: None,
-            signal_arguments: None,
-            workflow_update_id: None,
-            update_name: None,
             lease_owner: None,
         }
     }

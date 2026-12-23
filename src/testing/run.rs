@@ -141,7 +141,7 @@ impl<'a> Run<'a> {
             "started_at": timestamp(started), "source": "run_started_at",
         }))?;
         let mut worker = env.worker.clone();
-        worker.ordered_condition_claim.replay_entry = history.replay_entry();
+        worker.task_times.run_started_at = history.replay_entry();
         let mut run = Self {
             env,
             history,

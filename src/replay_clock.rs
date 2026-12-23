@@ -16,9 +16,8 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-pub(super) mod resolution;
-
 /// The version marker that 6.16 recorded at the first time read after a signal.
+/// Delete it in the first release after the one for Server 3.77.0.
 const SIGNAL_CLOCK: &str = "durable-workflow:signal-clock";
 const ENTRY_SCHEMA: &str = "durable-workflow.worker-replay-clock/v1";
 
@@ -98,6 +97,23 @@ fn recorded_time(event: &HistoryEvent) -> Option<Timestamp> {
     )
 }
 
+/// The times that a workflow task names.
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct TaskTimes {
+    pub(super) run_started_at: Option<Timestamp>,
+    /// When the Server handed out the task.
+    pub(super) started_at: Option<Timestamp>,
+}
+
+impl TaskTimes {
+    pub(super) fn read(task: &Value) -> Self {
+        Self {
+            run_started_at: entry(task),
+            started_at: parse(task.get("started_at")),
+        }
+    }
+}
+
 /// The start of the run as the workflow task names it (`WorkerReplayClock` v1).
 pub(super) fn entry(task: &Value) -> Option<Timestamp> {
     entry_for(
@@ -158,14 +174,14 @@ pub(super) struct Clock {
     /// The first result of each step.
     results: HashMap<u64, usize>,
     failures: BTreeSet<u64>,
-    /// When each condition became true, as its task saw it.
+    /// The start of the task that found each condition true.
     conditions: HashMap<u64, Timestamp>,
     selections: HashMap<String, usize>,
     cancellations: HashMap<(String, u64), usize>,
 }
 
 impl Clock {
-    pub(super) fn new(history: &[HistoryEvent], commands: &[RecordedCommand]) -> Self {
+    pub(super) fn new(history: &[HistoryEvent]) -> Self {
         let mut clock = Self {
             time: history
                 .iter()
@@ -178,7 +194,7 @@ impl Clock {
             group_signal: None,
             results: HashMap::new(),
             failures: BTreeSet::new(),
-            conditions: resolution::index(history),
+            conditions: HashMap::new(),
             selections: HashMap::new(),
             cancellations: HashMap::new(),
         };
@@ -193,6 +209,13 @@ impl Clock {
                 "ConditionWaitOpened" | "SignalWaitOpened" => {
                     if let (Some(wait), Some(sequence)) = (wait, sequence) {
                         waits.entry(wait).or_insert(sequence);
+                    }
+                }
+                "ConditionWaitSatisfied" => {
+                    if let Some((sequence, time)) =
+                        sequence.zip(parse(event.payload.get("resolved_at")))
+                    {
+                        clock.conditions.entry(sequence).or_insert(time);
                     }
                 }
                 "SelectionResolved" => {
@@ -225,34 +248,7 @@ impl Clock {
                 _ => {}
             }
         }
-        clock.follow_reopened_conditions(commands);
         clock
-    }
-
-    /// A condition in a group can have opened several waits. The last one ends it.
-    fn follow_reopened_conditions(&mut self, commands: &[RecordedCommand]) {
-        let mut first = HashMap::new();
-        for command in commands {
-            if let RecordedCommand::ConditionWait {
-                sequence,
-                occurrence_id,
-                parallel_group_path: Some(_),
-                ..
-            } = command
-            {
-                let original = *first.entry(occurrence_id).or_insert(*sequence);
-                if original != *sequence {
-                    match self.results.get(sequence).copied() {
-                        Some(index) => self.results.insert(original, index),
-                        None => self.results.remove(&original),
-                    };
-                    match self.conditions.get(sequence).copied() {
-                        Some(time) => self.conditions.insert(original, time),
-                        None => self.conditions.remove(&original),
-                    };
-                }
-            }
-        }
     }
 
     fn advance(&mut self, time: Option<Timestamp>) {
@@ -312,11 +308,25 @@ impl WorkflowState {
             .see_steps(&self.history_events, sequences, failed);
     }
 
-    pub(super) fn consume_replay_selection(&mut self, group: &str) {
+    /// The selection is decided: by a condition, or by another member.
+    pub(super) fn consume_replay_selection(&mut self, group: &str, decided_by: Option<u64>) {
         self.observation_pending = false;
-        self.replay_clock.group_signal = None;
-        let index = self.replay_clock.selections.get(group).copied();
-        self.replay_clock.see(&self.history_events, index);
+        let clock = &mut self.replay_clock;
+        clock.group_signal = None;
+        match decided_by.and_then(|sequence| clock.conditions.get(&sequence).copied()) {
+            Some(time) => clock.advance(Some(time)),
+            None => {
+                let index = clock.selections.get(group).copied();
+                clock.see(&self.history_events, index);
+            }
+        }
+    }
+
+    /// This task found the condition true.
+    pub(super) fn condition_became_true(&mut self, sequence: u64) {
+        if let Some(time) = self.task_started_at {
+            self.replay_clock.conditions.insert(sequence, time);
+        }
     }
 
     pub(super) fn consume_replay_receipt(&mut self, group: &str, sequence: u64) {
@@ -400,57 +410,6 @@ impl WorkflowState {
             })
     }
 
-    /// A recorded marked wait that this execution resolves satisfied
-    /// (server#1424 rules 2-4). The first task that runs past an implicitly
-    /// resolved wait confirms it, on a lease that may author the policy. A wait
-    /// that an earlier task already passed is never confirmed late.
-    pub(super) fn resolve_marked_condition(&mut self, sequence: u64, implicit: bool) {
-        let history = Arc::clone(&self.history_events);
-        let Some(opening) = resolution::opening(&history, sequence)
-            .filter(|opening| resolution::marked(&opening.payload))
-        else {
-            return;
-        };
-        if implicit {
-            let Some(wait) = opening.payload["condition_wait_id"]
-                .as_str()
-                .filter(|wait| !wait.is_empty())
-            else {
-                return;
-            };
-            let claim = &self.condition_resolution_claim;
-            if !claim.authoring || crate::condition_input_order::marked(&opening.payload) {
-                return;
-            }
-            if claim.probe {
-                self.condition_resolution_passed.insert(wait.to_owned());
-                return;
-            }
-            if !claim.confirmed_on_claim(wait) && self.condition_resolution_passed.contains(wait) {
-                return;
-            }
-            claim.remember_confirmation(wait);
-            self.condition_resolution_confirmation = Some(wait.to_owned());
-        }
-        if !self.condition_resolution_claim.probe {
-            self.replay_clock.advance(resolution::first_execution(
-                &self.condition_resolution_claim,
-                opening,
-            ));
-        }
-    }
-
-    pub(super) fn reject_unrecorded_probe_side_effect(&mut self) -> Result<()> {
-        if self.condition_resolution_claim.probe {
-            // Mark the speculative replay unfaithful even if workflow code
-            // handles the error and yields again. No callback runs twice.
-            self.commands
-                .push(crate::json!({"type": "record_side_effect"}));
-            return Err(Error::WorkflowYieldedWithoutCommand);
-        }
-        Ok(())
-    }
-
     pub(super) fn replay_time(&self) -> Result<Timestamp> {
         self.replay_clock.time.ok_or(Error::ReplayClockUnavailable)
     }
@@ -509,7 +468,7 @@ impl QueryContext {
 /// The time for a query that reads the history without running the workflow:
 /// that of the last result in it.
 pub(super) fn snapshot_time(history: &[HistoryEvent]) -> Option<Timestamp> {
-    let mut clock = Clock::new(history, &[]);
+    let mut clock = Clock::new(history);
     for (index, event) in history.iter().enumerate() {
         if is_result(event)
             || matches!(
