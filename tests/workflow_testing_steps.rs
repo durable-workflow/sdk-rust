@@ -3,10 +3,10 @@
 use durable_workflow::{
     json,
     testing::{TestingError, WorkflowEnvironment},
-    ActivityError, ActivityOptions, ActivityRetryPolicy, ChildWorkflowOptions, Client,
-    ConditionWaitOptions, ConditionWaitResult, Error, ExternalSignalOutcome, FailureCause,
-    ParallelFailurePolicy, ParallelOperation, ParallelResult, ParallelSettledResult, Result,
-    SelectionKey, Value, Worker, WorkflowContext,
+    ActivityError, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions,
+    Client, ConditionWaitOptions, ConditionWaitResult, Error, ExternalSignalOutcome, FailureCause,
+    ParallelFailurePolicy, ParallelOperation, ParallelResult, ParallelSettledResult,
+    ParentClosePolicy, Result, SelectionKey, Value, Worker, WorkflowContext,
 };
 use std::{
     future::Future,
@@ -495,4 +495,27 @@ async fn a_failure_keeps_its_causes_and_a_child_its_id() {
         run(&mut env).await.unwrap(),
         json!([["storage busy"], "order-42-shipment"])
     );
+}
+
+#[tokio::test]
+async fn steps_keep_their_cancellation_policies() {
+    let mut env = env(|ctx| async move {
+        for policy in [
+            CancellationPolicy::TryCancel,
+            CancellationPolicy::WaitCancellationCompleted,
+            CancellationPolicy::Abandon,
+        ] {
+            let options = ActivityOptions::new()
+                .schedule_to_close_timeout(MINUTE)
+                .cancellation_policy(policy);
+            ctx.activity_with_options("charge", options, json!([]))
+                .await?;
+            let mut options = ChildWorkflowOptions::new("test").cancellation_policy(policy);
+            options.parent_close_policy = ParentClosePolicy::Terminate;
+            ctx.start_child_workflow("kid", options, json!([])).await?;
+        }
+        Ok(Value::Null)
+    });
+    env.mock_child_workflow("kid", |_| async { Ok(Value::Null) });
+    assert_eq!(run(&mut env).await.unwrap(), Value::Null);
 }
