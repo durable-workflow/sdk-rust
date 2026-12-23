@@ -1,20 +1,20 @@
 //! The clock after a signal wait shows when the signal arrived (.github#957).
-//! A run that went on without the marker keeps its clock.
 
 use super::*;
 use crate::testing::{WorkflowEnvironment, WorkflowHistory};
+use crate::ParallelOperation;
 
 const HOUR: u64 = 3600;
-const MARKER: &str = "durable-workflow:signal-clock";
 
 #[derive(Clone, Copy)]
 enum Step {
     Sleep(u64),
     Signal,
+    TwoSignals,
     SideEffect,
     Read,
 }
-use Step::{Read, SideEffect, Signal, Sleep};
+use Step::{Read, SideEffect, Signal, Sleep, TwoSignals};
 
 /// Runs the steps and returns the clock at each read, in seconds since the
 /// start. After a read the workflow sleeps for as long as the clock says, so a
@@ -31,14 +31,15 @@ fn environment(steps: &'static [Step], signals: &[u64]) -> WorkflowEnvironment {
                 Signal => {
                     ctx.wait_signal("approve").await?;
                 }
+                TwoSignals => {
+                    let signal = || ParallelOperation::signal("approve");
+                    ctx.parallel(vec![signal(), signal()]).await?;
+                }
                 SideEffect => {
                     ctx.side_effect(|| 1)?;
                 }
                 Read => {
-                    let Ok(now) = ctx.replay_now() else {
-                        reads.push(-1);
-                        continue;
-                    };
+                    let now = ctx.replay_now()?;
                     assert_eq!(ctx.replay_now()?, now);
                     let passed = now.as_second() - start.as_second();
                     reads.push(passed);
@@ -56,11 +57,6 @@ fn environment(steps: &'static [Step], signals: &[u64]) -> WorkflowEnvironment {
     environment
 }
 
-fn markers(history: &WorkflowHistory) -> usize {
-    let is_marker = |event: &&HistoryEvent| event.payload["change_id"] == MARKER;
-    history.events().iter().filter(is_marker).count()
-}
-
 async fn run(
     steps: &'static [Step],
     signals: &[u64],
@@ -74,41 +70,26 @@ async fn run(
 #[tokio::test]
 async fn the_clock_shows_when_the_signal_arrived() {
     let h = |hours: i64| hours * HOUR as i64;
-    type Case = (
-        &'static str,
-        &'static [Step],
-        &'static [u64],
-        Vec<i64>,
-        usize,
-    );
+    type Case = (&'static str, &'static [Step], &'static [u64], Vec<i64>);
     let cases: Vec<Case> = vec![
         (
             "one signal",
             &[Sleep(HOUR), Signal, Read],
             &[3 * HOUR],
             vec![h(3)],
-            1,
         ),
-        (
-            "no step before",
-            &[Signal, Read],
-            &[3 * HOUR],
-            vec![h(3)],
-            1,
-        ),
+        ("no step before", &[Signal, Read], &[3 * HOUR], vec![h(3)]),
         (
             "a signal before the wait",
             &[Sleep(HOUR), Signal, Read],
             &[60],
             vec![h(1)],
-            0,
         ),
         (
             "the last of two waits",
             &[Sleep(HOUR), Signal, Signal, Read],
             &[2 * HOUR, 4 * HOUR],
             vec![h(4)],
-            1,
         ),
         (
             "two waits, two reads",
@@ -116,31 +97,29 @@ async fn the_clock_shows_when_the_signal_arrived() {
             &[3 * HOUR, 9 * HOUR],
             // The first read sleeps, so the second wait starts later.
             vec![h(3), h(9)],
-            1,
         ),
         (
             "a step after the signal",
             &[Sleep(HOUR), Signal, Sleep(60), Read],
             &[3 * HOUR],
             vec![h(3) + 60],
-            0,
         ),
         (
-            "an unavailable clock stays unavailable",
+            "a side effect before the wait",
             &[Sleep(HOUR), SideEffect, Signal, Read],
             &[3 * HOUR],
-            vec![-1],
-            0,
+            vec![h(3)],
         ),
-        ("no read", &[Sleep(HOUR), Signal], &[3 * HOUR], vec![], 0),
+        (
+            "a group of signals",
+            &[Sleep(HOUR), TwoSignals, Read],
+            &[2 * HOUR, 4 * HOUR],
+            vec![h(4)],
+        ),
     ];
-    for (name, steps, signals, reads, marked) in cases {
+    for (name, steps, signals, reads) in cases {
         let (result, history, environment) = run(steps, signals).await;
-        assert_eq!(
-            (result, markers(&history)),
-            (json!(reads), marked),
-            "{name}"
-        );
+        assert_eq!(result, json!(reads), "{name}");
         environment.replay(&history).expect(name);
     }
 }

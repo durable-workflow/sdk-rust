@@ -154,12 +154,6 @@ pub(crate) fn parse_instant(text: &str) -> Option<Timestamp> {
     parse(text).map(|parsed| parsed.timestamp)
 }
 
-/// Parse an instant from evidence that does not admit leap seconds.
-pub(crate) fn parse_non_leap_instant(text: &str) -> Option<Timestamp> {
-    let fields = fields(text)?;
-    (!fields.leap).then(|| to_timestamp(fields)).flatten()
-}
-
 /// Print `timestamp` at `offset_seconds` with exactly `digits` (0 to 9)
 /// truncated fractional digits, and `Z` for a zero offset.
 pub(crate) fn format(timestamp: Timestamp, offset_seconds: i32, digits: usize) -> String {

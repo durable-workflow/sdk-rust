@@ -393,7 +393,7 @@ impl WorkflowHistory {
         Ok(self)
     }
 
-    pub(super) fn replay_entry(&self) -> Option<crate::replay_clock::Entry> {
+    pub(super) fn replay_entry(&self) -> Option<crate::wire_time::Timestamp> {
         crate::replay_clock::entry_for(self.replay_clock.as_ref(), self.task.run_id.as_deref())
     }
 

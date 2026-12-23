@@ -62,14 +62,16 @@ identity yourself. Change it when the condition means something else.
 ## The time in a workflow
 
 [`ctx.replay_now()`](crate::WorkflowContext::replay_now) returns the time of the last recorded
-step, or the start of the run if there is none. It stays the same until the next step, and on
-every replay. It isn't the time at which the code runs.
+step that the workflow has waited for, or the start of the run if there is none. It stays the
+same until the next one, and on every replay. It isn't the time at which the code runs.
 
-After some steps the time isn't known, for example after a side effect, a local activity or a
-version marker. You then get
-[`Error::ReplayClockUnavailable`](crate::Error::ReplayClockUnavailable). Read the time before
-such a step.
+| After | The time is |
+| --- | --- |
+| An activity, a timer or a child workflow | When it ended, or failed |
+| [`wait_signal`](crate::WorkflowContext::wait_signal) | When the signal arrived |
+| `wait_condition!` | When the condition was met, or its time limit ended |
+| A group | When its last member ended, or when the failure happened that you get |
+| A race | When it was decided |
 
-After [`wait_signal`](crate::WorkflowContext::wait_signal) it shows when the signal arrived, or
-when the wait began if the signal was there before. After `wait_condition!` it shows when the
-wait ended.
+A side effect, a local activity or a version marker doesn't move it. It never goes back: a
+signal that arrived before the last step leaves the time as it is.

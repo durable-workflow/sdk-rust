@@ -524,50 +524,43 @@ fn cancellation_remaining_refuses_detached_ended_and_missing_or_invalid_delivery
 }
 
 #[test]
-fn cancellation_remaining_refuses_missing_consumed_result_and_clamps_expiry_with_timezone_offsets()
-{
-    for time in [None, Some("2026-10-01T08:00:32+08:00")] {
-        let mut worker = cancellation_worker();
-        worker.register_workflow("cancel", |ctx, _| async move {
-            let Err(Error::CooperativeCancellationRequested(cancelled)) =
-                ctx.sleep(Duration::from_secs(10)).await
-            else {
-                panic!("expected delivery");
-            };
-            let context = cancelled.request.context.unwrap();
-            let _shield = ctx.cancellation_shield()?;
-            ctx.sleep(Duration::from_secs(1)).await?;
-            Ok(json!(context
-                .remaining()
-                .map(|remaining| remaining.as_secs_f64())
-                .ok()))
-        });
-        let mut fired = event(
-            "TimerFired",
+fn cancellation_remaining_clamps_expiry_with_timezone_offsets() {
+    let mut worker = cancellation_worker();
+    worker.register_workflow("cancel", |ctx, _| async move {
+        let Err(Error::CooperativeCancellationRequested(cancelled)) =
+            ctx.sleep(Duration::from_secs(10)).await
+        else {
+            panic!("expected delivery");
+        };
+        let context = cancelled.request.context.unwrap();
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(Duration::from_secs(1)).await?;
+        Ok(json!(context
+            .remaining()
+            .map(|remaining| remaining.as_secs_f64())
+            .ok()))
+    });
+    let mut fired = event(
+        "TimerFired",
+        json!({"sequence":2,"timer_id":"cleanup-timer","delay_seconds":1}),
+    );
+    fired
+        .raw
+        .insert("timestamp".into(), json!("2026-10-01T08:00:32+08:00"));
+    let history = vec![
+        context_request(),
+        remaining_delivery(),
+        event(
+            "TimerScheduled",
             json!({"sequence":2,"timer_id":"cleanup-timer","delay_seconds":1}),
-        );
-        if let Some(time) = time {
-            fired.raw.insert("timestamp".into(), json!(time));
-        }
-        let history = vec![
-            context_request(),
-            remaining_delivery(),
-            event(
-                "TimerScheduled",
-                json!({"sequence":2,"timer_id":"cleanup-timer","delay_seconds":1}),
-            ),
-            fired,
-        ];
-        let commands = worker.execute_workflow_task(context_task(history)).unwrap();
-        assert_eq!(
-            decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
-            if time.is_some() {
-                json!(0.0)
-            } else {
-                Value::Null
-            }
-        );
-    }
+        ),
+        fired,
+    ];
+    let commands = worker.execute_workflow_task(context_task(history)).unwrap();
+    assert_eq!(
+        decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
+        json!(0.0)
+    );
 }
 
 #[test]
@@ -650,7 +643,7 @@ fn cancellation_remaining_selection_uses_winner_then_handle_and_first_cancel_rec
 }
 
 #[test]
-fn cancellation_remaining_parallel_consumes_the_final_physical_condition_wait() {
+fn cancellation_remaining_parallel_reads_no_time_recorded_with_the_answer() {
     let mut worker = cancellation_worker();
     worker.register_workflow("cancel", |ctx, _| async move {
         let Err(Error::CooperativeCancellationRequested(cancelled)) =
@@ -704,7 +697,7 @@ fn cancellation_remaining_parallel_consumes_the_final_physical_condition_wait() 
             .unwrap();
         assert_eq!(
             decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap(),
-            json!(5.123456)
+            json!(20.123456)
         );
     }
 }
@@ -742,27 +735,6 @@ fn cancellation_remaining_cannot_escape_into_an_unrelated_nested_worker_poll() {
     worker
         .execute_workflow_task(context_task(vec![context_request(), remaining_delivery()]))
         .unwrap();
-}
-
-#[test]
-fn cancellation_remaining_refuses_a_legacy_signal_without_committed_result_time() {
-    let mut worker = cancellation_worker();
-    worker.register_workflow("cancel", |ctx, _| async move {
-        let _ = ctx.sleep(Duration::from_secs(10)).await;
-        let context = ctx.cancellation_context()?.unwrap();
-        assert_eq!(context.remaining()?, Duration::new(22, 123456000));
-        let _shield = ctx.cancellation_shield()?;
-        assert_eq!(ctx.wait_signal("resume").await?, vec![json!(7)]);
-        assert!(
-            context.remaining().is_err(),
-            "missing signal time cannot reuse the delivery budget"
-        );
-        Ok(Value::Null)
-    });
-    let mut task = context_task(vec![context_request(), remaining_delivery()]);
-    task.signal_name = Some("resume".into());
-    task.signal_arguments = Some(fixture_envelope(json!([7])));
-    worker.execute_workflow_task(task).unwrap();
 }
 
 #[test]

@@ -1273,7 +1273,7 @@ impl WorkflowState {
                 "committed scope delivery changed its original call, membership or shielding",
             ));
         }
-        self.observe_scope_cancellation_delivery(&delivered.event);
+        self.observe_cancellation_delivery(Some(&delivered.event));
         let replay = self.scope_delivery.as_mut().unwrap();
         replay.consumed.insert(sequence);
         replay
@@ -1305,7 +1305,7 @@ impl WorkflowState {
         };
         Ok(Some(Error::CancellationScopeRequested(Box::new(
             CancellationScopeRequested {
-                context: active_context.with_replay(cancellation_replay_clock::active_binding()),
+                context: active_context.with_replay(replay_clock::active_binding()),
                 delivery: delivered.boundary,
             },
         ))))

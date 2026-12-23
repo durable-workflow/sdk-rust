@@ -194,7 +194,7 @@ impl WorkflowState {
         if let Some(turn) = self.turn_replay.as_mut() {
             turn.consume_early_signal(arguments.history_sequence)?;
         }
-        self.consume_signal_delivery(None, arguments.history_sequence, &[]);
+        self.consume_signal_delivery(arguments.history_sequence, &[]);
         self.signal_taken(name, arguments);
         Ok(())
     }

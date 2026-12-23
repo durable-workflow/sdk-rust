@@ -1,13 +1,11 @@
 //! The condition wait resolution clock (.github#525): a confirmed marked wait
 //! reads the task's candidate on the first execution and the recorded object
-//! on replay. An absent object keeps the prior value; invalid evidence makes
-//! portable time unavailable.
+//! on replay. An absent object keeps the prior value.
 use super::*;
 use crate::replay_clock::resolution::{
     self, read_claim, CAPABILITY, POLICY, POLICY_FIELD, WAIT_ID,
 };
 
-const RUN: &str = "resolution-clock-run";
 const ENTRY: &str = "2026-01-01T00:00:00.500001Z";
 const OPENED: &str = "2026-01-01T00:00:01.000000Z";
 const RESOLVED: &str = "2026-01-01T00:00:04.123457Z";
@@ -144,7 +142,7 @@ fn claim_reads_authoring_and_a_bound_candidate() {
     let opening = &live(true)[1];
     assert_eq!(
         resolution::first_execution(&claim, opening),
-        Some(Some(RESOLVED.parse().unwrap()))
+        Some(RESOLVED.parse().unwrap())
     );
     // A candidate with no wait, or a wait with no candidate, offers nothing.
     let mut unbound = signal_task(Some(clock(RESOLVED)));
@@ -235,112 +233,11 @@ fn the_first_task_past_a_marked_wait_confirms_it_whatever_resumed_the_run() {
 }
 
 #[test]
-fn candidate_that_fails_the_cross_check_is_unavailable_on_both_paths() {
-    // A candidate before the opening fails Core's check; the Server would
-    // not offer it, but if recorded, replay refuses it the same way.
-    let early = clock("2026-01-01T00:00:00.999999Z");
-    let first = execute(live(true), &signal_task(Some(early.clone())));
-    assert_eq!(first.confirmation.as_deref(), Some(WAIT));
-    assert_eq!(first.after, None);
-    let replay = execute(replayed(true, Some(early)), &signal_task(None));
-    assert_eq!((replay.before, replay.after), (first.before, first.after));
-}
-
-#[test]
 fn absent_recorded_clock_keeps_the_prior_value_on_replay() {
     for marked in [true, false] {
         let replay = execute(replayed(marked, None), &signal_task(None));
         assert_eq!(replay.after.as_deref(), Some(ENTRY));
     }
-}
-
-#[test]
-fn invalid_recorded_clock_makes_portable_time_unavailable() {
-    let mut invalid = vec![
-        Value::Null,
-        json!("2026-01-01T00:00:04.123457Z"),
-        json!([]),
-        json!({}),
-        json!({"schema":"durable-workflow.condition-wait-resolution-clock/v2","resolved_at":RESOLVED}),
-        json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1"}),
-        json!({"schema":"durable-workflow.condition-wait-resolution-clock/v1","resolved_at":null}),
-        clock("2026-01-01T00:00:04Z"),
-        clock("2026-01-01T00:00:04.123Z"),
-        clock("2026-01-01T00:00:04.123457000Z"),
-        clock("2026-01-01T01:00:04.123457+01:00"),
-        clock("2026-01-01T00:00:04.123457+00:00"),
-        clock("2016-12-31T23:59:60.000000Z"),
-        clock("2026-02-30T00:00:04.123457Z"),
-        // Before its wait opened.
-        clock("2026-01-01T00:00:00.999999Z"),
-    ];
-    invalid.push(json!(42));
-    for recorded in invalid {
-        for marked in [true, false] {
-            let replay = execute(replayed(marked, Some(recorded.clone())), &signal_task(None));
-            assert_eq!(replay.before.as_deref(), Some(ENTRY), "{recorded}");
-            assert_eq!(replay.after, None, "{recorded}");
-        }
-    }
-    // The opening instant itself is valid evidence.
-    let replay = execute(replayed(true, Some(clock(OPENED))), &signal_task(None));
-    assert_eq!(replay.after.as_deref(), Some(OPENED));
-}
-
-#[test]
-fn recorded_clock_fails_core_cross_checks_for_wrong_wait_order_or_reuse() {
-    let valid = || replayed(true, Some(clock(RESOLVED)));
-    let mut cases: Vec<(&str, Vec<HistoryEvent>)> = Vec::new();
-    // The resolution precedes, or shares, its opening's history position.
-    let mut history = valid();
-    history[3].raw.insert("sequence".into(), json!(2));
-    cases.push(("same position", history));
-    let mut history = valid();
-    history[1].raw.remove("sequence");
-    cases.push(("unsequenced opening", history));
-    let mut history = valid();
-    history[3].raw.remove("sequence");
-    cases.push(("unsequenced resolution", history));
-    // Reused redrive evidence is not this run's decision.
-    for (index, field) in [(1, "reused_recorded_at"), (3, "reused_from_run_id")] {
-        let mut history = valid();
-        history[index].payload[field] = json!("2026-01-01T00:00:00Z");
-        cases.push((field, history));
-    }
-    // An opening without a readable time cannot bound the clock.
-    let mut history = valid();
-    history[1]
-        .raw
-        .insert("recorded_at".into(), json!("invalid"));
-    cases.push(("opening time", history));
-    for (case, history) in cases {
-        let replay = execute(history, &signal_task(None));
-        assert_eq!(replay.after, None, "{case}");
-    }
-
-    // The index refuses evidence for another wait, a duplicate opening or a
-    // second settlement, which the legacy replay parser also refuses.
-    let index = |history: &[HistoryEvent]| resolution::index(history).get(&1).copied();
-    assert_eq!(index(&valid()), Some(Some(RESOLVED.parse().unwrap())));
-    assert_eq!(index(&replayed(true, None)), None);
-    let mut history = valid();
-    history[3].payload["condition_wait_id"] = json!("wait-2");
-    assert_eq!(index(&history), Some(None));
-    let mut history = valid();
-    history.insert(2, history[1].clone());
-    assert_eq!(index(&history), Some(None));
-    let mut history = valid();
-    let mut timed_out = history[3].clone();
-    timed_out.event_type = "ConditionWaitTimedOut".into();
-    history.push(timed_out);
-    assert_eq!(index(&history), Some(None));
-    // An ordered-input opening without the policy cannot carry a clock.
-    let mut history = replayed(false, Some(clock(RESOLVED)));
-    history[1].payload["condition_wait_input_order"] = json!("durable_receipt_order");
-    assert_eq!(index(&history), Some(None));
-    let mut history = valid();
-    history[1].payload["condition_wait_input_order"] = json!("durable_receipt_order");
-    assert_eq!(index(&history), Some(Some(RESOLVED.parse().unwrap())));
 }
 
 #[test]

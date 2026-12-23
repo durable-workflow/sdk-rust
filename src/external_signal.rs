@@ -533,7 +533,6 @@ impl Future for ExternalSignalCall {
                 }
             }
             state.command_cursor += 1;
-            state.replay_clock.unavailable();
             if let Some(outcome) = outcome {
                 return Poll::Ready(Ok(outcome));
             }
@@ -555,7 +554,6 @@ impl Future for ExternalSignalCall {
             Ok(arguments) => arguments,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        state.replay_clock.unavailable();
         state.commands.push(serde_json::json!({
             "type": COMMAND,
             "workflow_id": self.workflow_id,

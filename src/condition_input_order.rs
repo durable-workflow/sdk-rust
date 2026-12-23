@@ -20,7 +20,7 @@ pub(super) struct Claim {
     pub(super) authoring: bool,
     pub(super) pending_input: PendingInput,
     /// The validated `replay_clock` entry carrier (.github#215).
-    pub(super) replay_entry: Option<crate::replay_clock::Entry>,
+    pub(super) replay_entry: Option<crate::wire_time::Timestamp>,
     /// The condition wait resolution clock evidence (.github#525).
     pub(super) resolution_clock: crate::replay_clock::resolution::Claim,
 }

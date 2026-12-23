@@ -9,9 +9,6 @@ use super::*;
 use durable_workflow::UpdateRejection;
 
 pub(super) const WORKFLOW_TYPE: &str = "corpus.update-validation";
-/// The same validated workflow, except that its body reads `replay_now()` at
-/// entry and tolerates the unavailable result (.github#215).
-pub(super) const ENTRY_CLOCK_WORKFLOW_TYPE: &str = "corpus.update-validation-entry-clock";
 /// The same validated workflow, except that after a one-second timer a side
 /// effect lowers the limit to 0 (sdk-rust#553). A snapshot that ends at the
 /// timer's unprocessed `TimerFired` must validate against the start limit
@@ -65,16 +62,8 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         .unwrap_or_else(|| json!([]));
     let workflow_type = fixture["workflow"]["type"]
         .as_str()
-        .filter(|kind| {
-            [
-                WORKFLOW_TYPE,
-                ENTRY_CLOCK_WORKFLOW_TYPE,
-                SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE,
-            ]
-            .contains(kind)
-        })
+        .filter(|kind| [WORKFLOW_TYPE, SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE].contains(kind))
         .ok_or("update validation fixture names an unregistered workflow type")?;
-    let reads_entry_clock = workflow_type == ENTRY_CLOCK_WORKFLOW_TYPE;
     let lowers_limit = workflow_type == SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE;
     let side_effect_calls = Arc::new(AtomicUsize::new(0));
     let side_effects = Arc::clone(&side_effect_calls);
@@ -99,11 +88,6 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         move |ctx, input, state| {
             let side_effects = Arc::clone(&side_effects);
             async move {
-                if reads_entry_clock {
-                    // A tolerant entry read: the rebuild must not answer from it
-                    // unless the task attests the run's entry instant.
-                    let _entry = ctx.replay_now().ok();
-                }
                 let limit = input[0].as_u64().unwrap_or_default();
                 let kept = ctx.clone();
                 state.update(move |order| {

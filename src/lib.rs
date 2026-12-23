@@ -12,7 +12,6 @@ mod avro_json;
 mod avro_json_numbers;
 mod avro_value_de;
 mod cancellation_context;
-mod cancellation_replay_clock;
 mod cancellation_scope;
 mod cancellation_scope_capability;
 mod cancellation_scope_history;
@@ -436,7 +435,7 @@ pub use nexus::{
 #[derive(Error)]
 #[non_exhaustive]
 pub enum Error {
-    #[error("replay time is unavailable without a supported authoritative consumed boundary")]
+    #[error("the workflow's time is not available here: read it in the workflow while it runs, outside a condition's predicate")]
     ReplayClockUnavailable,
     #[error("recorded staged workflow patch is unsupported by this worker")]
     UnsupportedStagedWorkflowPatch {
@@ -13886,7 +13885,7 @@ impl Worker {
         // Server 3.30.0 (server#1338) and later attest the entry instant
         // on query tasks; an older Server omits the key and leaves the
         // rebuild's entry unattested.
-        let replay_entry = replay_clock::attestation(&wire["task"]);
+        let replay_entry = replay_clock::entry(&wire["task"]);
         let protected_offer = self.check_protected_query_offer(&wire["task"]);
         let response = PollQueryTaskResponse::deserialize(&wire)?;
         if response.outcome().should_stop() {
@@ -14295,7 +14294,7 @@ impl Worker {
         task: QueryTask,
     ) -> std::result::Result<AvroValue, QueryTaskExecutionFailure> {
         // Without the wire task there is no attestation.
-        self.execute_query_task_with_authority(task, None, replay_clock::Attestation::Unattested)
+        self.execute_query_task_with_authority(task, None, None)
             .await
     }
 
@@ -14303,7 +14302,7 @@ impl Worker {
         &self,
         task: QueryTask,
         authority: Option<&query_authority::Authority>,
-        replay_entry: replay_clock::Attestation,
+        replay_entry: Option<wire_time::Timestamp>,
     ) -> std::result::Result<AvroValue, QueryTaskExecutionFailure> {
         #[cfg(feature = "telemetry")]
         if let Some(telemetry) = &self.telemetry {
@@ -14325,7 +14324,7 @@ impl Worker {
         &self,
         task: QueryTask,
         authority: Option<&query_authority::Authority>,
-        replay_entry: replay_clock::Attestation,
+        replay_entry: Option<wire_time::Timestamp>,
     ) -> std::result::Result<AvroValue, QueryTaskExecutionFailure> {
         let context = self.query_task_interceptor_context(&task);
         self.intercept_query_task(
@@ -14339,7 +14338,7 @@ impl Worker {
         &self,
         mut task: QueryTask,
         authority: Option<&query_authority::Authority>,
-        replay_entry: replay_clock::Attestation,
+        replay_entry: Option<wire_time::Timestamp>,
     ) -> std::result::Result<AvroValue, QueryTaskExecutionFailure> {
         self.client
             .project_query_claim(&mut task, Boundary::QueryInput)
@@ -14405,7 +14404,7 @@ impl Worker {
         query: &RegisteredQuery,
         authority: Option<&query_authority::Authority>,
         read_only: bool,
-        replay_entry: replay_clock::Attestation,
+        replay_entry: Option<wire_time::Timestamp>,
     ) -> std::result::Result<Result<AvroValue>, QueryTaskExecutionFailure> {
         let args = decode_task_avro_arguments(task.query_arguments.as_ref(), &task.payload_codec)
             .map_err(|error| {
@@ -14465,7 +14464,7 @@ impl Worker {
             run_status: task.run_status,
             workflow_input,
             workflow_input_avro_value: workflow_input_typed.clone(),
-            replay_time: replay_clock::snapshot_time(&history_events, &task.payload_codec),
+            replay_time: replay_clock::snapshot_time(&history_events),
             history_events: Arc::clone(&history_events),
             signal_events: Arc::new(signal_events),
             update_scopes: None,
@@ -14573,9 +14572,7 @@ impl Worker {
                 // delivery, so until then it waits at the call that takes it.
                 replayed_state.cancellation_delivery_enabled =
                     self.cooperative_cancellation_enabled;
-                // The rebuilt body reads entry time as the workflow task did.
-                // An unattested entry read fails this query after the body runs.
-                replayed_state.attest_replay_entry(replay_entry);
+                replayed_state.adopt_replay_entry(replay_entry);
                 let has_recorded_continuation = replayed_state.recorded_continue_as_new.is_some();
                 let workflow_state = Arc::new(Mutex::new(replayed_state));
                 let workflow_context = WorkflowContext {
@@ -14597,17 +14594,9 @@ impl Worker {
                 let outcome = {
                     let mut cx = TaskContext::from_waker(noop_waker_ref());
                     let _clock = replay_clock::Guard::query(&workflow_context);
-                    let _replay = cancellation_replay_clock::ReplayGuard::enter(&workflow_context)
-                        .map_err(|error| {
-                            QueryTaskExecutionFailure::new(
-                                "query_workflow_state_unavailable",
-                                error.to_string(),
-                                "QueryWorkflowStateUnavailable",
-                            )
-                        })?;
                     invocation.future.as_mut().poll(&mut cx)
                 };
-                let read_unattested_entry = {
+                {
                     let replayed_state = workflow_context.state.lock().map_err(|_| {
                         QueryTaskExecutionFailure::new(
                             "query_workflow_state_unavailable",
@@ -14624,17 +14613,6 @@ impl Worker {
                             )
                         })?;
                     }
-                    replayed_state.read_unattested_replay_entry()
-                };
-                if read_unattested_entry {
-                    // A tolerant body would otherwise answer from state the
-                    // workflow task never computed.
-                    return Err(QueryTaskExecutionFailure::new(
-                        "query_workflow_state_unavailable",
-                        "the replayed workflow read replay_now() at entry, but this query task \
-                         does not attest the run's replay_clock entry instant",
-                        "QueryWorkflowStateUnavailable",
-                    ));
                 }
                 let frontier = workflow_context.observation_frontier().map_err(|error| {
                     QueryTaskExecutionFailure::new(
@@ -15147,7 +15125,6 @@ impl Worker {
     ) -> Result<Poll<Result<AvroValue>>> {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         let _clock = replay_clock::Guard::enter(ctx);
-        let _replay = cancellation_replay_clock::ReplayGuard::enter(ctx)?;
         Ok(future.as_mut().poll(&mut cx))
     }
 
@@ -16896,7 +16873,6 @@ impl WorkflowContext {
                         if early_signal::taken_id(&value).is_none()
                             && !decided_selection::is_record(&value) =>
                     {
-                        state.replay_clock.unavailable();
                         state.command_cursor += 1;
                         value.deserialize().map_err(|error| {
                             Error::NonDeterministicReplay(ReplayFailure::new(
@@ -16922,7 +16898,6 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         let result = encode_typed_envelope(&avro_value, &state.payload_codec)?;
-        state.replay_clock.unavailable();
         state.commands.push(json!({
             "type": "record_side_effect",
             "result": result,
@@ -16946,7 +16921,6 @@ impl WorkflowContext {
                         if early_signal::taken_id(&value).is_none()
                             && !decided_selection::is_record(&value) =>
                     {
-                        state.replay_clock.unavailable();
                         state.command_cursor += 1;
                         Ok(value)
                     }
@@ -16963,7 +16937,6 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         let result = encode_typed_envelope(&value, &state.payload_codec)?;
-        state.replay_clock.unavailable();
         state.commands.push(json!({
             "type": "record_side_effect",
             "result": result,
@@ -17009,7 +16982,6 @@ impl WorkflowContext {
             state.workflow_stream_command_counter += 1;
             return match recorded {
                 RecordedCommand::SideEffect { .. } => {
-                    state.replay_clock.unavailable();
                     state.command_cursor += 1;
                     Ok(())
                 }
@@ -17039,7 +17011,6 @@ impl WorkflowContext {
             directive["max_pending_items"] = json!(max_pending_items);
         }
         let result = encode_typed_envelope(&AvroValue::Null, &state.payload_codec)?;
-        state.replay_clock.unavailable();
         state.commands.push(json!({
             "type": "record_side_effect",
             "result": result,
@@ -17098,7 +17069,6 @@ impl WorkflowContext {
             state.workflow_stream_command_counter += 1;
             return match recorded {
                 RecordedCommand::SideEffect { .. } => {
-                    state.replay_clock.unavailable();
                     state.command_cursor += 1;
                     Ok(())
                 }
@@ -17120,7 +17090,6 @@ impl WorkflowContext {
             directive["retention_seconds"] = json!(retention_seconds);
         }
         let result = encode_typed_envelope(&AvroValue::Null, &state.payload_codec)?;
-        state.replay_clock.unavailable();
         state.commands.push(json!({
             "type": "record_side_effect",
             "result": result,
@@ -17177,7 +17146,6 @@ impl WorkflowContext {
                             )));
                         }
                     }
-                    state.replay_clock.unavailable();
                     state.command_cursor += 1;
                     Ok(())
                 }
@@ -17192,7 +17160,6 @@ impl WorkflowContext {
         if !attribute_types.is_empty() {
             command.insert("attribute_types".to_string(), json!(attribute_types));
         }
-        state.replay_clock.unavailable();
         state.commands.push(Value::Object(command));
         Ok(())
     }
@@ -17280,7 +17247,6 @@ impl WorkflowContext {
                     )?;
                     // Older workers could record the same decision again. Keep
                     // each physical boundary without skipping intervening work.
-                    state.replay_clock.unavailable();
                     state.command_cursor += 1;
                     return Ok(version);
                 }
@@ -17350,7 +17316,6 @@ impl WorkflowContext {
                         max_supported,
                         sequence,
                     )?;
-                    state.replay_clock.unavailable();
                     state.command_cursor += 1;
                     state.version_markers.insert(change_id, (version, sequence));
                     Ok(version)
@@ -17445,7 +17410,6 @@ impl WorkflowContext {
                             "recorded memo entries differ from the current workflow update",
                         )));
                     }
-                    state.replay_clock.unavailable();
                     state.command_cursor += 1;
                     Ok(())
                 }
@@ -17454,7 +17418,6 @@ impl WorkflowContext {
         }
 
         let entries_envelope = encode_typed_envelope(&entries, DEFAULT_CODEC)?;
-        state.replay_clock.unavailable();
         state.commands.push(json!({
             "type": "upsert_memo",
             "entries": entries_envelope,
@@ -17801,7 +17764,6 @@ struct WorkflowState {
     cancel_requested: bool,
     cancellation_history: CancellationHistory,
     cancellation_consumed: bool,
-    cancellation_clock: Option<cancellation_replay_clock::ReplayClock>,
     replay_clock: replay_clock::Clock,
     cancellation_shield_depth: u64,
     cancellation_delivery_enabled: bool,
@@ -17979,7 +17941,6 @@ impl WorkflowState {
     }
 
     fn record_version(&mut self, change_id: &str, version: i32, min: i32, max: i32) {
-        self.replay_clock.unavailable();
         self.commands.push(json!({
             "type": "record_version_marker",
             "change_id": change_id,
@@ -18274,22 +18235,6 @@ impl WorkflowState {
                 "WorkflowCancellationRequested" | "WorkflowCancelRequested"
             )
         });
-        let cancellation_clock = cancellation_history
-            .request
-            .as_ref()
-            .and_then(|request| request.context.as_ref())
-            .map(|_| {
-                cancellation_replay_clock::ReplayClock::new(
-                    &history,
-                    &recorded_commands,
-                    cancellation_history.delivery_index,
-                )
-            })
-            .or_else(|| {
-                scope_delivery.as_ref().map(|_| {
-                    cancellation_replay_clock::ReplayClock::new(&history, &recorded_commands, None)
-                })
-            });
         Ok(Self {
             observation_namespace: None,
             observation_terminal: history.iter().any(|event| {
@@ -18319,7 +18264,6 @@ impl WorkflowState {
             cancel_requested,
             cancellation_history,
             cancellation_consumed: false,
-            cancellation_clock,
             cancellation_shield_depth: 0,
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
@@ -20052,12 +19996,7 @@ impl ParallelCall {
             .iter()
             .map(|leaf| leaf.sequence)
             .collect::<Vec<_>>();
-        let clock_failure = if ordinal.is_some() {
-            replay_clock::GroupFailure::FirstRecorded(failed.sequence)
-        } else {
-            replay_clock::GroupFailure::Legacy(failed.sequence)
-        };
-        state.consume_replay_group(&sequences, Some(clock_failure));
+        state.consume_replay_group(&sequences, Some(failed.sequence));
         Poll::Ready(Err(Error::ParallelFailed(ParallelFailure {
             group_id,
             member_path: failed.member_path.clone(),
@@ -20957,11 +20896,7 @@ impl Future for SelectCall {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
-            .consume_replay_selection(
-                &marker.selection_group_id,
-                marker.selection_group_base_sequence,
-                resolution.event_index,
-            );
+            .consume_replay_selection(&marker.selection_group_id);
         Poll::Ready(Ok(SelectionResult {
             key: winner.key.clone(),
             index: winner.index,
@@ -21013,7 +20948,6 @@ fn selection_operation_identity(
 #[derive(Clone, Copy)]
 struct SelectionResolution {
     sequence: u64,
-    event_index: usize,
 }
 
 fn validated_selection_resolution(
@@ -21072,7 +21006,7 @@ fn validated_selection_resolution(
         .map(|command| (command.sequence(), command))
         .collect::<BTreeMap<_, _>>();
     let mut resolved_conditions = BTreeSet::new();
-    for (event_index, event) in state.history_events.iter().enumerate() {
+    for event in state.history_events.iter() {
         let Some(sequence) = durable_event_sequence(event) else {
             continue;
         };
@@ -21115,10 +21049,7 @@ fn validated_selection_resolution(
         candidates.push((
             event_id,
             event.event_type.as_str(),
-            SelectionResolution {
-                sequence,
-                event_index,
-            },
+            SelectionResolution { sequence },
         ));
     }
     let resolution = if marker.outcome == "failed" {
@@ -21758,7 +21689,6 @@ impl ActivityCall {
         if let Some(result) = &self.local_result {
             return match result.lock() {
                 Ok(mut result) => result.take().map_or(Poll::Pending, |result| {
-                    state.replay_clock.unavailable();
                     Poll::Ready(
                         result
                             .map(|value| (value, None))
@@ -22009,9 +21939,6 @@ impl ActivityCall {
                     }
                     if let Some(outcome) = outcome {
                         state.consume_replay_sequence(sequence, &self.parallel_group_path);
-                        if self.local {
-                            state.replay_clock.unavailable();
-                        }
                         return Poll::Ready(
                             outcome
                                 .map(|value| (value, result_history_sequence))
@@ -22515,9 +22442,6 @@ impl Future for ConditionWaitCall {
                 }
                 result = recorded_result;
                 ordered_wait = recorded_ordered_wait;
-                if result.is_some() {
-                    state.advance_cancellation_sequence(sequence, &self.parallel_group_path);
-                }
                 previous_sequence = Some(sequence);
                 cursor += 1;
             }
@@ -23793,7 +23717,6 @@ impl SignalCall {
                             return Poll::Ready(Err(error));
                         }
                         state.consume_signal_delivery(
-                            Some(sequence),
                             value.history_sequence,
                             &self.parallel_group_path,
                         );
@@ -23817,7 +23740,6 @@ impl SignalCall {
                             return Poll::Ready(Err(error));
                         }
                         state.consume_signal_delivery(
-                            None,
                             signal.arguments.history_sequence,
                             &self.parallel_group_path,
                         );
@@ -23927,7 +23849,6 @@ impl SignalCall {
                 return Poll::Ready(Err(error));
             }
             state.consume_signal_delivery(
-                None,
                 signal.arguments.history_sequence,
                 &self.parallel_group_path,
             );
@@ -28513,7 +28434,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_replay_clock_consumes_only_the_validated_decision() {
+    fn selection_replay_clock_reads_when_the_race_was_decided() {
         let mut history = canonical_selection_history();
         let decision = history
             .iter()
@@ -28529,25 +28450,8 @@ mod tests {
             .raw
             .insert("recorded_at".into(), json!("2026-11-01T00:00:06.000000Z"));
 
-        let mut early = history.clone();
-        early.swap(decision - 1, decision);
-        let mut invalid = history.clone();
-        invalid[decision]
-            .raw
-            .insert("timestamp".into(), json!("invalid"));
-        let mut duplicate = history.clone();
-        duplicate.push(history[decision].clone());
-        let mut reused = history.clone();
-        reused[decision].payload["reused_from_run_id"] = json!("other-run");
-
-        for (history, expected, query) in [
-            (history.clone(), Some(recorded), false),
-            (history, Some(recorded), true),
-            (early, None, false),
-            (invalid, None, false),
-            (duplicate, None, false),
-            (reused, None, false),
-        ] {
+        for query in [false, true] {
+            let history = history.clone();
             let ctx = workflow_context(history);
             let _scope = if query {
                 replay_clock::Guard::query(&ctx)
@@ -28557,12 +28461,12 @@ mod tests {
             let mut selection = Box::pin(keyed_activity_selection(&ctx));
             let mut task = TaskContext::from_waker(noop_waker_ref());
             let Poll::Ready(Ok(selected)) = selection.as_mut().poll(&mut task) else {
-                panic!("invalid clock evidence must preserve the recorded selection");
+                panic!("expected the recorded selection");
             };
             assert_eq!(selected.key, SelectionKey::Name("fast".into()));
             for _ in 0..2 {
                 let time = ctx.replay_now().ok().map(wire_time::format_micros);
-                assert_eq!(time.as_deref(), expected);
+                assert_eq!(time.as_deref(), Some(recorded));
             }
             assert!(ctx.take_commands().unwrap().is_empty());
         }
@@ -43919,20 +43823,22 @@ mod tests {
             Ok(json!({"handled": true}))
         });
 
-        worker
-            .run_until(tokio::time::sleep(Duration::from_millis(50)))
+        let complete = "/api/worker/activity-tasks/capacity-activity/complete";
+        let completed = async {
+            while server.request_count(complete) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(20), worker.run_until(completed))
             .await
+            .expect("the worker must complete work returned after capacity recovers")
             .expect("capacity backpressure must not stop the worker");
 
         assert!(
             server.request_count("/api/worker/activity-tasks/poll") >= 2,
             "the activity poller must continue after capacity backpressure"
         );
-        assert_eq!(
-            server.request_count("/api/worker/activity-tasks/capacity-activity/complete"),
-            1,
-            "the worker must complete work returned after capacity recovers"
-        );
+        assert_eq!(server.request_count(complete), 1);
     }
 
     #[test]
