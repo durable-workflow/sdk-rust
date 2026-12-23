@@ -77,6 +77,8 @@ fn cancelled_runs_clean_up_again() {
         "reopened-scope-race",
         "reopened-scope-race-held",
         "reopened-scope-race-update",
+        "run-cancelled-before-a-true-condition",
+        "true-condition-in-a-cancelled-scope",
     ] {
         let last = replay(name, usize::MAX, false);
         assert!(last.completed, "{name}");

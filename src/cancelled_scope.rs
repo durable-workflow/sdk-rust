@@ -80,16 +80,10 @@ impl WorkflowContext {
         state.cancellation_shield_depth == 0 && state.scope_delivered(&self.cancellation_scope_id)
     }
 
-    /// End a step that joins a scope after the workflow received the scope's
-    /// cancellation. The Server admits no step there, so the step returns the
-    /// same cancellation and nothing is sent. A step that history records in
-    /// the scope replays as recorded.
-    pub(super) fn end_step_after_delivery(&self, state: &mut WorkflowState) -> Result<()> {
-        if !self.scope_is_over(state) {
-            return Ok(());
-        }
+    /// Whether the next recorded step belongs to this context's scope.
+    pub(super) fn next_step_is_in_scope(&self, state: &WorkflowState) -> bool {
         let scope = &self.cancellation_scope_id;
-        if state
+        state
             .recorded_commands
             .get(state.command_cursor)
             .is_some_and(|recorded| match recorded {
@@ -103,9 +97,20 @@ impl WorkflowContext {
                         == Some(scope)
                 }
             })
-        {
+    }
+
+    /// End a step that joins a scope after the workflow received the scope's
+    /// cancellation. The Server admits no step there, so the step returns the
+    /// same cancellation and nothing is sent. A step that history records in
+    /// the scope replays as recorded.
+    pub(super) fn end_step_after_delivery(&self, state: &mut WorkflowState) -> Result<()> {
+        if !self.scope_is_over(state) {
             return Ok(());
         }
+        if self.next_step_is_in_scope(state) {
+            return Ok(());
+        }
+        let scope = &self.cancellation_scope_id;
         let replay = state.scope_delivery.as_ref().expect("scope was delivered");
         let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
             Error::InvalidCooperativeCancellation(

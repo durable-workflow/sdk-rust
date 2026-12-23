@@ -16,6 +16,9 @@ use tokio::{sync::oneshot, time::sleep};
 const WORKFLOW: &str = "cancelled-order";
 const DAY: Duration = Duration::from_secs(86_400);
 
+#[path = "continued_runs/mod.rs"]
+mod workflows;
+
 fn client() -> Client {
     Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
         .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
@@ -454,4 +457,147 @@ async fn a_scope_opened_in_a_cancelled_one_is_cancelled_after_a_true_condition()
             .unwrap_or_else(|error| panic!("{case}: {error}"));
         assert!(report.completed, "{case}: {report:?}");
     }
+}
+
+fn true_next_worker(client: Client, queue: &str) -> Worker {
+    let worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
+    let mut worker = workflows::register(worker, false);
+    worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+    worker
+}
+
+/// See `true_next` in `continued_runs/mod.rs`.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_true_condition_takes_a_cancellation_that_came_before_it() {
+    let mut wrong = Vec::new();
+    for (whole, shape) in [
+        ("scope", "wait"),
+        ("scope", "race"),
+        ("scope", "group"),
+        ("run", "wait"),
+        ("run", "race"),
+        ("run", "group"),
+    ] {
+        let client = client();
+        let case = format!("{whole}-{shape}");
+        let queue = format!("true-next-{case}-{}", durable_workflow::Uuid::new_v4());
+        let run = |client: Client, seconds: u64| {
+            let queue = queue.clone();
+            async move {
+                true_next_worker(client, &queue)
+                    .run_until(sleep(Duration::from_secs(seconds)))
+                    .await
+            }
+        };
+        let first = tokio::spawn(run(client.clone(), if whole == "run" { 2 } else { 6 }));
+        sleep(Duration::from_millis(500)).await;
+        let handle = client
+            .start_workflow("true-next", &queue, &queue, json!([whole, shape]))
+            .await
+            .unwrap();
+        first.await.unwrap().unwrap();
+        if whole == "run" {
+            // The timer fires while no worker runs, and then the request comes.
+            sleep(Duration::from_secs(3)).await;
+            handle.cancel(CancelOptions::new()).await.unwrap();
+            run(client.clone(), 5).await.unwrap();
+        }
+        let described = handle.describe().await.unwrap();
+        let export = client
+            .export_workflow_history(&queue, &described.run_id.unwrap())
+            .await
+            .unwrap();
+        let events = export["history_events"].as_array().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        println!("{case}: {}", json!(kinds));
+        let release = events
+            .iter()
+            .any(|event| event["type"] == "ActivityCompleted");
+        let last = kinds.last().unwrap().as_str().unwrap().to_owned();
+        let closed = matches!(last.as_str(), "WorkflowCompleted" | "WorkflowCancelled");
+        let offline = true_next_worker(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap());
+        println!("{case}: replay {report:?}");
+        if !release || !closed || !report.is_ok_and(|report| report.completed) {
+            wrong.push(case);
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// What the Server answers when no worker has picked up the run, when the
+/// workflow has gone on in a later run, and when the cleanup takes too long.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cancellation_can_end_in_three_other_ways() {
+    let client = client();
+    let queue = format!("cancel-answers-{}", durable_workflow::Uuid::new_v4());
+    let id = |name: &str| format!("{queue}-{name}");
+    let ended = |handle: durable_workflow::WorkflowHandle| async move {
+        match handle.result(WorkflowResultOptions::default()).await {
+            Err(Error::WorkflowCancelled(outcome)) => outcome.raw["closed_reason"].clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+
+    let untaken = client
+        .start_workflow("later-run", &queue, &id("untaken"), json!([false]))
+        .await
+        .unwrap();
+    let answer = untaken.cancel(CancelOptions::new()).await.unwrap();
+    assert_eq!(answer.cancellation_request, None);
+    assert_eq!(ended(untaken).await, "cancelled");
+
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(500));
+    worker.register_workflow("later-run", |ctx, input| async move {
+        if input[0] == true {
+            return ctx.continue_as_new(json!([false]));
+        }
+        ctx.sleep(DAY).await?;
+        Ok(Value::Null)
+    });
+    worker.register_workflow("slow-cleanup", |ctx, _| async move {
+        let stopped = ctx.sleep(DAY).await;
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(DAY).await?;
+        stopped.map(|()| Value::Null)
+    });
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running =
+        tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
+
+    let first = client
+        .start_workflow("later-run", &queue, &id("continued"), json!([true]))
+        .await
+        .unwrap();
+    let slow = client
+        .start_workflow("slow-cleanup", &queue, &id("slow"), json!([]))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(3)).await;
+    match first.cancel(CancelOptions::new()).await {
+        Err(Error::WorkflowCommandRejected(refusal)) => assert_eq!(
+            (refusal.status, refusal.reason.as_str()),
+            (409, "selected_run_not_current")
+        ),
+        other => panic!("{other:?}"),
+    }
+    client
+        .cancel_workflow(&id("continued"), CancelOptions::new())
+        .await
+        .unwrap();
+    let current = client.workflow_handle(id("continued"), None);
+    assert_eq!(ended(current).await, "cancelled");
+
+    let timeout = Duration::from_secs(2);
+    let answer = slow
+        .cancel(CancelOptions::new().reason("stop").cleanup_timeout(timeout))
+        .await
+        .unwrap();
+    assert!(answer.cancellation_request.is_some());
+    assert_eq!(ended(slow).await, "cleanup_timed_out");
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
 }

@@ -20682,6 +20682,10 @@ impl Future for ConditionWaitCall {
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         let number = state.condition_calls;
         state.condition_calls += 1;
+        if alone && ctx.scope_is_over(&state) && !ctx.next_step_is_in_scope(&state) {
+            drop(state);
+            return self.poll_unrecorded_condition(&options);
+        }
         // Delete this in the first release after the one for Server 3.77.0.
         if alone && earlier_histories::follows_true_condition(&state, number) {
             // The next recorded step belongs to later code, and so do its scope
@@ -21021,10 +21025,6 @@ impl ConditionWaitCall {
     ) -> Poll<Result<ConditionWaitResult>> {
         let ctx = self.ctx.clone();
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        if ctx.scope_is_over(&state) && self.parallel_group_path.is_empty() {
-            drop(state);
-            return self.poll_unrecorded_condition(options);
-        }
         let cursor = state.command_cursor;
         if state.prepare_scalar_cancellation(
             cursor,

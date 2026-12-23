@@ -174,6 +174,46 @@ async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result
     Ok(json!(clean))
 }
 
+/// The next call after a cancellation waits for a condition that is already
+/// true, alone, in a race or in a group. In a cancelled scope, a second one
+/// then only returns that it's true.
+async fn true_next(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let (whole, shape) = (input[0] == "run", input[1].as_str().unwrap().to_owned());
+    let scope = if whole {
+        ctx.sleep(Duration::from_secs(3)).await?;
+        ctx.clone()
+    } else {
+        let outer = ctx.open_cancellation_scope(false).await?;
+        outer.cancel(Some("customer withdrew"))?;
+        let inner = outer.context().open_cancellation_scope(false).await?;
+        inner.context().clone()
+    };
+    let is_true = || ConditionWaitOptions::new("true", "v1");
+    let members = || {
+        vec![
+            ParallelOperation::condition(is_true(), || Ok(true)),
+            ParallelOperation::timer(Duration::from_secs(600)),
+        ]
+    };
+    let first = match shape.as_str() {
+        "race" => scope.select(members()).await.map(|_| ()),
+        "group" => scope.parallel(members()).await.map(|_| ()),
+        _ => scope
+            .wait_condition(is_true(), || Ok(true))
+            .await
+            .map(|_| ()),
+    };
+    let mut seen = vec![matches!(&first, Err(error) if error.is_cancellation())];
+    if !whole {
+        let again = scope.wait_condition(is_true(), || Ok(true)).await;
+        seen.push(matches!(&again, Err(error) if error.is_cancellation()));
+    }
+    let _shield = ctx.cancellation_shield()?;
+    ctx.wait_condition(is_true(), || Ok(true)).await?;
+    ctx.activity("release", json!([seen])).await?;
+    Ok(json!(seen))
+}
+
 pub fn register(worker: Worker, changed: bool) -> Worker {
     let mut worker = worker.parallel_group_policies([
         ParallelFailurePolicy::Propagate,
@@ -190,5 +230,6 @@ pub fn register(worker: Worker, changed: bool) -> Worker {
         cancelled(ctx, input, false)
     });
     worker.register_workflow("reopened", |ctx, input| cancelled(ctx, input, true));
+    worker.register_workflow("true-next", true_next);
     worker
 }
