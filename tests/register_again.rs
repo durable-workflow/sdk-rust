@@ -1,6 +1,8 @@
-//! A running worker registers again when the Server no longer knows it.
+//! A running worker survives its Server: it registers again when the Server no
+//! longer knows it, and tries again when a connection breaks.
 use durable_workflow::{json, Client, Error, Value, Worker};
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -25,6 +27,9 @@ struct State {
     forget_at: Option<&'static str>,
     offered: bool,
     task_requests: Vec<String>,
+    /// How many answers for each path break off halfway, and their status.
+    breaks: (usize, u16),
+    broken: HashMap<String, usize>,
 }
 
 struct Server {
@@ -158,6 +163,24 @@ impl Server {
                     };
                     if path.ends_with("/poll") {
                         tokio::time::sleep(Duration::from_millis(20)).await;
+                    }
+                    let breaks = {
+                        let mut state = shared.lock().unwrap();
+                        let (limit, status) = state.breaks;
+                        let count = state.broken.entry(path.clone()).or_default();
+                        (*count < limit).then(|| {
+                            *count += 1;
+                            status
+                        })
+                    };
+                    if let Some(status) = breaks {
+                        let half = format!(
+                            "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: 200\r\n\r\n{{\"half\":"
+                        );
+                        let _ = stream.write_all(half.as_bytes()).await;
+                        tokio::time::sleep(Duration::from_millis(10)).await;
+                        let _ = stream.set_zero_linger();
+                        return;
                     }
                     let (status, body) = answer(&mut shared.lock().unwrap(), &path);
                     let body = body.to_string();
@@ -325,4 +348,53 @@ async fn a_worker_that_is_forgotten_during_a_workflow_task_drops_the_task() {
         assert_eq!(state.registrations, 2);
         assert_eq!(state.task_requests, requests);
     }
+}
+
+#[tokio::test]
+async fn a_broken_answer_does_not_end_the_worker() {
+    let server = Server::start(true).await;
+    server.state.lock().unwrap().breaks = (2, 200);
+    let mut worker = server.worker();
+    worker.register_activity("slow", |_ctx, _input| async { Ok(json!("done")) });
+    worker.register_workflow("idle", |_ctx, _input| async { Ok(Value::Null) });
+    let stop = Arc::new(Notify::new());
+    let stopped = stop.clone();
+    let run = tokio::spawn(async move {
+        worker
+            .run_until(async move { stopped.notified().await })
+            .await
+    });
+    server
+        .until("the activity's result", |state| {
+            state.results == 1 && state.polls > 3
+        })
+        .await;
+    // The deregistration of a stopping worker isn't tried again.
+    server.state.lock().unwrap().breaks = (0, 200);
+    stop.notify_one();
+    run.await.unwrap().unwrap();
+    let state = server.state.lock().unwrap();
+    for request in ["/register", "/activity-tasks/poll", "/complete"] {
+        let broken = state
+            .broken
+            .iter()
+            .find(|(path, _)| path.ends_with(request));
+        assert_eq!(broken.map(|(_, count)| *count), Some(2), "{request}");
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_with_a_broken_text_is_still_a_refusal() {
+    let server = Server::start(false).await;
+    let mut worker = server.worker();
+    worker.register_activity("slow", |_ctx, _input| async { Ok(Value::Null) });
+    let run = tokio::spawn(async move { worker.run_until(std::future::pending()).await });
+    server.until("a poll", |state| state.polls > 0).await;
+    server.state.lock().unwrap().breaks = (usize::MAX, 422);
+    let error = tokio::time::timeout(Duration::from_secs(20), run)
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap_err();
+    assert!(error.to_string().contains("422"), "{error}");
 }

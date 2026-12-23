@@ -4,12 +4,13 @@
 
 ## [6.14.0] - 2026-12-23
 
-**A worker survives a Server that was replaced, and a computer that slept.**
+**A worker survives a Server that restarts or was replaced, and a computer that slept.**
 
-- **Who is affected:** every worker that runs while its Server starts with an empty
-  database, or that the Server hasn't heard from for more than a day.
-- **How to recognize it:** `Worker::run` ended with `worker_not_registered`, and your program
-  with it.
+- **Who is affected:** every worker that runs while its Server, or a proxy in front of it,
+  restarts; while its Server starts with an empty database; or that the Server hasn't heard
+  from for more than a day.
+- **How to recognize it:** `Worker::run` ended with `worker_not_registered`, or with a
+  transport error that says `error decoding response body`, and your program with it.
 - **What to do:** upgrade the workers. You can remove your own code that starts the worker
   again after this error.
 
@@ -27,9 +28,16 @@
   warning. It used to log two errors, and one said that the activity had failed.
 - A worker whose registration the Server doesn't accept any more asks for queries once a
   second. It used to ask again at once.
+- A running worker logs one line when it loses the Server and one when the Server answers
+  again. It used to log each failed attempt. An outage that lasts is still repeated as an
+  error, after a minute and then every five minutes, now once for the whole worker.
 
 ### Fixed
 
+- A worker ended when the connection broke in the middle of the Server's answer. Now it
+  sends the request again with the same identity, and so does a client that waits for a
+  result. A refusal such as 401 stays one, even if its text broke off
+  ([#691](https://github.com/durable-workflow/sdk-rust/issues/691)).
 - In `WorkflowEnvironment`, `ctx.replay_now()` works after a child workflow. It returned
   `ReplayClockUnavailable`. Workers aren't affected.
 

@@ -48,6 +48,48 @@ async fn default_worker_survives_storage_warm_up_503s() {
         .expect("storage_unavailable during warm-up must not stop the worker");
 }
 
+fn lost_for_a_while(path: &str, _body: &str, number: usize) -> Option<(&'static str, String)> {
+    (path.ends_with("/poll") && (3..=8).contains(&number))
+        .then(|| ("502 Bad Gateway", "<html>bad gateway</html>".into()))
+}
+
+#[tokio::test]
+async fn a_lost_server_is_logged_once_and_once_when_it_is_back() {
+    // The capture takes one level.
+    for (level, line) in [
+        (tracing::Level::WARN, "lost the Server"),
+        (tracing::Level::INFO, "answers the worker again"),
+    ] {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            request_override: Some(lost_for_a_while),
+            ..MockWorkerBehavior::default()
+        });
+        let log = Arc::new(WorkerLogCapture::new(level));
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut worker = worker(&server);
+        worker.run_stop = Some(stop.clone());
+        // It sees only this task, so the lane runs here.
+        let lane = worker
+            .poll_workflows_until_stopped(stop.clone())
+            .with_subscriber(log.clone());
+        let resumed = async {
+            while server.request_count(WORKFLOW_POLL) < 12 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            stop.store(true, Ordering::SeqCst);
+        };
+        let (ended, ()) = tokio::time::timeout(Duration::from_secs(60), async {
+            tokio::join!(lane, resumed)
+        })
+        .await
+        .expect("polling must resume");
+        ended.expect("an outage must not stop the worker");
+        let fields = log.fields();
+        assert_eq!(fields.matches(line).count(), 1, "{line}: {fields}");
+        assert_eq!(fields.matches("message=").count(), 1, "{line}: {fields}");
+    }
+}
+
 fn upstream_and_retryable(
     path: &str,
     _body: &str,
@@ -538,17 +580,12 @@ fn a_continuing_outage_escalates_to_error_at_one_minute_then_every_five() {
     assert_eq!(log.failed(at(360)), Some(Duration::from_secs(360)));
     assert_eq!(log.failed(at(600)), None);
     assert_eq!(log.failed(at(660)), Some(Duration::from_secs(660)));
-    // A success resets it: the next outage waits a full minute again.
     let mut outage = Outage {
         failures: 7,
-        log,
         ..Outage::default()
     };
     outage.reset();
     assert_eq!(outage.failures, 0);
-    assert_eq!(outage.log.failed(at(700)), None);
-    assert_eq!(outage.log.failed(at(759)), None);
-    assert_eq!(outage.log.failed(at(760)), Some(Duration::from_secs(60)));
 }
 
 const CLUSTER_INFO: &str = "/api/cluster/info";

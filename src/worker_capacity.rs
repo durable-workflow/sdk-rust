@@ -270,7 +270,10 @@ impl Worker {
                                 return Err(outage.refused.take().unwrap_or(error));
                             }
                         }
-                        _ => outage.reset(),
+                        _ => {
+                            worker.log_server_back();
+                            outage.reset();
+                        }
                     }
                 }
                 Ok(())

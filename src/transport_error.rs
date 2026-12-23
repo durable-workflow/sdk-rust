@@ -46,6 +46,16 @@ impl TransportError {
         self.0.is_decode()
     }
 
+    /// Whether no complete answer arrived. A connection that breaks while the
+    /// HTTP client decodes the body as it streams is a decode error.
+    pub(crate) fn unanswered(&self) -> bool {
+        self.is_timeout()
+            || self.is_connect()
+            || self.is_request()
+            || self.is_body()
+            || self.is_decode()
+    }
+
     /// The HTTP status of the response this error came from, if any.
     pub fn status(&self) -> Option<u16> {
         self.0.status().map(|status| status.as_u16())
@@ -68,6 +78,8 @@ impl fmt::Display for TransportError {
         fmt::Display::fmt(&self.0, f)?;
         if self.is_connect() {
             f.write_str("; can't connect, is the Server running there?")?;
+        } else if self.is_decode() {
+            f.write_str("; the answer broke off")?;
         }
         Ok(())
     }
