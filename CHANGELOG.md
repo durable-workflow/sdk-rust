@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## [6.11.1] - 2026-12-23
+
+**`ctx.wait_signal()` no longer misses a signal that arrives before the workflow
+reaches the call.**
+
+- **Who is affected:** every release, if a workflow does something first and then
+  calls `wait_signal`, and the signal arrives in the meantime, for example during an
+  activity or together with the start. `next_signal` was not affected.
+- **How to recognize it:** the run waits for a signal that its history already has.
+  Or its tasks fail with `recorded_command_mismatch`, although you didn't change the
+  code.
+- **What to do:** upgrade the workers. Then free the runs that are stuck. If the tasks
+  fail with `recorded_command_mismatch`, run `dw workflow:repair <workflow-id>`. If the
+  run waits for the signal, send the signal again.
+
+**Two workers that start at the same moment no longer replace each other.** The
+default worker ID was made of the process ID and the time in milliseconds. So two
+workers of one process, or in two containers, could get the same ID and stop with
+`task_queue_mismatch`, `worker_not_registered` or `lease_credential_mismatch`. The
+ID now has a random part. If you set `worker_id`, nothing changes.
+
+### Fixed
+
+- `wait_signal` returns the next signal of its name in the order in which the run
+  received them, also when it arrived before the call. If it opens no wait, the
+  worker records which signal it returned, as a side effect in the run's history. A
+  wait that an earlier release has opened stays as it was recorded. A race or group
+  with `ParallelOperation::signal` behaves as before
+  ([#680](https://github.com/durable-workflow/sdk-rust/issues/680)).
+- The default worker ID is unique.
+
 ## [6.11.0] - 2026-12-22
 
 **A worker that stops no longer loses the result of a finished activity without a

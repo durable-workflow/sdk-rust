@@ -74,8 +74,7 @@ async fn decide(
 approval can while the email activity still runs. Like a Laravel inbox, each call returns the next
 signal with that name in arrival order, and a timed-out call consumes nothing. A Laravel token
 keeps values only once a run has claimed it. A Durable Workflow run keeps every signal sent to it
-while it is open. `ctx.wait_signal` is different: it waits only for a signal delivered after the
-wait opens.
+while it is open. `ctx.wait_signal` does the same without a timeout.
 
 ### Sending the decision from an email link
 
