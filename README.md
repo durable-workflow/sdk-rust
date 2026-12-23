@@ -16,7 +16,7 @@ You need Docker, and Rust 1.89 or later. Start a Server on your machine:
 
 ```sh
 docker rm -f durable-workflow-server >/dev/null 2>&1 || true
-docker run -d --name durable-workflow-server \
+docker run -d --pull always --name durable-workflow-server \
   -p 127.0.0.1:8080:8080 \
   -v durable-workflow-quickstart:/app/database \
   -e DW_AUTH_TOKEN=dev-token \
@@ -101,8 +101,9 @@ The worker says that it started, and the last line is the result:
 Hello, Durable Workflow!
 ```
 
-Open <http://localhost:8080/waterline> to see the run and its history.
-`docker rm -f durable-workflow-server` removes the Server and its data.
+Open <http://localhost:8080/waterline> and enter `dev-token` to see the run and its history.
+This removes the Server and its data:
+`docker rm -f durable-workflow-server && docker volume rm durable-workflow-quickstart`.
 
 **Next:** [write your second workflow](https://durable-workflow.com/docs/second-workflow),
 which retries a failing activity and waits for a signal.
