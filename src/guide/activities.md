@@ -115,15 +115,19 @@ progress before a crash can be missing, so an item may be processed twice. The
 [batch example](https://github.com/durable-workflow/sdk-rust/blob/main/examples/CHECKPOINTED_BATCH.md)
 shows how to deal with that.
 
-If the workflow was cancelled or the attempt timed out, `heartbeat` returns an error. Pass it
-on with `?`. The worker stops the activity at its next `.await`, so clean up in a `Drop`
-implementation.
+If the workflow was cancelled, `heartbeat` returns an error. Clean up and return, or pass the
+error on with `?`. An activity without heartbeats runs to its end, and its result is dropped.
+[`Worker::drop_cancelled_activities(true)`](crate::Worker::drop_cancelled_activities) stops it
+at its next `.await` instead.
+
+After a timeout, `heartbeat` returns an error too. The worker then stops the activity at its
+next `.await`, because the next attempt may already run. Only `Drop` implementations still run.
 
 ## Code that blocks
 
 Activities run on Tokio. Run blocking code and long calculations with
 `tokio::task::spawn_blocking`. Otherwise they also stop the worker's other tasks, and
-the worker can't stop an activity that was cancelled or timed out.
+the worker can't stop an activity that timed out.
 
 While an activity runs, the worker renews its lease. You don't need heartbeats for
 that. If the Server can't be reached, the activity goes on until its last confirmed

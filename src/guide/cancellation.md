@@ -14,7 +14,7 @@ use std::time::Duration;
 # async fn main() -> durable_workflow::Result<()> {
 # let client = Client::new("http://localhost:8080")?;
 
-let mut worker = Worker::new(client, "orders").cooperative_cancellation(true);
+let mut worker = Worker::new(client, "orders");
 worker.register_workflow("order", |ctx, _input| async move {
     ctx.activity("reserve", json!([42])).await?;
     match ctx.sleep(Duration::from_secs(3600)).await {
@@ -42,16 +42,35 @@ worker.register_workflow("order", |ctx, _input| async move {
 # }
 ```
 
-Return the error after the cleanup. The run then ends as cancelled. The worker needs
-`cooperative_cancellation(true)`, as here.
+Return the error after the cleanup. The run then ends as cancelled.
 [`Client::cancel_workflow`](crate::Client::cancel_workflow) is something else: it ends the
 run at once, without cleanup.
+
+What had ended before the cancellation keeps its result, and the next step returns the error.
+That also goes for a condition that the worker found true, and for a local activity that ended
+while the cancellation arrived.
+
+### Activities that are running
+
+A running activity learns of the cancellation from its next
+[`heartbeat`](crate::ActivityContext::heartbeat), which returns an error. It can then clean up
+and return. An activity that sends no heartbeats runs to its end, and its result is dropped.
+
+The `CancellationPolicy` in the activity's options says what the workflow does meanwhile:
+
+- `TryCancel`, the default: the workflow goes on with its cleanup at once.
+- `WaitCancellationCompleted`: the workflow waits until the activity's code has ended, at most
+  until the time for the cleanup is over.
+- `Abandon`: the activity runs on and hears nothing. It needs a schedule-to-close timeout.
+
+To stop activities that don't look, set
+[`Worker::drop_cancelled_activities(true)`](crate::Worker::drop_cancelled_activities). The
+worker then drops the future of a cancelled activity at its next `.await`.
 
 ## Cancel part of a workflow
 
 A cancellation scope groups steps, so that you can cancel them together while the
-workflow goes on. It needs a worker with
-[`cooperative_cancellation(true)`](crate::Worker::cooperative_cancellation).
+workflow goes on.
 
 ```rust,no_run
 use durable_workflow::{
@@ -137,56 +156,6 @@ worker.register_workflow("approval", |ctx, _input| async move {
 A signal that arrives after the cancellation isn't lost.
 [`next_signal`](crate::WorkflowContext::next_signal) returns it.
 
-### Wait in a race
-
-If the workflow waits in `select` for a condition or a child workflow, put the race into a
-scope. Otherwise the cancellation of the run never reaches the workflow, and the run is
-closed without its cleanup when the time for it is over.
-
-```rust
-use durable_workflow::{
-    json, Client, ConditionWaitOptions, ParallelOperation, SelectionKey, Worker,
-};
-use std::time::Duration;
-# #[tokio::main]
-# async fn main() -> durable_workflow::Result<()> {
-# let client = Client::new("http://localhost:8080")?;
-
-let mut worker = Worker::new(client, "orders").cooperative_cancellation(true);
-worker.register_workflow("order-with-approval", |ctx, _input| async move {
-    let scope = ctx.open_cancellation_scope(false).await?;
-    let signals = ctx.clone();
-    let first = scope
-        .context()
-        .select(vec![
-            ParallelOperation::condition(ConditionWaitOptions::new("approved", "v1"), move || {
-                Ok(signals.signals("approve")?.iter().any(|args| args[0] == true))
-            }),
-            ParallelOperation::timer(Duration::from_secs(48 * 3600)),
-        ])
-        .await;
-    match first {
-        Err(error) if error.is_cancellation() => {
-            let _shield = ctx.cancellation_shield()?;
-            ctx.activity("release", json!([42])).await?;
-            Err(error)
-        }
-        first => Ok(json!(first?.key == SelectionKey::Index(0))),
-    }
-});
-worker.declare_workflow_signals("order-with-approval", &["approve"])?;
-# let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
-# assert_eq!(env.run_workflow("order-with-approval", ()).await?, json!(false));
-# env.signal_after(Duration::from_secs(60), "approve", json!([false]))?;
-# env.signal_after(Duration::from_secs(90), "approve", json!([true]))?;
-# assert_eq!(env.run_workflow("order-with-approval", ()).await?, json!(true));
-# Ok(())
-# }
-```
-
-Without another step in the race, you don't need `select` or a scope. Give the condition a
-time limit: `ConditionWaitOptions::new("approved", "v1").timeout(Duration::from_secs(48 * 3600))`.
-
 ### Cancel a scope from an update
 
 ```rust,no_run
@@ -207,7 +176,6 @@ If the handler returns an error, nothing is cancelled. Queries can't cancel.
 
 ## A step that the worker can't run
 
-Local activities and service calls can't belong to a scope. Older Servers don't support
-scopes, or signal and condition waits in them. The workflow task then fails, and the log says
-why. Your workflow doesn't get an error, so it doesn't undo its work by mistake. The run
-goes on when the Server supports the step, or when you deploy code without it.
+Local activities and service calls can't belong to a scope. The workflow task then fails, and
+the log says why. Your workflow doesn't get an error, so it doesn't undo its work by mistake.
+The run goes on when you deploy code without that step.

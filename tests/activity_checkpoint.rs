@@ -112,7 +112,7 @@ impl Server {
             registrations,
         }
     }
-    fn worker(&self, cooperative: bool) -> Worker {
+    fn worker(&self) -> Worker {
         Worker::new(
             Client::builder(&self.url)
                 .timeout(Duration::from_secs(2))
@@ -121,7 +121,6 @@ impl Server {
             "checkpoint-queue",
         )
         .worker_id("checkpoint-worker")
-        .cooperative_cancellation(cooperative)
     }
 }
 
@@ -134,7 +133,7 @@ struct Progress {
 #[tokio::test]
 async fn a_first_attempt_has_no_checkpoint() {
     let server = Server::start(vec![claim(1, "empty", Value::Null, Value::Null)], vec![]).await;
-    let mut worker = server.worker(false);
+    let mut worker = server.worker();
     worker.register_activity("inspect", move |ctx, _| async move {
         assert_eq!(ctx.heartbeat_resume_version(), Some(1));
         assert_eq!(ctx.last_heartbeat_details().unwrap(), None);
@@ -152,20 +151,19 @@ async fn a_first_attempt_has_no_checkpoint() {
 }
 
 #[tokio::test]
-async fn ordinary_and_cooperative_handlers_receive_typed_immutable_claims() {
-    for cooperative in [false, true] {
-        let details =
-            json!({"cursor":u64::MAX,"flags":[true,null,false],"secret":"private-checkpoint"});
-        let server = Server::start(
-            vec![claim(2, "execution", details.clone(), json!(AT))],
-            vec![],
-        )
-        .await;
-        let mut worker = server.worker(cooperative);
-        let expected = details.clone();
-        let finished = Arc::new(Mutex::new(false));
-        let completed = finished.clone();
-        worker.register_activity("inspect",move |mut ctx,_|{let expected=expected.clone();let completed=completed.clone();async move {
+async fn handlers_receive_typed_immutable_claims() {
+    let details =
+        json!({"cursor":u64::MAX,"flags":[true,null,false],"secret":"private-checkpoint"});
+    let server = Server::start(
+        vec![claim(2, "execution", details.clone(), json!(AT))],
+        vec![],
+    )
+    .await;
+    let mut worker = server.worker();
+    let expected = details.clone();
+    let finished = Arc::new(Mutex::new(false));
+    let completed = finished.clone();
+    worker.register_activity("inspect",move |mut ctx,_|{let expected=expected.clone();let completed=completed.clone();async move {
             assert_eq!(ctx.activity_execution_id(),Some("execution"));assert_eq!(ctx.activity_attempt_id,"attempt-execution-2");
             assert_eq!(ctx.workflow_id(),Some("workflow"));assert_eq!(ctx.run_id(),Some("run"));
             let checkpoint=ctx.last_heartbeat_checkpoint()?.unwrap().clone();
@@ -179,10 +177,9 @@ async fn ordinary_and_cooperative_handlers_receive_typed_immutable_claims() {
             let mut detached=ctx.last_heartbeat_details()?.unwrap().clone();detached["cursor"]=json!(0);
             assert_eq!(ctx.last_heartbeat_checkpoint()?.unwrap(),&checkpoint);*completed.lock().unwrap()=true;Ok(Value::Null)
         }});
-        worker.register().await.unwrap();
-        assert_eq!(worker.run_once().await.unwrap(), 1);
-        assert!(*finished.lock().unwrap());
-    }
+    worker.register().await.unwrap();
+    assert_eq!(worker.run_once().await.unwrap(), 1);
+    assert!(*finished.lock().unwrap());
 }
 
 #[tokio::test]
@@ -205,7 +202,7 @@ async fn later_claims_do_not_leak_checkpoints_between_executions_or_runs() {
         vec![],
     )
     .await;
-    let mut worker = server.worker(false);
+    let mut worker = server.worker();
     let seen = Arc::new(Mutex::new(Vec::new()));
     let captured = seen.clone();
     worker.register_activity("inspect", move |ctx, _| {
@@ -244,7 +241,7 @@ async fn heartbeats_do_not_change_the_received_checkpoint() {
         ],
     )
     .await;
-    let mut worker = server.worker(false);
+    let mut worker = server.worker();
     let finished = Arc::new(Mutex::new(false));
     let completed = finished.clone();
     worker.register_activity("inspect", move |ctx, _| {
@@ -322,7 +319,7 @@ async fn malformed_negotiated_checkpoints_refuse_before_the_handler() {
     let refused = cases.len();
     cases.push(claim(1, "execution", Value::Null, Value::Null));
     let server = Server::start(cases, vec![]).await;
-    let mut worker = server.worker(false);
+    let mut worker = server.worker();
     let calls = Arc::new(Mutex::new(0));
     let counted = calls.clone();
     worker.register_activity("inspect", move |_, _| {

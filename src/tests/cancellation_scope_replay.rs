@@ -13,8 +13,7 @@ fn group_fixture(name: &str) -> Value {
 }
 
 fn group_worker(cleanup: Arc<AtomicUsize>, nested: bool, changed: &'static str) -> Worker {
-    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
     worker.register_workflow("scope-replay", move |ctx, _| {
         let cleanup = Arc::clone(&cleanup);
         async move {
@@ -199,8 +198,7 @@ fn cancellation_scope_replay_unqualified_groups_stop_before_factory() {
         "flat-incomplete",
     ] {
         let invoked = Arc::new(AtomicUsize::new(0));
-        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-            .cooperative_cancellation(true);
+        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
         let calls = Arc::clone(&invoked);
         worker.register_workflow("scope-replay", move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -218,8 +216,7 @@ fn cancellation_scope_replay_unqualified_groups_stop_before_factory() {
     // workflow factory.
     for name in ["flat-selection", "flat-signal"] {
         let invoked = Arc::new(AtomicUsize::new(0));
-        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-            .cooperative_cancellation(true);
+        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
         let calls = Arc::clone(&invoked);
         worker.register_workflow("scope-replay", move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
@@ -392,8 +389,7 @@ fn cancellation_scope_replay_completed_group_preserves_results_and_prepares_next
         request,
         "2026-10-04T00:00:03.123456Z",
     );
-    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
     worker.register_workflow("scope-replay", |ctx, _| async move {
         ctx.cancellation_scope(false, |outer| async move {
             outer
@@ -437,8 +433,7 @@ fn task(value: &Value) -> WorkflowTask {
 }
 
 fn worker(cleanup: Arc<AtomicUsize>, changed_delay: bool) -> Worker {
-    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
     worker.register_workflow("scope-replay", move |ctx, _| {
             let cleanup = Arc::clone(&cleanup);
             async move {
@@ -647,22 +642,6 @@ fn a_cancelled_timer_keeps_its_recorded_duration() {
 }
 
 #[test]
-fn cancellation_scope_replay_refuses_before_factory_without_cooperation() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let observed = Arc::clone(&calls);
-    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
-    worker.register_workflow("scope-replay", move |_, _| {
-        observed.fetch_add(1, Ordering::SeqCst);
-        async { Ok(json!("must-not-enter")) }
-    });
-    assert!(matches!(
-        worker.execute_workflow_task_decision(task(&fixture())),
-        Err(Error::CancellationScopeExecutionUnavailable)
-    ));
-    assert_eq!(calls.load(Ordering::SeqCst), 0);
-}
-
-#[test]
 fn cancellation_scope_replay_bad_projection_refuses_before_factory() {
     let mut source = fixture();
     for event in source["history"].as_array_mut().unwrap() {
@@ -672,8 +651,7 @@ fn cancellation_scope_replay_bad_projection_refuses_before_factory() {
     }
     let calls = Arc::new(AtomicUsize::new(0));
     let observed = Arc::clone(&calls);
-    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
     worker.register_workflow("scope-replay", move |_, _| {
         observed.fetch_add(1, Ordering::SeqCst);
         async { Ok(json!("must-not-enter")) }

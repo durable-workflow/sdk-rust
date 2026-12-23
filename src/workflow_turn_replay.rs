@@ -24,11 +24,6 @@ pub(super) struct Registration {
     pub(super) declared: Arc<BTreeSet<String>>,
 }
 
-pub(super) struct Claim {
-    pub(super) registration: Registration,
-    pub(super) replay: Result<Replay>,
-}
-
 pub(super) fn observed_replay(
     registration: Option<&Registration>,
     wire: &Value,

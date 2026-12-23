@@ -261,9 +261,6 @@ impl WorkflowContext {
         state: &mut WorkflowState,
         cursor: usize,
     ) -> Result<()> {
-        if !state.scopes_allowed {
-            return Ok(());
-        }
         if let Some(replay) = &mut state.scope_delivery {
             replay.active_scope = self.cancellation_scope_id.clone();
         }
@@ -338,12 +335,6 @@ impl WorkflowContext {
     /// [`WorkflowContext::current_cancellation_scope`] returns a handle that can
     /// [`CancellationScope::cancel`] it. With `shield_parent` the scope is
     /// outside the propagation of its parent's cancellation, for cleanup.
-    ///
-    /// Needs a cooperative worker ([`Worker::cooperative_cancellation`]).
-    /// Otherwise the workflow task fails with
-    /// [`Error::CancellationScopeExecutionUnavailable`], which the workflow's code
-    /// doesn't get. The Server retries the task, and a worker that supports
-    /// scopes goes on with the run.
     ///
     /// After the scope's cancellation arrived, no new step starts in it: each one
     /// returns the same [`Error::CancellationScopeRequested`] at once. Run cleanup
@@ -513,10 +504,6 @@ impl CancellationScope {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if !state.scopes_allowed {
-            state.refuse_step(Error::CancellationScopeExecutionUnavailable);
-            return Err(Error::CancellationScopeExecutionUnavailable);
-        }
         if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
             return match recorded {
                 RecordedCommand::ScopeCancellationRequest {
@@ -639,10 +626,6 @@ impl Future for ScopeOpeningCall {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
-        if !state.scopes_allowed {
-            state.refuse_step(Error::CancellationScopeExecutionUnavailable);
-            return state.end_step(Error::CancellationScopeExecutionUnavailable);
-        }
         // A recorded scope stays shielded, or not, as it began.
         let shield_parent = match state.recorded_commands.get(state.command_cursor) {
             Some(RecordedCommand::CancellationScope { shield_parent, .. }) => *shield_parent,

@@ -18,7 +18,7 @@ pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
     export["history_events"] = fixture["history"].clone();
     let history = WorkflowHistory::from_export(export).map_err(|error| error.to_string())?;
     let client = Client::new("http://127.0.0.1:9").expect("offline client");
-    let mut worker = Worker::new(client, queue).cooperative_cancellation(true);
+    let mut worker = Worker::new(client, queue);
     workflow::register(&mut worker);
     let replay = WorkflowEnvironment::from_worker(worker)
         .replay(&history)

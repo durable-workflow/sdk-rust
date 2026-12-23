@@ -1,0 +1,160 @@
+//! What a worker does when an activity that it runs is cancelled.
+//!
+//! The activity runs on and learns of it at its next heartbeat. Only
+//! [`Worker::drop_cancelled_activities`] ends its code early. In both cases the
+//! worker tells the Server when the code has ended, because the workflow may
+//! wait for that.
+
+use std::time::Duration;
+
+use serde::Serialize;
+use tokio::time::Instant;
+
+use crate::activity_lease::authority::Authority;
+use crate::{
+    wire_time, worker_outage_delay, worker_session, ActivityContext, ActivityHeartbeatResponse,
+    Error, Result, Worker,
+};
+
+/// How long a heartbeat or a look at the claim waits for the Server's answer.
+const ANSWER_BUDGET: Duration = Duration::from_secs(5);
+/// How often a worker that drops cancelled activities looks for cancellations.
+const WATCH_INTERVAL: Duration = Duration::from_secs(1);
+/// How long the confirmation is repeated while the end of the cleanup time isn't known.
+const CONFIRMATION_BUDGET: Duration = Duration::from_secs(60);
+
+impl Worker {
+    /// End a cancelled activity at its next `.await`, even if it sends no
+    /// heartbeats. Off by default.
+    ///
+    /// By default a cancelled activity runs on. Its next
+    /// [`ActivityContext::heartbeat`] returns [`Error::ActivityExecutionAbandoned`],
+    /// and it can then clean up and return. An activity without heartbeats runs
+    /// to its end, and its result is dropped.
+    ///
+    /// With this option the worker asks the Server once a second about each
+    /// running activity, and drops the future of a cancelled one. Its code stops
+    /// at the `.await` it waits at, and only `Drop` implementations still run.
+    /// Code that blocks its thread doesn't stop.
+    #[must_use]
+    pub fn drop_cancelled_activities(mut self, enabled: bool) -> Self {
+        self.drop_cancelled_activities = enabled;
+        self
+    }
+}
+
+impl Authority {
+    /// Looks for a cancellation until this future is dropped.
+    pub(crate) async fn watch_cancellation(&self) -> std::convert::Infallible {
+        loop {
+            tokio::time::sleep(WATCH_INTERVAL).await;
+            // Without an answer the claim holds until its lease ends.
+            if let Ok(status) = self.status().await {
+                if status["cancel_requested"] == true {
+                    self.cancel();
+                }
+            }
+        }
+    }
+
+    /// Tells the Server that the code of a cancelled activity has ended. If the
+    /// activity wasn't cancelled, or nobody waits for its end, this sends nothing.
+    pub(crate) async fn confirm_stop(&self) {
+        let mut until = Instant::now() + CONFIRMATION_BUDGET;
+        let mut failures = 0;
+        while let Err(error) = self.try_confirm_stop(&mut until).await {
+            failures += 1;
+            let delay = worker_outage_delay(failures);
+            if !self.may_repeat(&error) || Instant::now() + delay >= until {
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    task_id = %self.task_id(),
+                    %error,
+                    "the Server didn't take the confirmation that a cancelled activity has ended"
+                );
+                return;
+            }
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn try_confirm_stop(&self, until: &mut Instant) -> Result<()> {
+        let status = self.status().await?;
+        let receipt = &status["cancellation_acknowledgement"];
+        let (Some(request), Some(cleanup_ends)) = (
+            receipt["request_id"].as_str(),
+            receipt["cleanup_deadline_at"].as_str(),
+        ) else {
+            return Ok(());
+        };
+        if receipt["callback_state"] == "stopped" || status["run_closed_at"].is_string() {
+            return Ok(());
+        }
+        let left = wire_time::parse_instant(cleanup_ends)
+            .zip(wire_time::now())
+            .and_then(|(end, now)| wire_time::until(end, now));
+        *until = Instant::now() + left.unwrap_or_default();
+        self.acknowledge_stop(request).await
+    }
+}
+
+impl ActivityContext {
+    /// A heartbeat of an activity that a worker claimed from the Server.
+    pub(crate) async fn claimed_heartbeat<T: Serialize>(
+        &self,
+        claim: &Authority,
+        details: T,
+    ) -> Result<ActivityHeartbeatResponse> {
+        let abandoned = |reason: &str| Err(Error::ActivityExecutionAbandoned(reason.to_owned()));
+        if self
+            .worker_session
+            .as_ref()
+            .is_some_and(|session| !session.active())
+        {
+            return abandoned("worker-session lease or TTL is no longer active");
+        }
+        let reply = tokio::time::timeout(
+            ANSWER_BUDGET,
+            self.client.heartbeat_activity_task_value(
+                &self.task_id,
+                &self.activity_attempt_id,
+                &self.lease_owner,
+                details,
+            ),
+        )
+        .await
+        .unwrap_or(Err(Error::Timeout));
+        if let Err(Error::ActivityTaskRejected(refusal)) = &reply {
+            if refusal.cancel_requested {
+                return Err(claim.cancel());
+            }
+        }
+        if claim.cancelled() {
+            return Err(claim.cancel());
+        }
+        match reply {
+            // An outage says nothing about the claim, which holds until its lease ends.
+            Err(error) if self.client.outlasts(&error) && claim.holds() => {
+                Ok(ActivityHeartbeatResponse {
+                    can_continue: Some(true),
+                    ..ActivityHeartbeatResponse::default()
+                })
+            }
+            Err(Error::ActivityTaskRejected(refusal))
+                if matches!(refusal.status, 404 | 409) || refusal.can_continue == Some(false) =>
+            {
+                Err(claim.lose(&refusal.reason))
+            }
+            reply => match &self.worker_session {
+                Some(session) => worker_session::settle_activity_heartbeat(
+                    session,
+                    reply,
+                    &self.task_id,
+                    &self.activity_attempt_id,
+                    &self.lease_owner,
+                ),
+                None => serde_json::from_value(reply?).map_err(Error::from),
+            },
+        }
+    }
+}

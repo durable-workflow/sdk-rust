@@ -15,7 +15,7 @@ async fn a_signal_that_leaves_a_condition_false_changes_nothing() {
         .build()
         .unwrap();
     let queue = format!("refused-race-{}", durable_workflow::Uuid::new_v4());
-    let mut worker = Worker::new(client.clone(), &queue).cooperative_cancellation(true);
+    let mut worker = Worker::new(client.clone(), &queue);
     register(&mut worker);
     let released = Arc::new(Mutex::new(Vec::new()));
     let record = released.clone();

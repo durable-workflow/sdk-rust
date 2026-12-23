@@ -198,7 +198,6 @@ async fn native_cooperative_scope_keeps_the_staged_marker_in_the_same_turn() {
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(&queue)
         .poll_timeout(Duration::from_millis(10))
-        .cooperative_cancellation(true)
         .supported_patch_ids(&["pricing"])
         .unwrap();
     worker.register_workflow("staged-scope", |ctx, _| async move {

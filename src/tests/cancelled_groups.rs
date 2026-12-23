@@ -31,8 +31,7 @@ fn decide(name: &str, failing: bool) -> WorkflowTaskDecision {
     task.run_id = run["run_id"].as_str().map(Into::into);
 
     let queue = fixture["workflow"]["task_queue"].as_str().unwrap();
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), queue)
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), queue);
     worker.register_workflow("cancelled-group", move |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(false).await?;
         let ctx = scope.context();

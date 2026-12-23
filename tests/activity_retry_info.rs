@@ -114,7 +114,7 @@ impl Server {
     }
 }
 
-async fn check_worker(cooperative: bool) {
+async fn check_worker() {
     let cases = vec![
         (
             1,
@@ -138,9 +138,7 @@ async fn check_worker(cooperative: bool) {
         .timeout(Duration::from_secs(2))
         .build()
         .unwrap();
-    let mut worker = Worker::new(client, "retry-queue")
-        .worker_id("retry-worker")
-        .cooperative_cancellation(cooperative);
+    let mut worker = Worker::new(client, "retry-queue").worker_id("retry-worker");
     let infos = Arc::new(Mutex::new(Vec::<ActivityRetryInfo>::new()));
     let saved = infos.clone();
     worker.register_activity("inspect", move |mut ctx, _| {
@@ -197,13 +195,8 @@ async fn check_worker(cooperative: bool) {
 }
 #[tokio::test]
 async fn normal_worker_retains_each_claim_snapshot() {
-    check_worker(false).await;
+    check_worker().await;
 }
-#[tokio::test]
-async fn cooperative_worker_retains_each_claim_snapshot() {
-    check_worker(true).await;
-}
-
 #[tokio::test]
 async fn fresh_workflow_tests_share_the_recorded_snapshot_and_direct_attempts_remain_unknown() {
     let mut env = WorkflowEnvironment::new().unwrap();
@@ -249,7 +242,7 @@ async fn fresh_workflow_tests_share_the_recorded_snapshot_and_direct_attempts_re
     assert_eq!(result["last"], false);
 }
 
-async fn check_execution_identity(cooperative: bool) {
+async fn check_execution_identity() {
     let identities = vec![
         json!({"activity_execution_id":"logical-activity", "workflow_id":"workflow-instance", "run_id":"workflow-run"}),
         json!({"activity_execution_id":"other-logical-activity", "workflow_id":"other-instance", "run_id":"other-run"}),
@@ -262,9 +255,7 @@ async fn check_execution_identity(cooperative: bool) {
     }).collect();
     let server = Server::start_tasks(tasks).await;
     let client = Client::builder(&server.url).build().unwrap();
-    let mut worker = Worker::new(client, "retry-queue")
-        .worker_id("retry-worker")
-        .cooperative_cancellation(cooperative);
+    let mut worker = Worker::new(client, "retry-queue").worker_id("retry-worker");
     let captured = Arc::new(Mutex::new(Vec::new()));
     let saved = captured.clone();
     worker.register_activity("identity",move |mut ctx,_| {
@@ -297,12 +288,7 @@ async fn check_execution_identity(cooperative: bool) {
 
 #[tokio::test]
 async fn normal_worker_gives_the_activity_its_identity() {
-    check_execution_identity(false).await;
-}
-
-#[tokio::test]
-async fn cooperative_worker_gives_the_activity_its_identity() {
-    check_execution_identity(true).await;
+    check_execution_identity().await;
 }
 
 #[tokio::test]

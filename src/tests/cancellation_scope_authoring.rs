@@ -24,23 +24,16 @@ fn context(history: Vec<HistoryEvent>) -> WorkflowContext {
     WorkflowContext {
         cancellation_scope_id: "root".into(),
         state: Arc::new(Mutex::new(
-            WorkflowState::new_with_identity_and_scopes(
+            WorkflowState::new_with_identity(
                 history,
                 Some("workflow-one".into()),
                 Some("run-one".into()),
                 "queue".into(),
                 DEFAULT_CODEC.into(),
-                true,
             )
             .unwrap(),
         )),
     }
-}
-
-fn refusal(ctx: &WorkflowContext) -> Error {
-    ctx.take_payload_binding_fault()
-        .unwrap()
-        .expect("a refused step")
 }
 
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
@@ -66,22 +59,6 @@ fn cancellation_scope_authoring_body_waits_for_canonical_opening() {
     assert!(!intent.shield_parent);
     assert_eq!(intent.command_count, 0);
     assert!(state.commands.is_empty());
-}
-
-#[test]
-fn cancellation_scope_authoring_default_context_refuses_before_body() {
-    let ctx = workflow_context(Vec::new());
-    let mut scope = Box::pin(ctx.cancellation_scope(false, |_| async move {
-        panic!("unqualified scope cannot enter body");
-        #[allow(unreachable_code)]
-        Ok(())
-    }));
-    // The task fails. The workflow's code doesn't get the refusal.
-    assert!(poll(&mut scope).is_pending());
-    assert!(matches!(
-        refusal(&ctx),
-        Error::CancellationScopeExecutionUnavailable
-    ));
 }
 
 #[test]
@@ -192,8 +169,7 @@ fn cancellation_scope_authoring_invalid_tree_and_operation_membership_refuse_bef
         row.payload[field] = value;
         let calls = Arc::new(AtomicUsize::new(0));
         let factory_calls = Arc::clone(&calls);
-        let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue")
-            .cooperative_cancellation(true);
+        let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue");
         worker.register_workflow("scope-probe", move |_, _| {
             factory_calls.fetch_add(1, Ordering::SeqCst);
             async move { Ok(json!("unexpected")) }
@@ -334,8 +310,7 @@ fn cancellation_scope_authoring_all_supported_operation_futures_keep_creation_co
 
 #[test]
 fn cancellation_scope_authoring_worker_cannot_publish_after_ignoring_pending_opening() {
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue");
     worker.register_workflow("scope-probe", |ctx, _| async move {
         let mut opening = Box::pin(ctx.cancellation_scope(false, |_| async move {
             panic!("uncommitted scope cannot enter body");

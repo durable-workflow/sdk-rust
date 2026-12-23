@@ -1,5 +1,6 @@
 #![doc = include_str!("../README.md")]
 
+mod activity_cancellation;
 mod activity_checkpoint;
 mod activity_delivery;
 mod activity_error;
@@ -550,15 +551,13 @@ pub enum Error {
     InvalidParallelGroup(ParallelGroupError),
     #[error(transparent)]
     DurableOperationCancelled(DurableOperationCancelled),
-    /// The run was cancelled, on a worker without
-    /// [`cooperative_cancellation(true)`](Worker::cooperative_cancellation). Only
+    /// The run was cancelled without time for cleanup. Only
     /// [`WorkflowContext::throw_if_cancellation_requested`] returns it. Match all
     /// cancellations with [`Error::is_cancellation`].
     #[error(transparent)]
     WorkflowCancellationRequested(WorkflowCancellationRequested),
-    /// The run was cancelled, or its time for cleanup began, on a worker with
-    /// [`cooperative_cancellation(true)`](Worker::cooperative_cancellation). The step
-    /// that the workflow waits for returns it. Clean up under
+    /// The run was cancelled, or its time for cleanup began. The step that the
+    /// workflow waits for returns it. Clean up under
     /// [`WorkflowContext::cancellation_shield`], then return the error.
     #[error(transparent)]
     CooperativeCancellationRequested(Box<CooperativeCancellationRequested>),
@@ -726,16 +725,12 @@ pub enum Error {
         update_id: String,
         receipt: Box<Value>,
     },
-    #[error("cooperative cancellation is unavailable: {0}")]
-    CooperativeCancellationUnavailable(String),
-    /// Cancellation scopes need a cooperative worker
-    /// ([`Worker::cooperative_cancellation`]). The same error refuses scoped
-    /// history this worker can't replay.
+    /// The run's history has a cancellation scope that this worker can't replay.
     ///
     /// The workflow task fails with this error, and the workflow's code doesn't
     /// get it. The Server retries the task, and a worker that can run the scope
     /// goes on with the run.
-    #[error("cancellation_scope_execution_not_supported: Rust worker cannot run this cancellation scope; scopes need a cooperative worker and a Server that advertises server_capabilities.cancellation_scopes version 1")]
+    #[error("cancellation_scope_execution_not_supported: Rust worker cannot run this cancellation scope")]
     CancellationScopeExecutionUnavailable,
     /// Workflow code put an operation in a cancellation scope that the scope
     /// contract does not admit: a local activity. The workflow task fails
@@ -4490,7 +4485,6 @@ pub struct Client {
     /// Set on a validator worker's per-poll Client: the multiplexed workflow
     /// poll asks for update-validation tasks and parks a leased one here.
     update_validation_slot: Option<update_validation::Slot>,
-    cooperative_worker_protocol: bool,
     local_activities_enabled: bool,
     worker_sessions_enabled: bool,
     max_concurrent_worker_sessions: usize,
@@ -5965,12 +5959,9 @@ impl Client {
                 "implementation":"owned_workflow_run_canonical_delivery", "binding_kinds":["workflow_run"],
             });
         }
-        // Timeout cleanup is delivered through cooperative cancellation
-        // (Server #1201), so only a cooperative worker describes it.
-        if self.cooperative_worker_protocol
-            && capabilities
-                .iter()
-                .any(|capability| capability == timeout_cleanup::CAPABILITY)
+        if capabilities
+            .iter()
+            .any(|capability| capability == timeout_cleanup::CAPABILITY)
         {
             body["capability_manifest"][timeout_cleanup::CAPABILITY] =
                 timeout_cleanup::manifest_entry();
@@ -8866,7 +8857,6 @@ impl ClientBuilder {
             refused_token: None,
             worker_task_slot: None,
             update_validation_slot: None,
-            cooperative_worker_protocol: false,
             local_activities_enabled: false,
             worker_sessions_enabled: false,
             max_concurrent_worker_sessions: 10,
@@ -10078,7 +10068,7 @@ impl QueryContext {
     }
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Default, Deserialize)]
 #[non_exhaustive]
 pub struct ActivityHeartbeatResponse {
     #[serde(default)]
@@ -10338,8 +10328,7 @@ pub struct Worker {
     graceful_stop: Arc<AtomicBool>,
     lane_activity: deliver_on_stop::LaneActivity,
     heartbeat_observer: Option<WorkerHeartbeatObserver>,
-    cooperative_cancellation_enabled: bool,
-    nexus_cooperative_cancellation_enabled: bool,
+    drop_cancelled_activities: bool,
     /// The Server took the registration, and the worker hasn't ended it.
     registered: Arc<AtomicBool>,
     activity_delivery_registration: Arc<Mutex<Option<activity_delivery::Registration>>>,
@@ -10395,8 +10384,7 @@ impl Worker {
             graceful_stop: Arc::default(),
             lane_activity: Default::default(),
             heartbeat_observer: None,
-            cooperative_cancellation_enabled: false,
-            nexus_cooperative_cancellation_enabled: false,
+            drop_cancelled_activities: false,
             registered: Arc::new(AtomicBool::new(false)),
             activity_delivery_registration: Arc::new(Mutex::new(None)),
             resource_capabilities: Vec::new(),
@@ -10471,41 +10459,10 @@ impl Worker {
     ///
     /// The worker advertises the capability to Server only when enabled.
     /// These callbacks must yield to Tokio and have idempotent side effects.
-    /// Cooperative prepared local supervision is a separate capability.
     pub fn local_activities(mut self, enabled: bool) -> Self {
         self.client.local_activities_enabled = enabled;
         self.registered = Arc::new(AtomicBool::new(false));
         self
-    }
-
-    /// Let workflows and activities of this worker clean up when a workflow
-    /// is cancelled. It is off by default.
-    ///
-    /// Cancellation scopes need it too. `cancel` and `terminate` still end a
-    /// workflow at once.
-    /// Call [`Worker::register`] before [`Worker::run_once`]. [`Worker::run`]
-    /// and [`Worker::run_until`] register automatically.
-    pub fn cooperative_cancellation(mut self, enabled: bool) -> Self {
-        self.cooperative_cancellation_enabled = enabled;
-        self.client.cooperative_worker_protocol = enabled;
-        self.registered = Arc::new(AtomicBool::new(false));
-        if !enabled {
-            self.nexus_cooperative_cancellation_enabled = false;
-        }
-        self
-    }
-
-    /// Opt in to cooperative Nexus completion waits on an installed workflow binding.
-    ///
-    /// This also enables [`Worker::cooperative_cancellation`].
-    pub fn nexus_cooperative_cancellation(self, enabled: bool) -> Self {
-        let mut worker = if enabled {
-            self.cooperative_cancellation(true)
-        } else {
-            self
-        };
-        worker.nexus_cooperative_cancellation_enabled = enabled;
-        worker
     }
 
     /// Configure bounded retries for task-poll acquisition and worker heartbeats.
@@ -11455,11 +11412,6 @@ impl Worker {
         for capability in &self.resource_capabilities {
             worker_session::validate_resource_capability(capability)?;
         }
-        if self.client.local_activities_enabled && self.cooperative_cancellation_enabled {
-            return Err(Error::CooperativeCancellationUnavailable(
-                "inline local activities cannot advertise prepared local supervision; use a separate ordinary worker for inline local callbacks".into(),
-            ));
-        }
         let mut command_contracts = serde_json::Map::new();
         for workflow_type in self.workflows.keys() {
             let mut queries = self
@@ -11559,11 +11511,10 @@ impl Worker {
                         .sticky_cache
                         .is_some()
                         .then(|| "sticky_history_suffix".to_string()),
-                    self.cooperative_cancellation_enabled
-                        .then(|| "cooperative_cancellation".to_string()),
-                    self.cooperative_cancellation_enabled
-                        .then(|| timeout_cleanup::CAPABILITY.to_string()),
-                    self.nexus_cooperative_cancellation_enabled
+                    Some("cooperative_cancellation".to_string()),
+                    // Only a workflow can clean up at its time limit.
+                    (!self.workflows.is_empty()).then(|| timeout_cleanup::CAPABILITY.to_string()),
+                    (!self.workflows.is_empty())
                         .then(|| "nexus_cooperative_cancellation".to_string()),
                     (!self.queries.is_empty()).then(|| QUERY_TASKS_CAPABILITY.to_string()),
                     (!self.updates.is_empty()).then(|| WORKFLOW_UPDATES_CAPABILITY.to_string()),
@@ -12091,16 +12042,16 @@ impl Worker {
     /// `history_transaction_limit_exceeded` with `limit_kind`, `current_value`
     /// and `configured_limit`) is handled the same way, and direct callers
     /// receive [`Error::WorkflowTaskHistoryLimitExceeded`].
+    ///
+    /// The first call registers the worker, unless [`Worker::register`] did.
     pub async fn run_once(&self) -> Result<usize> {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
-        if self.client.worker_sessions_enabled {
-            self.require_session_registration()?;
-        }
-        if self.cooperative_cancellation_enabled && !self.registered.load(Ordering::SeqCst) {
-            return Err(Error::CooperativeCancellationUnavailable(
-                "register this cooperative worker before polling tasks".into(),
-            ));
+        if !self.registered.load(Ordering::SeqCst) && !Box::pin(self.register()).await?.registered {
+            return Err(Error::WorkerLoop(format!(
+                "worker registration for {:?} was not accepted",
+                self.worker_id
+            )));
         }
         let worker = self.with_storage_admission(Arc::new(AtomicBool::new(false)));
         let mut handled = 0;
@@ -12124,163 +12075,6 @@ impl Worker {
             }
         }
         Ok(handled)
-    }
-
-    async fn poll_workflow_once_reserved(&self) -> Result<ManagedPollOutcome> {
-        if self.client.sticky_cache.is_some() && !self.registered.load(Ordering::SeqCst) {
-            return Err(Error::WorkerLoop("sticky_registration_unconfirmed: register the sticky-capable worker before polling".into()));
-        }
-        if self.client.local_activities_enabled && !self.registered.load(Ordering::SeqCst) {
-            return Err(Error::WorkerLoop("local_activity_registration_unconfirmed: register this local-capable worker before polling workflow tasks".into()));
-        }
-        if self.cooperative_cancellation_enabled {
-            return self.poll_cooperative_workflow_once().await;
-        }
-        let mut poll_metrics = self.metrics.worker(false, "workflow", &self.task_queue);
-        let poll_request_id = unique_request_id("rust-workflow-poll");
-        let response = self
-            .retry_worker_operation(|| self.poll_workflow_with_sticky_cache(&poll_request_id))
-            .await;
-        poll_metrics.poll(&response, |value| value.0.outcome());
-        drop(poll_metrics);
-        if matches!(response, Err(Error::WorkflowHydrationFaultSettled)) {
-            return Ok(ManagedPollOutcome::Handled);
-        }
-        let Some((response, snapshot, times, tracked)) =
-            self.settle_worker_poll_response(response).await?
-        else {
-            return Ok(ManagedPollOutcome::Idle);
-        };
-        if response.outcome().should_stop() {
-            return Ok(ManagedPollOutcome::Stop);
-        }
-        let local_failure_details_limit = response
-            .server_capabilities
-            .as_ref()
-            .and_then(local_activity::failure_details_limit);
-        let Some(task) = response.task else {
-            return Ok(ManagedPollOutcome::Idle);
-        };
-
-        self.client.release_worker_poll();
-
-        let mut task_metrics = self.metrics.worker(true, "workflow", &self.task_queue);
-        task_metrics.outcome("failed");
-        let claim = task_containment::ClaimedWorkflowTask::new(self, &task, snapshot.as_ref());
-        let task_id = task.task_id.clone();
-        let attempt = task.workflow_task_attempt;
-        let run_id = task.run_id.clone();
-        let lease_owner = task
-            .lease_owner
-            .clone()
-            .unwrap_or_else(|| self.worker_id.clone());
-
-        let claimed = Box::pin(async {
-            let mut claimed_worker = self.clone();
-            claimed_worker.task_times = times;
-            let tracked_replay = if let Some(claim) = tracked {
-                match claim.replay {
-                    Ok(replay) => Ok(Some(Arc::new(replay))),
-                    Err(Error::UnsupportedStagedWorkflowPatch {
-                        change_id,
-                        recorded_version,
-                    }) => {
-                        self.discard_sticky_snapshot(snapshot.as_ref())?;
-                        let result = claim
-                            .registration
-                            .release_workflow(&self.client, &task, &change_id, recorded_version)
-                            .await;
-                        match result {
-                            Ok(()) => {
-                                task_metrics.outcome("released");
-                            }
-                            Err(error)
-                                if workflow_task_report_is_settled(
-                                    &error,
-                                    &task_id,
-                                    attempt,
-                                    run_id.as_deref(),
-                                ) =>
-                            {
-                                task_metrics.outcome("expired");
-                            }
-                            Err(error) => return self.abandon_claim(&task_id, error),
-                        }
-                        return Ok(ManagedPollOutcome::Handled);
-                    }
-                    // No workflow code ran. Release the claim so a worker that
-                    // knows the flag takes this turn. An unconfirmed release stays
-                    // a worker error and never becomes an ordinary task failure.
-                    Err(Error::UnsupportedSdkBehaviorFlag {
-                        flag_id,
-                        turn_sequence,
-                    }) => {
-                        self.discard_sticky_snapshot(snapshot.as_ref())?;
-                        let result = claim
-                            .registration
-                            .release_unsupported_flag(&self.client, &task, &flag_id, turn_sequence)
-                            .await;
-                        match result {
-                            Ok(()) => {
-                                task_metrics.outcome("released");
-                            }
-                            Err(error)
-                                if workflow_task_report_is_settled(
-                                    &error,
-                                    &task_id,
-                                    attempt,
-                                    run_id.as_deref(),
-                                ) =>
-                            {
-                                task_metrics.outcome("expired");
-                            }
-                            Err(error) => return self.abandon_claim(&task_id, error),
-                        }
-                        return Ok(ManagedPollOutcome::Handled);
-                    }
-                    Err(error) => Err(error),
-                }
-            } else {
-                Ok(None)
-            };
-            let decision = match tracked_replay {
-                Ok(replay) => {
-                    claimed_worker.tracked_replay = replay;
-                    match claimed_worker
-                        .execute_workflow_with_local_activities(task, local_failure_details_limit)
-                        .await
-                    {
-                        Ok(Some(decision)) => Ok(decision),
-                        Ok(None) => {
-                            task_metrics.outcome("expired");
-                            return Ok(ManagedPollOutcome::Handled);
-                        }
-                        Err(error) => Err(error),
-                    }
-                }
-                Err(error) => Err(error),
-            };
-            if let Err(error) = &decision {
-                self.log_failed_workflow_task(&claim, error);
-            }
-            let task_outcome = metrics::workflow_task_outcome(decision.as_ref().ok());
-            let settled = claimed_worker
-                .settle_workflow_task_decision(
-                    &task_id,
-                    &lease_owner,
-                    attempt,
-                    run_id.as_deref(),
-                    decision,
-                    snapshot,
-                )
-                .await;
-            if settled.is_ok() {
-                task_metrics.outcome(task_outcome);
-            }
-            settled
-        });
-        let claimed = self.catch_task_panic(claimed).await;
-        self.contain_workflow_task(claim, claimed).await
     }
 
     /// Answer a typed oversized-completion refusal (Server 3.6.0
@@ -12349,15 +12143,6 @@ impl Worker {
             .as_ref()
             .map(|_| tracked_history::WORKER_PROTOCOL);
         let reported = match decision {
-            Ok(decision)
-                if decision.cancellation_delivery.is_some()
-                    || decision.cancellation_scope_delivery.is_some()
-                    || decision.cancellation_scope_opening.is_some() =>
-            {
-                return Err(Error::CooperativeCancellationUnavailable(
-                    "worker cancellation delivery has not been negotiated".into(),
-                ));
-            }
             Ok(decision) if decision.commands.is_empty() && protocol.is_none() => {
                 // The workflow waits for something that history already shows.
                 self.client
@@ -12639,31 +12424,50 @@ impl Worker {
         self.lane_activity
             .claimed(console::ActivityLabel::of(&task.task));
         let operation = worker.execute_polled_activity(task, &mut task_metrics);
-        let result = match lease.as_ref() {
-            Some(lease) => lease.authority.protect(operation).await,
-            None => operation.await,
+        let Some(lease) = lease else {
+            return operation.await.map(|_| ManagedPollOutcome::Handled);
         };
+        let claim = &lease.authority;
+        let drop_cancelled = self.drop_cancelled_activities;
+        let result = claim
+            .protect_activity(
+                async {
+                    if !drop_cancelled {
+                        return operation.await;
+                    }
+                    tokio::select! {
+                        biased;
+                        result = operation => result,
+                        never = claim.watch_cancellation() => match never {},
+                    }
+                },
+                drop_cancelled,
+            )
+            .await;
+        // The activity's code has ended here, or its future is dropped.
         match result {
             Err(Error::ActivityExecutionAbandoned(_)) => {
                 self.lane_activity.settled_unless_unanswered();
-                if let Some(lease) = &lease {
+                if claim.cancelled() {
+                    claim.confirm_stop().await;
+                } else {
                     lease.settle_release().await;
                 }
                 task_metrics.outcome("expired");
-                Ok(ManagedPollOutcome::Handled)
             }
-            result => result,
+            // The Server refused the outcome, perhaps because of a cancellation.
+            Ok(ActivitySettlement::Closed) => claim.confirm_stop().await,
+            Ok(_) => {}
+            Err(error) => return Err(error),
         }
+        Ok(ManagedPollOutcome::Handled)
     }
 
     async fn execute_polled_activity(
         &self,
         task: worker_session::SessionActivityTask,
         task_metrics: &mut metrics::WorkerObservation,
-    ) -> Result<ManagedPollOutcome> {
-        if self.cooperative_cancellation_enabled {
-            return self.settle_cooperative_activity(task, task_metrics).await;
-        }
+    ) -> Result<ActivitySettlement> {
         let session = self.track_session_task(task.worker_session.as_ref())?;
         let lease_deadline = task.lease_deadline;
         let invocation = task.invocation(session);
@@ -12684,13 +12488,16 @@ impl Worker {
         let result = self.execute_session_activity_task(task, invocation).await;
         let mut task_outcome = if result.is_ok() {
             "completed"
-        } else if matches!(result, Err(Error::ActivityExecutionAbandoned(_))) {
-            "expired"
         } else {
             "failed"
         };
+        if let Some(claim) = &self.client.activity_lease_authority {
+            if claim.cancelled() {
+                return Err(claim.cancel());
+            }
+        }
         let settled = match result {
-            Err(Error::ActivityExecutionAbandoned(_)) => ActivitySettlement::Recorded,
+            Err(error @ Error::ActivityExecutionAbandoned(_)) => return Err(error),
             Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
             Ok(value) => {
                 let (settlement, too_large) = self
@@ -12743,7 +12550,7 @@ impl Worker {
         }
 
         task_metrics.outcome(task_outcome);
-        Ok(ManagedPollOutcome::Handled)
+        Ok(settled)
     }
 
     /// Send one activity settlement (complete or fail), resending the same
@@ -13656,10 +13463,7 @@ impl Worker {
                     context.run_id.clone(),
                     self.task_queue.clone(),
                     task.payload_codec,
-                    CancellationScopeAllowance {
-                        allowed: self.cooperative_cancellation_enabled,
-                        history: cancellation_scope::HistorySource::Worker,
-                    },
+                    cancellation_scope::HistorySource::Worker,
                 )
                 .map_err(|error| {
                     QueryTaskExecutionFailure::new(
@@ -13686,8 +13490,7 @@ impl Worker {
                     })?;
                 // The workflow learns of its cancellation from the recorded
                 // delivery, so until then it waits at the call that takes it.
-                replayed_state.cancellation_delivery_enabled =
-                    self.cooperative_cancellation_enabled;
+                replayed_state.cancellation_delivery_enabled = true;
                 replayed_state.adopt_replay_entry(replay_entry);
                 let has_recorded_continuation = replayed_state.recorded_continue_as_new.is_some();
                 let workflow_state = Arc::new(Mutex::new(replayed_state));
@@ -13886,33 +13689,13 @@ impl Worker {
         Ok(self.execute_workflow_task_decision(task)?.commands)
     }
 
+    #[cfg(test)]
     fn execute_workflow_task_decision(&self, task: WorkflowTask) -> Result<WorkflowTaskDecision> {
         self.execute_workflow_task_decision_with_cancellation(task, None)
     }
 
+    #[cfg(test)]
     fn execute_workflow_task_decision_with_cancellation(
-        &self,
-        task: WorkflowTask,
-        observation: Option<&CancellationRequest>,
-    ) -> Result<WorkflowTaskDecision> {
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = &self.telemetry {
-            return telemetry.run_sync_observed(
-                "durable.workflow.task",
-                self.workflow_telemetry_fields(&task),
-                self.workflow_observations(&task),
-                || {
-                    let mut decision =
-                        self.execute_workflow_task_decision_inner(task, observation)?;
-                    self.stamp_observability_commands(&mut decision.commands);
-                    Ok(decision)
-                },
-            );
-        }
-        self.execute_workflow_task_decision_inner(task, observation)
-    }
-
-    fn execute_workflow_task_decision_inner(
         &self,
         task: WorkflowTask,
         observation: Option<&CancellationRequest>,
@@ -13960,11 +13743,6 @@ impl Worker {
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         sdk_behavior_flags::require_tracked(&task.history_events, self.tracked_replay.is_some())?;
-        let scopes = self.cooperative_cancellation_enabled;
-        cooperative_cancellation::assert_cancellation_scope_replay_supported(
-            &task.history_events,
-            scopes,
-        )?;
         let cancellation_history = if let Some(observation) = observation {
             observation.validate_observation()?;
             cooperative_cancellation::cancellation_claim(&task)?;
@@ -13990,7 +13768,7 @@ impl Worker {
         // A replayed export has nobody to answer.
         if matches!(scope_history, cancellation_scope::HistorySource::Worker) {
             for (applied, update_id) in applied_messages::unanswered(&task.history_events) {
-                update_answers.extend(self.answer_update(&task, applied, update_id, scopes)?);
+                update_answers.extend(self.answer_update(&task, applied, update_id)?);
             }
         }
         if update_answers
@@ -14023,10 +13801,7 @@ impl Worker {
             task.run_id.clone(),
             self.task_queue.clone(),
             task.payload_codec.clone(),
-            CancellationScopeAllowance {
-                allowed: scopes,
-                history: scope_history,
-            },
+            scope_history,
         )?;
         workflow_state.authorize_parallel_policies(self.requested_parallel_policies)?;
         workflow_state.adopt_replay_entry(self.task_times.run_started_at);
@@ -14092,9 +13867,7 @@ impl Worker {
             .local_activity_requests
             .is_empty()
         {
-            return Err(Error::CooperativeCancellationUnavailable(
-                "local_activity_execution_unavailable: unresolved inline local calls require an ordinary workflow worker executor; cooperative execution requires prepared local supervision".into(),
-            ));
+            return Err(Error::WorkflowYieldedWithoutCommand);
         }
         let awaiting_canonical_boundary = {
             let state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
@@ -14153,8 +13926,7 @@ impl Worker {
                     recorded_activity_failure_boundary(ctx, &error),
                     self.client.protection_enabled(),
                 );
-                // Only a worker that advertised timeout_cleanup sends the marker.
-                if self.cooperative_cancellation_enabled {
+                {
                     let state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
                     if let Some(marker) = timeout_cleanup::failure_marker(&error, &state) {
                         command["failure"] = marker;
@@ -14179,32 +13951,6 @@ impl Worker {
         ctx: &WorkflowContext,
         commands: Vec<Value>,
     ) -> Result<WorkflowTaskDecision> {
-        if !self.cooperative_cancellation_enabled
-            && commands.iter().any(|command| {
-                command["type"] == "schedule_activity"
-                    && command.get("cancellation_policy").is_some()
-            })
-        {
-            return Err(Error::CooperativeCancellationUnavailable(format!(
-                "activity_cancellation_policy_not_supported: worker {} needs Worker::cooperative_cancellation(true)",
-                self.worker_id,
-            )));
-        }
-        if !self.cooperative_cancellation_enabled
-            && commands.iter().any(|command| {
-                command["type"] == "start_child_workflow"
-                    && (command["parent_close_policy"] == "request_cancellation"
-                        || matches!(
-                            command["cancellation_policy"].as_str(),
-                            Some("try_cancel" | "wait_cancellation_completed")
-                        ))
-            })
-        {
-            return Err(Error::CooperativeCancellationUnavailable(format!(
-                "child_cancellation_policy_not_supported: worker {} needs Worker::cooperative_cancellation(true)",
-                self.worker_id,
-            )));
-        }
         let (message_stream_cursors, message_stream_waits) = ctx.message_stream_metadata()?;
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         let scope_delivery = state
@@ -14267,7 +14013,6 @@ impl Worker {
         task: &WorkflowTask,
         applied: usize,
         update_id: &str,
-        scopes: bool,
     ) -> Result<Vec<Value>> {
         let history = &task.history_events[..=applied];
         let accepted = &history[applied].payload;
@@ -14298,7 +14043,7 @@ impl Worker {
             return Ok(vec![update_replay::argument_decode_failure(update_id)]);
         };
         let mut context = update_replay::context(task, history, update_id)?;
-        let scope_requests = update_scope::UpdateScopeRequests::new(scopes);
+        let scope_requests = update_scope::UpdateScopeRequests::default();
         context.update_scopes = Some(scope_requests.clone());
         let scope_read_failure = Arc::clone(&context.scope_read_failure);
         let outcome = update_replay::poll_handler(handler, context, arguments);
@@ -14423,7 +14168,6 @@ impl Worker {
             run_id: task.run_id,
             task_queue: self.task_queue.clone(),
             worker_id: self.worker_id.clone(),
-            claim_guard: None,
             local_heartbeats: None,
             worker_session,
         };
@@ -16627,14 +16371,6 @@ fn is_authored_command_open_event(event: &HistoryEvent) -> bool {
     )
 }
 
-/// Which cancellation-scope features a workflow state may use.
-#[derive(Clone, Copy)]
-struct CancellationScopeAllowance {
-    /// The worker is cooperative.
-    allowed: bool,
-    history: cancellation_scope::HistorySource,
-}
-
 #[derive(Debug)]
 struct WorkflowState {
     observation_namespace: Option<String>,
@@ -16657,7 +16393,6 @@ struct WorkflowState {
     cancellation_delivery_intent: Option<CancellationDelivery>,
     cancellation_delivery_command_count: usize,
     /// The worker runs cancellation scopes: it is cooperative.
-    scopes_allowed: bool,
     cancellation_scope_opening: Option<cancellation_scope::CancellationScopeOpening>,
     cancellation_scope_memberships: BTreeMap<u64, String>,
     /// A step that this worker can't run. The task fails with it.
@@ -16859,35 +16594,13 @@ impl WorkflowState {
         task_queue: String,
         payload_codec: String,
     ) -> Result<Self> {
-        Self::new_with_identity_and_scopes(
-            history,
-            workflow_id,
-            run_id,
-            task_queue,
-            payload_codec,
-            false,
-        )
-    }
-
-    #[cfg(test)]
-    fn new_with_identity_and_scopes(
-        history: Vec<HistoryEvent>,
-        workflow_id: Option<String>,
-        run_id: Option<String>,
-        task_queue: String,
-        payload_codec: String,
-        scopes_allowed: bool,
-    ) -> Result<Self> {
         Self::new_with_identity_and_scope_delivery(
             history,
             workflow_id,
             run_id,
             task_queue,
             payload_codec,
-            CancellationScopeAllowance {
-                allowed: scopes_allowed,
-                history: cancellation_scope::HistorySource::Worker,
-            },
+            cancellation_scope::HistorySource::Worker,
         )
     }
 
@@ -16897,45 +16610,29 @@ impl WorkflowState {
         run_id: Option<String>,
         task_queue: String,
         payload_codec: String,
-        scopes: CancellationScopeAllowance,
+        scope_history: cancellation_scope::HistorySource,
     ) -> Result<Self> {
-        let CancellationScopeAllowance {
-            allowed: scopes_allowed,
-            history: scope_history,
-        } = scopes;
         // The history budget counts every committed event, including any
         // the run's close recorded.
         let event_count = u64::try_from(history.len()).unwrap_or(u64::MAX);
         let history = history_observed_by_workflow(history);
-        cooperative_cancellation::assert_cancellation_scope_replay_supported(
+        let scopes = cancellation_scope::CancellationScopeHistory::read_from(
             &history,
-            scopes_allowed,
+            run_id.as_deref().unwrap_or_default(),
+            scope_history,
         )?;
-        let scopes = if scopes_allowed {
-            cancellation_scope::CancellationScopeHistory::read_from(
-                &history,
-                run_id.as_deref().unwrap_or_default(),
-                scope_history,
-            )?
-        } else {
-            cancellation_scope::CancellationScopeHistory::default()
-        };
         let cancellation_history = CancellationHistory::from_events(
             &history,
             run_id.as_deref().unwrap_or_default(),
             None,
         )?;
-        let scope_delivery = if scopes_allowed {
-            Some(cancellation_scope_replay::ScopeReplay::read(
-                &history,
-                &scopes,
-                run_id.as_deref().unwrap_or_default(),
-                workflow_id.as_deref().unwrap_or_default(),
-                scope_history,
-            )?)
-        } else {
-            None
-        };
+        let scope_delivery = Some(cancellation_scope_replay::ScopeReplay::read(
+            &history,
+            &scopes,
+            run_id.as_deref().unwrap_or_default(),
+            workflow_id.as_deref().unwrap_or_default(),
+            scope_history,
+        )?);
         // From here on, conditions have the form that Server 3.77.0 records.
         let (history, earlier_history) = earlier_histories::conditions(history);
         let mut recorded_commands = cancellation_history.bind_commands(recorded_commands(
@@ -17086,7 +16783,6 @@ impl WorkflowState {
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
             cancellation_delivery_command_count: 0,
-            scopes_allowed,
             cancellation_scope_opening: None,
             cancellation_scope_memberships: scopes.memberships,
             step_fault: None,
@@ -20816,8 +20512,10 @@ impl ActivityCall {
                 command.insert("execution_mode".into(), json!("local"));
                 let result = Arc::new(Mutex::new(None));
                 let command_index = state.commands.len();
+                let shielded = state.cancellation_shield_depth > 0 || !state.outside_every_scope();
                 state.local_activity_requests.push(local_activity::Request {
                     command_index,
+                    shielded,
                     options,
                     arguments,
                     result: result.clone(),
@@ -22067,7 +21765,6 @@ pub struct ActivityContext {
     run_id: Option<String>,
     pub task_queue: String,
     pub worker_id: String,
-    claim_guard: Option<cooperative_cancellation::ActivityClaimGuard>,
     local_heartbeats: Option<Arc<Mutex<local_activity::Heartbeats>>>,
     worker_session: Option<WorkerSession>,
 }
@@ -22141,10 +21838,12 @@ impl ActivityContext {
     /// Record the activity's progress. The next attempt can read it with
     /// [`ActivityContext::last_heartbeat_checkpoint`].
     ///
-    /// If the attempt is over, for example because the workflow was cancelled,
-    /// this returns [`Error::ActivityExecutionAbandoned`]. Pass the error on with
-    /// `?`. The worker reports nothing and drops the activity's future at its next
-    /// `.await`, so clean up in a `Drop` implementation.
+    /// If the activity was cancelled, or the attempt is over for another reason,
+    /// this returns [`Error::ActivityExecutionAbandoned`]. Clean up and return,
+    /// or pass the error on with `?`. The worker reports no result any more.
+    /// After a cancellation the activity can go on for as long as its cleanup
+    /// takes. In the other cases the worker drops the activity's future at its
+    /// next `.await`, because another attempt may have begun.
     pub async fn heartbeat<T: Serialize>(&self, details: T) -> Result<ActivityHeartbeatResponse> {
         if let Some(heartbeats) = &self.local_heartbeats {
             return heartbeats
@@ -22152,31 +21851,8 @@ impl ActivityContext {
                 .map_err(|_| Error::WorkflowStatePoisoned)?
                 .record(details);
         }
-        if let Some(guard) = &self.claim_guard {
-            return guard.heartbeat(self, details).await;
-        }
-        if let Some(session) = &self.worker_session {
-            if !session.active() {
-                return Err(Error::ActivityExecutionAbandoned(
-                    "worker-session lease or TTL is no longer active".into(),
-                ));
-            }
-            let result = self
-                .client
-                .heartbeat_activity_task_value(
-                    &self.task_id,
-                    &self.activity_attempt_id,
-                    &self.lease_owner,
-                    details,
-                )
-                .await;
-            return worker_session::settle_activity_heartbeat(
-                session,
-                result,
-                &self.task_id,
-                &self.activity_attempt_id,
-                &self.lease_owner,
-            );
+        if let Some(claim) = &self.client.activity_lease_authority {
+            return self.claimed_heartbeat(claim, details).await;
         }
         self.client
             .heartbeat_activity_task(
@@ -36574,7 +36250,11 @@ mod tests {
         server
             .captured_paths()
             .into_iter()
-            .filter(|path| !path.ends_with("/poll") && path != "/api/cluster/info")
+            .filter(|path| {
+                !path.ends_with("/poll")
+                    && path != "/api/cluster/info"
+                    && path != "/api/worker/register"
+            })
             .collect()
     }
 
@@ -38022,8 +37702,8 @@ mod tests {
             "/api/worker/heartbeat",
             "/api/worker/activity-tasks/poll",
             // Not the completion: a stopping worker repeats the result of a
-            // finished activity, see `tests/finish_activities.rs`.
-            "/api/worker/activity-tasks/storage-activity/heartbeat",
+            // finished activity, see `tests/finish_activities.rs`. Not the
+            // heartbeat either: the activity goes on without it.
         ] {
             let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
                 storage_activity: true,
@@ -38850,6 +38530,9 @@ mod tests {
                 TYPED_SEARCH_ATTRIBUTES_CAPABILITY,
                 failure_causes::READER_CAPABILITY,
                 activity_checkpoint::CAPABILITY,
+                "cooperative_cancellation",
+                "timeout_cleanup",
+                "nexus_cooperative_cancellation",
                 QUERY_TASKS_CAPABILITY,
                 WORKFLOW_UPDATES_CAPABILITY,
                 MESSAGE_STREAMS_CAPABILITY,
@@ -40147,6 +39830,7 @@ mod tests {
                 let mut task = match path {
                     "/api/worker/workflow-tasks/poll" => json!({
                         "task_id": "codec-workflow",
+                        "run_id": "codec-run",
                         "workflow_type": "codec.workflow",
                         "payload_codec": DEFAULT_CODEC,
                         "workflow_task_attempt": 1,
@@ -40698,14 +40382,13 @@ mod tests {
                     .into())
             });
             assert_eq!(worker.run_once().await.unwrap(), 1);
+            let report = server.request_body("/api/worker/activity-tasks/typed-failure/fail");
+            assert_eq!(report["activity_attempt_id"], "typed-attempt");
+            assert_eq!(report["lease_owner"], "typed-worker");
             assert_eq!(
-                server.request_body("/api/worker/activity-tasks/typed-failure/fail"),
-                json!({
-                    "activity_attempt_id": "typed-attempt",
-                    "lease_owner": "typed-worker",
-                    "failure": {"type": "PaymentDeclined", "message": "card declined",
-                                "non_retryable": non_retryable}
-                })
+                report["failure"],
+                json!({"type": "PaymentDeclined", "message": "card declined",
+                       "non_retryable": non_retryable})
             );
         }
     }

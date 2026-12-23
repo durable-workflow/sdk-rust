@@ -39,8 +39,7 @@ async fn run_worker(
     let mut worker = Worker::new(client, queue)
         .worker_id(id)
         .poll_timeout(Duration::from_secs(1))
-        .max_concurrent_activity_tasks(1)
-        .cooperative_cancellation(mode == "cancel" || mode == "cancel-driver");
+        .max_concurrent_activity_tasks(1);
     if matches!(
         mode,
         "driver" | "cancel-driver" | "failure-driver" | "single-attempt-driver"

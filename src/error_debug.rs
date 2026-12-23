@@ -111,7 +111,6 @@ impl fmt::Debug for Error {
             InvalidExternalSignal(a);
             UpdateStillPending(a);
             UnrecognizedUpdateOutcome { workflow_id, update_id, receipt };
-            CooperativeCancellationUnavailable(a);
             CancellationScopeExecutionUnavailable;
             CancellationScopeMemberRefused(a);
             CancelledScopeLoop(a);

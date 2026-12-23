@@ -385,7 +385,6 @@ async fn activity_attempt(
         run_id: None,
         task_queue: queue.into(),
         worker_id: worker.worker_id.clone(),
-        claim_guard: None,
         local_heartbeats: Some(heartbeats),
         worker_session: None,
     };

@@ -16,8 +16,7 @@ fn at_phase(source: &Value, phase: &str) -> Value {
 }
 
 fn probe(seen: Arc<Mutex<BTreeMap<String, Value>>>, changed: &'static str) -> Worker {
-    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
     worker.register_workflow("scope-replay", move |ctx, _| {
         let seen = Arc::clone(&seen);
         async move {
@@ -290,8 +289,7 @@ fn run_scope_replay_refuses_changed_native_cleanup_authority_before_factory() {
         }
         let invoked = Arc::new(AtomicUsize::new(0));
         let calls = Arc::clone(&invoked);
-        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue")
-            .cooperative_cancellation(true);
+        let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
         worker.register_workflow("scope-replay", move |_, _| {
             calls.fetch_add(1, Ordering::SeqCst);
             async { Ok(Value::Null) }

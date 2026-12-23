@@ -1034,7 +1034,7 @@ async fn cooperative_worker_uses_the_same_renewal_and_callback_scope() {
         replies(path, body, number)
     }
     let server = server(cooperative);
-    let mut worker = worker(&server).cooperative_cancellation(true);
+    let mut worker = worker(&server);
     worker.register_activity("LeaseActivity", |_ctx, _args| async {
         tokio::time::sleep(Duration::from_millis(850)).await;
         Ok(json!(true))

@@ -1,15 +1,10 @@
 use super::*;
 
-fn activity_policy_worker(
-    policy: Option<CancellationPolicy>,
-    mode: &'static str,
-    enabled: bool,
-) -> Worker {
+fn activity_policy_worker(policy: Option<CancellationPolicy>, mode: &'static str) -> Worker {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
-    )
-    .cooperative_cancellation(enabled);
+    );
     worker.register_workflow("activity-policy", move |ctx, _| async move {
         let mut options = ActivityOptions::new();
         if let Some(policy) = policy {
@@ -74,8 +69,7 @@ fn a_recorded_activity_keeps_its_cancellation_policy() {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
-    )
-    .cooperative_cancellation(true);
+    );
     worker.register_workflow("activity-policy", |ctx, _| async move {
         ctx.activity("work", json!([])).await?;
         Ok(json!("finished"))
@@ -101,7 +95,7 @@ fn activity_policies_encode_and_replay_original_history_through_completion() {
         Some(CancellationPolicy::WaitCancellationCompleted),
         Some(CancellationPolicy::Abandon),
     ] {
-        let worker = activity_policy_worker(policy, "sequential", true);
+        let worker = activity_policy_worker(policy, "sequential");
         let commands = worker
             .execute_workflow_task(workflow_task("activity-policy", vec![], DEFAULT_CODEC))
             .unwrap();
@@ -135,7 +129,6 @@ fn activity_policies_encode_and_replay_original_history_through_completion() {
         let changed = activity_policy_worker(
             Some(CancellationPolicy::WaitCancellationCompleted),
             "sequential",
-            true,
         );
         assert_eq!(
             changed
@@ -149,11 +142,8 @@ fn activity_policies_encode_and_replay_original_history_through_completion() {
 #[test]
 fn activity_policies_match_ordinary_groups_and_cancellation_delivery() {
     for mode in ["sequential", "parallel", "selection"] {
-        let original = activity_policy_worker(
-            Some(CancellationPolicy::WaitCancellationCompleted),
-            mode,
-            true,
-        );
+        let original =
+            activity_policy_worker(Some(CancellationPolicy::WaitCancellationCompleted), mode);
         let commands = original
             .execute_workflow_task(workflow_task("activity-policy", vec![], DEFAULT_CODEC))
             .unwrap();
@@ -172,7 +162,7 @@ fn activity_policies_match_ordinary_groups_and_cancellation_delivery() {
             let mut task = workflow_task("activity-policy", history, DEFAULT_CODEC);
             task.run_id = Some("run".into());
             let expected = original.execute_workflow_task(task.clone()).unwrap();
-            let changed = activity_policy_worker(Some(CancellationPolicy::TryCancel), mode, true);
+            let changed = activity_policy_worker(Some(CancellationPolicy::TryCancel), mode);
             assert_eq!(changed.execute_workflow_task(task).unwrap(), expected);
         }
     }
@@ -180,7 +170,7 @@ fn activity_policies_match_ordinary_groups_and_cancellation_delivery() {
 
 #[test]
 fn malformed_and_conflicting_activity_policy_history_is_rejected() {
-    let worker = activity_policy_worker(None, "sequential", true);
+    let worker = activity_policy_worker(None, "sequential");
     for policy in [Value::Null, json!(false), json!([]), json!("unknown")] {
         let history = vec![activity_policy_event(
             "ActivityScheduled",
@@ -212,22 +202,7 @@ fn malformed_and_conflicting_activity_policy_history_is_rejected() {
 }
 
 #[test]
-fn explicit_activity_policies_require_worker_opt_in_and_abandon_requires_total_lifetime() {
-    for policy in [
-        CancellationPolicy::TryCancel,
-        CancellationPolicy::WaitCancellationCompleted,
-        CancellationPolicy::Abandon,
-    ] {
-        let worker = activity_policy_worker(Some(policy), "sequential", false);
-        let error = worker
-            .execute_workflow_task(workflow_task("activity-policy", vec![], DEFAULT_CODEC))
-            .unwrap_err();
-        let Error::CooperativeCancellationUnavailable(message) = error else {
-            panic!("unexpected error {error:?}");
-        };
-        assert!(message.contains("activity_cancellation_policy_not_supported"));
-        assert!(message.contains("Worker::cooperative_cancellation(true)"));
-    }
+fn abandon_requires_total_lifetime() {
     let absent = ActivityOptions::new()
         .cancellation_policy(CancellationPolicy::Abandon)
         .validate()

@@ -461,7 +461,6 @@ async fn cached_cancellation_keeps_canonical_delivery_and_resumes_cold_cleanup()
         let mut worker = Worker::new(client.clone(), &queue)
             .worker_id(id)
             .poll_timeout(Duration::from_millis(10))
-            .cooperative_cancellation(true)
             .sticky_cache(StickyCacheOptions::new(2))
             .unwrap();
         worker.register_workflow("tests.sticky-cleanup", |ctx, _| async move {

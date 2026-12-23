@@ -19,6 +19,7 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 | `Worker::require_query_task_authority` | Nothing: a worker always checks that a query is still wanted |
 | `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported` | Nothing: both are always on |
 | The fields `workflow_signal_id`, `signal_name`, `signal_arguments`, `workflow_update_id` and `update_name` of `WorkflowTask` | The events `SignalReceived`, `SignalApplied` and `UpdateApplied` in `WorkflowTask::history_events` |
+| `Worker::cooperative_cancellation`, `Worker::nexus_cooperative_cancellation`, `Error::CooperativeCancellationUnavailable` and `TestingError::CooperativeCancellationRequired` | Nothing: every worker lets a cancelled workflow clean up. Remove the calls |
 | `ActivityOptionsErrorKind::EmptyRetryPolicy` | Nothing: an empty policy means `ActivityRetryPolicy::unlimited()` |
 | The constants `WORKFLOW_VERSION_USAGE_CAPABILITY`, `CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY` and `CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION` | Nothing: the worker asks for the Server's version |
 
@@ -36,6 +37,9 @@ upgrade to 6.16.0 before.
   doesn't, the log says why.
 - `Client::archive_workflow`, `archive_workflow_run` and `WorkflowHandle::archive` keep a closed
   run when the retention time of its namespace ends.
+- `Worker::drop_cancelled_activities(true)`: the worker stops the code of a cancelled activity
+  within about a second, by dropping its future. By default the code runs on until it sees the
+  cancellation at its next heartbeat, or ends.
 - `Client::list_workers`, `describe_worker`, `list_task_queues` and `describe_task_queue` show
   which workers are registered and how many tasks wait
   ([#635](https://github.com/durable-workflow/sdk-rust/issues/635)).
@@ -50,6 +54,21 @@ upgrade to 6.16.0 before.
   replay could see a signal earlier than the run had.
 - **Updates:** a task first answers the open updates in their order, then the workflow goes on in
   the same task. An update whose handler cancels a scope is answered before the cleanup runs.
+- **A cancelled workflow cleans up, without a setting.** Its open step returns an error for which
+  `Error::is_cancellation()` is true, and the workflow can release what it holds. Before, that took
+  `Worker::cooperative_cancellation(true)`. The
+  [cancellation guide](https://docs.rs/durable-workflow/latest/durable_workflow/guide/cancellation/index.html)
+  shows it.
+  - A running activity goes on, and its next `ctx.heartbeat` returns
+    `Error::ActivityExecutionAbandoned`. A worker with `cooperative_cancellation(true)` dropped the
+    activity's future instead. Set `Worker::drop_cancelled_activities(true)` to keep that.
+  - With the policy `TryCancel`, the default, the workflow doesn't wait for the activity. With
+    `WaitCancellationCompleted` it waits until the activity has ended.
+  - It also works with `Worker::local_activities(true)` and with payload protection. Neither could
+    be combined with it before.
+- `Worker::run_once` registers the worker if it isn't registered yet.
+- `ActivityContext::heartbeat` no longer fails while the Server can't be reached. It returns
+  `heartbeat_recorded: false`, and the activity goes on.
 - **Cancellation** ends every open wait, also a race or a group with conditions, signals or child
   workflows ([server#2049](https://github.com/durable-workflow/server/issues/2049)).
 - **`ctx.replay_now()`** follows one rule: it is the start of the run, then the time of the last
@@ -103,7 +122,8 @@ upgrade to 6.16.0 before.
 - A cancelled run could stand still instead of cleaning up:
   - when the cancellation arrived while a worker had the task in which a condition became true.
     The condition now counts as passed, also as the winner of a race, and the next step gets the
-    cancellation. The same goes for a local activity.
+    cancellation. The same goes for a local activity: what it did stays in the history. One that
+    stops because of the cancellation records nothing.
   - when a race or a group was open in a shielded scope. It now goes on, and the first step
     outside of the scope gets the cancellation.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that

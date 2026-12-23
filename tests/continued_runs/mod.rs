@@ -169,12 +169,10 @@ async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result
 }
 
 pub fn register(worker: Worker, changed: bool) -> Worker {
-    let mut worker = worker
-        .cooperative_cancellation(true)
-        .parallel_group_policies([
-            ParallelFailurePolicy::Propagate,
-            ParallelFailurePolicy::CancelRemaining,
-        ]);
+    let mut worker = worker.parallel_group_policies([
+        ParallelFailurePolicy::Propagate,
+        ParallelFailurePolicy::CancelRemaining,
+    ]);
     worker.register_workflow("shared.scope-after-signal", scope_after_signal);
     worker.register_workflow("shared.changed-options", move |ctx, _| {
         changed_options(ctx, changed)

@@ -35,8 +35,6 @@ pub enum TestingError {
     CleanupTimedOut(String),
     #[error("no mock for the child workflow {0:?}; add one with `mock_child_workflow`")]
     MissingChildMock(String),
-    #[error("the run can only clean up on a worker with `cooperative_cancellation(true)`; create the environment with `WorkflowEnvironment::from_worker`")]
-    CooperativeCancellationRequired,
     #[error("in-process workflow testing can't cancel a scope, or a run that waits inside one; test the cancellation and its cleanup against a Server")]
     ScopeCancellation,
 }

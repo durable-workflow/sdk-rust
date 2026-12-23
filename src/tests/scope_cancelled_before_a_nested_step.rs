@@ -20,7 +20,7 @@ fn recorded(events: usize) -> WorkflowTask {
 /// the run itself after a change of the workflow.
 fn worker(wait_in_the_run: bool) -> Worker {
     let client = Client::new("http://unused.invalid").unwrap();
-    let mut worker = Worker::new(client, "rust-workers").cooperative_cancellation(true);
+    let mut worker = Worker::new(client, "rust-workers");
     worker.registered = Arc::new(AtomicBool::new(true));
     worker.register_workflow("ne", move |ctx, _| async move {
         let outer = ctx.open_cancellation_scope(false).await?;

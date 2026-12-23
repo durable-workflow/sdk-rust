@@ -12,7 +12,6 @@ pub(super) struct HydrationClaim {
     task: WorkflowTask,
     pending: Option<CancellationRequest>,
     namespace: String,
-    cooperative: bool,
 }
 
 fn invalid(detail: &str) -> Error {
@@ -73,13 +72,7 @@ impl HydrationClaim {
             task,
             pending,
             namespace: namespace.to_owned(),
-            cooperative: false,
         }))
-    }
-
-    pub(super) fn cooperative(mut self) -> Self {
-        self.cooperative = true;
-        self
     }
 
     async fn confirm(&mut self, client: &Client) -> Result<()> {
@@ -94,11 +87,6 @@ impl HydrationClaim {
             )
             .await?;
         self.pending = receipt.cancellation_request;
-        if self.pending.is_some() && !self.cooperative && !client.cooperative_worker_protocol {
-            return Err(invalid(
-                "pending cancellation requires a cooperative Worker",
-            ));
-        }
         Ok(())
     }
 
@@ -464,8 +452,7 @@ mod tests {
         let mut reply = receipt();
         reply["cancellation_request"] = observation.clone();
         let (url, requests) = server(vec![(200, reply.clone()), (200, reply)]).await;
-        let mut client = client(url);
-        client.cooperative_worker_protocol = true;
+        let client = client(url);
         let (_, pending) = HydrationClaim::protect(claim(&wire()), &client, async { Ok(()) })
             .await
             .unwrap();

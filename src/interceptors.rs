@@ -515,20 +515,8 @@ impl Worker {
     ///
     /// Returns exactly the core's decision or error. An interceptor failure
     /// after core success, or a chain that never ran the core, becomes
-    /// [`Error::WorkflowTaskInterceptor`].
+    /// [`Error::WorkflowTaskInterceptor`]. Also reports how far the core got.
     pub(crate) async fn intercept_workflow_task<F>(
-        &self,
-        context: Option<WorkflowTaskInterceptorContext>,
-        core: F,
-    ) -> WorkflowCoreResult
-    where
-        F: Future<Output = WorkflowCoreResult> + Send,
-    {
-        self.intercept_workflow_task_tracked(context, core).await.0
-    }
-
-    /// [`Self::intercept_workflow_task`], also reporting how far the core got.
-    pub(crate) async fn intercept_workflow_task_tracked<F>(
         &self,
         context: Option<WorkflowTaskInterceptorContext>,
         core: F,

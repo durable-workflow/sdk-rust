@@ -46,8 +46,7 @@ fn undelivered(fixture: &Value) -> WorkflowTask {
 }
 
 fn decide(fixture: &Value, group: bool, scoped: bool) -> WorkflowTaskDecision {
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue");
     worker.register_workflow("already-true", move |ctx, _| async move {
         let scope = match scoped {
             true => Some(ctx.open_cancellation_scope(false).await?),

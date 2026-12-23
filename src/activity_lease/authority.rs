@@ -347,6 +347,8 @@ pub(crate) struct Authority {
     identity: Value,
     state: Mutex<State>,
     active: AtomicBool,
+    /// The Server ended the claim because the activity was cancelled.
+    cancelled: AtomicBool,
     drain_deadline: OnceLock<Arc<OnceLock<Clock>>>,
     changed: Notify,
     /// Latest transient renewal failure, named in a release report.
@@ -415,6 +417,7 @@ impl Authority {
                 arrived,
             )?),
             active: AtomicBool::new(true),
+            cancelled: AtomicBool::new(false),
             drain_deadline: OnceLock::new(),
             changed: Notify::new(),
             last_failure: Mutex::new(None),
@@ -527,38 +530,127 @@ impl Authority {
         Ok(())
     }
 
-    pub(crate) async fn protect<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
-        tokio::pin!(operation);
-        let stopped = async {
-            match &self.client.worker_storage_admission {
-                Some(admission) => {
-                    wait_for_worker_stop(&admission.stop).await;
-                    if !self.stopping() {
-                        std::future::pending::<()>().await;
-                    }
-                }
-                None => std::future::pending::<()>().await,
-            }
-        };
+    /// Ends when the claim is lost, with the reason.
+    async fn lost(&self) -> Error {
+        let stopped = self.stopped();
         tokio::pin!(stopped);
         loop {
             let changed = self.changed.notified();
             tokio::pin!(changed);
             changed.as_mut().enable();
-            let remaining = self.remaining()?;
+            let remaining = match self.remaining() {
+                Ok(remaining) => remaining,
+                Err(error) => return error,
+            };
             tokio::select! {
                 biased;
-                _ = &mut stopped => {
-                    return Err(self.invalidate("worker stopping"));
-                }
-                _ = tokio::time::sleep(remaining) => { self.remaining()?; },
-                _ = &mut changed => { self.remaining()?; },
-                value = &mut operation => { self.remaining()?; return value; },
+                () = &mut stopped => return self.invalidate("worker stopping"),
+                () = tokio::time::sleep(remaining) => {}
+                () = &mut changed => {}
             }
         }
     }
 
+    /// Ends when the worker stops without waiting for this activity.
+    async fn stopped(&self) {
+        match &self.client.worker_storage_admission {
+            Some(admission) => {
+                wait_for_worker_stop(&admission.stop).await;
+                if !self.stopping() {
+                    std::future::pending::<()>().await;
+                }
+            }
+            None => std::future::pending::<()>().await,
+        }
+    }
+
+    pub(crate) async fn protect<T>(&self, operation: impl Future<Output = Result<T>>) -> Result<T> {
+        tokio::select! {
+            biased;
+            error = self.lost() => Err(error),
+            value = operation => { self.remaining()?; value }
+        }
+    }
+
+    /// Runs an activity while its claim lasts. A cancelled one goes on to its
+    /// end, unless `drop_cancelled`: it holds no claim that another attempt
+    /// could get, and it reports nothing any more.
+    pub(crate) async fn protect_activity<T>(
+        &self,
+        operation: impl Future<Output = Result<T>>,
+        drop_cancelled: bool,
+    ) -> Result<T> {
+        tokio::pin!(operation);
+        let lost = tokio::select! {
+            biased;
+            error = self.lost() => error,
+            value = &mut operation => { self.remaining()?; return value; }
+        };
+        if drop_cancelled || !self.cancelled() || self.stopping() {
+            return Err(lost);
+        }
+        tokio::select! {
+            biased;
+            () = self.stopped() => Err(lost),
+            value = operation => value,
+        }
+    }
+
+    /// The Server cancelled this activity, so nothing it reports counts.
+    pub(crate) fn cancel(&self) -> Error {
+        self.cancelled.store(true, Ordering::SeqCst);
+        self.invalidate("the activity was cancelled")
+    }
+
+    pub(crate) fn cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// The Server ended the claim for another reason than a cancellation.
+    pub(crate) fn lose(&self, reason: &str) -> Error {
+        self.invalidate(reason)
+    }
+
+    pub(crate) fn holds(&self) -> bool {
+        self.remaining().is_ok()
+    }
+
+    pub(crate) fn task_id(&self) -> &str {
+        &self.task_id
+    }
+
+    /// Whether a request after the end of the activity is sent again after `error`.
+    pub(crate) fn may_repeat(&self, error: &Error) -> bool {
+        let stopping = self
+            .client
+            .worker_storage_admission
+            .as_ref()
+            .is_some_and(|admission| admission.stop.load(Ordering::SeqCst));
+        !stopping && self.client.outlasts(error)
+    }
+
+    pub(crate) async fn status(&self) -> Result<Value> {
+        self.client
+            .activity_task_status(&self.task_id, &self.attempt_id, &self.owner)
+            .await
+    }
+
+    pub(crate) async fn acknowledge_stop(&self, request_id: &str) -> Result<()> {
+        self.client
+            .acknowledge_activity_cancellation(
+                &self.task_id,
+                &self.attempt_id,
+                &self.owner,
+                request_id,
+            )
+            .await
+            .map(|_| ())
+    }
+
     pub(crate) fn progress(&self, reply: &Value, started: Clock) -> Result<()> {
+        if reply["cancel_requested"] == true {
+            return Err(self.cancel());
+        }
         self.remaining()?;
         if reply["heartbeat_recorded"] != true
             || reply["can_continue"] != true
@@ -635,6 +727,9 @@ impl Authority {
         }
         let reply = match reply {
             Ok(value) => value,
+            Err(Error::ActivityTaskRejected(refusal)) if refusal.cancel_requested => {
+                return Err(self.cancel());
+            }
             Err(error) => return Err(self.invalidate(&error.to_string())),
         };
         self.remaining()?;
@@ -793,7 +888,15 @@ impl Lease {
         // maintenance retries the renewal with backoff inside that grant.
         // Dropping the claim here would leave the Server holding a lease that
         // nobody settles until it expires (sdk-php#445).
-        let confirmed = authority.renew().await?;
+        let confirmed = match authority.renew().await {
+            Ok(confirmed) => confirmed,
+            Err(error) => {
+                if authority.cancelled() {
+                    authority.confirm_stop().await;
+                }
+                return Err(error);
+            }
+        };
         if !confirmed {
             authority
                 .state

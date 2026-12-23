@@ -88,7 +88,7 @@ fn worker_in(namespace: &str) -> Worker {
         .namespace(namespace)
         .build()
         .unwrap();
-    let mut worker = Worker::new(client, "queue").cooperative_cancellation(true);
+    let mut worker = Worker::new(client, "queue");
     worker.register_replayed_workflow(
         WORKFLOW,
         Progress::default,

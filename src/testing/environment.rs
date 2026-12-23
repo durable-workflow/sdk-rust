@@ -197,9 +197,6 @@ impl WorkflowEnvironment {
     /// Request the cancellation of the next run at its start. The step that the
     /// workflow waits for returns an error for which
     /// [`Error::is_cancellation`] is true, and the workflow can clean up.
-    ///
-    /// Create the environment with [`Self::from_worker`] and a worker that has
-    /// [`cooperative_cancellation(true)`](Worker::cooperative_cancellation).
     pub fn cancel(&mut self, reason: impl Into<String>) {
         self.cancel_after(Duration::ZERO, reason);
     }

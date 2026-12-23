@@ -51,7 +51,7 @@ async fn wait(ctx: &WorkflowContext, form: &str) -> durable_workflow::Result<()>
 
 fn worker(queue: &str) -> Worker {
     let client = Client::new("http://127.0.0.1:9").expect("offline client");
-    let mut worker = Worker::new(client, queue).cooperative_cancellation(true);
+    let mut worker = Worker::new(client, queue);
     worker.register_workflow(WORKFLOW_TYPE, |ctx, args| async move {
         let scope = ctx.open_cancellation_scope(false).await?;
         let form = args[0]["form"].as_str().unwrap_or_default();

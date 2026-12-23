@@ -848,9 +848,7 @@ struct ScopeProgress {
 /// cancels it, then waits outside it for a signal. Replayed queries rebuild
 /// its state at each step.
 fn queried_worker(client: &Client, queue: &str) -> Worker {
-    let mut worker = Worker::new(client.clone(), queue)
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_millis(200));
+    let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(200));
     worker.register_replayed_workflow(
         QUERIED,
         ScopeProgress::default,

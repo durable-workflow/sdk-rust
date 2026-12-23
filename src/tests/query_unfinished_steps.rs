@@ -24,7 +24,7 @@ async fn work(ctx: &WorkflowContext, mode: &str) -> Result<()> {
 
 fn worker() -> Worker {
     let client = Client::new("http://127.0.0.1:9").expect("client");
-    let mut worker = Worker::new(client, "rust-workers").cooperative_cancellation(true);
+    let mut worker = Worker::new(client, "rust-workers");
     worker.registered = Arc::new(AtomicBool::new(true));
     worker.register_replayed_workflow(
         WORKFLOW,

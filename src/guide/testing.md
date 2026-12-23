@@ -43,8 +43,7 @@ use std::time::Duration;
 # #[tokio::main]
 # async fn main() -> durable_workflow::Result<()> {
 
-let worker = Worker::new(Client::new("http://localhost:8080")?, "orders")
-    .cooperative_cancellation(true); // As in your application.
+let worker = Worker::new(Client::new("http://localhost:8080")?, "orders");
 let mut env = WorkflowEnvironment::from_worker(worker);
 env.register_workflow("approval", |ctx, _| async move {
     let signals = ctx.clone();

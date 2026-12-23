@@ -71,118 +71,6 @@ impl Worker {
             })
     }
 
-    pub(super) async fn poll_workflow_with_sticky_cache(
-        &self,
-        poll_request_id: &str,
-    ) -> Result<(
-        PollWorkflowTaskResponse,
-        Option<StickySnapshot>,
-        replay_clock::TaskTimes,
-        Option<workflow_turn_replay::Claim>,
-    )> {
-        let registration = self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .clone();
-        if self.client.sticky_cache.is_none() && registration.is_none() {
-            return self
-                .client
-                .poll_workflow_task_response_with_request_id(
-                    &self.worker_id,
-                    &self.task_queue,
-                    self.poll_timeout,
-                    poll_request_id,
-                    0,
-                )
-                .await
-                .map(|(response, times)| (response, None, times, None));
-        }
-        let body = json!({"worker_id":self.worker_id,"task_queue":self.task_queue,
-            "poll_request_id":poll_request_id,"timeout_seconds":long_poll_timeout_seconds(self.poll_timeout),
-            "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE,"build_id":self.client.worker_build_id});
-        let protocol = if registration.is_some() {
-            RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
-        } else {
-            RequestProtocol::DefaultWorker
-        };
-        let mut wire: Value = self
-            .client
-            .poll_request_json_unresolved(
-                "/worker/workflow-tasks/poll",
-                protocol,
-                &body,
-                self.poll_timeout + Duration::from_secs(5),
-                0,
-            )
-            .await?;
-        let claim = workflow_hydration::HydrationClaim::from_poll(
-            &wire,
-            &self.worker_id,
-            &self.client.namespace,
-        )?;
-        let (loaded, _) = workflow_hydration::HydrationClaim::protect(claim, &self.client, async {
-            let times = replay_clock::TaskTimes::read(&wire["task"]);
-            self.client
-                .resolve_runtime_payloads(
-                    &mut wire,
-                    "/worker/workflow-tasks/poll",
-                    RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
-                )
-                .await?;
-            let mut response: PollWorkflowTaskResponse = serde_json::from_value(wire.clone())?;
-            let (snapshot, tracked) = if let Some(task) = response.task.as_mut() {
-                let task_wire = &wire["task"];
-                if task_wire.get("workflow_task_turn").is_some() {
-                    let registration = registration.ok_or_else(|| {
-                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                    })?;
-                    let (history, snapshot) = self
-                        .client
-                        .load_tracked_history(task, task_wire, &self.worker_id)
-                        .await?;
-                    let replay =
-                        workflow_turn_replay::Replay::from_claim(&history, &registration.declared);
-                    task.history_events = history.events;
-                    task.next_history_page_token = None;
-                    (
-                        snapshot,
-                        Some(workflow_turn_replay::Claim {
-                            registration,
-                            replay,
-                        }),
-                    )
-                } else if self.client.sticky_cache.is_some() {
-                    (
-                        Some(
-                            self.client
-                                .load_sticky_history(task, task_wire, &self.worker_id)
-                                .await?,
-                        ),
-                        None,
-                    )
-                } else {
-                    self.client
-                        .fetch_remaining_workflow_history(&self.worker_id, task)
-                        .await?;
-                    (None, None)
-                }
-            } else {
-                (None, None)
-            };
-            Ok((response, snapshot, times, tracked))
-        })
-        .await?;
-        if loaded.0.task.is_some() {
-            self.metrics.ready_age(
-                "workflow",
-                &self.task_queue,
-                metrics::ready_age_from_poll(&wire),
-            );
-        }
-        Ok(loaded)
-    }
-
     pub(super) fn sticky_claim(
         &self,
         snapshot: Option<&StickySnapshot>,
@@ -967,9 +855,7 @@ mod tests {
                 ]);
             }
             let (url, requests) = server(responses).await;
-            let mut worker = Worker::new(Client::new(url).unwrap(), "queue")
-                .worker_id("worker")
-                .cooperative_cancellation(true);
+            let mut worker = Worker::new(Client::new(url).unwrap(), "queue").worker_id("worker");
             *worker.staged_registration.lock().unwrap() = Some(
                 workflow_turn_replay::Registration::confirm(
                     &staged_registration("1.24"),
@@ -985,7 +871,7 @@ mod tests {
                 ctx.cancellation_scope(false, |_| async { Ok(json!("active")) })
                     .await
             });
-            let result = worker.poll_cooperative_workflow_once().await;
+            let result = worker.poll_workflow_once_reserved().await;
             let requests = requests.await.unwrap();
             assert_eq!(
                 result.is_err(),
@@ -1567,7 +1453,7 @@ mod tests {
     async fn cooperative_profile_keeps_protocol_120_on_cached_page_reads() {
         let authoritative = history(1002);
         let (url, requests) = server(vec![(200, page(authoritative[1000..].to_vec(), None))]).await;
-        let worker = worker(url, 1_000_000).cooperative_cancellation(true);
+        let worker = worker(url, 1_000_000);
         remember(&worker, authoritative[..1001].to_vec());
         let wire = wire(authoritative[..500].to_vec(), 1002, "sticky_hit_expected");
         let mut task = serde_json::from_value(wire.clone()).unwrap();

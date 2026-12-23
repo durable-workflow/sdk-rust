@@ -28,9 +28,7 @@ fn client() -> Client {
 }
 
 fn worker(client: Client, queue: &str) -> (Worker, Differences) {
-    let mut worker = Worker::new(client, queue)
-        .poll_timeout(Duration::from_millis(250))
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(250));
     let differences = register(&mut worker);
     worker.register_workflow(CLEANUP, |ctx, input| async move {
         let kind = input[0].as_str().unwrap().to_owned();

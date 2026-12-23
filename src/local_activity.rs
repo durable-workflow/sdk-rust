@@ -1,5 +1,6 @@
 use super::*;
 use crate::activity_retry::wait_after;
+use crate::interceptors::CoreProgress;
 
 mod failure_details;
 
@@ -203,6 +204,8 @@ impl WorkflowContext {
 #[derive(Debug)]
 pub(super) struct Request {
     pub command_index: usize,
+    /// The activity runs where a cancellation doesn't reach.
+    pub shielded: bool,
     pub options: ValidatedActivityOptions,
     pub arguments: AvroValue,
     pub result: Arc<Mutex<Option<ActivityOutcome>>>,
@@ -216,6 +219,7 @@ pub(super) struct Heartbeats {
     reports: Vec<Value>,
     capacity: usize,
     overflowed: bool,
+    cancelled: bool,
 }
 
 impl Heartbeats {
@@ -228,6 +232,7 @@ impl Heartbeats {
             reports: Vec::new(),
             capacity: MAX_HEARTBEATS,
             overflowed: false,
+            cancelled: false,
         }));
         let close = CloseAttempt(reports.clone());
         (reports, close)
@@ -236,6 +241,11 @@ impl Heartbeats {
     pub fn record<T: Serialize>(&mut self, details: T) -> Result<ActivityHeartbeatResponse> {
         if !self.active {
             return Ok(heartbeat_response(false));
+        }
+        if self.cancelled {
+            return Err(Error::ActivityExecutionAbandoned(
+                "the activity was cancelled".into(),
+            ));
         }
         if self.reports.len() >= self.capacity {
             self.overflowed = true;
@@ -280,62 +290,119 @@ fn millis(duration: Duration) -> u64 {
     u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
 }
 
-impl Worker {
-    pub(super) async fn execute_workflow_with_local_activities(
-        &self,
-        task: WorkflowTask,
-        failure_details_limit: Option<usize>,
-    ) -> Result<Option<WorkflowTaskDecision>> {
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = &self.telemetry {
-            return telemetry
-                .run_observed(
-                    "durable.workflow.task",
-                    self.workflow_telemetry_fields(&task),
-                    false,
-                    self.workflow_observations(&task),
-                    async {
-                        let mut decision = self
-                            .intercepted_workflow_task(task, failure_details_limit)
-                            .await?;
-                        if let Some(decision) = &mut decision {
-                            self.stamp_observability_commands(&mut decision.commands);
-                        }
-                        Ok(decision)
-                    },
-                )
-                .await;
+/// How the workflow code ran in a workflow task.
+pub(super) enum WorkflowTurn {
+    Decided(WorkflowTaskDecision),
+    /// The claim is lost or uncertain. Another claim runs the workflow again.
+    ClaimLost,
+    /// A cancellation was requested before anything was decided. The workflow
+    /// has to run again to take it.
+    CancellationRequested(CancellationRequest),
+}
+
+enum LocalOutcome {
+    Ended(Box<(Value, ActivityOutcome)>),
+    ClaimLost,
+    /// The activity didn't start, or it stopped because of the cancellation.
+    Cancelled,
+}
+
+/// The workflow task that runs a turn's local activities.
+struct LocalClaim<'a> {
+    worker: &'a Worker,
+    task: &'a WorkflowTask,
+    /// Whether a cancellation request is news to this turn.
+    listens: bool,
+    request: Mutex<Option<CancellationRequest>>,
+}
+
+impl LocalClaim<'_> {
+    /// Renews the claim, and takes note of a cancellation request.
+    async fn is_active(&self) -> bool {
+        let renewed = tokio::select! {
+            biased;
+            () = self.worker.local_worker_stopped() => return false,
+            renewed = self.worker.client.heartbeat_workflow_task(self.task, None) => renewed,
+        };
+        let Ok(renewed) = renewed else { return false };
+        if self.listens && renewed.cancellation_request.is_some() {
+            if let Ok(mut request) = self.request.lock() {
+                *request = renewed.cancellation_request;
+            }
         }
-        self.intercepted_workflow_task(task, failure_details_limit)
-            .await
+        true
     }
 
-    /// One workflow task inside the user interceptor chain (telemetry stays outside).
-    async fn intercepted_workflow_task(
-        &self,
-        task: WorkflowTask,
-        failure_details_limit: Option<usize>,
-    ) -> Result<Option<WorkflowTaskDecision>> {
-        let context = self.workflow_task_interceptor_context(&task);
-        self.intercept_workflow_task(
-            context,
-            self.execute_workflow_with_local_activities_inner(task, failure_details_limit),
-        )
-        .await
+    fn cancellation_requested(&self) -> bool {
+        self.request.lock().is_ok_and(|request| request.is_some())
     }
 
-    async fn execute_workflow_with_local_activities_inner(
+    /// Whether the cancellation reaches this activity.
+    fn cancels(&self, activity: &Request) -> bool {
+        !activity.shielded && self.cancellation_requested()
+    }
+
+    /// Ends the turn with its first `kept` commands. The next workflow task
+    /// brings the cancellation, and the workflow goes on from there. Going on now
+    /// could lose an outcome: under a cancellation request the Server refuses
+    /// most new steps, together with everything reported beside them.
+    fn end_turn(self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
+        let mut commands = context.take_commands()?;
+        commands.truncate(kept);
+        // The Server takes no member of a group under a cancellation request.
+        if let Some(group) = commands
+            .iter()
+            .position(|command| command.get("parallel_group_path").is_some())
+        {
+            commands.truncate(group);
+        }
+        if commands.is_empty() {
+            let request = self
+                .request
+                .into_inner()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            return Ok(request.map_or(WorkflowTurn::ClaimLost, WorkflowTurn::CancellationRequested));
+        }
+        let (message_stream_cursors, message_stream_waits) = context.message_stream_metadata()?;
+        Ok(WorkflowTurn::Decided(WorkflowTaskDecision {
+            message_stream_cursors,
+            message_stream_waits,
+            ..WorkflowTaskDecision::without_message_streams(commands)
+        }))
+    }
+}
+
+impl Worker {
+    /// Runs the workflow until it waits, with the local activities that it calls.
+    pub(super) async fn execute_workflow_turn(
         &self,
         task: WorkflowTask,
+        observation: Option<&CancellationRequest>,
         failure_details_limit: Option<usize>,
-    ) -> Result<Option<WorkflowTaskDecision>> {
-        let (task, context, mut future) = match self.prepare_workflow_task_execution(task, None)? {
-            PreparedWorkflowTask::Decision(decision) => return Ok(Some(decision)),
+    ) -> Result<WorkflowTurn> {
+        let (task, context, mut future) = match self
+            .prepare_workflow_task_execution(task, observation)?
+        {
+            PreparedWorkflowTask::Decision(decision) => return Ok(WorkflowTurn::Decided(decision)),
             PreparedWorkflowTask::Execution {
                 task,
                 context,
                 future,
             } => (task, context, future),
+        };
+        let listens = observation.is_none()
+            && context
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?
+                .cancellation_history
+                .request
+                .is_none();
+        let claim = LocalClaim {
+            worker: self,
+            task: &task,
+            listens,
+            request: Mutex::new(None),
         };
         loop {
             let outcome = Self::poll_workflow_future(&context, &mut future)?;
@@ -351,9 +418,10 @@ impl Worker {
                 std::mem::take(&mut state.local_activity_requests)
             };
             if requests.is_empty() {
-                return self
-                    .finish_workflow_task_execution(&task, &context, outcome)
-                    .map(Some);
+                let mut decision = self.finish_workflow_task_execution(&task, &context, outcome)?;
+                #[cfg(feature = "telemetry")]
+                self.stamp_observability_commands(&mut decision.commands);
+                return Ok(WorkflowTurn::Decided(decision));
             }
             if !self.client.local_activities_enabled {
                 return Err(Error::WorkerLoop("local_activities_not_enabled: opt in with Worker::local_activities(true) before executing inline local work".into()));
@@ -364,35 +432,84 @@ impl Worker {
                 return Err(Error::WorkflowYieldedWithoutCommand);
             }
             for request in requests {
-                let Some((wire, result)) = self
-                    .execute_local_activity(&task, &context, &request, failure_details_limit)
-                    .await?
-                else {
+                let ended = self
+                    .execute_local_activity(&claim, &context, &request, failure_details_limit)
+                    .await?;
+                let (wire, result) = match ended {
+                    LocalOutcome::Ended(ended) => *ended,
                     // Do not fail, complete, or continue the workflow after a
                     // refused or uncertain lease. Reclaim owns subsequent work.
-                    return Ok(None);
+                    LocalOutcome::ClaimLost => return Ok(WorkflowTurn::ClaimLost),
+                    LocalOutcome::Cancelled => {
+                        return claim.end_turn(&context, request.command_index)
+                    }
                 };
-                let mut state = context
-                    .state
-                    .lock()
-                    .map_err(|_| Error::WorkflowStatePoisoned)?;
-                state.commands[request.command_index] = wire;
-                *request
-                    .result
-                    .lock()
-                    .map_err(|_| Error::WorkflowStatePoisoned)? = Some(result);
+                {
+                    let mut state = context
+                        .state
+                        .lock()
+                        .map_err(|_| Error::WorkflowStatePoisoned)?;
+                    state.commands[request.command_index] = wire;
+                    *request
+                        .result
+                        .lock()
+                        .map_err(|_| Error::WorkflowStatePoisoned)? = Some(result);
+                }
+                if claim.cancellation_requested() {
+                    return claim.end_turn(&context, request.command_index + 1);
+                }
             }
         }
     }
 
-    async fn local_claim_is_active(&self, task: &WorkflowTask) -> bool {
-        tokio::select! {
-            biased;
-            _ = self.local_worker_stopped() => false,
-            receipt = self.client.heartbeat_workflow_task_with_protocol(task, None, MINIMUM_WORKER_PROTOCOL_VERSION) => {
-                receipt.is_ok_and(|receipt| receipt.cancellation_request.is_none())
-            }
+    /// Runs `core` for one workflow task inside the telemetry span and the
+    /// interceptors.
+    pub(super) async fn observe_workflow_task(
+        &self,
+        task: &WorkflowTask,
+        core: impl Future<Output = Result<Option<WorkflowTaskDecision>>> + Send,
+    ) -> (Result<Option<WorkflowTaskDecision>>, CoreProgress) {
+        let context = self.workflow_task_interceptor_context(task);
+        let mut progress = CoreProgress::NotStarted;
+        let core = async {
+            let (result, reached) = self.intercept_workflow_task(context, core).await;
+            progress = reached;
+            result
+        };
+        #[cfg(feature = "telemetry")]
+        if let Some(telemetry) = &self.telemetry {
+            let result = telemetry
+                .run_observed(
+                    "durable.workflow.task",
+                    self.workflow_telemetry_fields(task),
+                    false,
+                    self.workflow_observations(task),
+                    core,
+                )
+                .await;
+            return (result, progress);
         }
+        let result = core.await;
+        (result, progress)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn execute_workflow_with_local_activities(
+        &self,
+        task: WorkflowTask,
+        failure_details_limit: Option<usize>,
+    ) -> Result<Option<WorkflowTaskDecision>> {
+        let core = async {
+            match self
+                .execute_workflow_turn(task.clone(), None, failure_details_limit)
+                .await?
+            {
+                WorkflowTurn::Decided(decision) => Ok(Some(decision)),
+                WorkflowTurn::ClaimLost => Ok(None),
+                WorkflowTurn::CancellationRequested(_) => panic!("the workflow has to run again"),
+            }
+        };
+        self.observe_workflow_task(&task, core).await.0
     }
 
     async fn local_worker_stopped(&self) {
@@ -455,11 +572,12 @@ impl Worker {
 
     async fn execute_local_activity(
         &self,
-        task: &WorkflowTask,
+        claim: &LocalClaim<'_>,
         context: &WorkflowContext,
         request: &Request,
         failure_details_limit: Option<usize>,
-    ) -> Result<Option<(Value, ActivityOutcome)>> {
+    ) -> Result<LocalOutcome> {
+        let task = claim.task;
         let mut wire = context
             .state
             .lock()
@@ -471,7 +589,7 @@ impl Worker {
             .admit_local_command(task, context, request.command_index, &mut wire, &[])
             .await?
         {
-            return Ok(None);
+            return Ok(LocalOutcome::ClaimLost);
         }
         let activity_type = wire["activity_type"]
             .as_str()
@@ -490,8 +608,11 @@ impl Worker {
         let mut messages = Vec::new();
         let mut heartbeat_count = 0;
         for number in 1..=max_attempts {
-            if !self.local_claim_is_active(task).await {
-                return Ok(None);
+            if !claim.is_active().await {
+                return Ok(LocalOutcome::ClaimLost);
+            }
+            if claim.cancels(request) {
+                return Ok(LocalOutcome::Cancelled);
             }
             let attempt_started = Instant::now();
             let reports = Arc::new(Mutex::new(Heartbeats {
@@ -501,6 +622,7 @@ impl Worker {
                 reports: Vec::new(),
                 capacity: MAX_HEARTBEATS - heartbeat_count,
                 overflowed: false,
+                cancelled: false,
             }));
             let close = CloseAttempt(reports.clone());
             let attempt_id = format!(
@@ -527,7 +649,6 @@ impl Worker {
                 run_id: task.run_id.clone(),
                 task_queue: self.task_queue.clone(),
                 worker_id: self.worker_id.clone(),
-                claim_guard: None,
                 local_heartbeats: Some(reports.clone()),
                 worker_session: None,
             };
@@ -582,12 +703,17 @@ impl Worker {
                 tokio::pin!(timeout);
                 tokio::select! {
                     biased;
-                    _ = self.local_worker_stopped() => return Ok(None),
+                    _ = self.local_worker_stopped() => return Ok(LocalOutcome::ClaimLost),
                     _ = &mut timeout => {
                         if timeout_kind == "heartbeat" && heartbeat_extended(&reports, request.options.heartbeat_timeout)? { continue; }
                         break Err(LocalAttemptFailure::timeout(timeout_kind));
                     },
-                    result = &mut future => break result.map_err(|error| local_error(error, failure_details_limit)),
+                    result = &mut future => {
+                        if matches!(result, Err(Error::ActivityExecutionAbandoned(_))) && claim.cancels(request) {
+                            return Ok(LocalOutcome::Cancelled);
+                        }
+                        break result.map_err(|error| local_error(error, failure_details_limit));
+                    }
                     _ = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
                         tokio::select! {
                             biased;
@@ -595,7 +721,17 @@ impl Worker {
                                 if timeout_kind == "heartbeat" && heartbeat_extended(&reports, request.options.heartbeat_timeout)? { continue; }
                                 break Err(LocalAttemptFailure::timeout(timeout_kind));
                             },
-                            active = self.local_claim_is_active(task) => { if !active { return Ok(None); } }
+                            active = claim.is_active() => {
+                                if !active {
+                                    return Ok(LocalOutcome::ClaimLost);
+                                }
+                                if claim.cancels(request) {
+                                    if self.drop_cancelled_activities {
+                                        return Ok(LocalOutcome::Cancelled);
+                                    }
+                                    reports.lock().map_err(|_| Error::WorkflowStatePoisoned)?.cancelled = true;
+                                }
+                            }
                         }
                     }
                 }
@@ -687,8 +823,11 @@ impl Worker {
                         if total_deadline.is_some_and(|deadline| Instant::now() >= deadline) {
                             break;
                         }
-                        if !self.local_claim_is_active(task).await {
-                            return Ok(None);
+                        if !claim.is_active().await {
+                            return Ok(LocalOutcome::ClaimLost);
+                        }
+                        if claim.cancels(request) {
+                            return Ok(LocalOutcome::Cancelled);
                         }
                         let deadline = total_deadline.map_or(wake, |d| d.min(wake));
                         tokio::time::sleep(
@@ -719,9 +858,9 @@ impl Worker {
                 if !self
                     .admit_local_command(task, context, request.command_index, &mut wire, &messages)
                     .await?
-                    || !self.local_claim_is_active(task).await
+                    || !claim.is_active().await
                 {
-                    return Ok(None);
+                    return Ok(LocalOutcome::ClaimLost);
                 }
                 // Match the terminal fields Server persists. Database-generated
                 // execution/failure IDs are only available on committed replay.
@@ -757,7 +896,7 @@ impl Worker {
                 };
                 let result =
                     activity_outcome(&event, &task.payload_codec, Some(activity_type.clone()))?;
-                return Ok(Some((wire, result)));
+                return Ok(LocalOutcome::Ended(Box::new((wire, result))));
             }
             report["outcome"] = json!("completed");
             attempts.push(report);
@@ -766,11 +905,11 @@ impl Worker {
             if !self
                 .admit_local_command(task, context, request.command_index, &mut wire, &messages)
                 .await?
-                || !self.local_claim_is_active(task).await
+                || !claim.is_active().await
             {
-                return Ok(None);
+                return Ok(LocalOutcome::ClaimLost);
             }
-            return Ok(Some((wire, Ok(result.unwrap()))));
+            return Ok(LocalOutcome::Ended(Box::new((wire, Ok(result.unwrap())))));
         }
         unreachable!("validated local retry budget includes at least one attempt")
     }

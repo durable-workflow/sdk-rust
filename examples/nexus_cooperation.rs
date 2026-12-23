@@ -27,8 +27,7 @@ async fn main() -> Result<()> {
         .worker_id(std::env::var("WORKER_ID").unwrap_or_else(|_| format!("nexus-{role}")))
         .poll_timeout(Duration::from_secs(1))
         .max_concurrent_workflow_tasks(1)
-        .max_concurrent_activity_tasks(1)
-        .nexus_cooperative_cancellation(true);
+        .max_concurrent_activity_tasks(1);
     if std::env::var("NEXUS_QUALIFY_NEIGHBOR").as_deref() == Ok("1") {
         worker.register_workflow("nexus.qualification.neighbor", |_, _| async {
             Ok(json!({"alive":true,"runtime":"rust"}))

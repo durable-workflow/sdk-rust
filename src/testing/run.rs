@@ -805,9 +805,6 @@ impl<'a> Run<'a> {
         if self.cancellation.is_some() {
             return Ok(());
         }
-        if !self.worker.cooperative_cancellation_enabled {
-            return Err(TestingError::CooperativeCancellationRequired.into());
-        }
         let id = format!("{}-cancellation", self.run_id());
         let requested = timestamp(self.time());
         let deadline = timestamp(self.time() + CLEANUP);

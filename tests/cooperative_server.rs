@@ -85,7 +85,6 @@ async fn cooperative_process_worker_child() {
     } else {
         let mut worker = Worker::new(client(), &queue)
             .worker_id(format!("{queue}-killed"))
-            .cooperative_cancellation(true)
             .poll_timeout(Duration::from_secs(1));
         register_process_workflow(&mut worker);
         worker
@@ -178,7 +177,6 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
     let cleanups = Arc::new(AtomicUsize::new(0));
     let mut successor = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-successor"))
-        .cooperative_cancellation(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1));
@@ -336,7 +334,6 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
     let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
-        .cooperative_cancellation(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1));
@@ -568,7 +565,6 @@ fn queue() -> String {
 fn worker(client: &Client, queue: &str, saga: bool, prefix: bool) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{}", durable_workflow::Uuid::new_v4()))
-        .cooperative_cancellation(true)
         .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(WORKFLOW, move |ctx, _| async move {
         if prefix {
@@ -766,7 +762,6 @@ async fn server_scope_opening_proves_real_native_tree_on_original_claim() {
 fn scope_authoring_worker(client: &Client, queue: &str, owner: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
-        .cooperative_cancellation(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow("tests.rust-candidate-scope-replay", |ctx, _| async move {
         let _: String = ctx.side_effect(|| "original prefix".to_string())?;
@@ -934,7 +929,6 @@ fn scope_cleanup_worker(
 ) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
-        .cooperative_cancellation(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow(
         "tests.rust-candidate-scope-cleanup",
@@ -1117,7 +1111,6 @@ async fn qualify_scope_cleanup_replacement(grouped: bool, descendants: bool) {
 fn run_scope_worker(client: &Client, queue: &str, owner: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
-        .cooperative_cancellation(true)
         .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(RUN_SCOPE, |root, _| async move {
         let scoped = root
@@ -1193,7 +1186,7 @@ async fn qualify_scoped_remote_stop(grouped: bool, policy: CancellationPolicy) {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-managed"))
-        .cooperative_cancellation(true)
+        .drop_cancelled_activities(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1))
@@ -1803,7 +1796,7 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-managed"))
-        .cooperative_cancellation(true)
+        .drop_cancelled_activities(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1))
@@ -2105,7 +2098,6 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-abandon"))
-        .cooperative_cancellation(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(2)
         .poll_timeout(Duration::from_secs(1));
@@ -2271,7 +2263,6 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
 fn replay_worker(client: &Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{}", durable_workflow::Uuid::new_v4()))
-        .cooperative_cancellation(true)
         .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(REPLAY, move |ctx, _| async move {
         let selected = ctx

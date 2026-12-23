@@ -27,11 +27,7 @@ impl Worker {
             if !protection.can_write() {
                 return Err(ProtectionError::KeyUnavailable.into());
             }
-            if self.client.local_activities_enabled
-                || self.client.worker_sessions_enabled
-                || self.cooperative_cancellation_enabled
-                || self.nexus_cooperative_cancellation_enabled
-            {
+            if self.client.local_activities_enabled || self.client.worker_sessions_enabled {
                 return Err(ProtectionError::BoundaryUnsupported.into());
             }
         }

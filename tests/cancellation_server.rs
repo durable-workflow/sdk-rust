@@ -1,0 +1,322 @@
+//! Cancellation against a live Server, with a worker as it is: nothing turns the
+//! cleanup on. Each run is then replayed from its history.
+use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
+use durable_workflow::{
+    json, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions, Client,
+    ConditionWaitOptions, CooperativeCancellationOptions, Error, LocalActivityOptions,
+    ParallelOperation, Value, Worker, WorkflowContext, WorkflowResultOptions,
+};
+use std::sync::{
+    atomic::{AtomicUsize, Ordering},
+    Arc,
+};
+use std::time::Duration;
+use tokio::{sync::oneshot, time::sleep};
+
+const WORKFLOW: &str = "cancelled-order";
+const DAY: Duration = Duration::from_secs(86_400);
+
+fn client() -> Client {
+    Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
+        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+        .build()
+        .unwrap()
+}
+
+fn policy(name: &str) -> CancellationPolicy {
+    match name.ends_with("-wait") {
+        true => CancellationPolicy::WaitCancellationCompleted,
+        false => CancellationPolicy::TryCancel,
+    }
+}
+
+/// The step during which the cancellation arrives.
+async fn work(ctx: &WorkflowContext, case: &str, queue: &str) -> durable_workflow::Result<Value> {
+    let never =
+        || ParallelOperation::condition(ConditionWaitOptions::new("never", "v1"), || Ok(false));
+    let members = || vec![never(), ParallelOperation::timer(DAY)];
+    let local = |name: &str, attempts| {
+        let policy = ActivityRetryPolicy::new(attempts).exponential_backoff(
+            Duration::from_secs(60),
+            1,
+            None,
+        );
+        let options = LocalActivityOptions::new().retry_policy(policy);
+        ctx.local_activity_with_options(name, options, json!([case]))
+    };
+    match case {
+        "timer" => ctx.sleep(DAY).await?,
+        "condition" => {
+            let options = ConditionWaitOptions::new("never", "v1");
+            ctx.wait_condition(options, || Ok(false)).await?;
+        }
+        "race" => drop(ctx.select(members()).await?),
+        "group" => drop(ctx.parallel(members()).await?),
+        "scope" => {
+            ctx.cancellation_scope(false, |scope| async move { scope.sleep(DAY).await })
+                .await?
+        }
+        "child-try" | "child-wait" => {
+            let options = ChildWorkflowOptions::new(queue).cancellation_policy(policy(case));
+            ctx.start_child_workflow("cancelled-child", options, json!([]))
+                .await?;
+        }
+        "local-shielded" => {
+            let shield = ctx.cancellation_shield()?;
+            local("local", 1).await?;
+            drop(shield);
+            ctx.sleep(DAY).await?;
+        }
+        "local-before-another" => {
+            local("local", 1).await?;
+            local("another", 1).await?;
+        }
+        "local-fails" => {
+            let failed = local("local", 1).await;
+            assert!(matches!(failed, Err(ref error) if !error.is_cancellation()));
+            ctx.sleep(DAY).await?;
+        }
+        "local-retries" => drop(local("local", 5).await?),
+        local_case if local_case.starts_with("local-") => {
+            local("local", 1).await?;
+            ctx.sleep(DAY).await?;
+        }
+        _ => {
+            let options = ActivityOptions::new().cancellation_policy(policy(case));
+            ctx.activity_with_options("remote", options, json!([case]))
+                .await?;
+        }
+    }
+    Ok(Value::Null)
+}
+
+/// How often an activity ran.
+type Count = Arc<AtomicUsize>;
+
+fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Count) {
+    let control = client.clone();
+    let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
+    if case.starts_with("local-") {
+        worker = worker.local_activities(true);
+    }
+    if case.starts_with("dropped") {
+        worker = worker.drop_cancelled_activities(true);
+    }
+    worker.register_workflow(WORKFLOW, |ctx, input| async move {
+        let result = work(&ctx, input[0].as_str().unwrap(), input[1].as_str().unwrap()).await;
+        assert!(
+            matches!(&result, Err(error) if error.is_cancellation()),
+            "{result:?}"
+        );
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(Duration::from_secs(1)).await?;
+        ctx.activity("release", json!([])).await?;
+        result
+    });
+    worker.register_workflow("cancelled-child", |ctx, _| async move {
+        let result = ctx.sleep(DAY).await;
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(Duration::from_secs(2)).await?;
+        result.map(|()| Value::Null)
+    });
+    worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+    let (ran, another) = (Count::default(), Count::default());
+    let count = Arc::clone(&ran);
+    worker.register_activity("remote", move |ctx, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            match case {
+                // It never looks.
+                "silent-wait" => sleep(Duration::from_secs(6)).await,
+                "dropped-wait" => std::future::pending().await,
+                _ => {
+                    while ctx.heartbeat(json!({})).await.is_ok() {
+                        sleep(Duration::from_millis(200)).await;
+                    }
+                    // Its own cleanup.
+                    sleep(Duration::from_secs(1)).await;
+                }
+            }
+            Ok(json!("too late"))
+        }
+    });
+    let count = Arc::clone(&ran);
+    worker.register_activity("local", move |ctx, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let control = control.clone();
+        async move {
+            let run = ctx.workflow_id().unwrap().to_owned();
+            control
+                .request_workflow_cancellation(&run, CooperativeCancellationOptions::new())
+                .await?;
+            match case {
+                "local-fails" | "local-retries" => Err(Error::activity_handler("no")),
+                "local-heeds" => loop {
+                    ctx.heartbeat(json!({})).await?;
+                    sleep(Duration::from_millis(100)).await;
+                },
+                "local-ignores" => {
+                    while ctx.heartbeat(json!({})).await.is_ok() {
+                        sleep(Duration::from_millis(100)).await;
+                    }
+                    Ok(json!("done"))
+                }
+                _ => Ok(json!("done")),
+            }
+        }
+    });
+    let count = Arc::clone(&another);
+    worker.register_activity("another", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Ok(Value::Null) }
+    });
+    (worker, ran, another)
+}
+
+/// Runs `case`, cancels it, and returns its history.
+async fn cancel(client: Client, case: &'static str) -> Vec<Value> {
+    let queue = format!("cancel-{case}-{}", durable_workflow::Uuid::new_v4());
+    let (running, ran, another) = worker(client.clone(), &queue, case);
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running = tokio::spawn(async move {
+        let stopped = async { drop(stopped.await) };
+        running.run_until(stopped).await
+    });
+    let handle = client
+        .start_workflow(WORKFLOW, &queue, &queue, json!([case, queue]))
+        .await
+        .unwrap();
+    if !case.starts_with("local-") {
+        sleep(Duration::from_millis(2500)).await;
+        client
+            .request_workflow_cancellation(&queue, CooperativeCancellationOptions::new())
+            .await
+            .unwrap();
+    }
+    let ended = handle.result(WorkflowResultOptions::default());
+    let ended = tokio::time::timeout(Duration::from_secs(45), ended).await;
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+    let run = handle.describe().await.unwrap().run_id.unwrap();
+    let export = client.export_workflow_history(&queue, &run).await.unwrap();
+    let events = export["history_events"].as_array().unwrap().clone();
+    let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+    println!("{case}: {}", json!(kinds));
+    assert!(
+        matches!(ended, Ok(Err(Error::WorkflowCancelled(_)))),
+        "{case}: {ended:?}"
+    );
+    let is_activity = |kind: &str| case.starts_with(kind);
+    let expected = usize::from(
+        is_activity("local")
+            || is_activity("activity")
+            || is_activity("silent")
+            || is_activity("dropped"),
+    );
+    assert_eq!(ran.load(Ordering::SeqCst), expected, "{case}");
+    assert_eq!(another.load(Ordering::SeqCst), 0, "{case}");
+    assert!(
+        done(&events, "ActivityCompleted", "release").is_some(),
+        "{case}"
+    );
+    let history = WorkflowHistory::from_export(export).unwrap();
+    // The replay asks no Server. The client brings the keys of the payload protection.
+    let (offline, ..) = worker(client, &queue, case);
+    let report = WorkflowEnvironment::from_worker(offline)
+        .replay(&history)
+        .unwrap_or_else(|error| panic!("{case}: {error}"));
+    assert!(report.completed, "{case}: {report:?}");
+    events
+}
+
+/// Where the event of this activity is in the history.
+fn done(events: &[Value], kind: &str, activity: &str) -> Option<usize> {
+    events
+        .iter()
+        .position(|event| event["type"] == kind && event["payload"]["activity_type"] == activity)
+}
+
+fn first(events: &[Value], kind: &str) -> Option<usize> {
+    events.iter().position(|event| event["type"] == kind)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cancelled_run_cleans_up_at_every_kind_of_step() {
+    for case in [
+        "timer",
+        "condition",
+        "race",
+        "group",
+        "scope",
+        "child-try",
+        "child-wait",
+    ] {
+        let events = cancel(client(), case).await;
+        assert!(first(&events, "CooperativeCancellationDelivered").is_some());
+    }
+}
+
+/// The workflow doesn't wait for the activity, unless its policy says so. Either
+/// way the worker confirms that the activity's code has ended.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn an_activity_runs_on_until_it_looks_at_its_heartbeat() {
+    for case in [
+        "activity-try",
+        "activity-wait",
+        "silent-wait",
+        "dropped-wait",
+    ] {
+        let events = cancel(client(), case).await;
+        let stopped = first(&events, "ActivityCancellationAcknowledged")
+            .unwrap_or_else(|| panic!("{case}: nobody confirmed the stop"));
+        let delivered = first(&events, "CooperativeCancellationDelivered").unwrap();
+        assert_eq!(stopped < delivered, case.ends_with("-wait"), "{case}");
+    }
+}
+
+/// What a local activity did stays in the history, and the next step gets the
+/// cancellation. One that stops for the cancellation records nothing.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cancellation_during_a_local_activity_keeps_its_outcome() {
+    for (case, outcome) in [
+        ("local-ends", Some("ActivityCompleted")),
+        ("local-ignores", Some("ActivityCompleted")),
+        ("local-shielded", Some("ActivityCompleted")),
+        ("local-before-another", Some("ActivityCompleted")),
+        ("local-fails", Some("ActivityFailed")),
+        ("local-heeds", None),
+        ("local-retries", None),
+    ] {
+        let events = cancel(client(), case).await;
+        let requested = first(&events, "CooperativeCancellationRequested").unwrap();
+        let delivered = first(&events, "CooperativeCancellationDelivered").unwrap();
+        for kind in ["ActivityCompleted", "ActivityFailed"] {
+            let recorded = done(&events, kind, "local");
+            assert_eq!(recorded.is_some(), outcome == Some(kind), "{case}: {kind}");
+            assert!(
+                recorded.is_none_or(|at| requested < at && at < delivered),
+                "{case}"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "payload-protection")]
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cancelled_run_with_protected_payloads_cleans_up() {
+    use durable_workflow::payload_protection::PayloadProtection;
+    let keys = [("v1".to_owned(), [7; 32])];
+    let protection = PayloadProtection::new(keys, Some("v1".into())).unwrap();
+    let client = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
+        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+        .payload_protection(Arc::new(protection))
+        .build()
+        .unwrap();
+    for case in ["timer", "activity-wait", "child-wait", "scope"] {
+        cancel(client.clone(), case).await;
+    }
+}

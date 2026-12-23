@@ -21,8 +21,7 @@ fn worker() -> Worker {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
-    )
-    .cooperative_cancellation(true);
+    );
     worker.register_workflow("nexus", |ctx, _| async move {
         let result = ctx
             .call_nexus_service_with_options(
@@ -562,9 +561,7 @@ fn transport_worker(server: &MockWorkerServer, case: &str) -> Worker {
         .control_token(Some("control-only".into()))
         .build()
         .unwrap();
-    worker
-        .worker_id("nexus-worker")
-        .nexus_cooperative_cancellation(true)
+    worker.worker_id("nexus-worker")
 }
 
 #[tokio::test]

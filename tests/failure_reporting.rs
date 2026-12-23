@@ -5,7 +5,7 @@ use durable_workflow::{json, ActivityError, Client, Worker};
 use failure_reporting_support::{Server, MIB};
 use std::time::Duration;
 
-async fn worker_failure(cooperative: bool) {
+async fn worker_failure() {
     let original = "\u{0000}界🦀".repeat(400_000);
     assert!(original.len() > 3 * MIB);
     let server=Server::start(2*MIB,vec![json!({"task_id":"exact-task","activity_attempt_id":"exact-attempt",
@@ -13,8 +13,7 @@ async fn worker_failure(cooperative: bool) {
     let client = Client::new(&server.url).unwrap();
     let mut worker = Worker::new(client, "failures")
         .worker_id("failure-worker")
-        .poll_timeout(Duration::from_millis(1))
-        .cooperative_cancellation(cooperative);
+        .poll_timeout(Duration::from_millis(1));
     let saved = original.clone();
     worker.register_activity("large", move |_, _| {
         let original = saved.clone();
@@ -50,13 +49,8 @@ async fn worker_failure(cooperative: bool) {
 }
 #[tokio::test]
 async fn normal_worker_bounds_actual_encoded_failure() {
-    worker_failure(false).await;
+    worker_failure().await;
 }
-#[tokio::test]
-async fn cooperative_worker_preserves_type_and_retry_semantics() {
-    worker_failure(true).await;
-}
-
 #[tokio::test]
 async fn workflow_task_and_terminal_workflow_report_large_failure() {
     let server = Server::start(2 * MIB, vec![]).await;

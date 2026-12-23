@@ -209,35 +209,6 @@ impl ExecutionTelemetry {
         result
     }
 
-    #[cfg(test)]
-    pub(crate) fn run_sync<T, E>(
-        &self,
-        name: &'static str,
-        fields: ExecutionFields,
-        callback: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        self.run_sync_observed(name, fields, None, callback)
-    }
-
-    pub(crate) fn run_sync_observed<T, E>(
-        &self,
-        name: &'static str,
-        fields: ExecutionFields,
-        observations: Option<ObservationContext>,
-        callback: impl FnOnce() -> Result<T, E>,
-    ) -> Result<T, E> {
-        if !self.enabled {
-            return callback();
-        }
-        let mut scope = self.scope(name, fields, false, observations);
-        let result = {
-            let _guard = scope.context.clone().attach();
-            callback()
-        };
-        scope.finish(result.is_err());
-        result
-    }
-
     fn observations(
         &self,
         task_id: &str,
@@ -665,6 +636,7 @@ impl Worker {
 mod tests {
     use super::*;
     use crate::{json, AvroValue, Client, Error, Value};
+    use futures_util::FutureExt as _;
     use opentelemetry::trace::{Span, SpanId, TracerProvider};
     use opentelemetry_sdk::{
         logs::{InMemoryLogExporter, SdkLoggerProvider},
@@ -853,10 +825,6 @@ mod tests {
         }))
         .unwrap();
         let expected = disabled.execute_workflow_task(task.clone()).unwrap();
-        assert_eq!(
-            enabled.execute_workflow_task(task.clone()).unwrap(),
-            expected
-        );
         let decision = enabled
             .execute_workflow_with_local_activities(task, None)
             .await
@@ -864,7 +832,7 @@ mod tests {
             .unwrap();
         assert_eq!(decision.commands, expected);
         let spans = exporter.get_finished_spans().unwrap();
-        assert_eq!(spans.len(), 2);
+        assert_eq!(spans.len(), 1);
         assert!(spans
             .iter()
             .all(|span| span.name == "durable.workflow.task"));
@@ -910,11 +878,16 @@ mod tests {
             caller_id
         );
         drop(pending);
+        let mut panicking = Box::pin(telemetry.run::<(), (), _>(
+            "panicking",
+            ExecutionFields::default(),
+            false,
+            async { panic!("business panic") },
+        ));
         let panic = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            telemetry.run_sync::<(), ()>("panicking", ExecutionFields::default(), || {
-                panic!("business panic")
-            })
+            panicking.as_mut().now_or_never();
         }));
+        drop(panicking);
         assert!(panic.is_err());
         assert_eq!(
             Context::current().span().span_context().span_id(),

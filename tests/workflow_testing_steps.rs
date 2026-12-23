@@ -26,9 +26,7 @@ where
     Fut: Future<Output = Result<Value>> + Send + 'static,
 {
     let client = Client::new("http://127.0.0.1:9").unwrap();
-    let mut env = WorkflowEnvironment::from_worker(
-        Worker::new(client, "test").cooperative_cancellation(true),
-    );
+    let mut env = WorkflowEnvironment::from_worker(Worker::new(client, "test"));
     env.register_workflow("steps", move |ctx, _| body(ctx));
     for name in ["charge", "ship", "refund"] {
         env.register_activity(name, move |_, _| async move {
@@ -439,22 +437,6 @@ async fn a_test_that_cannot_go_on_says_what_the_workflow_waits_for() {
         error.to_string().contains("the signal \"approve\""),
         "{error}"
     );
-}
-
-#[tokio::test]
-async fn cancelling_needs_a_cooperative_worker() {
-    let mut env = WorkflowEnvironment::new().unwrap();
-    env.register_workflow("wait", |ctx, _| async move {
-        ctx.sleep(HOUR).await?;
-        Ok(json!(null))
-    });
-    env.cancel("stop");
-    assert!(matches!(
-        env.run_workflow("wait", ()).await,
-        Err(Error::Testing(
-            TestingError::CooperativeCancellationRequired
-        ))
-    ));
 }
 
 #[tokio::test]

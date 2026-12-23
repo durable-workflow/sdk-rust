@@ -3067,16 +3067,13 @@ fn remote_activity_responses(
     }
     if path.ends_with("/status") {
         let request: Value = serde_json::from_str(body).unwrap();
-        if case == "remote-refused" || (case == "remote-replaced" && number >= 2) {
+        if case == "remote-refused" {
             return Some((
                 "409 Conflict",
                 json!({"reason":"lease_owner_mismatch"}).to_string(),
             ));
         }
-        if case == "remote-offline"
-            || (case.starts_with("remote-outage-") && number >= 2)
-            || (case == "remote-stop-outage" && number == 2)
-        {
+        if case == "remote-offline" || (case == "remote-stop-outage" && number == 2) {
             return Some((
                 "503 Service Unavailable",
                 json!({"reason":"backend_unavailable"}).to_string(),
@@ -3099,36 +3096,12 @@ fn remote_activity_responses(
             "remote-wrong-owner" => reply["lease_owner"] = json!("other-worker"),
             "remote-malformed" => reply["can_continue"] = json!("true"),
             "remote-recorded-progress" => reply["heartbeat_recorded"] = json!(true),
-            "remote-closed-task" => reply["task_status"] = json!("completed"),
-            "remote-closed-attempt" => reply["attempt_status"] = json!("completed"),
-            "remote-closed-activity" => reply["activity_status"] = json!("completed"),
-            "remote-expired" => reply["lease_expires_at"] = json!("2000-01-01T00:00:00Z"),
-            "remote-no-timezone" => reply["lease_expires_at"] = json!("2099-01-01T00:00:00"),
-            "remote-deadline" => reply["deadlines"] = json!({"heartbeat":"2000-01-01T00:00:00Z"}),
-            "remote-bad-deadlines" => reply["deadlines"] = json!(false),
-            "remote-session-expired" => {
-                reply["worker_session"] = json!({"status":"active","lease_owner":"actual-owner","lease_expires_at":"2099-01-01T00:00:00Z","ttl_expires_at":"2000-01-01T00:00:00Z"})
-            }
-            "remote-session-replaced" => {
-                reply["worker_session"] = json!({"status":"active","lease_owner":"replacement","lease_expires_at":"2099-01-01T00:00:00Z","ttl_expires_at":"2099-01-01T00:00:00Z"})
-            }
-            "remote-cancelled" | "remote-late-result"
-                if case == "remote-cancelled" || number >= 2 =>
-            {
-                reply["can_continue"] = json!(false);
-                reply["cancel_requested"] = json!(true);
-                reply["reason"] = json!("activity_cancelled");
-            }
-            "remote-heartbeat-post-loss" if number >= 3 => reply["can_continue"] = json!(false),
             _ => {}
-        }
-        if case == "remote-outage-long" {
-            reply["lease_expires_at"] =
-                json!((jiff::Timestamp::now() + Duration::from_secs(3)).to_string());
         }
         if (case.starts_with("remote-stop-joined-") && number >= 2)
             || (case == "remote-stop-outage" && number >= 3)
-            || (case.starts_with("remote-missed-") && number >= 3)
+            || case.starts_with("remote-missed-")
+            || case == "remote-heartbeat-cancelled"
         {
             reply["can_continue"] = json!(false);
             reply["cancel_requested"] = json!(true);
@@ -3166,7 +3139,10 @@ fn remote_activity_responses(
         let mut reply = json!({"task_id":"activity/selected","activity_attempt_id":request["activity_attempt_id"],
             "lease_owner":request["lease_owner"],"request_id":request["request_id"],"acknowledged":true,
             "duplicate":number > 1,"history_event_id":"stop-history","reason":null,"heartbeat_recorded":false});
-        if case.starts_with("remote-stop-") || case.starts_with("remote-missed-") {
+        if case.starts_with("remote-stop-")
+            || case.starts_with("remote-missed-")
+            || case == "remote-heartbeat-cancelled"
+        {
             reply["task_id"] = json!("activity");
         }
         match case {
@@ -3184,8 +3160,15 @@ fn remote_activity_responses(
         return Some(("200 OK", reply.to_string()));
     }
     if path.ends_with("/activity/heartbeat") {
+        if case == "remote-outage" {
+            return Some((
+                "503 Service Unavailable",
+                json!({"reason":"backend_unavailable"}).to_string(),
+            ));
+        }
         let mut reply = json!({"task_id":"activity","activity_attempt_id":"attempt-original",
-            "lease_owner":"actual-owner","can_continue":true,"cancel_requested":false,"heartbeat_recorded":true});
+            "lease_owner":"actual-owner","can_continue":true,"cancel_requested":false,"heartbeat_recorded":true,
+            "last_heartbeat_at":"2098-12-31T23:59:00.000000Z","lease_expires_at":"2099-01-01T00:00:00.000000Z"});
         match case {
             "remote-heartbeat-wrong-attempt" => reply["activity_attempt_id"] = json!("replacement"),
             "remote-heartbeat-cancelled" => reply["cancel_requested"] = json!(true),
@@ -3222,9 +3205,7 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
     for case in ["register-valid", "register-newer"] {
         let server = remote_activity_server();
         let original = client(&server, case);
-        let worker = Worker::new(original.clone(), "queue")
-            .worker_id("actual-owner")
-            .cooperative_cancellation(true);
+        let worker = Worker::new(original.clone(), "queue").worker_id("actual-owner");
         let registration = worker.register().await.unwrap();
         assert!(registration.registered);
         assert!(worker.registered.load(Ordering::SeqCst));
@@ -3250,46 +3231,54 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
         let mut manifest = portable_worker_affinity_capability_manifest();
         manifest[CONTINUE_AS_NEW_TARGET_CAPABILITY] =
             json!({"supported": true, "minimum_protocol_version": "1.21"});
-        manifest["timeout_cleanup"] =
-            json!({"supported": true, "minimum_protocol_version": "1.20", "version": 1});
         assert_eq!(body["capability_manifest"], manifest);
     }
 }
 
 #[tokio::test]
-async fn cooperative_registration_belongs_to_one_worker_id() {
+async fn run_once_registers_a_worker_that_is_not_registered() {
     let server = remote_activity_server();
     let worker = coordinator_worker(&server, "register-valid");
     worker.register().await.unwrap();
     let changed = worker.worker_id("replacement");
-    assert!(matches!(
-        changed.run_once().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 1);
+    let _ = changed.run_once().await;
+    let requests = server.requests.lock().unwrap();
+    let registered: Vec<Value> = requests
+        .iter()
+        .filter(|request| request.path.ends_with("/worker/register"))
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(registered.len(), 2);
+    assert_eq!(registered[1]["worker_id"], "replacement");
 }
 
+/// The Server would start a run with cleanup time for a worker that names
+/// `timeout_cleanup`, although only a workflow can clean up.
 #[tokio::test]
-async fn cooperative_registration_default_and_disabled_workers_keep_ordinary_protocol() {
-    for explicit in [false, true] {
+async fn a_worker_with_activities_only_names_no_cleanup_of_workflows() {
+    for workflows in [false, true] {
         let server = remote_activity_server();
-        let worker =
+        let mut worker =
             Worker::new(client(&server, "register-valid"), "queue").worker_id("actual-owner");
-        let worker = if explicit {
-            worker
-                .cooperative_cancellation(true)
-                .cooperative_cancellation(false)
-        } else {
-            worker
-        };
+        worker.register_activity("work", |_, _| async { Ok(json!(null)) });
+        if workflows {
+            worker.register_workflow("order", |_, _| async { Ok(json!(null)) });
+        }
         worker.register().await.unwrap();
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests[0].worker_protocol.as_deref(), Some("1.20"));
-        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert!(!body["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("cooperative_cancellation")));
+        let body: Value = serde_json::from_str(&server.requests.lock().unwrap()[0].body).unwrap();
+        let named = |name: &str| {
+            let listed = body["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name));
+            (listed, body["capability_manifest"].get(name).is_some())
+        };
+        assert!(named("cooperative_cancellation").0);
+        assert_eq!(named("timeout_cleanup"), (workflows, workflows));
+        assert_eq!(
+            named("nexus_cooperative_cancellation"),
+            (workflows, workflows)
+        );
     }
 }
 
@@ -3301,9 +3290,7 @@ async fn cooperative_registration_requires_only_worker_credentials() {
         .namespace("caller-namespace")
         .build()
         .unwrap();
-    let worker = Worker::new(client, "queue")
-        .worker_id("actual-owner")
-        .cooperative_cancellation(true);
+    let worker = Worker::new(client, "queue").worker_id("actual-owner");
     worker.register().await.unwrap();
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -3535,7 +3522,7 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
     let case = unique_request_id("remote-stop-joined");
     let marker = std::env::temp_dir().join(&case);
     let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, &case);
+    let mut worker = coordinator_worker(&server, &case).drop_cancelled_activities(true);
     let saved = Arc::new(Mutex::new(None::<ActivityContext>));
     let capture = Arc::clone(&saved);
     let callback_marker = marker.clone();
@@ -3573,37 +3560,61 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
 }
 
 #[tokio::test]
-async fn cooperative_activity_outlasts_an_outage_while_its_claim_lasts() {
-    for (case, completions) in [("remote-outage-short", 1), ("remote-outage-long", 0)] {
-        let server = remote_activity_server();
-        let mut worker = coordinator_worker(&server, case);
-        worker.register_activity("work", move |ctx, _| async move {
+async fn a_heartbeat_during_an_outage_lets_the_activity_go_on() {
+    let server = remote_activity_server();
+    let mut worker = coordinator_worker(&server, "remote-outage");
+    worker.register_activity("work", |ctx, _| async move {
+        let heartbeat = ctx.heartbeat(json!({"step":1})).await?;
+        assert!(!heartbeat.should_stop() && !heartbeat.heartbeat_recorded);
+        Ok(json!("done"))
+    });
+    worker.poll_activity_once().await.unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.last().unwrap().path.ends_with("/complete"));
+}
+
+/// By default a cancelled activity runs on, and learns of it from its heartbeat.
+#[tokio::test]
+async fn a_cancelled_activity_cleans_up_before_its_stop_is_confirmed() {
+    let server = remote_activity_server();
+    let mut worker = coordinator_worker(&server, "remote-heartbeat-cancelled");
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&cleaned);
+    worker.register_activity("work", move |ctx, _| {
+        let done = Arc::clone(&done);
+        async move {
+            let error = ctx.heartbeat(json!({"step":1})).await.unwrap_err();
+            assert!(matches!(error, Error::ActivityExecutionAbandoned(_)));
+            // Longer than a worker that drops cancelled activities would wait.
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            let heartbeat = ctx.heartbeat(json!({"step":1})).await?;
-            assert!(!heartbeat.should_stop());
-            if completions == 0 {
-                std::future::pending::<()>().await;
-            }
-            Ok(json!("done"))
-        });
-        let started = Instant::now();
-        let outcome = worker.poll_activity_once().await.unwrap();
-        assert_eq!(outcome, ManagedPollOutcome::Handled, "{case}");
-        assert!(completions == 1 || started.elapsed() >= Duration::from_secs(3));
-        let requests = server.requests.lock().unwrap();
-        let count = |step: &str| {
-            let ends = |request: &&CapturedRequest| request.path.ends_with(step);
-            requests.iter().filter(ends).count()
-        };
-        assert_eq!(count("/complete"), completions, "{case}");
-        assert_eq!(count("/fail") + count("/acknowledge-cancellation"), 0);
-    }
+            done.store(true, Ordering::SeqCst);
+            Err(error)
+        }
+    });
+    worker.poll_activity_once().await.unwrap();
+    assert!(cleaned.load(Ordering::SeqCst));
+    let requests = server.requests.lock().unwrap();
+    let sent: Vec<_> = requests
+        .iter()
+        .map(|request| request.path.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "poll",
+            "renew-lease",
+            "heartbeat",
+            "status",
+            "acknowledge-cancellation"
+        ]
+    );
 }
 
 #[tokio::test]
 async fn cooperative_activity_repeats_its_stop_receipt_during_an_outage() {
     let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, "remote-stop-outage");
+    let mut worker =
+        coordinator_worker(&server, "remote-stop-outage").drop_cancelled_activities(true);
     worker.register_activity("work", |_, _| async {
         std::future::pending::<()>().await;
         Ok(Value::Null)
@@ -3647,8 +3658,6 @@ async fn cooperative_activity_that_ends_without_noticing_its_cancellation_is_ack
             [
                 "poll",
                 "renew-lease",
-                "status",
-                "status",
                 reported,
                 "status",
                 "acknowledge-cancellation"
@@ -3676,43 +3685,7 @@ async fn cooperative_activity_observation_has_one_five_second_budget() {
 }
 
 #[tokio::test]
-async fn cooperative_activity_refuses_execution_without_current_claim_deadlines_and_session() {
-    for case in [
-        "remote-refused",
-        "remote-cancelled",
-        "remote-wrong-task",
-        "remote-wrong-attempt",
-        "remote-wrong-owner",
-        "remote-malformed",
-        "remote-recorded-progress",
-        "remote-expired",
-        "remote-closed-task",
-        "remote-closed-attempt",
-        "remote-closed-activity",
-        "remote-no-timezone",
-        "remote-deadline",
-        "remote-bad-deadlines",
-        "remote-session-expired",
-        "remote-session-replaced",
-    ] {
-        let server = remote_activity_server();
-        let mut worker = coordinator_worker(&server, case);
-        let called = Arc::new(AtomicBool::new(false));
-        let invoked = Arc::clone(&called);
-        worker.register_activity("work", move |_, _| {
-            invoked.store(true, Ordering::SeqCst);
-            async { Ok(Value::Null) }
-        });
-        assert_eq!(
-            worker.poll_activity_once().await.unwrap(),
-            ManagedPollOutcome::Handled,
-            "{case}"
-        );
-        assert!(!called.load(Ordering::SeqCst), "{case}");
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3, "{case}");
-        assert!(requests.last().unwrap().path.ends_with("/status"), "{case}");
-    }
+async fn cooperative_activity_refuses_execution_without_its_own_claim() {
     for case in [
         "remote-missing-owner",
         "remote-missing-attempt",
@@ -3772,15 +3745,7 @@ async fn cooperative_activity_fences_success_failure_heartbeat_and_late_context(
             .iter()
             .map(|r| r.path.rsplit('/').next().unwrap())
             .collect::<Vec<_>>();
-        let mut expected = vec![
-            "poll",
-            "renew-lease",
-            "status",
-            "status",
-            "heartbeat",
-            "status",
-            "status",
-        ];
+        let mut expected = vec!["poll", "renew-lease", "heartbeat"];
         if !fail {
             expected.push("info");
         }
@@ -3810,41 +3775,11 @@ async fn cooperative_activity_fences_success_failure_heartbeat_and_late_context(
 }
 
 #[tokio::test]
-async fn cooperative_activity_discards_results_and_failure_after_attempt_replacement() {
-    for (case, fail) in [
-        ("remote-replaced", false),
-        ("remote-replaced", true),
-        ("remote-late-result", false),
-    ] {
-        let server = remote_activity_server();
-        let mut worker = coordinator_worker(&server, case);
-        worker.register_activity("work", move |_, _| async move {
-            if fail {
-                Err(Error::WorkerLoop("application failure".into()))
-            } else {
-                Ok(json!("late"))
-            }
-        });
-        assert_eq!(
-            worker.poll_activity_once().await.unwrap(),
-            ManagedPollOutcome::Handled
-        );
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 4);
-        assert!(requests.last().unwrap().path.ends_with("/status"));
-        assert!(!requests.iter().any(|r| r.path.ends_with("/complete")
-            || r.path.ends_with("/fail")
-            || r.path.ends_with("/cluster/info")));
-    }
-}
-
-#[tokio::test]
 async fn cooperative_activity_heartbeat_abandons_changed_context_or_lost_authority() {
     for case in [
         "remote-context-changed",
         "remote-heartbeat-wrong-attempt",
         "remote-heartbeat-cancelled",
-        "remote-heartbeat-post-loss",
     ] {
         let server = remote_activity_server();
         let mut worker = coordinator_worker(&server, case);
@@ -3879,36 +3814,6 @@ async fn cooperative_activity_heartbeat_abandons_changed_context_or_lost_authori
             if changed { 0 } else { 1 }
         );
     }
-}
-
-#[tokio::test]
-async fn cooperative_activity_observer_drops_a_pending_callback_and_fences_its_context() {
-    let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, "remote-replaced");
-    let saved = Arc::new(Mutex::new(None::<ActivityContext>));
-    let capture = Arc::clone(&saved);
-    let dropped = Arc::new(AtomicBool::new(false));
-    let finished = Arc::clone(&dropped);
-    worker.register_activity("work", move |ctx, _| {
-        *capture.lock().unwrap() = Some(ctx);
-        PendingActivityCallback(Arc::clone(&finished))
-    });
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), worker.poll_activity_once())
-            .await
-            .unwrap()
-            .unwrap(),
-        ManagedPollOutcome::Handled
-    );
-    let context = saved.lock().unwrap().as_ref().unwrap().clone();
-    assert!(dropped.load(Ordering::SeqCst));
-    let before = server.requests.lock().unwrap().len();
-    assert!(matches!(
-        context.heartbeat(Value::Null).await,
-        Err(Error::ActivityExecutionAbandoned(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), before);
-    assert_eq!(before, 4);
 }
 
 #[tokio::test]
@@ -4233,9 +4138,7 @@ pub(super) fn coordinator_server() -> MockWorkerServer {
 }
 
 pub(super) fn coordinator_worker(server: &MockWorkerServer, case: &str) -> Worker {
-    let mut worker = Worker::new(client(server, case), "queue")
-        .worker_id("actual-owner")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(client(server, case), "queue").worker_id("actual-owner");
     worker.poll_timeout = Duration::ZERO;
     worker.retry_policy = WorkerRetryPolicy {
         max_retries: 1,
@@ -5347,31 +5250,6 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
 }
 
 #[tokio::test]
-async fn cooperative_request_leaves_the_worker_as_it_is() {
-    let server = server();
-    client(&server, "valid")
-        .request_workflow_cancellation("workflow", Default::default())
-        .await
-        .unwrap();
-    assert_eq!(WORKER_PROTOCOL_VERSION, "1.20");
-    let ordinary = Client::builder(server.base_url()).build().unwrap();
-    let mut worker = Worker::new(ordinary, "queue");
-    worker.register_workflow("example", |_ctx, _input| async { Ok(Value::Null) });
-    worker.register().await.unwrap();
-    let requests = server.requests.lock().unwrap();
-    let registration = requests
-        .iter()
-        .find(|request| request.path.ends_with("/worker/register"))
-        .unwrap();
-    assert_eq!(registration.worker_protocol.as_deref(), Some("1.20"));
-    let body: Value = serde_json::from_str(&registration.body).unwrap();
-    assert!(!body["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("cooperative_cancellation")));
-}
-
-#[tokio::test]
 async fn cooperative_request_validates_selected_run_and_encodes_path_segments() {
     let server = server();
     let result = client(&server, "escaped")
@@ -5839,20 +5717,16 @@ fn timeout_cleanup_history(snapshot: &Value) -> Vec<HistoryEvent> {
     ]
 }
 
-fn timeout_cleanup_worker(cooperative: bool) -> Worker {
-    cancellation_worker().cooperative_cancellation(cooperative)
+fn timeout_cleanup_worker() -> Worker {
+    cancellation_worker()
 }
 
-fn timeout_cleanup_commands<F, Fut>(
-    cooperative: bool,
-    history: Vec<HistoryEvent>,
-    workflow: F,
-) -> Vec<Value>
+fn timeout_cleanup_commands<F, Fut>(history: Vec<HistoryEvent>, workflow: F) -> Vec<Value>
 where
     F: Fn(WorkflowContext, Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Value>> + Send + 'static,
 {
-    let mut worker = timeout_cleanup_worker(cooperative);
+    let mut worker = timeout_cleanup_worker();
     worker.register_workflow("cancel", workflow);
     worker.execute_workflow_task(context_task(history)).unwrap()
 }
@@ -5885,7 +5759,7 @@ async fn sleep_through(ctx: WorkflowContext) -> Result<Value> {
 #[test]
 fn timeout_cleanup_uncaught_interruption_is_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(true, timeout_cleanup_history(&snapshot), |ctx, _| {
+    let commands = timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| {
         sleep_through(ctx)
     });
     assert_marked(&commands);
@@ -5894,10 +5768,8 @@ fn timeout_cleanup_uncaught_interruption_is_marked() {
 #[test]
 fn timeout_cleanup_rethrown_interruption_is_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             match ctx.sleep(Duration::from_secs(10)).await {
                 Err(Error::CooperativeCancellationRequested(interrupted)) => {
                     assert!(interrupted.request.cause().is_timeout());
@@ -5905,8 +5777,7 @@ fn timeout_cleanup_rethrown_interruption_is_marked() {
                 }
                 other => panic!("expected the timeout interruption, got {other:?}"),
             }
-        },
-    );
+        });
     assert_marked(&commands);
 }
 
@@ -5915,7 +5786,7 @@ fn timeout_cleanup_interruption_returned_after_successful_compensation_is_marked
     let snapshot = root_timeout_snapshot(Some("timeout"));
     let mut history = timeout_cleanup_history(&snapshot);
     history.extend(completed_activity(2, "undo", Value::Null));
-    let commands = timeout_cleanup_commands(true, history, |ctx, _| async move {
+    let commands = timeout_cleanup_commands(history, |ctx, _| async move {
         let mut saga = ctx.saga();
         saga.add_compensation("undo", json!([]))?;
         saga.finish(ctx.sleep(Duration::from_secs(10)).await)
@@ -5940,7 +5811,7 @@ fn timeout_cleanup_compensation_failure_is_not_marked() {
                 "exception_type":"UndoFailed","exception":{"class":"UndoFailed","message":"undo failed"}}),
         ),
     ]);
-    let commands = timeout_cleanup_commands(true, history, |ctx, _| async move {
+    let commands = timeout_cleanup_commands(history, |ctx, _| async move {
         let mut saga = ctx.saga();
         saga.add_compensation("undo", json!([]))?;
         saga.finish(ctx.sleep(Duration::from_secs(10)).await)
@@ -5950,24 +5821,19 @@ fn timeout_cleanup_compensation_failure_is_not_marked() {
     assert_unmarked(&commands);
     assert_eq!(commands[0]["exception_type"], "SagaCompensationFailed");
     // An application error raised while compensating is not marked either.
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let _ = ctx.sleep(Duration::from_secs(10)).await;
             Err(Error::Codec("compensation failed".into()))
-        },
-    );
+        });
     assert_unmarked(&commands);
 }
 
 #[test]
 fn timeout_cleanup_wrapped_interruption_is_not_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let interrupted = ctx.sleep(Duration::from_secs(10)).await.unwrap_err();
             Err(Error::ParallelFailed(ParallelFailure {
                 group_id: "group".into(),
@@ -5976,8 +5842,7 @@ fn timeout_cleanup_wrapped_interruption_is_not_marked() {
                 completed: Vec::new(),
                 cause: Box::new(interrupted),
             }))
-        },
-    );
+        });
     assert_unmarked(&commands);
 }
 
@@ -5985,10 +5850,8 @@ fn timeout_cleanup_wrapped_interruption_is_not_marked() {
 fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
     // A copy with other identity is not the delivered request.
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let Err(Error::CooperativeCancellationRequested(mut interrupted)) =
                 ctx.sleep(Duration::from_secs(10)).await
             else {
@@ -5997,12 +5860,11 @@ fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
             interrupted.request.request_id = "request-2".into();
             interrupted.delivery.request_id = "request-2".into();
             Err(Error::CooperativeCancellationRequested(interrupted))
-        },
-    );
+        });
     assert_unmarked(&commands);
     // Without a delivered request, a built timeout error is never marked.
     let context = CancellationContext::from_value(&snapshot).unwrap();
-    let commands = timeout_cleanup_commands(true, Vec::new(), move |_ctx, _| {
+    let commands = timeout_cleanup_commands(Vec::new(), move |_ctx, _| {
         let context = context.clone();
         async move {
             Err(Error::CooperativeCancellationRequested(Box::new(
@@ -6037,10 +5899,9 @@ fn timeout_cleanup_ordinary_explicit_and_descendant_cancellations_are_not_marked
         root_timeout_snapshot(Some("cancellation")),
         descendant,
     ] {
-        let commands =
-            timeout_cleanup_commands(true, timeout_cleanup_history(&snapshot), |ctx, _| {
-                sleep_through(ctx)
-            });
+        let commands = timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| {
+            sleep_through(ctx)
+        });
         assert_unmarked(&commands);
         assert_eq!(
             commands[0]["exception_type"],
@@ -6052,10 +5913,8 @@ fn timeout_cleanup_ordinary_explicit_and_descendant_cancellations_are_not_marked
 #[test]
 fn timeout_cleanup_returning_from_cleanup_completes() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let Err(Error::CooperativeCancellationRequested(interrupted)) =
                 ctx.sleep(Duration::from_secs(10)).await
             else {
@@ -6063,48 +5922,28 @@ fn timeout_cleanup_returning_from_cleanup_completes() {
             };
             assert!(interrupted.request.cause().is_timeout());
             Ok(json!("cleaned up"))
-        },
-    );
+        });
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0]["type"], "complete_workflow");
     assert!(commands[0].get("failure").is_none());
 }
 
 #[test]
-fn timeout_cleanup_non_cooperative_worker_never_sends_the_marker() {
-    let snapshot = root_timeout_snapshot(Some("timeout"));
-    // Replay of a history containing WorkflowTimeoutCleanupStarted still
-    // delivers the interruption; only the advertised marker is withheld.
-    let commands = timeout_cleanup_commands(false, timeout_cleanup_history(&snapshot), |ctx, _| {
-        sleep_through(ctx)
-    });
-    assert_unmarked(&commands);
-    assert_eq!(
-        commands[0]["exception_type"],
-        "WorkflowCancellationRequested"
-    );
-}
-
-#[test]
 fn timeout_cleanup_started_event_alone_replays_unchanged() {
     // The Server records WorkflowTimeoutCleanupStarted just before the request;
     // a replay that ends between them neither fails nor changes commands.
-    for cooperative in [false, true] {
-        let commands =
-            timeout_cleanup_commands(cooperative, vec![timeout_cleanup_started()], |ctx, _| {
-                sleep_through(ctx)
-            });
-        assert_eq!(commands.len(), 1, "{commands:?}");
-        assert_eq!(commands[0]["type"], "start_timer");
-    }
+    let commands =
+        timeout_cleanup_commands(vec![timeout_cleanup_started()], |ctx, _| sleep_through(ctx));
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0]["type"], "start_timer");
 }
 
 #[tokio::test]
-async fn timeout_cleanup_registration_advertises_version_one_only_with_cooperation() {
+async fn timeout_cleanup_registration_advertises_version_one_with_workflows() {
     let server = remote_activity_server();
-    let worker = Worker::new(client(&server, "register-valid"), "queue")
-        .worker_id("actual-owner")
-        .cooperative_cancellation(true);
+    let mut worker =
+        Worker::new(client(&server, "register-valid"), "queue").worker_id("actual-owner");
+    worker.register_workflow("example", |_, _| async { Ok(Value::Null) });
     worker.register().await.unwrap();
     let ordinary = Worker::new(client(&server, "register-valid"), "queue").worker_id("ordinary");
     ordinary.register().await.unwrap();

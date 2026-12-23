@@ -1,5 +1,6 @@
 use super::*;
 use crate::interceptors::CoreProgress;
+use crate::local_activity::WorkflowTurn;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -17,40 +18,6 @@ fn scope_child_completion_pending(error: &Error) -> bool {
     matches!(error, Error::Http { status, body }
         if *status == reqwest::StatusCode::CONFLICT
             && body.contains("cancellation_scope_child_completion_not_established"))
-}
-
-pub(super) fn assert_cancellation_scope_replay_supported(
-    events: &[HistoryEvent],
-    allowed: bool,
-) -> Result<()> {
-    if allowed {
-        return Ok(());
-    }
-    for event in events {
-        let scope_marker = matches!(
-            event.event_type.as_str(),
-            "CancellationScopeRequested"
-                | "ScopeCancellationRequested"
-                | "CancellationScopeDeliveryPrepared"
-                | "CancellationScopeDelivered"
-                | "CancellationScopeRequestConflicted"
-        );
-        let scoped_membership = std::iter::once(&event.payload)
-            .chain(
-                ["activity", "timer", "child_workflow"]
-                    .iter()
-                    .filter_map(|name| event.payload.get(name)),
-            )
-            .any(|payload| {
-                payload
-                    .get("cancellation_scope_id")
-                    .is_some_and(|scope| scope.as_str() != Some("root"))
-            });
-        if scope_marker || scoped_membership || event.event_type == "CancellationScopeOpened" {
-            return Err(Error::CancellationScopeExecutionUnavailable);
-        }
-    }
-    Ok(())
 }
 
 /// A delivery acknowledgment bound to one workflow task and durable run.
@@ -162,7 +129,7 @@ impl<'a> ScopePrefix<'a> {
         let body = json!({
             "checkpoint_id":checkpoint_id, "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
-            "commands":self.commands,
+            "commands":self.commands, "checkpoint_local_activities":true,
         });
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
@@ -1272,7 +1239,7 @@ impl WorkflowState {
         Ok(true)
     }
 
-    fn outside_every_scope(&self) -> bool {
+    pub(super) fn outside_every_scope(&self) -> bool {
         self.scope_delivery
             .as_ref()
             .is_none_or(|replay| replay.active_scope == "root")
@@ -1833,8 +1800,7 @@ impl Client {
         .await
         .map_err(|_| Error::Timeout)??;
         let hydration =
-            workflow_hydration::HydrationClaim::from_poll(&value, worker_id, &self.namespace)?
-                .map(workflow_hydration::HydrationClaim::cooperative);
+            workflow_hydration::HydrationClaim::from_poll(&value, worker_id, &self.namespace)?;
         let loading = workflow_hydration::HydrationClaim::protect(hydration, self, async {
             let mut verified_payloads = runtime_payloads::VerifiedPayloads::new();
             self.resolve_runtime_payloads_with_cache(
@@ -2329,224 +2295,7 @@ impl Client {
 }
 
 impl Worker {
-    pub(super) async fn settle_cooperative_activity(
-        &self,
-        task: worker_session::SessionActivityTask,
-        task_metrics: &mut crate::metrics::WorkerObservation,
-    ) -> Result<ManagedPollOutcome> {
-        let session = self.track_session_task(task.worker_session.as_ref())?;
-        let lease_deadline = task.lease_deadline;
-        let metadata = task.invocation(session);
-        let label =
-            crate::console::ActivityLabel::of(&task.task).with_retries(&metadata.retry_info);
-        let task = task.task;
-        let guard = ActivityClaimGuard::new(&self.client, &task, &self.worker_id)?
-            .claimed_until(lease_deadline);
-        let _abandon_on_drop = AbandonActivityOnDrop(guard.clone());
-        if guard.observe().await.is_err() {
-            return Ok(ManagedPollOutcome::Handled);
-        }
-        let mut callback_started = false;
-        let result = {
-            let invocation = self.execute_cooperative_activity_task(
-                &task,
-                &guard,
-                &mut callback_started,
-                metadata,
-            );
-            // The activity goes on while a slow Server answers.
-            let claim_lost = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if guard.observe().await.is_err() {
-                        break;
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                result = invocation => Some(result),
-                () = claim_lost => None,
-            }
-        };
-        // The invocation and its callback future are dropped before any receipt.
-        let Some(result) = result else {
-            if callback_started {
-                guard.acknowledge_stopped().await?;
-            }
-            return Ok(ManagedPollOutcome::Handled);
-        };
-        // Both genuine application failures and successful results need current
-        // authority before result upload or completion/failure publication.
-        if matches!(result, Err(Error::ActivityExecutionAbandoned(_)))
-            || guard.observe().await.is_err()
-        {
-            if callback_started {
-                guard.acknowledge_stopped().await?;
-            }
-            return Ok(ManagedPollOutcome::Handled);
-        }
-        let mut task_outcome = if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        };
-        let settled = match result {
-            Ok(value) => {
-                let (settlement, too_large) = self
-                    .settle_activity_completion(
-                        &guard.task_id,
-                        &guard.attempt_id,
-                        &guard.owner,
-                        lease_deadline,
-                        &value,
-                        &task.payload_codec,
-                    )
-                    .await?;
-                if too_large {
-                    task_outcome = "failed";
-                }
-                settlement
-            }
-            Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
-            Err(error) => {
-                self.log_failed_activity(&label, &error);
-                let failure = crate::activity_error::ActivityFailureReport::remote_wire(
-                    &error,
-                    "RustActivityFailure",
-                    self.client.protection_enabled(),
-                    self.client.failure_reports.causes.bounds(),
-                )?;
-                self.settle_activity_report(
-                    crate::ActivityReport::Failed,
-                    &guard.task_id,
-                    &guard.attempt_id,
-                    &guard.owner,
-                    lease_deadline,
-                    || {
-                        self.client.fail_activity_task_with_failure(
-                            &guard.task_id,
-                            &guard.attempt_id,
-                            &guard.owner,
-                            failure.clone(),
-                        )
-                    },
-                )
-                .await?
-            }
-        };
-        // The activity can end between two looks at its claim, without having
-        // noticed its cancellation. The Server then drops the outcome, and holds
-        // the run's cancellation until it knows that the activity has stopped.
-        if settled == crate::ActivitySettlement::Closed && guard.observe().await.is_err() {
-            if let Err(error) = guard.acknowledge_stopped().await {
-                tracing::warn!(
-                    target: "durable_workflow::worker",
-                    worker_id = %self.worker_id,
-                    task_id = %guard.task_id,
-                    %error,
-                    "the stop of a cancelled activity could not be acknowledged"
-                );
-            }
-        }
-        task_metrics.outcome(match settled {
-            crate::ActivitySettlement::Recorded => task_outcome,
-            crate::ActivitySettlement::Closed if task_outcome == "failed" => task_outcome,
-            _ => "expired",
-        });
-        Ok(ManagedPollOutcome::Handled)
-    }
-
-    async fn execute_cooperative_activity_task(
-        &self,
-        task: &ActivityTask,
-        guard: &ActivityClaimGuard,
-        callback_started: &mut bool,
-        invocation: worker_session::ActivityInvocation,
-    ) -> Result<AvroValue> {
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = self.telemetry.as_ref().filter(|_| {
-            !self
-                .client
-                .observability_context_supported
-                .load(Ordering::SeqCst)
-        }) {
-            return telemetry
-                .run(
-                    "durable.activity.task",
-                    self.activity_telemetry_fields(task),
-                    false,
-                    self.execute_cooperative_activity_task_inner(
-                        task,
-                        guard,
-                        callback_started,
-                        invocation,
-                    ),
-                )
-                .await;
-        }
-        self.execute_cooperative_activity_task_inner(task, guard, callback_started, invocation)
-            .await
-    }
-
-    async fn execute_cooperative_activity_task_inner(
-        &self,
-        task: &ActivityTask,
-        guard: &ActivityClaimGuard,
-        callback_started: &mut bool,
-        invocation: worker_session::ActivityInvocation,
-    ) -> Result<AvroValue> {
-        let worker_session::ActivityInvocation {
-            worker_session,
-            retry_info,
-            heartbeat_resume,
-        } = invocation;
-        validate_activity_task_payloads(task)?;
-        let handler = self
-            .activities
-            .get(&task.activity_type)
-            .ok_or_else(|| Error::ActivityNotRegistered(task.activity_type.clone()))?;
-        let args = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
-        let context = ActivityContext {
-            client: self.client.clone(),
-            task_id: guard.task_id.clone(),
-            activity_attempt_id: guard.attempt_id.clone(),
-            lease_owner: guard.owner.clone(),
-            activity_type: task.activity_type.clone(),
-            attempt_number: task.attempt_number,
-            retry_info,
-            heartbeat_resume,
-            activity_execution_id: task.activity_execution_id.clone(),
-            workflow_id: task.workflow_id.clone(),
-            run_id: task.run_id.clone(),
-            task_queue: self.task_queue.clone(),
-            worker_id: self.worker_id.clone(),
-            claim_guard: Some(guard.clone()),
-            local_heartbeats: None,
-            worker_session,
-        };
-        guard.boundary()?;
-        *callback_started = true;
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = self.telemetry.as_ref().filter(|_| {
-            self.client
-                .observability_context_supported
-                .load(Ordering::SeqCst)
-        }) {
-            return telemetry
-                .run_observed(
-                    "durable.activity.task",
-                    self.activity_telemetry_fields(task),
-                    false,
-                    self.activity_observations(task),
-                    async { self.activity_callback(handler, context, args, false).await },
-                )
-                .await;
-        }
-        self.activity_callback(handler, context, args, false).await
-    }
-
-    pub(super) async fn poll_cooperative_workflow_once(&self) -> Result<ManagedPollOutcome> {
+    pub(super) async fn poll_workflow_once_reserved(&self) -> Result<ManagedPollOutcome> {
         let registration = self
             .staged_registration
             .lock()
@@ -2579,6 +2328,10 @@ impl Worker {
         if response.outcome.should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
+        let failure_details_limit = response
+            .server_capabilities
+            .as_ref()
+            .and_then(crate::local_activity::failure_details_limit);
         let Some(claim) = response.task else {
             return Ok(ManagedPollOutcome::Idle);
         };
@@ -2620,22 +2373,26 @@ impl Worker {
                 .transpose();
             // An uncertain observation, delivery or canonical refresh cannot become
             // an application failure or be published as a workflow-task decision.
-            let context = self.workflow_task_interceptor_context(&claim.task);
+            let workflow_failed = AtomicBool::new(false);
             let replay = match initial_replay {
                 Ok(initial) => {
                     completion_worker.tracked_replay = initial.map(Arc::new);
-                    self.intercept_workflow_task_tracked(
-                        context,
-                        completion_worker
-                            .replay_cooperative_workflow_claim(&claim, registration.as_ref()),
-                    )
-                    .await
+                    let replay = completion_worker.replay_workflow_claim(
+                        &claim,
+                        registration.as_ref(),
+                        failure_details_limit,
+                        &workflow_failed,
+                    );
+                    self.observe_workflow_task(&claim.task, replay).await
                 }
                 Err(error) => (Err(error), CoreProgress::NotStarted),
             };
             let decision = match replay {
                 (Ok(Some(decision)), _) => Ok(decision),
-                (Ok(None), _) => return Ok(ManagedPollOutcome::Handled),
+                (Ok(None), _) => {
+                    task_metrics.outcome("expired");
+                    return Ok(ManagedPollOutcome::Handled);
+                }
                 (
                     Err(Error::UnsupportedStagedWorkflowPatch {
                         change_id,
@@ -2710,7 +2467,10 @@ impl Worker {
                     Err(error @ Error::WorkflowTaskInterceptor(_)),
                     CoreProgress::Completed | CoreProgress::NotStarted,
                 ) => Err(error),
-                (Err(error), CoreProgress::Completed) if is_payload_replay_fault(&error) => {
+                (Err(error), CoreProgress::Completed)
+                    if workflow_failed.load(Ordering::SeqCst)
+                        || is_payload_replay_fault(&error) =>
+                {
                     Err(error)
                 }
                 (Err(error), _) => return Err(error),
@@ -2739,10 +2499,15 @@ impl Worker {
         self.contain_workflow_task(claimed_task, claimed).await
     }
 
-    async fn replay_cooperative_workflow_claim(
+    /// Runs the workflow code of a claim, and commits what has to be in the
+    /// history before the workflow can go on. Sets `workflow_failed` if the error
+    /// comes from the workflow's turn and so fails the task.
+    pub(super) async fn replay_workflow_claim(
         &self,
         claim: &CooperativeWorkflowTask,
         registration: Option<&workflow_turn_replay::Registration>,
+        failure_details_limit: Option<usize>,
+        workflow_failed: &AtomicBool,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let mut worker = self.clone();
         worker.task_times = claim.times;
@@ -2755,8 +2520,8 @@ impl Worker {
         }
         let mut task = claim.task.clone();
         let mut tracked = claim.tracked.clone();
-        let observation = claim.cancellation_request.as_ref();
-        if let Some(observation) = observation {
+        let mut observation = claim.cancellation_request.clone();
+        if let Some(observation) = &observation {
             worker
                 .refresh_cooperative_history(
                     &mut task,
@@ -2776,14 +2541,28 @@ impl Worker {
         }
 
         for _ in 0..1000 {
-            let mut decision = match observation {
-                Some(observation) => worker.execute_workflow_task_decision_with_cancellation(
-                    task.clone(),
-                    Some(observation),
-                )?,
-                None => worker.execute_workflow_task_decision(task.clone())?,
+            let turn = worker
+                .execute_workflow_turn(task.clone(), observation.as_ref(), failure_details_limit)
+                .await
+                .inspect_err(|_| workflow_failed.store(true, Ordering::SeqCst))?;
+            let mut decision = match turn {
+                WorkflowTurn::Decided(decision) => decision,
+                WorkflowTurn::ClaimLost => return Ok(None),
+                WorkflowTurn::CancellationRequested(request) => {
+                    worker
+                        .refresh_cooperative_history(
+                            &mut task,
+                            &request,
+                            &mut tracked,
+                            registration,
+                            &mut verified_payloads,
+                        )
+                        .await?;
+                    observation = Some(request);
+                    continue;
+                }
             };
-            if let (None, Some(tracked)) = (observation, tracked.as_mut()) {
+            if let (None, Some(tracked)) = (&observation, tracked.as_mut()) {
                 if let Some(prefix) = StagedScopePrefix::before_boundary(&decision, tracked) {
                     let history = prefix.checkpoint(&self.client, &task, tracked).await?;
                     worker.apply_cooperative_refresh(
@@ -2885,7 +2664,7 @@ impl Worker {
                 )?;
                 continue;
             }
-            let Some(observation) = observation else {
+            let Some(observation) = &observation else {
                 return Ok(Some(decision));
             };
             let Some(intent) = decision.cancellation_delivery.as_ref() else {
@@ -3000,355 +2779,6 @@ impl Worker {
         task.history_size_bytes = None;
         Ok(())
     }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ActivityClaimGuard {
-    client: Client,
-    task_id: String,
-    attempt_id: String,
-    owner: String,
-    active: Arc<AtomicBool>,
-    cancellation_receipt: Arc<Mutex<Option<Value>>>,
-    claim: Arc<Mutex<ConfirmedClaim>>,
-}
-
-/// What the Server last said about a claim.
-#[derive(Debug, Default)]
-struct ConfirmedClaim {
-    until: Option<tokio::time::Instant>,
-    unanswered_since: Option<tokio::time::Instant>,
-}
-
-struct AbandonActivityOnDrop(ActivityClaimGuard);
-
-impl Drop for AbandonActivityOnDrop {
-    fn drop(&mut self) {
-        self.0.abandon();
-    }
-}
-
-impl ActivityClaimGuard {
-    pub(super) fn new(client: &Client, task: &ActivityTask, worker_id: &str) -> Result<Self> {
-        let owner = task.lease_owner.as_deref().unwrap_or_default();
-        let attempt = task
-            .activity_attempt_id
-            .as_deref()
-            .or(task.attempt_id.as_deref())
-            .unwrap_or_default();
-        if task.task_id.trim().is_empty()
-            || attempt.trim().is_empty()
-            || owner.trim().is_empty()
-            || owner != worker_id
-            || matches!((&task.activity_attempt_id, &task.attempt_id), (Some(left), Some(right)) if left != right)
-        {
-            return Err(invalid(
-                "activity execution requires the worker's actual immutable claim",
-            ));
-        }
-        Ok(Self {
-            client: client.clone(),
-            task_id: task.task_id.clone(),
-            attempt_id: attempt.to_owned(),
-            owner: owner.to_owned(),
-            active: Arc::new(AtomicBool::new(true)),
-            cancellation_receipt: Arc::new(Mutex::new(None)),
-            claim: Arc::default(),
-        })
-    }
-
-    /// The end of the claim, as the Server gave it with the task.
-    pub(super) fn claimed_until(self, until: Option<tokio::time::Instant>) -> Self {
-        if let Ok(mut claim) = self.claim.lock() {
-            claim.until = until;
-        }
-        self
-    }
-
-    /// Whether the claim still holds although a request about it got no usable
-    /// answer. An outage says nothing about the claim, which holds until the
-    /// lease or deadline ends that the Server last confirmed.
-    fn outlasts(&self, error: &Error) -> bool {
-        let Ok(mut claim) = self.claim.lock() else {
-            return false;
-        };
-        let now = tokio::time::Instant::now();
-        if !self.active.load(Ordering::SeqCst)
-            || !self.client.outlasts(error)
-            || claim.until.is_none_or(|until| until <= now)
-        {
-            return false;
-        }
-        if claim.unanswered_since.is_none() {
-            claim.unanswered_since = Some(now);
-            tracing::warn!(
-                target: "durable_workflow::worker",
-                task_id = %self.task_id,
-                %error,
-                "the Server doesn't answer for a running activity, which goes on while its claim lasts"
-            );
-        }
-        true
-    }
-
-    fn confirmed(&self, remaining: Duration) {
-        if let Ok(mut claim) = self.claim.lock() {
-            let now = tokio::time::Instant::now();
-            claim.until = now.checked_add(remaining);
-            if let Some(since) = claim.unanswered_since.take() {
-                tracing::info!(
-                    target: "durable_workflow::worker",
-                    task_id = %self.task_id,
-                    unanswered_seconds = now.saturating_duration_since(since).as_secs(),
-                    "the Server answers for a running activity again"
-                );
-            }
-        }
-    }
-
-    fn abandon(&self) {
-        self.active.store(false, Ordering::SeqCst);
-    }
-
-    /// Caller has already dropped the callback future. Never restores authority.
-    async fn acknowledge_stopped(&self) -> Result<()> {
-        self.abandon();
-        let receipt = self
-            .cancellation_receipt
-            .lock()
-            .map_err(|_| invalid("activity cancellation receipt lock was poisoned"))?
-            .clone();
-        let Some(receipt) = receipt else {
-            return Ok(());
-        };
-        // The run waits for this confirmation until its cleanup time is over.
-        let cleanup = remaining(text(&receipt, "cleanup_deadline_at")?)?;
-        let until = tokio::time::Instant::now() + cleanup.unwrap_or_default();
-        let mut failures = 0;
-        while let Err(error) = self
-            .client
-            .acknowledge_activity_cancellation(
-                &self.task_id,
-                &self.attempt_id,
-                &self.owner,
-                text(&receipt, "request_id")?,
-            )
-            .await
-        {
-            failures += 1;
-            let delay = worker_outage_delay(failures);
-            let stopping = self
-                .client
-                .worker_storage_admission
-                .as_ref()
-                .is_some_and(|value| value.stop.load(Ordering::SeqCst));
-            if stopping
-                || !self.client.outlasts(&error)
-                || tokio::time::Instant::now() + delay >= until
-            {
-                return Err(error);
-            }
-            tokio::time::sleep(delay).await;
-        }
-        Ok(())
-    }
-
-    fn retain_cancellation_receipt(&self, value: &Value) -> Result<()> {
-        if value["can_continue"].as_bool() != Some(false)
-            || value["cancel_requested"].as_bool() != Some(true)
-        {
-            return Ok(());
-        }
-        let Some(receipt) = value
-            .get("cancellation_acknowledgement")
-            .filter(|receipt| receipt.is_object())
-        else {
-            return Ok(());
-        };
-        if !matches!(
-            receipt["callback_state"].as_str(),
-            Some("unknown" | "stopped")
-        ) || [
-            "request_id",
-            "root_request_id",
-            "cleanup_deadline_at",
-            "cancellation_history_event_id",
-        ]
-        .iter()
-        .any(|field| text(receipt, field).is_err())
-            || !wire_time::is_valid(text(receipt, "cleanup_deadline_at")?)
-        {
-            return Ok(());
-        }
-        let mut retained = self
-            .cancellation_receipt
-            .lock()
-            .map_err(|_| invalid("activity cancellation receipt lock was poisoned"))?;
-        if let Some(original) = retained.as_ref() {
-            if [
-                "request_id",
-                "root_request_id",
-                "cleanup_deadline_at",
-                "cancellation_history_event_id",
-            ]
-            .iter()
-            .any(|field| original[*field] != receipt[*field])
-            {
-                return Err(invalid(
-                    "activity cancellation observation changed its original identity or deadline",
-                ));
-            }
-        } else {
-            *retained = Some(receipt.clone());
-        }
-        Ok(())
-    }
-
-    fn boundary(&self) -> Result<()> {
-        if !self.active.load(Ordering::SeqCst) {
-            self.abandon();
-            return Err(Error::ActivityExecutionAbandoned(
-                "callback completed or was abandoned".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) async fn observe(&self) -> Result<()> {
-        self.boundary()?;
-        let result = self
-            .client
-            .activity_task_status(&self.task_id, &self.attempt_id, &self.owner)
-            .await
-            .and_then(|value| {
-                self.retain_cancellation_receipt(&value)?;
-                if value["can_continue"].as_bool() != Some(true)
-                    || value["cancel_requested"].as_bool() != Some(false)
-                    || value.get("reason") != Some(&Value::Null)
-                    || value["task_status"].as_str() != Some("leased")
-                    || value["attempt_status"].as_str() != Some("running")
-                    || value["activity_status"].as_str() != Some("running")
-                {
-                    return Err(invalid("activity observation refused continuation"));
-                }
-                let mut bounds = vec![text(&value, "lease_expires_at")?];
-                if let Some(deadlines) = value.get("deadlines").filter(|v| !v.is_null()) {
-                    if !deadlines.is_object() {
-                        return Err(invalid("activity execution deadlines must be an object"));
-                    }
-                    for kind in ["heartbeat", "start_to_close", "schedule_to_close"] {
-                        if let Some(deadline) = deadlines.get(kind).filter(|v| !v.is_null()) {
-                            bounds.push(
-                                deadline
-                                    .as_str()
-                                    .ok_or_else(|| invalid("invalid activity deadline"))?,
-                            );
-                        }
-                    }
-                }
-                if let Some(session) = value.get("worker_session").filter(|v| !v.is_null()) {
-                    if session["status"].as_str() != Some("active")
-                        || session["lease_owner"].as_str() != Some(self.owner.as_str())
-                    {
-                        return Err(invalid(
-                            "activity no longer owns its required worker session",
-                        ));
-                    }
-                    bounds.push(text(session, "lease_expires_at")?);
-                    bounds.push(text(session, "ttl_expires_at")?);
-                }
-                let mut lasts = Duration::MAX;
-                for bound in bounds {
-                    lasts = lasts.min(remaining(bound)?.ok_or_else(|| {
-                        invalid("activity ownership or execution deadline elapsed")
-                    })?);
-                }
-                self.boundary()?;
-                self.confirmed(lasts);
-                Ok(())
-            });
-        result.or_else(|error| {
-            if self.outlasts(&error) {
-                return Ok(());
-            }
-            self.abandon();
-            Err(Error::ActivityExecutionAbandoned(error.to_string()))
-        })
-    }
-
-    pub(super) async fn heartbeat<T: Serialize>(
-        &self,
-        context: &ActivityContext,
-        details: T,
-    ) -> Result<ActivityHeartbeatResponse> {
-        if context.task_id != self.task_id
-            || context.activity_attempt_id != self.attempt_id
-            || context.lease_owner != self.owner
-            || context.worker_id != self.owner
-        {
-            self.abandon();
-            return Err(Error::ActivityExecutionAbandoned(
-                "activity context changed its original claim".into(),
-            ));
-        }
-        self.observe().await?;
-        let result = tokio::time::timeout(CONTROL_BUDGET, async {
-            let details = AvroValue::from_serialize(&details)?.into_json()?;
-            self.boundary()?;
-            let value: Value = self.client.request_json(
-                reqwest::Method::POST,
-                &format!("/worker/activity-tasks/{}/heartbeat", percent_encode_path_segment(&self.task_id)),
-                RequestProtocol::Worker("1.20"),
-                Some(&json!({"activity_attempt_id":self.attempt_id,"lease_owner":self.owner,"details":details})),
-            ).await?;
-            if value["task_id"].as_str() != Some(self.task_id.as_str())
-                || value["activity_attempt_id"].as_str() != Some(self.attempt_id.as_str())
-                || value["lease_owner"].as_str() != Some(self.owner.as_str())
-                || value["can_continue"].as_bool() != Some(true)
-                || value["cancel_requested"].as_bool() != Some(false)
-                || value["heartbeat_recorded"].as_bool() != Some(true)
-            {
-                return Err(invalid("activity heartbeat lost its original claim"));
-            }
-            if let Some(session) = context.worker_session() {
-                session.track(&value["worker_session"])?;
-            }
-            serde_json::from_value(value).map_err(Error::from)
-        }).await.map_err(|_| Error::Timeout).and_then(|result| result);
-        let response = result.or_else(|error| {
-            if self.outlasts(&error) {
-                return Ok(ActivityHeartbeatResponse {
-                    cancel_requested: false,
-                    heartbeat_recorded: false,
-                    can_continue: Some(true),
-                    reason: None,
-                    run_closed_reason: None,
-                    run_closed_at: None,
-                    lease_expires_at: None,
-                    last_heartbeat_at: None,
-                });
-            }
-            self.abandon();
-            Err(Error::ActivityExecutionAbandoned(error.to_string()))
-        })?;
-        self.observe().await?;
-        Ok(response)
-    }
-}
-
-/// The time until `bound`, or `None` when it is over.
-fn remaining(bound: &str) -> Result<Option<Duration>> {
-    let deadline = wire_time::parse_instant(bound)
-        .ok_or_else(|| invalid("activity deadline must include a timezone"))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid("activity observation clock precedes the epoch"))?;
-    let millis = i128::from(deadline.as_millisecond())
-        - i128::try_from(now.as_millis()).unwrap_or(i128::MAX);
-    Ok(u64::try_from(millis)
-        .ok()
-        .filter(|millis| *millis > 0)
-        .map(Duration::from_millis))
 }
 
 pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {

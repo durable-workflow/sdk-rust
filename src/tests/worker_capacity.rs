@@ -492,6 +492,7 @@ fn capacity_server(path: &str, _: &str, request: usize) -> Option<(&'static str,
                 task["attempt_number"] = json!(1);
             } else {
                 task["workflow_task_attempt"] = json!(1);
+                task["run_id"] = json!("capacity-run");
             }
             return Some(("200 OK", json!({"task":task}).to_string()));
         }

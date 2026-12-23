@@ -81,7 +81,7 @@ async fn cancelled(ctx: &WorkflowContext) -> Result<Value, Error> {
 }
 
 pub fn worker(client: Client, queue: &str) -> Worker {
-    let mut worker = Worker::new(client, queue).cooperative_cancellation(true);
+    let mut worker = Worker::new(client, queue);
     worker.register_workflow(WORKFLOW_TYPE, |ctx, args| async move {
         match args[0]["shape"].as_str().unwrap_or_default() {
             "groups" => groups(&ctx).await,

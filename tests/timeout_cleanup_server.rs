@@ -152,9 +152,7 @@ async fn root_signal_with_start_and_child_runs_clean_up_before_timing_out() {
     let client = client();
     let queue = queue("capable");
     let compensations = Arc::new(AtomicUsize::new(0));
-    let mut worker = Worker::new(client.clone(), &queue)
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_millis(10));
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(10));
     worker.register_workflow(ROOT, |ctx, _| wait_then_clean_up(ctx));
     let child_queue = queue.clone();
     worker.register_workflow(PARENT, move |ctx, input| {

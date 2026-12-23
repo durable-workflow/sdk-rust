@@ -67,9 +67,7 @@ pub fn outcome(result: durable_workflow::Result<Value>) -> Value {
 }
 
 pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) -> Worker {
-    let mut worker = Worker::new(client.clone(), queue)
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_millis(200));
+    let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(200));
     let child_queue = queue.to_owned();
     worker.register_workflow(PARENT, move |ctx, _| {
         let child_queue = child_queue.clone();

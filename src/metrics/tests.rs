@@ -135,8 +135,19 @@ impl Server {
                 }
                 let text = String::from_utf8_lossy(&bytes);
                 let path = text.split_whitespace().nth(1).unwrap();
-                if let Some((status, body)) = handler(path) {
-                    let request = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                let request = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                let answer = match path {
+                    "/api/worker/register" => {
+                        let request: Value = serde_json::from_str(request).unwrap();
+                        Some((
+                            200,
+                            json!({"worker_id":request["worker_id"],"registered":true}),
+                        ))
+                    }
+                    "/api/cluster/info" => Some((200, json!({"version":"3.77.0"}))),
+                    _ => handler(path),
+                };
+                if let Some((status, body)) = answer {
                     let status = status.to_string();
                     let (_, body) =
                         tasks.complete(path, "default", request, &status, &body.to_string());
@@ -287,12 +298,13 @@ async fn successful_and_failed_claims_emit_separate_task_outcomes() {
         let args =
             serde_json::to_value(crate::encode_payload(&json!([]), "avro").unwrap()).unwrap();
         let server=Server::start(move |path|Some((200,if path.ends_with("workflow-tasks/poll") {
-            json!({"task":{"task_id":"workflow-task-secret","workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[]}})
+            json!({"task":{"task_id":"workflow-task-secret","run_id":"run-secret","lease_owner":"owner","workflow_task_attempt":1,"workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[]}})
         }else if path.ends_with("activity-tasks/poll") {
             json!({"task":{"task_id":"activity-task-secret","activity_type":"sample","activity_attempt_id":"attempt-secret","payload_codec":"avro","arguments":args}})
         }else{json!({"recorded":true})}))).await;
         let recorder = Arc::new(Recorder::default());
-        let mut worker = Worker::new(server.client(recorder.clone()), "bounded-queue");
+        let mut worker =
+            Worker::new(server.client(recorder.clone()), "bounded-queue").worker_id("owner");
         worker.register_workflow("sample", move |_, _| async move {
             if fail {
                 Err(Error::WorkerLoop("synthetic-secret".into()))
@@ -450,13 +462,14 @@ fn ready_age_is_a_bounded_integer_and_keeps_a_real_zero() {
 async fn actual_claim_ready_age_uses_the_worker_override_and_only_two_labels() {
     let args = serde_json::to_value(crate::encode_payload(&json!([]), "avro").unwrap()).unwrap();
     let server = Server::start(move |path| Some((200, if path.ends_with("workflow-tasks/poll") {
-        json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"task_id":"workflow-secret","workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[],"ready_age_ms":1250}})
+        json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"task_id":"workflow-secret","run_id":"run-secret","lease_owner":"owner","workflow_task_attempt":1,"workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[],"ready_age_ms":1250}})
     } else if path.ends_with("activity-tasks/poll") {
         json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"task_id":"activity-secret","activity_type":"sample","activity_attempt_id":"attempt-secret","payload_codec":"avro","arguments":args,"ready_age_ms":0}})
     } else { json!({"recorded":true}) }))).await;
     let inherited = Arc::new(Recorder::default());
     let recorder = Arc::new(Recorder::default());
     let mut worker = Worker::new(server.client(inherited.clone()), "bounded-queue")
+        .worker_id("owner")
         .metrics_recorder(recorder.clone());
     worker.register_workflow("sample", |_, _| async { Ok(json!("ok")) });
     worker.register_activity("sample", |_, _| async { Ok(json!("ok")) });

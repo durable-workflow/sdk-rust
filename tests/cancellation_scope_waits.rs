@@ -134,8 +134,7 @@ fn replay_refuses_a_wait_moved_out_of_its_scope() {
     let mut worker = Worker::new(
         Client::new("http://127.0.0.1:9").unwrap(),
         fixture["workflow"]["task_queue"].as_str().unwrap(),
-    )
-    .cooperative_cancellation(true);
+    );
     // The same workflow, with the signal wait outside the recorded scope.
     worker.register_workflow(support::WAIT_SIGNAL, |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(false).await?;

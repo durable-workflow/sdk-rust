@@ -122,7 +122,7 @@ fn shared_wrapped_error(input: &SharedInput) -> Error {
     Error::activity_handler(source)
 }
 
-async fn check_shared_failures(local: bool, cooperative: bool) {
+async fn check_shared_failures(local: bool) {
     // Shared fixture from durable-workflow/.github#543 at 031a0623.
     let fixture: Value =
         serde_json::from_str(include_str!("fixtures/failure-envelope-v1.json")).unwrap();
@@ -138,8 +138,7 @@ async fn check_shared_failures(local: bool, cooperative: bool) {
     let queue = format!("rust-wrapped-failure-{}", durable_workflow::Uuid::new_v4());
     let mut worker = Worker::new(client.clone(), &queue)
         .poll_timeout(Duration::from_millis(10))
-        .local_activities(local)
-        .cooperative_cancellation(cooperative);
+        .local_activities(local);
     worker.register_activity("shared.failure", {
         let cases = cases.clone();
         let calls = calls.clone();
@@ -198,11 +197,7 @@ async fn check_shared_failures(local: bool, cooperative: bool) {
     let caught = result.as_array().unwrap();
     assert_eq!(caught.len(), cases.len());
     for (index, case) in cases.iter().enumerate() {
-        assert_eq!(
-            caught[index], case.expected,
-            "{}: local={local}, cooperative={cooperative}",
-            case.id
-        );
+        assert_eq!(caught[index], case.expected, "{}: local={local}", case.id);
         let expected_attempts = if case.expected["non_retryable"] == true {
             1
         } else {
@@ -220,8 +215,8 @@ async fn check_shared_failures(local: bool, cooperative: bool) {
 #[tokio::test]
 #[ignore = "requires isolated Native Server 3.35.0 or later"]
 async fn shared_application_failures_preserve_nested_classification() {
-    for (local, cooperative) in [(false, false), (false, true), (true, false)] {
-        check_shared_failures(local, cooperative).await;
+    for local in [false, true] {
+        check_shared_failures(local).await;
     }
 }
 
