@@ -972,6 +972,45 @@ fn history(events: &[HistoryEvent]) -> Result<CancellationHistory> {
     CancellationHistory::from_events(events, "run", None)
 }
 
+/// The first call is a local activity, or the call after one whose outcome was
+/// recorded behind the request. It returns the cancellation and doesn't start.
+#[test]
+fn a_cancellation_delivered_at_a_local_activity_replays_with_its_cleanup() {
+    for passed in [0, 1] {
+        let mut worker = cancellation_worker();
+        worker.register_workflow("cancel", move |ctx, _| async move {
+            for _ in 0..passed {
+                ctx.local_activity("reserve", json!([])).await?;
+            }
+            let result = ctx.local_activity("charge", json!([])).await;
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("release", json!([])).await?;
+            result
+        });
+        let mut history = vec![canonical_request()];
+        if passed == 1 {
+            history.extend(completed_activity(1, "reserve", json!("done")));
+            for event in &mut history[1..] {
+                event.payload["execution_mode"] = json!("local");
+                event.payload["local_activity"] = json!(true);
+            }
+        }
+        history.push(canonical_delivery(passed + 1, "local_activity"));
+        let replay = |history: &[HistoryEvent]| {
+            worker
+                .execute_workflow_task(cancellation_task(history.to_vec()))
+                .unwrap()
+        };
+        let cleanup = replay(&history);
+        assert_eq!(cleanup.len(), 1, "{cleanup:?}");
+        assert_eq!(cleanup[0]["activity_type"], "release");
+        history.extend(completed_activity(passed + 2, "release", json!("done")));
+        let ended = replay(&history);
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["type"], "fail_workflow", "{ended:?}");
+    }
+}
+
 fn cancellation_worker() -> Worker {
     Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),

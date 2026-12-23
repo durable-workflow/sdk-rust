@@ -173,8 +173,8 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
     (worker, ran, another)
 }
 
-/// Runs `case`, cancels it, and returns its history.
-async fn cancel(client: Client, case: &'static str) -> Vec<Value> {
+/// Runs `case`, cancels it, and returns its history export.
+async fn cancel(client: Client, case: &'static str) -> Value {
     let queue = format!("cancel-{case}-{}", durable_workflow::Uuid::new_v4());
     let (running, ran, another) = worker(client.clone(), &queue, case);
     let (stop, stopped) = oneshot::channel::<()>();
@@ -219,11 +219,16 @@ async fn cancel(client: Client, case: &'static str) -> Vec<Value> {
         done(&events, "ActivityCompleted", "release").is_some(),
         "{case}"
     );
-    let history = WorkflowHistory::from_export(export).unwrap();
-    // The replay asks no Server. The client brings the keys of the payload protection.
-    let (offline, ..) = worker(client, &queue, case);
-    let report = WorkflowEnvironment::from_worker(offline)
-        .replay(&history)
+    export
+}
+
+/// Runs `case`, cancels it, replays it without the Server, and returns its events.
+async fn cancel_and_replay(case: &'static str) -> Vec<Value> {
+    let export = cancel(client(), case).await;
+    let events = export["history_events"].as_array().unwrap().clone();
+    let (worker, ..) = worker(Client::new("http://127.0.0.1:9").unwrap(), "queue", case);
+    let report = WorkflowEnvironment::from_worker(worker)
+        .replay(&WorkflowHistory::from_export(export).unwrap())
         .unwrap_or_else(|error| panic!("{case}: {error}"));
     assert!(report.completed, "{case}: {report:?}");
     events
@@ -252,8 +257,12 @@ async fn a_cancelled_run_cleans_up_at_every_kind_of_step() {
         "child-try",
         "child-wait",
     ] {
-        let events = cancel(client(), case).await;
-        assert!(first(&events, "CooperativeCancellationDelivered").is_some());
+        let events = cancel_and_replay(case).await;
+        let delivered = match case {
+            "scope" => "CancellationScopeDelivered",
+            _ => "CooperativeCancellationDelivered",
+        };
+        assert!(first(&events, delivered).is_some(), "{case}");
     }
 }
 
@@ -268,7 +277,7 @@ async fn an_activity_runs_on_until_it_looks_at_its_heartbeat() {
         "silent-wait",
         "dropped-wait",
     ] {
-        let events = cancel(client(), case).await;
+        let events = cancel_and_replay(case).await;
         let stopped = first(&events, "ActivityCancellationAcknowledged")
             .unwrap_or_else(|| panic!("{case}: nobody confirmed the stop"));
         let delivered = first(&events, "CooperativeCancellationDelivered").unwrap();
@@ -290,7 +299,7 @@ async fn a_cancellation_during_a_local_activity_keeps_its_outcome() {
         ("local-heeds", None),
         ("local-retries", None),
     ] {
-        let events = cancel(client(), case).await;
+        let events = cancel_and_replay(case).await;
         let requested = first(&events, "CooperativeCancellationRequested").unwrap();
         let delivered = first(&events, "CooperativeCancellationDelivered").unwrap();
         for kind in ["ActivityCompleted", "ActivityFailed"] {

@@ -1,5 +1,9 @@
 use super::*;
 
+fn scope_event(kind: &str, payload: Value) -> HistoryEvent {
+    serde_json::from_value(json!({"event_type": kind, "payload": payload})).unwrap()
+}
+
 fn scope_worker() -> Worker {
     Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "scope-queue").worker_id("scope-worker")
 }

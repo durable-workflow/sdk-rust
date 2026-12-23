@@ -817,18 +817,6 @@ impl CancellationHistory {
             );
             return Ok(commands);
         }
-        if !matches!(
-            delivery.call_kind,
-            CancellationCallKind::Activity
-                | CancellationCallKind::Timer
-                | CancellationCallKind::Condition
-                | CancellationCallKind::Signal
-                | CancellationCallKind::Child
-                | CancellationCallKind::SelectionHandle
-                | CancellationCallKind::ServiceOperation
-        ) {
-            return Ok(commands);
-        }
         let index = commands.partition_point(|command| command.sequence() < delivery.sequence);
         let original = if commands
             .get(index)
