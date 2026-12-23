@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### Removed
+
+- The programs `durable-workflow-memo-restart` and `durable-workflow-replay-conformance`.
+  They were test tools for the SDK itself, and because of them crates.io suggested
+  `cargo install durable-workflow` instead of `cargo add durable-workflow`.
+
 ## [6.15.0] - 2026-12-23
 
 **The compiler warns about a forgotten `.await`, and errors are readable when `main` returns
