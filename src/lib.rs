@@ -33123,6 +33123,9 @@ mod tests {
                         }}}}).to_string())
                     });
                 }
+                if path.ends_with("/cancel") {
+                    return None;
+                }
                 let body: Value = serde_json::from_str(body).ok()?;
                 Some(("200 OK", json!({"workflow_id": "order", "run_id": "run", "workflow_type": "orders",
                     "outcome": "accepted", "command_id": "command", "request_id": body["request_id"],
