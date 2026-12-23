@@ -9,7 +9,10 @@
   goes on without it. A build that turns warnings into errors stops there. Write
   `let _ = ...` to leave a step out on purpose
   ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
-
+- The worker understands runs of a later release, in which `ctx.replay_now()` shows after
+  `wait_signal` when the signal arrived. In this release's own runs it still shows the time
+  before the wait. If you roll back from that later release, go back to this one or a newer
+  one ([.github#957](https://github.com/durable-workflow/.github/issues/957)).
 
 ## [6.14.0] - 2026-12-23
 
