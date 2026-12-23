@@ -2,14 +2,14 @@
 name = "durable-workflow"
 version = "6.15.0"
 edition = "2021"
-description = "Rust client and worker SDK for Durable Workflow Server"
+description = "Write long-running processes as ordinary Rust code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server."
 license = "MIT"
 repository = "https://github.com/durable-workflow/sdk-rust"
 homepage = "https://rust.durable-workflow.com/"
 documentation = "https://rust.durable-workflow.com/"
 readme = "README.md"
 rust-version = "1.89"
-keywords = ["durable", "workflow", "temporal", "worker", "sdk"]
+keywords = ["workflow", "durable-execution", "orchestration", "saga", "background-jobs"]
 categories = ["api-bindings", "asynchronous"]
 include = [
     "/src/**",

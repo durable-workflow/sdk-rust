@@ -111,10 +111,8 @@ which retries a failing activity and waits for a signal.
 
 A worker in a process of its own runs until it is asked to stop:
 
-```rust,no_run
-# async fn run(worker: durable_workflow::Worker) -> durable_workflow::Result<()> {
+```rust,ignore
 worker.run_until(durable_workflow::stop_signal()).await
-# }
 ```
 
 On SIGTERM, which `docker stop`, systemd and Kubernetes send, and on Ctrl+C, it
