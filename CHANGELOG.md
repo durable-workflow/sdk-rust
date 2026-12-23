@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+### Changed
+
+- The compiler warns when a workflow step is never awaited, for example
+  `ctx.activity("charge", order);` without `.await`. Such a step doesn't run, and the workflow
+  goes on without it. A build that turns warnings into errors stops there. Write
+  `let _ = ...` to leave a step out on purpose
+  ([.github#959](https://github.com/durable-workflow/.github/issues/959)).
+- The worker understands runs of a later release, in which `ctx.replay_now()` shows after
+  `wait_signal` when the signal arrived. In this release's own runs it still shows the time
+  before the wait. If you roll back from that later release, go back to this one or a newer
+  one ([.github#957](https://github.com/durable-workflow/.github/issues/957)).
+
 ## [6.14.0] - 2026-12-23
 
 **A worker survives a Server that restarts or was replaced, and a computer that slept.**
