@@ -772,6 +772,14 @@ impl WorkflowState {
         Ok(true)
     }
 
+    /// Where history records the delivery of a scope's cancellation at a step.
+    fn scope_delivered_at(&self, sequence: u64) -> Option<usize> {
+        self.history_events.iter().position(|event| {
+            event.event_type == "CancellationScopeDelivered"
+                && event.payload["sequence"].as_u64() == Some(sequence)
+        })
+    }
+
     /// A selection handle awaited in a scope (Server #1808): the selection
     /// resolved earlier, and its member is still open. Replays a scope
     /// delivery recorded at this await, and raises the scope's cancellation
@@ -795,7 +803,12 @@ impl WorkflowState {
             original: None,
         }) = self.recorded_commands.get(cursor).cloned()
         {
-            if let Some(delivered) = replay.canonical.deliveries.get(&sequence) {
+            if let Some(delivered) = replay.canonical.deliveries.get(&sequence).cloned() {
+                if delivered.boundary.operation_sequence != Some(handle.base_sequence)
+                    && self.member_ended_before(handle, self.scope_delivered_at(sequence))
+                {
+                    return Ok(false);
+                }
                 if delivered.boundary.operation_sequence != Some(handle.base_sequence)
                     || delivered.boundary.operation_sequence_span != handle.size as u64
                 {

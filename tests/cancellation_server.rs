@@ -33,6 +33,22 @@ fn policy(name: &str) -> CancellationPolicy {
     }
 }
 
+/// The first race's loser has its result before the cancellation arrives: at a
+/// timer, or at the loser of a second race.
+async fn losers(ctx: WorkflowContext, races: usize) -> durable_workflow::Result<()> {
+    let mut handles = Vec::new();
+    for last in [Duration::from_secs(1), DAY].into_iter().take(races) {
+        let quick = ParallelOperation::activity("release", json!([]));
+        let race = vec![quick, ParallelOperation::timer(last)];
+        handles.push(ctx.select(race).await?.handles.remove(1));
+    }
+    ctx.sleep(Duration::from_secs(1)).await?;
+    for loser in handles {
+        loser.await_result().await?;
+    }
+    ctx.sleep(DAY).await
+}
+
 /// The step during which the cancellation arrives.
 async fn work(ctx: &WorkflowContext, case: &str, queue: &str) -> durable_workflow::Result<Value> {
     let never =
@@ -59,6 +75,10 @@ async fn work(ctx: &WorkflowContext, case: &str, queue: &str) -> durable_workflo
             ctx.cancellation_scope(false, |scope| async move { scope.sleep(DAY).await })
                 .await?
         }
+        "loser" => losers(ctx.clone(), 1).await?,
+        "losers" => losers(ctx.clone(), 2).await?,
+        "loser-scoped" => ctx.cancellation_scope(false, |ctx| losers(ctx, 1)).await?,
+        "losers-scoped" => ctx.cancellation_scope(false, |ctx| losers(ctx, 2)).await?,
         "child-try" | "child-wait" => {
             let options = ChildWorkflowOptions::new(queue).cancellation_policy(policy(case));
             ctx.start_child_workflow("cancelled-child", options, json!([]))
@@ -258,10 +278,14 @@ async fn a_cancelled_run_cleans_up_at_every_kind_of_step() {
         "scope",
         "child-try",
         "child-wait",
+        "loser",
+        "losers",
+        "loser-scoped",
+        "losers-scoped",
     ] {
         let events = cancel_and_replay(case).await;
         let delivered = match case {
-            "scope" => "CancellationScopeDelivered",
+            "scope" | "loser-scoped" | "losers-scoped" => "CancellationScopeDelivered",
             _ => "CooperativeCancellationDelivered",
         };
         assert!(first(&events, delivered).is_some(), "{case}");

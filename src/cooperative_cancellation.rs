@@ -1530,16 +1530,22 @@ impl WorkflowState {
         else {
             return Ok(());
         };
-        self.validate_cancellation_call(
-            *sequence,
-            CancellationCallKind::SelectionHandle,
-            *call_kind,
-        )?;
         let delivery = self
             .cancellation_history
             .delivery
             .as_ref()
             .expect("bound canonical delivery");
+        let here = *call_kind == CancellationCallKind::SelectionHandle
+            && delivery.operation_sequence == Some(handle.base_sequence);
+        let delivered = self.cancellation_history.delivery_index;
+        if !here && self.member_ended_before(handle, delivered) {
+            return Ok(());
+        }
+        self.validate_cancellation_call(
+            *sequence,
+            CancellationCallKind::SelectionHandle,
+            *call_kind,
+        )?;
         if original.is_some()
             || delivery.operation_sequence != Some(handle.base_sequence)
             || delivery.operation_sequence_span != handle.size as u64
@@ -1554,6 +1560,38 @@ impl WorkflowState {
         }
         validate_selection_delivery_handle(self, handle)?;
         self.replay_cancellation_at(self.command_cursor, CancellationCallKind::SelectionHandle)
+    }
+
+    /// Whether the member had its result when a cancellation was delivered. An
+    /// await of it then returned that result, and a later call got the
+    /// cancellation.
+    pub(super) fn member_ended_before(
+        &self,
+        handle: &DurableOperationHandle,
+        delivered: Option<usize>,
+    ) -> bool {
+        let steps = handle.base_sequence..handle.base_sequence + handle.size as u64;
+        let mut open = steps.clone().collect::<BTreeSet<_>>();
+        let mut failed = false;
+        for event in &self.history_events[..delivered.unwrap_or(0)] {
+            let sequence = durable_event_sequence(event).unwrap_or_default();
+            if steps.contains(&sequence)
+                && cancellation_scope_replay::scope_operation_terminal(&event.event_type)
+            {
+                open.remove(&sequence);
+                // A failed step is the result of its whole group.
+                failed |= matches!(
+                    event.event_type.as_str(),
+                    "ActivityFailed"
+                        | "ActivityCancelled"
+                        | "ActivityTimedOut"
+                        | "ChildRunFailed"
+                        | "ChildRunCancelled"
+                        | "ChildRunTerminated"
+                );
+            }
+        }
+        (failed || open.is_empty()) && validate_selection_delivery_handle(self, handle).is_ok()
     }
 }
 
