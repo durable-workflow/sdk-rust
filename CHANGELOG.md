@@ -2,8 +2,8 @@
 
 ## [6.17.0] - 2026-12-23
 
-**This release needs Durable Workflow Server 3.77.0. Update the Server first, then the workers**,
-and all workers of a task queue together. A worker doesn't start with an older Server and says
+**This release needs Durable Workflow Server 3.77.0. Stop all workers, update the Server,
+then start the workers with this release.** A worker doesn't start with an older Server and says
 which version it found:
 
 ```text
