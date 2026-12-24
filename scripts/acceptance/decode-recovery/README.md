@@ -43,8 +43,10 @@ when:
   then 2, and the second failure is sent at least 1 s after the first receipt;
 - the run stays open, no completion is sent for a faulted task, and the
   committed history is unchanged during the faults and after repair, apart from
-  the `SignalApplied` and `MessageCursorAdvanced` that Native records when a
-  worker first claims the signal's task;
+  the two events that Native records when a worker first claims the signal's
+  task: the signal's own `SignalApplied`, and the `MessageCursorAdvanced` of the
+  run's own stream to that signal. A missing, a different or a third event
+  fails the case;
 - resubmitting the first failure after the second claim returns 409
   `task_not_leased` with `recorded: false` and leaves history unchanged;
 - a compatible worker (or the restored object) completes the same run with
