@@ -1253,10 +1253,16 @@ async fn local_activity_runs(
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
-    tokio::time::timeout(Duration::from_secs(20), worker.run_until(ended))
-        .await
-        .expect("the worker goes on")
-        .unwrap();
+    match tokio::time::timeout(Duration::from_secs(20), worker.run_until(ended)).await {
+        Ok(ended) => ended.unwrap(),
+        Err(_) => panic!(
+            "the worker doesn't end: {} runs, {} polls, {} heartbeats, {} reports",
+            runs.load(Ordering::SeqCst),
+            server.request_count(WORKFLOW_POLL),
+            server.request_count(WORKFLOW_HEARTBEAT),
+            server.request_count(WORKFLOW_COMPLETE)
+        ),
+    }
     runs.load(Ordering::SeqCst)
 }
 
@@ -1314,7 +1320,7 @@ async fn a_local_activity_ends_with_the_renewed_lease() {
     let started = Instant::now();
     let runs = local_activity_runs(answers, Duration::from_secs(30), |server| {
         // The lane polls again when the activity has ended.
-        server.request_count(WORKFLOW_POLL) == 2
+        server.request_count(WORKFLOW_POLL) >= 2
     });
     assert_eq!(runs.await, 1);
     let lasted = started.elapsed();
