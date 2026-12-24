@@ -49,8 +49,9 @@ The latter gives "portable history checksum verification failed".
   the names in your `register_…` calls before you update.
 
   **Some runs with such a name did finish:** those whose last workflow task had the change ID or the
-  local activity in it, because they were never replayed. New runs of that kind fail now, too, so
-  correct those names before you update.
+  local activity in it, because they were never replayed. New runs of that kind fail now, too. A
+  worker that registers such a name only for local activities did run, and doesn't start any more.
+  Correct those names before you update.
 
   The new error is `Error::InvalidName`. A workflow can catch it and go on. Only a refused change ID
   always ends the run, because a replay couldn't tell it from a version that was added later. A run
