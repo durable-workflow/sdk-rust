@@ -1,4 +1,4 @@
-//! A run recorded live by release 6.16.0 that reads its time after every kind
+//! A run recorded live by SDK 6.17.0 that reads its time after every kind
 //! of step. Each timer's length depends on the time, and the run returns all of
 //! them, so a replay that reads another time fails.
 
@@ -102,5 +102,5 @@ fn worker(client: Client, queue: &str) -> Worker {
 }
 
 pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
-    signal_clock::replay_recording(fixture, worker)
+    recording::replay_recording(fixture, worker)
 }

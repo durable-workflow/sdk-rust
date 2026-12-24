@@ -78,7 +78,6 @@ fn task(case: &Value, checkpoint: u64) -> WorkflowTask {
                 }),
                 "SignalApplied" => json!({
                     "sequence": 1, "signal_id": "recorded", "signal_name": SIGNAL,
-                    "value": signal_arguments,
                 }),
                 "UpdateAccepted" | "UpdateApplied" | "UpdateCompleted" => {
                     let (sequence, arguments, result) = update.as_ref().unwrap();

@@ -1,0 +1,547 @@
+{
+ "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+ "fixture_schema": "durable-workflow.replay-regression/v1",
+ "id": "message-stream-two-reads",
+ "description": "Recorded live by SDK 6.17.0 on Server 3.77.1. Two reads of a stream, each of which waited for its message.",
+ "protocol_version": "1.20",
+ "bindings": [
+  "rust"
+ ],
+ "workflow": {
+  "type": "corpus.message-stream-partial-batches",
+  "input": [],
+  "payload_codec": "avro"
+ },
+ "history": [
+  {
+   "id": "01MAMY1F666SVWVPW3YMWRHYRN",
+   "payload": {
+    "business_key": null,
+    "command": {
+     "accepted_at": "2026-12-24T21:06:47.622000Z",
+     "applied_at": "2026-12-24T21:06:47.622000Z",
+     "auth_method": "token",
+     "auth_status": "authorized",
+     "caller_label": "Standalone Server",
+     "context": {
+      "principal": {
+       "id": "legacy-token",
+       "label": "Admin",
+       "type": "auth:token"
+      }
+     },
+     "id": "01MAMY1F666SVWVPW3YMWRHYRM",
+     "outcome": "started_new",
+     "payload": {
+      "blob": "wwHioz3/VYAiNwwA",
+      "codec": "avro"
+     },
+     "payload_codec": "avro",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "principal_type": "auth:token",
+     "request_fingerprint": "sha256:5aa0570ef06b2ff77a68af70a6a3b7cec48b8d7fa9cc6f3cd3ea1faf6d811f38",
+     "request_method": "POST",
+     "request_path": "/api/workflows",
+     "resolved_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+     "sequence": 1,
+     "source": "control_plane",
+     "status": "accepted",
+     "target_scope": "instance",
+     "type": "start"
+    },
+    "memo": null,
+    "outcome": "started_new",
+    "search_attributes": null,
+    "visibility_labels": null,
+    "workflow_class": "corpus.message-stream-partial-batches",
+    "workflow_command_id": "01MAMY1F666SVWVPW3YMWRHYRM",
+    "workflow_instance_id": "message-stream-partial-batches-run",
+    "workflow_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+    "workflow_type": "corpus.message-stream-partial-batches"
+   },
+   "recorded_at": "2026-12-24T21:06:47.622000Z",
+   "sequence": 1,
+   "type": "StartAccepted",
+   "workflow_command_id": "01MAMY1F666SVWVPW3YMWRHYRM",
+   "workflow_task_id": null
+  },
+  {
+   "id": "01MAMY1F666SVWVPW3YMWRHYRP",
+   "payload": {
+    "command": {
+     "accepted_at": "2026-12-24T21:06:47.622000Z",
+     "applied_at": "2026-12-24T21:06:47.622000Z",
+     "auth_method": "token",
+     "auth_status": "authorized",
+     "caller_label": "Standalone Server",
+     "context": {
+      "principal": {
+       "id": "legacy-token",
+       "label": "Admin",
+       "type": "auth:token"
+      }
+     },
+     "id": "01MAMY1F666SVWVPW3YMWRHYRM",
+     "outcome": "started_new",
+     "payload": {
+      "blob": "wwHioz3/VYAiNwwA",
+      "codec": "avro"
+     },
+     "payload_codec": "avro",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "principal_type": "auth:token",
+     "request_fingerprint": "sha256:5aa0570ef06b2ff77a68af70a6a3b7cec48b8d7fa9cc6f3cd3ea1faf6d811f38",
+     "request_method": "POST",
+     "request_path": "/api/workflows",
+     "resolved_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+     "sequence": 1,
+     "source": "control_plane",
+     "status": "accepted",
+     "target_scope": "instance",
+     "type": "start"
+    },
+    "workflow_class": "corpus.message-stream-partial-batches",
+    "workflow_command_id": "01MAMY1F666SVWVPW3YMWRHYRM",
+    "workflow_instance_id": "message-stream-partial-batches-run",
+    "workflow_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+    "workflow_type": "corpus.message-stream-partial-batches"
+   },
+   "recorded_at": "2026-12-24T21:06:47.622000Z",
+   "sequence": 2,
+   "type": "WorkflowStarted",
+   "workflow_command_id": "01MAMY1F666SVWVPW3YMWRHYRM",
+   "workflow_task_id": null
+  },
+  {
+   "id": "01MAMY1F7YKBF93BEFK4QJSP2F",
+   "payload": {
+    "sequence": 1,
+    "signal_name": "__durable_workflow_message_stream",
+    "signal_wait_id": "01MAMY1F7YKBF93BEFK4QJSP2E",
+    "task": {
+     "attempt_count": 1,
+     "available_at": "2026-12-24T21:06:47.622000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1F666SVWVPW3YMWRHYRQ",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.622000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.622000Z",
+     "lease_expires_at": "2026-12-24T21:07:47.651000Z",
+     "lease_owner": "rust-worker-11-42e7957a3d8d",
+     "leased_at": "2026-12-24T21:06:47.651000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "leased",
+     "type": "workflow"
+    }
+   },
+   "recorded_at": "2026-12-24T21:06:47.678000Z",
+   "sequence": 3,
+   "type": "SignalWaitOpened",
+   "workflow_command_id": null,
+   "workflow_task_id": "01MAMY1F666SVWVPW3YMWRHYRQ"
+  },
+  {
+   "id": "01MAMY1FACK61Q9R5N7P6FFP56",
+   "payload": {
+    "arguments": {
+     "blob": "wwHioz3/VYAiNwwCDgoUbWVzc2FnZV9pZAoSbWVzc2FnZS0xIHBheWxvYWRfZW52ZWxvcGUOBAhibG9iClB3d0hpb3ozL1ZZQWlOd3dDRGdJRWFXUUtFbTFsYzNOaFoyVXRNUUFBCmNvZGVjCghhdnJvABBwb3NpdGlvbgQCDHNjaGVtYQpUZHVyYWJsZS13b3JrZmxvdy52Mi5tZXNzYWdlLXN0cmVhbS5tZXNzYWdlFnN0cmVhbV9uYW1lCgxvcmRlcnMAAA==",
+     "codec": "avro"
+    },
+    "command": {
+     "accepted_at": "2026-12-24T21:06:47.755000Z",
+     "auth_method": "token",
+     "auth_status": "authorized",
+     "caller_label": "Standalone Server",
+     "context": {
+      "principal": {
+       "id": "legacy-token",
+       "label": "Admin",
+       "type": "auth:token"
+      }
+     },
+     "id": "01MAMY1FABFC8D6Q3D6WS9DJ3S",
+     "message_sequence": 1,
+     "outcome": "signal_received",
+     "payload": {
+      "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgoUbWVzc2FnZV9pZAoSbWVzc2FnZS0xIHBheWxvYWRfZW52ZWxvcGUOBAhibG9iClB3d0hpb3ozL1ZZQWlOd3dDRGdJRWFXUUtFbTFsYzNOaFoyVXRNUUFBCmNvZGVjCghhdnJvABBwb3NpdGlvbgQCDHNjaGVtYQpUZHVyYWJsZS13b3JrZmxvdy52Mi5tZXNzYWdlLXN0cmVhbS5tZXNzYWdlFnN0cmVhbV9uYW1lCgxvcmRlcnMAAAhuYW1lCkJfX2R1cmFibGVfd29ya2Zsb3dfbWVzc2FnZV9zdHJlYW0idmFsaWRhdGlvbl9lcnJvcnMMAAA=",
+      "codec": "avro"
+     },
+     "payload_codec": "avro",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "principal_type": "auth:token",
+     "request_fingerprint": "sha256:109c7eab5d633b05c4bdf7726bb25f6a3dfb6d0e89aa894575a254cd3a419bfd",
+     "request_method": "POST",
+     "request_path": "/api/workflows/message-stream-partial-batches-run/message-streams/orders/messages",
+     "resolved_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+     "sequence": 2,
+     "source": "control_plane",
+     "status": "accepted",
+     "target_name": "__durable_workflow_message_stream",
+     "target_scope": "instance",
+     "type": "signal"
+    },
+    "payload_codec": "avro",
+    "signal_id": "01MAMY1FABFC8D6Q3D6WS9DJ3T",
+    "signal_name": "__durable_workflow_message_stream",
+    "signal_wait_id": "01MAMY1F7YKBF93BEFK4QJSP2E",
+    "workflow_command_id": "01MAMY1FABFC8D6Q3D6WS9DJ3S",
+    "workflow_instance_id": "message-stream-partial-batches-run",
+    "workflow_run_id": "01MAMY1F666SVWVPW3YMWRHYRK"
+   },
+   "recorded_at": "2026-12-24T21:06:47.756000Z",
+   "sequence": 4,
+   "type": "SignalReceived",
+   "workflow_command_id": "01MAMY1FABFC8D6Q3D6WS9DJ3S",
+   "workflow_task_id": null
+  },
+  {
+   "id": "01MAMY1FB0T6KCRWKJ6XXBBD26",
+   "payload": {
+    "command": {
+     "accepted_at": "2026-12-24T21:06:47.755000Z",
+     "applied_at": "2026-12-24T21:06:47.776000Z",
+     "auth_method": "token",
+     "auth_status": "authorized",
+     "caller_label": "Standalone Server",
+     "context": {
+      "principal": {
+       "id": "legacy-token",
+       "label": "Admin",
+       "type": "auth:token"
+      }
+     },
+     "id": "01MAMY1FABFC8D6Q3D6WS9DJ3S",
+     "message_sequence": 1,
+     "outcome": "signal_received",
+     "payload": {
+      "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgoUbWVzc2FnZV9pZAoSbWVzc2FnZS0xIHBheWxvYWRfZW52ZWxvcGUOBAhibG9iClB3d0hpb3ozL1ZZQWlOd3dDRGdJRWFXUUtFbTFsYzNOaFoyVXRNUUFBCmNvZGVjCghhdnJvABBwb3NpdGlvbgQCDHNjaGVtYQpUZHVyYWJsZS13b3JrZmxvdy52Mi5tZXNzYWdlLXN0cmVhbS5tZXNzYWdlFnN0cmVhbV9uYW1lCgxvcmRlcnMAAAhuYW1lCkJfX2R1cmFibGVfd29ya2Zsb3dfbWVzc2FnZV9zdHJlYW0idmFsaWRhdGlvbl9lcnJvcnMMAAA=",
+      "codec": "avro"
+     },
+     "payload_codec": "avro",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "principal_type": "auth:token",
+     "request_fingerprint": "sha256:109c7eab5d633b05c4bdf7726bb25f6a3dfb6d0e89aa894575a254cd3a419bfd",
+     "request_method": "POST",
+     "request_path": "/api/workflows/message-stream-partial-batches-run/message-streams/orders/messages",
+     "resolved_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+     "sequence": 2,
+     "source": "control_plane",
+     "status": "accepted",
+     "target_name": "__durable_workflow_message_stream",
+     "target_scope": "instance",
+     "type": "signal"
+    },
+    "sequence": 1,
+    "signal_id": "01MAMY1FABFC8D6Q3D6WS9DJ3T",
+    "signal_name": "__durable_workflow_message_stream",
+    "signal_wait_id": "01MAMY1F7YKBF93BEFK4QJSP2E",
+    "task": {
+     "attempt_count": 0,
+     "available_at": "2026-12-24T21:06:47.756000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FACK61Q9R5N7P6FFP57",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.756000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.756000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "ready",
+     "type": "workflow"
+    },
+    "workflow_command_id": "01MAMY1FABFC8D6Q3D6WS9DJ3S"
+   },
+   "recorded_at": "2026-12-24T21:06:47.776000Z",
+   "sequence": 5,
+   "type": "SignalApplied",
+   "workflow_command_id": "01MAMY1FABFC8D6Q3D6WS9DJ3S",
+   "workflow_task_id": "01MAMY1FACK61Q9R5N7P6FFP57"
+  },
+  {
+   "id": "01MAMY1FB0T6KCRWKJ6XXBBD27",
+   "payload": {
+    "new_position": 1,
+    "previous_position": 0,
+    "stream_key": "instance:message-stream-partial-batches-run",
+    "task": {
+     "attempt_count": 0,
+     "available_at": "2026-12-24T21:06:47.756000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FACK61Q9R5N7P6FFP57",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.756000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.756000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "ready",
+     "type": "workflow"
+    }
+   },
+   "recorded_at": "2026-12-24T21:06:47.776000Z",
+   "sequence": 6,
+   "type": "MessageCursorAdvanced",
+   "workflow_command_id": null,
+   "workflow_task_id": "01MAMY1FACK61Q9R5N7P6FFP57"
+  },
+  {
+   "id": "01MAMY1FBEXR1DQ3730KE45XHB",
+   "payload": {
+    "sequence": 2,
+    "signal_name": "__durable_workflow_message_stream",
+    "signal_wait_id": "01MAMY1FBEXR1DQ3730KE45XHA",
+    "task": {
+     "attempt_count": 1,
+     "available_at": "2026-12-24T21:06:47.756000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FACK61Q9R5N7P6FFP57",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.756000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.756000Z",
+     "lease_expires_at": "2026-12-24T21:07:47.775000Z",
+     "lease_owner": "rust-worker-11-42e7957a3d8d",
+     "leased_at": "2026-12-24T21:06:47.775000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "leased",
+     "type": "workflow"
+    }
+   },
+   "recorded_at": "2026-12-24T21:06:47.790000Z",
+   "sequence": 7,
+   "type": "SignalWaitOpened",
+   "workflow_command_id": null,
+   "workflow_task_id": "01MAMY1FACK61Q9R5N7P6FFP57"
+  },
+  {
+   "id": "01MAMY1FBFB2Z9M4S30H0GXXDY",
+   "payload": {
+    "new_position": 1,
+    "previous_position": 0,
+    "stream_key": "orders",
+    "task": {
+     "attempt_count": 1,
+     "available_at": "2026-12-24T21:06:47.756000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FACK61Q9R5N7P6FFP57",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.756000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.756000Z",
+     "lease_owner": "rust-worker-11-42e7957a3d8d",
+     "leased_at": "2026-12-24T21:06:47.775000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "completed",
+     "type": "workflow"
+    }
+   },
+   "recorded_at": "2026-12-24T21:06:47.791000Z",
+   "sequence": 8,
+   "type": "MessageCursorAdvanced",
+   "workflow_command_id": null,
+   "workflow_task_id": "01MAMY1FACK61Q9R5N7P6FFP57"
+  },
+  {
+   "id": "01MAMY1FE8SNEMY4RKP2TYPK55",
+   "payload": {
+    "arguments": {
+     "blob": "wwHioz3/VYAiNwwCDgoUbWVzc2FnZV9pZAoSbWVzc2FnZS0yIHBheWxvYWRfZW52ZWxvcGUOBAhibG9iClB3d0hpb3ozL1ZZQWlOd3dDRGdJRWFXUUtFbTFsYzNOaFoyVXRNZ0FBCmNvZGVjCghhdnJvABBwb3NpdGlvbgQEDHNjaGVtYQpUZHVyYWJsZS13b3JrZmxvdy52Mi5tZXNzYWdlLXN0cmVhbS5tZXNzYWdlFnN0cmVhbV9uYW1lCgxvcmRlcnMAAA==",
+     "codec": "avro"
+    },
+    "command": {
+     "accepted_at": "2026-12-24T21:06:47.879000Z",
+     "auth_method": "token",
+     "auth_status": "authorized",
+     "caller_label": "Standalone Server",
+     "context": {
+      "principal": {
+       "id": "legacy-token",
+       "label": "Admin",
+       "type": "auth:token"
+      }
+     },
+     "id": "01MAMY1FE76S5PDAAC5HPG6KQS",
+     "message_sequence": 2,
+     "outcome": "signal_received",
+     "payload": {
+      "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgoUbWVzc2FnZV9pZAoSbWVzc2FnZS0yIHBheWxvYWRfZW52ZWxvcGUOBAhibG9iClB3d0hpb3ozL1ZZQWlOd3dDRGdJRWFXUUtFbTFsYzNOaFoyVXRNZ0FBCmNvZGVjCghhdnJvABBwb3NpdGlvbgQEDHNjaGVtYQpUZHVyYWJsZS13b3JrZmxvdy52Mi5tZXNzYWdlLXN0cmVhbS5tZXNzYWdlFnN0cmVhbV9uYW1lCgxvcmRlcnMAAAhuYW1lCkJfX2R1cmFibGVfd29ya2Zsb3dfbWVzc2FnZV9zdHJlYW0idmFsaWRhdGlvbl9lcnJvcnMMAAA=",
+      "codec": "avro"
+     },
+     "payload_codec": "avro",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "principal_type": "auth:token",
+     "request_fingerprint": "sha256:f366a2924ef6e9aed1a45cbb759927d45280a3e8aa8ad78e093e82bcb51ab0ee",
+     "request_method": "POST",
+     "request_path": "/api/workflows/message-stream-partial-batches-run/message-streams/orders/messages",
+     "resolved_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+     "sequence": 3,
+     "source": "control_plane",
+     "status": "accepted",
+     "target_name": "__durable_workflow_message_stream",
+     "target_scope": "instance",
+     "type": "signal"
+    },
+    "payload_codec": "avro",
+    "signal_id": "01MAMY1FE76S5PDAAC5HPG6KQT",
+    "signal_name": "__durable_workflow_message_stream",
+    "signal_wait_id": "01MAMY1FBEXR1DQ3730KE45XHA",
+    "workflow_command_id": "01MAMY1FE76S5PDAAC5HPG6KQS",
+    "workflow_instance_id": "message-stream-partial-batches-run",
+    "workflow_run_id": "01MAMY1F666SVWVPW3YMWRHYRK"
+   },
+   "recorded_at": "2026-12-24T21:06:47.880000Z",
+   "sequence": 9,
+   "type": "SignalReceived",
+   "workflow_command_id": "01MAMY1FE76S5PDAAC5HPG6KQS",
+   "workflow_task_id": null
+  },
+  {
+   "id": "01MAMY1FEEGGWMQHE08849YWDW",
+   "payload": {
+    "command": {
+     "accepted_at": "2026-12-24T21:06:47.879000Z",
+     "applied_at": "2026-12-24T21:06:47.886000Z",
+     "auth_method": "token",
+     "auth_status": "authorized",
+     "caller_label": "Standalone Server",
+     "context": {
+      "principal": {
+       "id": "legacy-token",
+       "label": "Admin",
+       "type": "auth:token"
+      }
+     },
+     "id": "01MAMY1FE76S5PDAAC5HPG6KQS",
+     "message_sequence": 2,
+     "outcome": "signal_received",
+     "payload": {
+      "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgoUbWVzc2FnZV9pZAoSbWVzc2FnZS0yIHBheWxvYWRfZW52ZWxvcGUOBAhibG9iClB3d0hpb3ozL1ZZQWlOd3dDRGdJRWFXUUtFbTFsYzNOaFoyVXRNZ0FBCmNvZGVjCghhdnJvABBwb3NpdGlvbgQEDHNjaGVtYQpUZHVyYWJsZS13b3JrZmxvdy52Mi5tZXNzYWdlLXN0cmVhbS5tZXNzYWdlFnN0cmVhbV9uYW1lCgxvcmRlcnMAAAhuYW1lCkJfX2R1cmFibGVfd29ya2Zsb3dfbWVzc2FnZV9zdHJlYW0idmFsaWRhdGlvbl9lcnJvcnMMAAA=",
+      "codec": "avro"
+     },
+     "payload_codec": "avro",
+     "principal_id": "legacy-token",
+     "principal_label": "Admin",
+     "principal_type": "auth:token",
+     "request_fingerprint": "sha256:f366a2924ef6e9aed1a45cbb759927d45280a3e8aa8ad78e093e82bcb51ab0ee",
+     "request_method": "POST",
+     "request_path": "/api/workflows/message-stream-partial-batches-run/message-streams/orders/messages",
+     "resolved_run_id": "01MAMY1F666SVWVPW3YMWRHYRK",
+     "sequence": 3,
+     "source": "control_plane",
+     "status": "accepted",
+     "target_name": "__durable_workflow_message_stream",
+     "target_scope": "instance",
+     "type": "signal"
+    },
+    "sequence": 2,
+    "signal_id": "01MAMY1FE76S5PDAAC5HPG6KQT",
+    "signal_name": "__durable_workflow_message_stream",
+    "signal_wait_id": "01MAMY1FBEXR1DQ3730KE45XHA",
+    "task": {
+     "attempt_count": 0,
+     "available_at": "2026-12-24T21:06:47.881000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FE9AP9Q7PSXS3MYB8AE",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.881000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.881000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "ready",
+     "type": "workflow"
+    },
+    "workflow_command_id": "01MAMY1FE76S5PDAAC5HPG6KQS"
+   },
+   "recorded_at": "2026-12-24T21:06:47.886000Z",
+   "sequence": 10,
+   "type": "SignalApplied",
+   "workflow_command_id": "01MAMY1FE76S5PDAAC5HPG6KQS",
+   "workflow_task_id": "01MAMY1FE9AP9Q7PSXS3MYB8AE"
+  },
+  {
+   "id": "01MAMY1FEF0YNGP86WJ3Z9RZ5Z",
+   "payload": {
+    "new_position": 2,
+    "previous_position": 1,
+    "stream_key": "instance:message-stream-partial-batches-run",
+    "task": {
+     "attempt_count": 0,
+     "available_at": "2026-12-24T21:06:47.881000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FE9AP9Q7PSXS3MYB8AE",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.881000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.881000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "ready",
+     "type": "workflow"
+    }
+   },
+   "recorded_at": "2026-12-24T21:06:47.887000Z",
+   "sequence": 11,
+   "type": "MessageCursorAdvanced",
+   "workflow_command_id": null,
+   "workflow_task_id": "01MAMY1FE9AP9Q7PSXS3MYB8AE"
+  },
+  {
+   "id": "01MAMY1FEZ7TT8MC7J69Z38D46",
+   "payload": {
+    "new_position": 2,
+    "previous_position": 1,
+    "stream_key": "orders",
+    "task": {
+     "attempt_count": 1,
+     "available_at": "2026-12-24T21:06:47.881000Z",
+     "connection": "sqlite",
+     "id": "01MAMY1FE9AP9Q7PSXS3MYB8AE",
+     "last_dispatch_attempt_at": "2026-12-24T21:06:47.881000Z",
+     "last_dispatched_at": "2026-12-24T21:06:47.881000Z",
+     "lease_owner": "rust-worker-11-42e7957a3d8d",
+     "leased_at": "2026-12-24T21:06:47.885000Z",
+     "queue": "message-stream-partial-batches-queue",
+     "repair_count": 0,
+     "status": "completed",
+     "type": "workflow"
+    }
+   },
+   "recorded_at": "2026-12-24T21:06:47.903000Z",
+   "sequence": 13,
+   "type": "MessageCursorAdvanced",
+   "workflow_command_id": null,
+   "workflow_task_id": "01MAMY1FE9AP9Q7PSXS3MYB8AE"
+  }
+ ],
+ "command_sequence": [
+  {
+   "type": "complete_workflow",
+   "result": [
+    [
+     "message-1"
+    ],
+    [
+     "message-2"
+    ]
+   ]
+  }
+ ],
+ "expected": {
+  "command_sequence": [
+   {
+    "type": "complete_workflow",
+    "result": [
+     [
+      "message-1"
+     ],
+     [
+      "message-2"
+     ]
+    ]
+   }
+  ],
+  "message_stream_cursors": [
+   {
+    "stream_name": "orders",
+    "through_position": 2
+   }
+  ],
+  "message_stream_waits": []
+ }
+}

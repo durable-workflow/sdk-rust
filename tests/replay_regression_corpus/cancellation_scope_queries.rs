@@ -144,20 +144,14 @@ pub(super) async fn outcomes(
 
 pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
     let history = fixture["history"].clone();
-    let mut without_namespaces = history.clone();
-    for event in without_namespaces
-        .as_array_mut()
-        .ok_or("the scope query fixture's history must be an array")?
-    {
-        event
-            .as_object_mut()
-            .ok_or("each history event must be an object")?
-            .remove("namespace");
-    }
     let actual = json!({
         "with_event_namespaces": query(fixture, history).await?,
-        "without_event_namespaces": query(fixture, without_namespaces).await?,
     });
-    fixture_matches(&fixture["expected"], &actual, "replayed scope query")?;
+    let mut expected = fixture["expected"].clone();
+    // Recorded when a Server could still leave the namespaces out.
+    if let Some(expected) = expected.as_object_mut() {
+        expected.remove("without_event_namespaces");
+    }
+    fixture_matches(&expected, &actual, "replayed scope query")?;
     Ok(actual)
 }

@@ -1,5 +1,35 @@
 # Changelog
 
+## [Unreleased]
+
+**Workflows that wait for months:** an open run goes on after an upgrade to the next minor version. A
+run that began two minor versions earlier may stop with an error. Before you upgrade, read
+[Workflows that wait for months](https://durable-workflow.com/docs/deployment#long-waits).
+
+**With this release, runs that began before Server 3.77.1 stop.** Let them end with a worker on
+6.17.0, or continue them as new there, and update the SDK afterwards. Runs that 6.17.0 began go on.
+
+- **A run that has waited for a condition, or has got a signal, an update or a message of a stream,**
+  stops with this error, and so does a query of it, also after it has ended:
+
+  ```text
+  this run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. Your workflow's code isn't the reason. Let the run end with a worker on SDK 6.17.0, or continue it as new there, and update the SDK afterwards
+  ```
+
+- **A run in which a condition was already true when the workflow reached it** may have no record of
+  that. It stops with `recorded_command_mismatch` or `parallel_group_shape_mismatch`, as if the
+  workflow's code had changed.
+- **A run whose search attributes had spaces at the ends of a text** stops with
+  `search_attribute_value_mismatch`.
+- **Other runs from before Server 3.77.1** go on, for example one that has only run activities, child
+  workflows and timers.
+
+The run stays open in each case. Start a worker on 6.17.0 again, and it goes on where it was.
+
+**An exported history that Server 3.76.0 or earlier wrote** can't be replayed any more if one of these
+points applies to its run, or if the file has an empty map or a map with the keys `0`, `1` and so on.
+The latter gives "portable history checksum verification failed".
+
 ## [6.17.0] - 2026-12-24
 
 **Some programs no longer compile with this release, above all those that cancel workflows.**

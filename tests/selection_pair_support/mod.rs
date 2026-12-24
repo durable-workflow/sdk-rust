@@ -16,14 +16,12 @@ pub const PAIR: &str = "tests.rust-selection-pair";
 pub const CHILD: &str = "tests.rust-selection-pair-child";
 
 /// Each pair the workflow selects over, by the name the test starts it with.
-pub const PAIRS: [&str; 7] = [
+pub const PAIRS: [&str; 5] = [
     "child-beats-timer",
     "timer-beats-child",
     "group-beats-timer",
     "timer-beats-condition",
     "condition-beats-timer",
-    "ordered-condition-beats-timer",
-    "timer-beats-ordered-condition",
 ];
 
 fn members(
@@ -39,14 +37,9 @@ fn members(
         )
     };
     let timer = |seconds: u64| ParallelOperation::timer(Duration::from_secs(seconds));
-    // The condition waits for an `approve` signal. A timeout makes it
-    // receipt-ordered on a Server that lets workers author ordered
-    // conditions, so a timer that fires is only a candidate.
-    let condition = |timeout: Option<u64>| {
-        let mut options = ConditionWaitOptions::new("approval", "sha256:approve-received");
-        if let Some(timeout) = timeout {
-            options = options.timeout(Duration::from_secs(timeout));
-        }
+    // The condition waits for an `approve` signal.
+    let condition = || {
+        let options = ConditionWaitOptions::new("approval", "sha256:approve-received");
         let reads = ctx.clone();
         ParallelOperation::condition(options, move || Ok(!reads.signals("approve")?.is_empty()))
     };
@@ -60,15 +53,8 @@ fn members(
             ),
             ("timer", timer(60)),
         ],
-        "timer-beats-condition" => vec![("timer", timer(1)), ("approval", condition(None))],
-        "condition-beats-timer" => vec![("timer", timer(60)), ("approval", condition(None))],
-        // The test signals before the timer fires, then waits for the fire.
-        "ordered-condition-beats-timer" => {
-            vec![("timer", timer(4)), ("approval", condition(Some(240)))]
-        }
-        "timer-beats-ordered-condition" => {
-            vec![("timer", timer(1)), ("approval", condition(Some(240)))]
-        }
+        "timer-beats-condition" => vec![("timer", timer(1)), ("approval", condition())],
+        "condition-beats-timer" => vec![("timer", timer(60)), ("approval", condition())],
         other => return Err(Error::WorkerLoop(format!("unknown selection pair {other}"))),
     })
 }

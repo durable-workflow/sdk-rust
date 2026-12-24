@@ -246,25 +246,3 @@ async fn the_client_requests_and_verifies_the_portable_envelope() {
         );
     }
 }
-
-/// The run's argument and memo hold an empty map and a map with the keys 0 and 1.
-/// The checksum of 3.76.0 covers another form of the file.
-#[test]
-fn an_export_with_empty_and_numbered_maps_replays() {
-    let mut environment = WorkflowEnvironment::new().unwrap();
-    environment.register_workflow("shared.echo", |_, arguments| async move {
-        Ok(arguments[0].clone())
-    });
-    for text in [
-        include_str!("../../../tests/fixtures/history-exports/server-3.76.0-portable.json"),
-        include_str!("../../../tests/fixtures/history-exports/server-3.77.0-portable.json"),
-    ] {
-        let export: Value = serde_json::from_str(text).unwrap();
-        let history = WorkflowHistory::from_portable_export(export.clone(), None, None).unwrap();
-        assert!(environment.replay(&history).unwrap().completed);
-
-        let mut changed = export;
-        changed["replay_body"]["workflow"]["memo"]["order"]["empty_map"] = Value::Null;
-        assert!(WorkflowHistory::from_portable_export(changed, None, None).is_err());
-    }
-}

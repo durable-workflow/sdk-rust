@@ -9,7 +9,8 @@
             "ScopedTimerCancellation::members",
             "ScopedWaitCancellation::members",
             "ScopedChildCancellation::members"
-        ]
+        ],
+        "adapted": "The rows have the form that Server 3.77.1 records: waits have no occurrence ID, and children are closed with request_cancellation. The descriptor hashes were computed anew."
     },
     "flat": {
         "task": {
@@ -288,7 +289,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -317,7 +318,6 @@
                     "condition_wait_id": "original-wait",
                     "condition_key": "ready",
                     "timeout_seconds": 30,
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "condition_definition_fingerprint": "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433"
                 }
             },
@@ -333,7 +333,6 @@
                     "timer_id": "original-timeout",
                     "timer_kind": "condition_timeout",
                     "condition_wait_id": "original-wait",
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "delay_seconds": 30,
                     "fire_at": "2026-10-04T00:00:32.123456Z"
                 }
@@ -459,7 +458,7 @@
                         {
                             "sequence": 7,
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "f5518182dcbfc2737f54b9a1754e941e8efa416815a2aad9c8e4cec7f266d423"
+                            "descriptor_hash": "18af10f1f25399fb3bd2b2200ffc60d58e874b5be09b233d12d5cc4294458832"
                         }
                     ],
                     "wait_members": [
@@ -468,7 +467,7 @@
                             "sequence": 7,
                             "wait_id": "original-wait",
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "0bd2f375d595a9433320f9b48a03831232d40aac2258f1193d2026248f822d3f"
+                            "descriptor_hash": "3478c8065df57e0531707b1f9f42233d83e191e1e644404cbcaabefd8c723009"
                         }
                     ],
                     "child_members": [
@@ -478,7 +477,7 @@
                             "child_workflow_instance_id": "original-child-instance",
                             "child_workflow_run_id": "original-child-run",
                             "cancellation_policy": "wait_cancellation_completed",
-                            "descriptor_hash": "ecced7a15fa4e651c44eb0b9f2c0962d94f73a3caae0798d375ec65d3618ee1f"
+                            "descriptor_hash": "1dae99d87ade5e667da1af41bace8bf04fe1ff9d351047db6605a36cc84f6fd0"
                         }
                     ],
                     "descendant_members": [],
@@ -861,7 +860,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -890,7 +889,6 @@
                     "condition_wait_id": "original-wait",
                     "condition_key": "ready",
                     "timeout_seconds": 30,
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "condition_definition_fingerprint": "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433"
                 }
             },
@@ -906,7 +904,6 @@
                     "timer_id": "original-timeout",
                     "timer_kind": "condition_timeout",
                     "condition_wait_id": "original-wait",
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "delay_seconds": 30,
                     "fire_at": "2026-10-04T00:00:32.123456Z"
                 }
@@ -1032,7 +1029,7 @@
                         {
                             "sequence": 7,
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "f5518182dcbfc2737f54b9a1754e941e8efa416815a2aad9c8e4cec7f266d423"
+                            "descriptor_hash": "18af10f1f25399fb3bd2b2200ffc60d58e874b5be09b233d12d5cc4294458832"
                         }
                     ],
                     "wait_members": [
@@ -1041,7 +1038,7 @@
                             "sequence": 7,
                             "wait_id": "original-wait",
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "0bd2f375d595a9433320f9b48a03831232d40aac2258f1193d2026248f822d3f"
+                            "descriptor_hash": "3478c8065df57e0531707b1f9f42233d83e191e1e644404cbcaabefd8c723009"
                         }
                     ],
                     "child_members": [
@@ -1051,7 +1048,7 @@
                             "child_workflow_instance_id": "original-child-instance",
                             "child_workflow_run_id": "original-child-run",
                             "cancellation_policy": "wait_cancellation_completed",
-                            "descriptor_hash": "83bc0b6e32d165958c0009a10112a72c3ed757a8c4c398138fe324c5613445ac"
+                            "descriptor_hash": "025bf586f7e77901c5876bcff3184b4133ef2cbe82f289e67c121ed12b78cd38"
                         }
                     ],
                     "descendant_members": [],
@@ -1422,7 +1419,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -1451,7 +1448,6 @@
                     "condition_wait_id": "original-wait",
                     "condition_key": "ready",
                     "timeout_seconds": 30,
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "condition_definition_fingerprint": "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433"
                 }
             },
@@ -1467,7 +1463,6 @@
                     "timer_id": "original-timeout",
                     "timer_kind": "condition_timeout",
                     "condition_wait_id": "original-wait",
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "delay_seconds": 30,
                     "fire_at": "2026-10-04T00:00:32.123456Z"
                 }
@@ -1593,7 +1588,7 @@
                         {
                             "sequence": 7,
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "f5518182dcbfc2737f54b9a1754e941e8efa416815a2aad9c8e4cec7f266d423"
+                            "descriptor_hash": "18af10f1f25399fb3bd2b2200ffc60d58e874b5be09b233d12d5cc4294458832"
                         }
                     ],
                     "wait_members": [
@@ -1602,7 +1597,7 @@
                             "sequence": 7,
                             "wait_id": "original-wait",
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "0bd2f375d595a9433320f9b48a03831232d40aac2258f1193d2026248f822d3f"
+                            "descriptor_hash": "3478c8065df57e0531707b1f9f42233d83e191e1e644404cbcaabefd8c723009"
                         }
                     ],
                     "child_members": [
@@ -1612,7 +1607,7 @@
                             "child_workflow_instance_id": "original-child-instance",
                             "child_workflow_run_id": "original-child-run",
                             "cancellation_policy": "wait_cancellation_completed",
-                            "descriptor_hash": "ecced7a15fa4e651c44eb0b9f2c0962d94f73a3caae0798d375ec65d3618ee1f"
+                            "descriptor_hash": "1dae99d87ade5e667da1af41bace8bf04fe1ff9d351047db6605a36cc84f6fd0"
                         }
                     ],
                     "descendant_members": [],
@@ -2017,7 +2012,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -2058,7 +2053,6 @@
                     "condition_wait_id": "original-wait",
                     "condition_key": "ready",
                     "timeout_seconds": 30,
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "condition_definition_fingerprint": "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433"
                 }
             },
@@ -2074,7 +2068,6 @@
                     "timer_id": "original-timeout",
                     "timer_kind": "condition_timeout",
                     "condition_wait_id": "original-wait",
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "delay_seconds": 30,
                     "fire_at": "2026-10-04T00:00:32.123456Z"
                 }
@@ -2200,7 +2193,7 @@
                         {
                             "sequence": 7,
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "f5518182dcbfc2737f54b9a1754e941e8efa416815a2aad9c8e4cec7f266d423"
+                            "descriptor_hash": "18af10f1f25399fb3bd2b2200ffc60d58e874b5be09b233d12d5cc4294458832"
                         }
                     ],
                     "wait_members": [
@@ -2209,7 +2202,7 @@
                             "sequence": 7,
                             "wait_id": "original-wait",
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "2226681f0dfa1f9cbd32dde39187b68a7bc2c8271849babe6e09dd799f79de0d"
+                            "descriptor_hash": "d9683d0de7924b193d54e52d180106d993038ea6de7f84311e12e017b9136ec9"
                         }
                     ],
                     "child_members": [
@@ -2219,7 +2212,7 @@
                             "child_workflow_instance_id": "original-child-instance",
                             "child_workflow_run_id": "original-child-run",
                             "cancellation_policy": "wait_cancellation_completed",
-                            "descriptor_hash": "cf830fe095b233d4d675edb3ab40d03ef634b68b4ed8c17b58cea04b00e3bb44"
+                            "descriptor_hash": "072b4989e0d7c0e49bfbe3abc91bd6d6bc3a9efdb9ed35a57d985beade998065"
                         }
                     ],
                     "descendant_members": [],
@@ -2588,7 +2581,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -2718,7 +2711,7 @@
                             "child_workflow_instance_id": "original-child-instance",
                             "child_workflow_run_id": "original-child-run",
                             "cancellation_policy": "wait_cancellation_completed",
-                            "descriptor_hash": "ecced7a15fa4e651c44eb0b9f2c0962d94f73a3caae0798d375ec65d3618ee1f"
+                            "descriptor_hash": "1dae99d87ade5e667da1af41bace8bf04fe1ff9d351047db6605a36cc84f6fd0"
                         }
                     ],
                     "descendant_members": [],
@@ -3087,7 +3080,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -3274,7 +3267,7 @@
                             "child_workflow_instance_id": "original-child-instance",
                             "child_workflow_run_id": "original-child-run",
                             "cancellation_policy": "wait_cancellation_completed",
-                            "descriptor_hash": "ecced7a15fa4e651c44eb0b9f2c0962d94f73a3caae0798d375ec65d3618ee1f"
+                            "descriptor_hash": "1dae99d87ade5e667da1af41bace8bf04fe1ff9d351047db6605a36cc84f6fd0"
                         }
                     ],
                     "descendant_members": [],
@@ -3643,7 +3636,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -3672,7 +3665,6 @@
                     "condition_wait_id": "original-wait",
                     "condition_key": "ready",
                     "timeout_seconds": 30,
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "condition_definition_fingerprint": "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433"
                 }
             },
@@ -3688,7 +3680,6 @@
                     "timer_id": "original-timeout",
                     "timer_kind": "condition_timeout",
                     "condition_wait_id": "original-wait",
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "delay_seconds": 30,
                     "fire_at": "2026-10-04T00:00:32.123456Z"
                 }
@@ -3814,7 +3805,7 @@
                         {
                             "sequence": 7,
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "f5518182dcbfc2737f54b9a1754e941e8efa416815a2aad9c8e4cec7f266d423"
+                            "descriptor_hash": "18af10f1f25399fb3bd2b2200ffc60d58e874b5be09b233d12d5cc4294458832"
                         }
                     ],
                     "wait_members": [
@@ -3823,7 +3814,7 @@
                             "sequence": 7,
                             "wait_id": "original-wait",
                             "timer_id": "original-timeout",
-                            "descriptor_hash": "0bd2f375d595a9433320f9b48a03831232d40aac2258f1193d2026248f822d3f"
+                            "descriptor_hash": "3478c8065df57e0531707b1f9f42233d83e191e1e644404cbcaabefd8c723009"
                         }
                     ],
                     "child_members": [],

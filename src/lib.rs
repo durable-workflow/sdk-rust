@@ -21,7 +21,6 @@ mod console;
 mod cooperative_cancellation;
 mod decided_selection;
 mod deliver_on_stop;
-mod earlier_histories;
 mod error_debug;
 mod external_signal;
 mod failure_causes;
@@ -163,7 +162,7 @@ pub use cooperative_cancellation::{
 
 use std::{
     any::{type_name, Any, TypeId},
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
     io::{self, Read},
     panic::Location,
@@ -431,6 +430,10 @@ pub enum Error {
         "unsupported_sdk_behavior_flag: SDK behavior flag {flag_id:?} is effective from logical turn {turn_sequence} and this worker does not implement it"
     )]
     UnsupportedSdkBehaviorFlag { flag_id: String, turn_sequence: u64 },
+    /// The run began before Server 3.77.1. The run stays open, and a worker on
+    /// SDK 6.17.0 can finish it.
+    #[error("this run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. Your workflow's code isn't the reason. Let the run end with a worker on SDK 6.17.0, or continue it as new there, and update the SDK afterwards")]
+    RunFromAnOlderRelease,
     /// The request failed before the Server's answer was read.
     #[error("transport error: {0}")]
     Transport(#[source] TransportError),
@@ -13440,7 +13443,6 @@ impl Worker {
             task.history_events
                 .retain(|event| !replay.defers_observation(event));
         }
-        adopt_query_history_namespace(&mut task.history_events, &self.client.namespace);
         let signal_events = query_signal_events(&task).map_err(|error| {
             QueryTaskExecutionFailure::new(
                 "query_workflow_state_unavailable",
@@ -14530,11 +14532,6 @@ struct StreamReads {
     seen: usize,
     /// The position of each received message that isn't applied, by signal ID.
     received: HashMap<String, u64>,
-    /// The place of each message that Server 3.76.0 received among all messages
-    /// of the run, and its position in the stream. The places ascend, because the
-    /// Server assigns one and records the receipt in the same transaction, and
-    /// runs one such transaction at a time.
-    places: VecDeque<(u64, u64)>,
     /// The highest position that the workflow can read.
     available: u64,
     /// The highest position that a wait returned to a read.
@@ -14580,9 +14577,6 @@ impl MessageStream {
             .await?;
             self.ctx
                 .take_message_stream_delivery(&self.name, arguments)?;
-            if let Some(sequence) = replay_wait_sequence {
-                self.ctx.buffer_message_stream_history_for_wait(sequence)?;
-            }
         }
     }
 
@@ -14777,7 +14771,7 @@ impl WorkflowContext {
     /// whatever the workflow waited for then, and so is every earlier message of
     /// its stream. A read has what is available before the next recorded step.
     fn buffer_applied_stream_messages(&self, stream: &str) -> Result<()> {
-        let (history, payload_codec, mut reads, upgraded, end) = {
+        let (history, payload_codec, mut reads, end) = {
             let mut state = self
                 .state
                 .lock()
@@ -14786,23 +14780,12 @@ impl WorkflowContext {
                 Arc::clone(&state.history_events),
                 state.payload_codec.clone(),
                 state.stream_reads.remove(stream).unwrap_or_default(),
-                state.messages.upgraded_at,
                 state.next_step().unwrap_or(state.history_events.len()),
             )
         };
         while reads.seen < end {
             let event = &history[reads.seen];
             reads.seen += 1;
-            if let Some(reached) = earlier_histories::run_cursor(event) {
-                let places = reads.places.iter();
-                let reached = places.take_while(|message| message.0 <= reached).count();
-                if reads.seen <= upgraded {
-                    for (_, position) in reads.places.drain(..reached) {
-                        reads.available = reads.available.max(position);
-                    }
-                }
-                continue;
-            }
             if event.payload["signal_name"] != MESSAGE_STREAM_SIGNAL {
                 continue;
             }
@@ -14812,18 +14795,11 @@ impl WorkflowContext {
                 let delivery = arguments.first().cloned().unwrap_or_default();
                 let position = delivery["position"].as_u64();
                 if let Some(position) = position.filter(|_| delivery["stream_name"] == stream) {
-                    let place = event.payload["command"]["message_sequence"].as_u64();
-                    if let Some(place) = place.filter(|_| reads.seen <= upgraded) {
-                        reads.places.push_back((place, position));
-                    }
                     reads.received.insert(id.to_string(), position);
                     // A message that can't be decoded fails where a wait returns it.
                     let _ = self.buffer_message_stream_delivery(arguments);
                 }
-            } else if event.event_type == "SignalApplied"
-                && (!earlier_histories::is_earlier(event)
-                    || durable_event_sequence(event).is_some())
-            {
+            } else if event.event_type == "SignalApplied" {
                 let applied = reads.received.remove(id).unwrap_or(0);
                 reads.available = reads.available.max(applied);
             }
@@ -14878,71 +14854,6 @@ impl WorkflowContext {
             state.consume_signal_delivery(None, &[]);
         }
         unread
-    }
-
-    /// SDK 6.16.0 read this message without a wait of its own.
-    fn read_received_delivery(&self, arguments: Vec<Value>) -> Result<()> {
-        let delivery = arguments.first().cloned().unwrap_or_default();
-        self.buffer_message_stream_delivery(arguments)?;
-        let mut state = self
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if let (Some(stream), Some(position)) = (
-            delivery["stream_name"].as_str(),
-            delivery["position"].as_u64(),
-        ) {
-            let reads = state.stream_reads.entry(stream.to_string()).or_default();
-            reads.available = reads.available.max(position);
-        }
-        Ok(())
-    }
-
-    /// Delete this in the first release after the one for Server 3.77.0: SDK
-    /// 6.16.0 read a stream message from its `SignalReceived` on.
-    fn buffer_message_stream_history_for_wait(&self, wait_sequence: u64) -> Result<()> {
-        let (history, payload_codec, opened_index, upgraded) = {
-            let state = self
-                .state
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?;
-            let upgraded = state.messages.upgraded_at;
-            let opened = state.messages.first_event_of(wait_sequence);
-            let Some(opened) = opened.filter(|opened| *opened < upgraded) else {
-                return Ok(());
-            };
-            (
-                Arc::clone(&state.history_events),
-                state.payload_codec.clone(),
-                opened,
-                upgraded,
-            )
-        };
-        let boundary_index = history
-            .iter()
-            .enumerate()
-            .skip(opened_index + 1)
-            .find_map(|(index, event)| {
-                (durable_event_sequence(event).is_some_and(|sequence| sequence > wait_sequence)
-                    && is_authored_command_open_event(event))
-                .then_some(index)
-            })
-            .unwrap_or(history.len());
-        if boundary_index > upgraded {
-            return Ok(());
-        }
-
-        for event in history[opened_index + 1..boundary_index]
-            .iter()
-            .filter(|event| {
-                event.event_type == "SignalReceived"
-                    && event.payload.get("signal_name").and_then(Value::as_str)
-                        == Some(MESSAGE_STREAM_SIGNAL)
-            })
-        {
-            self.read_received_delivery(signal_event_json_arguments(event, &payload_codec)?)?;
-        }
-        Ok(())
     }
 
     fn apply_message_stream_cursor(&self, name: &str, through_position: u64) -> Result<()> {
@@ -15742,8 +15653,7 @@ impl WorkflowContext {
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
                     RecordedCommand::SideEffect { sequence, value }
-                        if applied_messages::taken_id(&value).is_none()
-                            && earlier_histories::recorded_winner(&value).is_none() =>
+                        if applied_messages::taken_id(&value).is_none() =>
                     {
                         state.command_cursor += 1;
                         value.deserialize().map_err(|error| {
@@ -15789,8 +15699,7 @@ impl WorkflowContext {
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
                     RecordedCommand::SideEffect { value, .. }
-                        if applied_messages::taken_id(&value).is_none()
-                            && earlier_histories::recorded_winner(&value).is_none() =>
+                        if applied_messages::taken_id(&value).is_none() =>
                     {
                         state.command_cursor += 1;
                         Ok(value)
@@ -16002,9 +15911,7 @@ impl WorkflowContext {
                     attributes: recorded_attributes,
                     attribute_types: recorded_attribute_types,
                 } => {
-                    if recorded_attributes != attributes
-                        && recorded_attributes != earlier_histories::trimmed_texts(&attributes)
-                    {
+                    if recorded_attributes != attributes {
                         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                             "search_attribute_value_mismatch",
                             Some(sequence),
@@ -16590,23 +16497,6 @@ fn signal_event_json_arguments(event: &HistoryEvent, payload_codec: &str) -> Res
         .collect()
 }
 
-fn is_authored_command_open_event(event: &HistoryEvent) -> bool {
-    matches!(
-        event.event_type.as_str(),
-        "ActivityScheduled"
-            | "TimerScheduled"
-            | "ChildWorkflowScheduled"
-            | "SignalWaitOpened"
-            | "ConditionWaitOpened"
-            | "SearchAttributesUpserted"
-            | "SideEffectRecorded"
-            | "VersionMarkerRecorded"
-            | "MemoUpserted"
-            | "ExternalSignalRequested"
-            | "WorkflowContinuedAsNew"
-    )
-}
-
 #[derive(Debug)]
 struct WorkflowState {
     observation_namespace: Option<String>,
@@ -16654,7 +16544,6 @@ struct WorkflowState {
     continue_as_new_consumed: bool,
     command_cursor: usize,
     /// How many conditions the workflow reached. Only an earlier history names it.
-    condition_calls: u64,
     /// How many signals of each name `next_signal` has returned in this replay.
     next_signal_positions: HashMap<String, usize>,
     /// The newest signal of each name that `wait_signal` has returned.
@@ -16861,6 +16750,9 @@ impl WorkflowState {
         // The history budget counts every committed event, including any
         // the run's close recorded.
         let event_count = u64::try_from(history.len()).unwrap_or(u64::MAX);
+        if began_before_server_3_77_1(&history) {
+            return Err(Error::RunFromAnOlderRelease);
+        }
         let history = history_observed_by_workflow(history);
         let scopes = cancellation_scope::CancellationScopeHistory::read_from(
             &history,
@@ -16872,18 +16764,13 @@ impl WorkflowState {
             run_id.as_deref().unwrap_or_default(),
             None,
         )?;
-        let mut scope_delivery = Some(cancellation_scope_replay::ScopeReplay::read(
+        let scope_delivery = Some(cancellation_scope_replay::ScopeReplay::read(
             &history,
             &scopes,
             run_id.as_deref().unwrap_or_default(),
             workflow_id.as_deref().unwrap_or_default(),
             scope_history,
         )?);
-        // From here on, conditions have the form that Server 3.77.0 records.
-        let (history, left_out) = earlier_histories::conditions(history);
-        if let Some((replay, left_out)) = scope_delivery.as_mut().zip(left_out.as_ref()) {
-            replay.leave_out(left_out);
-        }
         let mut recorded_commands = recorded_commands(
             &history,
             &payload_codec,
@@ -17052,11 +16939,7 @@ impl WorkflowState {
             uncovered_step: None,
             steps_after_delivery: Default::default(),
             scope_delivery,
-            messages: applied_messages::Messages::read(
-                &history_events,
-                &recorded_commands,
-                left_out.is_some(),
-            ),
+            messages: applied_messages::Messages::read(&history_events, &recorded_commands),
             task_started_at: None,
             update_answers: Vec::new(),
             recorded_commands,
@@ -17067,7 +16950,6 @@ impl WorkflowState {
             continue_as_new_consumed: false,
             history_events,
             command_cursor: 0,
-            condition_calls: 0,
             next_signal_positions: HashMap::new(),
             taken_signals: HashMap::new(),
             matched_recorded_pending: false,
@@ -17216,10 +17098,6 @@ enum RecordedCommand {
     },
     ConditionWait {
         sequence: u64,
-        /// The sequence that `resolve_condition_wait` names.
-        sequence_to_resolve: u64,
-        /// The number of the call that opened the wait, in an earlier history.
-        occurrence: Option<u64>,
         condition_key: Option<String>,
         predicate_identity: String,
         result: Option<ConditionWaitResult>,
@@ -17609,8 +17487,7 @@ fn recorded_child_policy_value<'a>(
         (field, value.as_str()),
         (
             "parent_close_policy",
-            // Servers up to 3.76.0 also took `request_cancel`.
-            Some("abandon" | "request_cancel" | "request_cancellation" | "terminate"),
+            Some("abandon" | "request_cancellation" | "terminate"),
         ) | (
             "cancellation_policy",
             Some("abandon" | "try_cancel" | "wait_cancellation_completed")
@@ -17770,8 +17647,7 @@ fn recorded_activity_execution_mode(
 
 impl RecordedCommand {
     /// Whether every step between the command before `index` and `sequence` is
-    /// known: an update handler's request, which isn't a command of the workflow,
-    /// or another opening of a condition.
+    /// known: an update handler's request, which isn't a command of the workflow.
     fn follows(
         commands: &[Self],
         index: usize,
@@ -17786,10 +17662,7 @@ impl RecordedCommand {
             };
             previous.sequence().saturating_add(span)
         });
-        // A condition that Server 3.76.0 opened again took more than one step.
-        let reopened = commands[..index].iter().map(last_sequence).max();
-        let known = |step| reopened >= Some(step) || requested_by_update(step);
-        next <= sequence && (next..sequence).all(known)
+        next <= sequence && (next..sequence).all(requested_by_update)
     }
 
     fn sequence(&self) -> u64 {
@@ -18407,7 +18280,6 @@ pub struct ParallelCall {
     /// The members that open in history, in declaration order.
     leaves: Vec<ParallelLeaf>,
     /// The condition members that an earlier history has no record of.
-    settled: Vec<earlier_histories::Settled>,
     pending_scope_delivery: bool,
     worker_session: Option<WorkerSessionOptions>,
     failure_policy: Option<ParallelFailurePolicy>,
@@ -18420,7 +18292,6 @@ impl ParallelCall {
             operations: Some(operations),
             shape: None,
             leaves: Vec::new(),
-            settled: Vec::new(),
             pending_scope_delivery: false,
             worker_session: None,
             failure_policy: None,
@@ -18462,12 +18333,6 @@ impl ParallelCall {
         };
 
         let descriptors = parallel_descriptors(operations, base_sequence)?;
-        let (descriptors, settled) =
-            earlier_histories::settle_group(&self.ctx, descriptors, base_sequence)?;
-        self.settled = settled;
-        if descriptors.is_empty() {
-            return Ok(());
-        }
         let group = self.ctx.group_context(&descriptors[0].operation);
         {
             let mut state = self
@@ -18701,10 +18566,6 @@ impl ParallelCall {
                         result,
                     })
             })
-            .chain(self.settled.iter().map(|settled| ParallelCompletion {
-                member_path: settled.member_path.clone(),
-                result: ParallelResult::Condition(ConditionWaitResult::Satisfied),
-            }))
             .collect::<Vec<_>>();
         completed.sort_by(|left, right| left.member_path.cmp(&right.member_path));
         let group_id = failed
@@ -18744,12 +18605,12 @@ impl ParallelCall {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Vec<ParallelAvroResult>>> {
         std::task::ready!(self.poll_members(cx))?;
-        let opened = self
+        let mut flat_results = self
             .leaves
             .iter_mut()
             .map(|leaf| leaf.result.take().expect("completed parallel leaf"))
-            .collect();
-        let mut flat_results = earlier_histories::in_order(&self.settled, opened);
+            .collect::<Vec<_>>()
+            .into_iter();
         let results = parallel_results_for_shape(
             self.shape.as_ref().expect("initialized parallel shape"),
             &mut flat_results,
@@ -19241,12 +19102,6 @@ impl SelectCall {
             }
         };
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
-        if let Some((index, winner)) = self.earlier_decision(&descriptors, &members)? {
-            let mut handles = self.unstarted_handles(descriptors, &members);
-            handles[index].unstarted = Some(winner);
-            self.decided = Some((index, handles));
-            return Ok(());
-        }
         if let Some(index) = self.recorded_member(&descriptors, &members)? {
             self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
             return Ok(());
@@ -20173,16 +20028,7 @@ impl DurableOperationHandle {
         let Some(lost) = self.lost.as_ref().filter(|lost| lost.len() == self.size) else {
             return Ok(None);
         };
-        // Delete this in the first release after the one for Server 3.77.0: a
-        // cancellation that reached the workflow at this handle.
-        let delivered = matches!(
-            state.recorded_commands.get(state.command_cursor),
-            Some(RecordedCommand::CancellationBoundary {
-                call_kind: CancellationCallKind::SelectionHandle,
-                ..
-            })
-        );
-        Ok((!delivered && !selection_cancellation_for_handle(state, self)?).then(|| lost.clone()))
+        Ok((!selection_cancellation_for_handle(state, self)?).then(|| lost.clone()))
     }
 }
 
@@ -21034,30 +20880,9 @@ impl Future for ConditionWaitCall {
         let ctx = self.ctx.clone();
         let alone = self.parallel_group_path.is_empty();
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        let number = state.condition_calls;
-        state.condition_calls += 1;
         if alone && ctx.scope_is_over(&state) && !ctx.next_step_is_in_scope(&state) {
             drop(state);
-            return self.poll_unrecorded_condition(&options);
-        }
-        // Delete this in the first release after the one for Server 3.77.0.
-        if alone
-            && earlier_histories::follows_true_condition(&state, number)
-            && !(state.next_step().is_none() && {
-                drop(state);
-                let waits = !applied_messages::evaluate(&ctx, self.predicate.as_ref(), false)?;
-                state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-                waits
-            })
-        {
-            // The next recorded step belongs to later code, and so do its scope
-            // and any cancellation delivered there.
-            if state.cancellation_delivery_pending() {
-                self.opened_wait = true;
-                return Poll::Pending;
-            }
-            drop(state);
-            return self.poll_unrecorded_condition(&options);
+            return self.poll_condition_after_delivery(&options);
         }
         let cursor = state.command_cursor;
         if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
@@ -21071,12 +20896,10 @@ impl Future for ConditionWaitCall {
         };
         let RecordedCommand::ConditionWait {
             sequence,
-            sequence_to_resolve,
             condition_key,
             predicate_identity,
             result,
             parallel_group_path,
-            ..
         } = recorded
         else {
             return Poll::Ready(Err(command_mismatch(&recorded, "condition wait")));
@@ -21150,7 +20973,7 @@ impl Future for ConditionWaitCall {
         ctx.state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
-            .resolve_condition(sequence, sequence_to_resolve, &self.parallel_group_path);
+            .resolve_condition(sequence, &self.parallel_group_path);
         self.resolved = true;
         Poll::Ready(Ok(ConditionWaitResult::Satisfied))
     }
@@ -21234,12 +21057,10 @@ impl NextSignalCall {
         matches!(
             state.recorded_commands.get(state.command_cursor),
             Some(RecordedCommand::ConditionWait {
-                occurrence,
                 condition_key: Some(condition_key),
                 predicate_identity,
                 ..
-            }) if occurrence.is_none_or(|number| number == state.condition_calls)
-                && *condition_key == options.condition_key
+            }) if *condition_key == options.condition_key
                 && *predicate_identity == options.predicate_identity
         )
     }
@@ -21422,15 +21243,13 @@ impl ConditionWaitCall {
         if !held {
             return Poll::Pending;
         }
-        state.resolve_condition(sequence, sequence, &self.parallel_group_path);
+        state.resolve_condition(sequence, &self.parallel_group_path);
         self.resolved = true;
         Poll::Ready(Ok(ConditionWaitResult::Satisfied))
     }
 
-    /// A condition without a wait of its own: in a scope that is over, or
-    /// (until the first release after the one for Server 3.77.0) one that an
-    /// earlier history doesn't record because it was decided at once.
-    fn poll_unrecorded_condition(
+    /// A condition without a wait of its own, in a scope that is over.
+    fn poll_condition_after_delivery(
         self: Pin<&mut Self>,
         options: &ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
@@ -21445,12 +21264,10 @@ impl ConditionWaitCall {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        match self.ctx.end_step_after_delivery(&mut state) {
-            Ok(()) => Poll::Ready(Err(earlier_histories::unrecorded_wait_is_false(
-                &options.condition_key,
-            ))),
-            Err(error) => state.end_step(error),
-        }
+        let Err(cancelled) = self.ctx.end_step_after_delivery(&mut state) else {
+            unreachable!("the caller found that the scope is over");
+        };
+        state.end_step(cancelled)
     }
 }
 
@@ -21483,14 +21300,9 @@ impl WorkflowState {
     }
 
     /// End the wait of a condition that is true, and go on with the workflow.
-    fn resolve_condition(
-        &mut self,
-        sequence: u64,
-        sequence_to_resolve: u64,
-        path: &[ParallelGroupMetadata],
-    ) {
+    fn resolve_condition(&mut self, sequence: u64, path: &[ParallelGroupMetadata]) {
         self.commands
-            .push(json!({"type": "resolve_condition_wait", "sequence": sequence_to_resolve}));
+            .push(json!({"type": "resolve_condition_wait", "sequence": sequence}));
         self.condition_became_true(sequence);
         self.consume_condition_result(sequence, true, path);
         self.consume_turn_condition(path);
@@ -22425,7 +22237,7 @@ fn validate_history_payloads(
     Ok(())
 }
 
-const SIGNAL_HISTORY_PAYLOAD_FIELDS: &[&str] = &["value", "input", "arguments"];
+const SIGNAL_HISTORY_PAYLOAD_FIELDS: &[&str] = &["input", "arguments"];
 
 fn history_payload_fields(event_type: &str) -> &'static [&'static str] {
     match event_type {
@@ -23530,7 +23342,7 @@ impl WorkflowState {
     fn max_recorded_sequence(&self) -> u64 {
         self.recorded_commands
             .iter()
-            .map(last_sequence)
+            .map(RecordedCommand::sequence)
             // An update handler's scope request isn't a step of the workflow
             // code, but it took a sequence all the same.
             .chain(update_scope::update_request_sequences(&self.history_events))
@@ -23543,22 +23355,6 @@ impl WorkflowState {
         self.max_recorded_sequence()
             .checked_add(steps(&self.commands))?
             .checked_add(1)
-    }
-}
-
-/// The last sequence that a step took. A condition that Server 3.76.0 opened
-/// again took more than one, also if a cancellation ended it then.
-fn last_sequence(command: &RecordedCommand) -> u64 {
-    match command {
-        RecordedCommand::ConditionWait {
-            sequence_to_resolve,
-            ..
-        } => *sequence_to_resolve,
-        RecordedCommand::CancellationBoundary {
-            original: Some(original),
-            ..
-        } => last_sequence(original),
-        command => command.sequence(),
     }
 }
 
@@ -23684,8 +23480,6 @@ fn recorded_condition_wait(
         });
     Ok(RecordedCommand::ConditionWait {
         sequence,
-        sequence_to_resolve: earlier_histories::sequence_to_resolve(opened, sequence),
-        occurrence: earlier_histories::occurrence(opened),
         condition_key: optional_non_empty_history_string(opened, "condition_key"),
         predicate_identity,
         result,
@@ -24064,6 +23858,37 @@ fn payload_string(payload: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
+/// Whether a Server before 3.77.1 recorded a part of this history. The current
+/// one leaves these fields out.
+fn began_before_server_3_77_1(history: &[HistoryEvent]) -> bool {
+    let mut applied = false;
+    history.iter().any(|event| {
+        let has = |field: &str| {
+            event
+                .payload
+                .get(field)
+                .is_some_and(|value| !value.is_null())
+        };
+        match event.event_type.as_str() {
+            "SignalApplied" => {
+                applied = true;
+                has("value")
+            }
+            "ConditionWaitOpened" => has("condition_wait_occurrence_id"),
+            "UpdateAccepted" => has("ordering_state"),
+            // The workflow read a message that wasn't applied.
+            "MessageCursorAdvanced" => {
+                !applied
+                    && event.payload["stream_key"]
+                        .as_str()
+                        .is_some_and(|key| !key.starts_with("instance:"))
+            }
+            "ChildWorkflowScheduled" => event.payload["parent_close_policy"] == "request_cancel",
+            _ => false,
+        }
+    })
+}
+
 fn recorded_activity_failure_boundary(
     ctx: &WorkflowContext,
     error: &Error,
@@ -24364,26 +24189,6 @@ fn decode_update_event_arguments(
     Ok(arguments)
 }
 
-/// Native before Server #1920 leaves each event's `namespace` out of query
-/// and update-validation history, which scope replay requires. The task was
-/// claimed in the worker's namespace, so its events belong to it. Events
-/// that name a namespace keep it, and workflow-task history is not changed.
-fn adopt_query_history_namespace(events: &mut [HistoryEvent], namespace: &str) {
-    if namespace.is_empty()
-        || !events
-            .iter()
-            .any(|event| event.event_type == "CancellationScopeOpened")
-    {
-        return;
-    }
-    for event in events {
-        event
-            .raw
-            .entry("namespace".to_string())
-            .or_insert_with(|| Value::String(namespace.to_string()));
-    }
-}
-
 fn hydrate_query_history_from_export(task: &mut QueryTask) -> Result<()> {
     let Some(export_events) = task
         .history_export
@@ -24655,23 +24460,9 @@ fn history_signal_events(
         let index = duplicate.unwrap_or(signals.len());
         if let Some(index) = duplicate {
             let original = &mut signals[index];
-            let same_arguments = if event.event_type == "SignalApplied" {
-                if let Some(value) = event.payload.get("value") {
-                    let expected = match original.avro_arguments.as_slice() {
-                        [] => AvroValue::Boolean(true),
-                        [value] => value.clone(),
-                        values => AvroValue::Array(values.to_vec()),
-                    };
-                    let applied = decode_wire_avro_value(value, codec)?;
-                    applied == expected
-                        || applied == AvroValue::Array(original.avro_arguments.clone())
-                } else {
-                    // Only its `SignalReceived` has the arguments.
-                    raw_arguments.is_none() || original.avro_arguments == avro_arguments
-                }
-            } else {
-                original.avro_arguments == avro_arguments
-            };
+            // Only its `SignalReceived` has the arguments.
+            let same_arguments = event.event_type == "SignalApplied" && raw_arguments.is_none()
+                || original.avro_arguments == avro_arguments;
             if original.name != name
                 || !same_arguments
                 || matches!((original.id.as_deref(), id), (Some(first), Some(next)) if first != next)
@@ -24766,7 +24557,6 @@ mod tests {
     mod activity_cancellation_policies;
     mod activity_lease_worker;
     mod activity_result_binding;
-    mod already_true_waits;
     mod avro_decode_limits;
     mod avro_encode_depth;
     mod avro_json;
@@ -24796,6 +24586,7 @@ mod tests {
     mod namespaces;
     mod nexus;
     mod observation_side_effect;
+    mod older_runs;
     mod passed_before_a_cancellation;
     mod path_segments;
     mod payload_decode_recovery;
@@ -26228,7 +26019,6 @@ mod tests {
             let mut payload = json!({
                 "sequence": 1,
                 "condition_wait_id": "condition-1",
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
                 "condition_key": "ready",
                 "condition_definition_fingerprint": "sha256:ready-v1",
                 "parallel_group_path": path,
@@ -28418,6 +28208,10 @@ mod tests {
                     }),
                 ),
                 history_event(
+                    "SignalApplied",
+                    json!({"signal_id": "signal-original", "signal_name": "changed"}),
+                ),
+                history_event(
                     "UpdateApplied",
                     json!({
                         "update_id": "update-original", "update_name": "inspect", "arguments": update_envelope.clone(),
@@ -28481,7 +28275,7 @@ mod tests {
             "SignalApplied",
             json!({
                 "signal_id": "signal-first", "workflow_command_id": "command-first",
-                "signal_name": "changed", "value": encode_value_envelope(&json!(7), DEFAULT_CODEC).expect("applied value"), "workflow_sequence": 1,
+                "signal_name": "changed", "workflow_sequence": 1,
             }),
         );
         let distinct = history_event(
@@ -28509,56 +28303,10 @@ mod tests {
             .expect("command identity");
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].id.as_deref(), Some("signal-first"));
-        let mut conflicting = applied;
-        conflicting.payload["value"] =
-            encode_value_envelope(&json!(8), DEFAULT_CODEC).expect("different input");
+        let mut conflicting = received.clone();
+        conflicting.payload["arguments"] =
+            encode_value_envelope(&json!([8]), DEFAULT_CODEC).expect("different input");
         assert!(history_signal_events(&[received, conflicting], None, DEFAULT_CODEC).is_err());
-    }
-
-    #[test]
-    fn committed_signal_snapshot_preserves_argument_vectors_after_application() {
-        for arguments in [
-            vec![],
-            vec![AvroValue::Array(vec![
-                AvroValue::Long(1),
-                AvroValue::Long(2),
-            ])],
-            vec![AvroValue::Bytes(vec![0, 255])],
-            vec![AvroValue::Null],
-            vec![AvroValue::Boolean(false)],
-            vec![
-                AvroValue::Long(1),
-                AvroValue::Array(vec![AvroValue::Long(2)]),
-            ],
-        ] {
-            let applied = match arguments.as_slice() {
-                [] => AvroValue::Boolean(true),
-                [value] => value.clone(),
-                values => AvroValue::Array(values.to_vec()),
-            };
-            for applied in [applied, AvroValue::Array(arguments.clone())] {
-                let events = vec![
-                    history_event(
-                        "SignalReceived",
-                        json!({
-                            "signal_id": "original", "signal_name": "changed",
-                            "arguments": encode_typed_envelope(&AvroValue::Array(arguments.clone()), DEFAULT_CODEC).expect("signal arguments"),
-                        }),
-                    ),
-                    history_event(
-                        "SignalApplied",
-                        json!({
-                            "signal_id": "original", "signal_name": "changed",
-                            "value": encode_typed_envelope(&applied, DEFAULT_CODEC).expect("application value"),
-                        }),
-                    ),
-                ];
-                let signals = history_signal_events(&events, None, DEFAULT_CODEC)
-                    .expect("canonical signal snapshot");
-                assert_eq!(signals.len(), 1);
-                assert_eq!(signals[0].avro_arguments, arguments);
-            }
-        }
     }
 
     #[tokio::test]
@@ -28767,13 +28515,17 @@ mod tests {
                     json!({"sequence": 1, "signal_name": "collision"}),
                 ),
                 history_event(
-                    "SignalApplied",
+                    "SignalReceived",
                     json!({
-                        "sequence": 1,
+                        "signal_id": "collision",
                         "signal_name": "collision",
                         "payload_codec": DEFAULT_CODEC,
-                        "value": envelope.clone(),
+                        "arguments": envelope.clone(),
                     }),
+                ),
+                history_event(
+                    "SignalApplied",
+                    json!({"sequence": 1, "signal_id": "collision", "signal_name": "collision"}),
                 ),
             ],
             DEFAULT_CODEC,
@@ -29396,11 +29148,7 @@ mod tests {
         let worker = Worker::new(client, "rust-workers");
 
         for event_type in ["SignalReceived", "SignalApplied"] {
-            for (payload_field, codec) in [
-                ("value", "json"),
-                ("input", "unknown"),
-                ("arguments", "json"),
-            ] {
+            for (payload_field, codec) in [("input", "unknown"), ("arguments", "json")] {
                 let payload = json!({
                     "signal_name": "empty",
                     payload_field: {"codec": codec, "blob": null}
@@ -30366,7 +30114,6 @@ mod tests {
                     json!({
                         "sequence": 3,
                         "condition_wait_id": "condition:3",
-                        "condition_wait_occurrence_id": "rust:condition-wait:0",
                         "condition_key": first_key,
                         "condition_definition_fingerprint": first_fingerprint,
                     }),
@@ -30376,7 +30123,6 @@ mod tests {
                     json!({
                         "sequence": 3,
                         "condition_wait_id": "condition:3",
-                        "condition_wait_occurrence_id": "rust:condition-wait:0",
                         "condition_key": first_key,
                         "condition_definition_fingerprint": first_fingerprint,
                     }),
@@ -30386,7 +30132,6 @@ mod tests {
                     json!({
                         "sequence": 4,
                         "condition_wait_id": "condition:4",
-                        "condition_wait_occurrence_id": "rust:condition-wait:1",
                         "condition_key": second_key,
                         "condition_definition_fingerprint": second_fingerprint,
                     }),
@@ -30396,7 +30141,6 @@ mod tests {
                     json!({
                         "sequence": 4,
                         "condition_wait_id": "condition:4",
-                        "condition_wait_occurrence_id": "rust:condition-wait:1",
                         "condition_key": second_key,
                         "condition_definition_fingerprint": second_fingerprint,
                     }),
@@ -30458,7 +30202,6 @@ mod tests {
                     json!({
                         "sequence": 1,
                         "condition_wait_id": "condition:1",
-                        "condition_wait_occurrence_id": "rust:condition-wait:0",
                         "condition_key": "shared",
                         "condition_definition_fingerprint": "sha256:shared",
                     }),
@@ -30468,7 +30211,6 @@ mod tests {
                     json!({
                         "sequence": 1,
                         "condition_wait_id": "condition:1",
-                        "condition_wait_occurrence_id": "rust:condition-wait:0",
                         "condition_key": "shared",
                         "condition_definition_fingerprint": "sha256:shared",
                     }),
@@ -30478,7 +30220,6 @@ mod tests {
                     json!({
                         "sequence": 2,
                         "condition_wait_id": "condition:2",
-                        "condition_wait_occurrence_id": "rust:condition-wait:1",
                         "condition_key": "shared",
                         "condition_definition_fingerprint": "sha256:shared",
                     }),
@@ -30488,7 +30229,6 @@ mod tests {
                     json!({
                         "sequence": 2,
                         "condition_wait_id": "condition:2",
-                        "condition_wait_occurrence_id": "rust:condition-wait:1",
                         "condition_key": "shared",
                         "condition_definition_fingerprint": "sha256:shared",
                     }),
@@ -30517,7 +30257,6 @@ mod tests {
             json!({
                 "sequence": 12,
                 "condition_wait_id": "condition:12",
-                "condition_wait_occurrence_id": "rust:condition-wait:0",
                 "condition_key": "approval",
                 "condition_definition_fingerprint": "sha256:approval-v1",
                 "timeout_seconds": 30,
@@ -30568,7 +30307,6 @@ mod tests {
                 json!({
                     "sequence": 12,
                     "condition_wait_id": "condition:12",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
                     "condition_key": "approval",
                 }),
             )],
@@ -30605,13 +30343,9 @@ mod tests {
             .keyword("Key", long(256) + " ")
             .is_err());
 
-        // SDK 6.16.0 sent every text without the spaces at its ends.
-        let mut trimmed = sent.clone();
-        trimmed["Text"] = json!("x");
-        trimmed["List"][0] = json!("a");
         let mut other = sent.clone();
-        other["Text"] = json!("y");
-        for (recorded, replays) in [(sent, true), (trimmed, true), (other, false)] {
+        other["Text"] = json!("x");
+        for (recorded, replays) in [(sent, true), (other, false)] {
             let event = json!({"sequence": 1, "attributes": recorded, "merged": {}});
             let ctx = workflow_context(vec![history_event("SearchAttributesUpserted", event)]);
             let replayed = ctx.upsert_search_attributes(update.clone());
@@ -30676,7 +30410,7 @@ mod tests {
                     "Attempt": 3,
                     "Escalated": false,
                     "LegacyStatus": null,
-                    "OrderStatus": "waiting",
+                    "OrderStatus": " waiting ",
                     "Regions": ["us-east", "eu-west"],
                     "UpdatedAt": "2026-08-22T04:00:00Z",
                 },
@@ -31114,58 +30848,6 @@ mod tests {
         );
     }
 
-    fn condition_opened(sequence: u64, occurrence: u64, key: &str) -> HistoryEvent {
-        history_event(
-            "ConditionWaitOpened",
-            json!({
-                "sequence": sequence,
-                "condition_wait_id": format!("condition:{sequence}"),
-                "condition_wait_occurrence_id": format!("rust:condition-wait:{occurrence}"),
-                "condition_key": key,
-                "condition_definition_fingerprint": format!("sha256:{key}-v1"),
-            }),
-        )
-    }
-
-    fn approved_condition(ctx: &WorkflowContext, key: &str) -> Pin<Box<ConditionWaitCall>> {
-        let reads = ctx.clone();
-        Box::pin(ctx.wait_condition(
-            ConditionWaitOptions::new(key, format!("sha256:{key}-v1")),
-            move || Ok(!reads.signals("approve")?.is_empty()),
-        ))
-    }
-
-    #[test]
-    fn unrecorded_condition_that_is_false_on_replay_is_nondeterministic() {
-        // History recorded a later wait, so this condition recorded nothing, yet
-        // its predicate is false now. Opening a wait would contradict history.
-        let history = vec![condition_opened(1, 1, "second")];
-        let ctx = workflow_context(history);
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let mut first = approved_condition(&ctx, "first");
-        assert!(matches!(
-            first.as_mut().poll(&mut task_context),
-            Poll::Ready(Err(Error::NonDeterministicReplay(ref failure)))
-                if failure.reason == "condition_wait_unrecorded_but_unsatisfied"
-        ));
-        assert!(ctx.take_commands().unwrap().is_empty());
-    }
-
-    #[test]
-    fn unrecorded_zero_timeout_condition_replays_as_timed_out() {
-        let history = vec![condition_opened(1, 1, "second")];
-        let ctx = workflow_context(history);
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        let mut first = Box::pin(ctx.wait_condition(
-            ConditionWaitOptions::new("first", "sha256:first-v1").timeout(Duration::ZERO),
-            || Ok(false),
-        ));
-        assert!(matches!(
-            first.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(ConditionWaitResult::TimedOut))
-        ));
-    }
-
     #[test]
     fn runtime_message_stream_transport_cannot_be_opened_as_a_user_signal() {
         let ctx = workflow_context(Vec::new());
@@ -31370,7 +31052,6 @@ mod tests {
                 json!({
                     "sequence": 1,
                     "condition_wait_id": "condition:1",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
                     "condition_key": "signal:finish",
                     "condition_definition_fingerprint": "sha256:signal-finish-v1",
                 }),
@@ -31380,7 +31061,6 @@ mod tests {
                 json!({
                     "sequence": 1,
                     "condition_wait_id": "condition:1",
-                    "condition_wait_occurrence_id": "rust:condition-wait:0",
                     "condition_key": "signal:finish",
                     "condition_definition_fingerprint": "sha256:signal-finish-v1",
                 }),
@@ -31438,12 +31118,12 @@ mod tests {
                 json!({"sequence": 1, "signal_name": "go"}),
             ),
             history_event(
+                "SignalReceived",
+                json!({"signal_id": "now", "signal_name": "go", "arguments": fixture_envelope(json!(["now"]))}),
+            ),
+            history_event(
                 "SignalApplied",
-                json!({
-                    "sequence": 1,
-                    "signal_name": "go",
-                    "value": fixture_envelope(json!(["now"])),
-                }),
+                json!({"sequence": 1, "signal_id": "now", "signal_name": "go"}),
             ),
             history_event(
                 "TimerScheduled",
@@ -31498,14 +31178,7 @@ mod tests {
                 "SignalWaitOpened",
                 json!({"sequence": 2, "signal_name": "go"}),
             ),
-            history_event(
-                "SignalApplied",
-                json!({
-                    "sequence": 2,
-                    "signal_name": "go",
-                    "value": fixture_envelope(json!([])),
-                }),
-            ),
+            history_event("SignalApplied", json!({"sequence": 2, "signal_name": "go"})),
         ];
         let reordered = workflow_context(timer_then_signal);
         let mut signal_first = Box::pin(reordered.wait_signal("go"));
@@ -31713,8 +31386,6 @@ mod tests {
                         "sequence": 1,
                         "signal_id": "finish",
                         "signal_name": "finish",
-                        "payload_codec": DEFAULT_CODEC,
-                        "value": fixture_envelope(json!([])),
                     }),
                 ),
                 history_event(
@@ -33233,9 +32904,7 @@ mod tests {
                 "payload": {
                     "sequence": 3,
                     "signal_id": "signal-3",
-                    "signal_name": "increment",
-                    "payload_codec": DEFAULT_CODEC,
-                    "value": fixture_envelope(json!([3]))
+                    "signal_name": "increment"
                 }
             }
         ]);

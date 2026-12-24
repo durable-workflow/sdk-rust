@@ -1,9 +1,8 @@
-//! sdk-rust#600: replay of the Native 3.67.0 exports of the selection pairs
+//! sdk-rust#600: replay of recorded runs with the selection pairs that
 //! Server #1808 added (`server_capabilities.selection_member_pairs`): a
-//! timer racing a child, a group of children or a condition wait, including
-//! a timer racing a receipt-ordered condition (`SelectionCandidateReady`).
-//! Rust leaves the pair check to the Server. Replay refuses a changed
-//! workflow or an edited history.
+//! timer racing a child, a group of children or a condition wait. Rust leaves
+//! the pair check to the Server. Replay refuses a changed workflow or an
+//! edited history.
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
@@ -17,7 +16,7 @@ mod support;
 
 fn fixture(pair: &str) -> Value {
     let path = format!(
-        "{}/tests/fixtures/replay-regressions/selection-pair-{pair}-native-v1.json",
+        "{}/tests/fixtures/recorded-runs/selection-pair-{pair}.json",
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -67,7 +66,7 @@ fn refused(pair: &str, edit: impl FnOnce(&mut Value)) -> String {
 }
 
 #[test]
-fn native_selection_pair_exports_replay() {
+fn recorded_selection_pairs_replay() {
     for pair in support::PAIRS {
         let fixture = fixture(pair);
         let result = replay(
@@ -84,14 +83,12 @@ fn native_selection_pair_exports_replay() {
 
 #[test]
 fn each_export_records_the_pair_it_names() {
-    for (pair, winner, candidate) in [
-        ("child-beats-timer", "child", false),
-        ("timer-beats-child", "timer", false),
-        ("group-beats-timer", "group", false),
-        ("timer-beats-condition", "timer", false),
-        ("condition-beats-timer", "condition", false),
-        ("ordered-condition-beats-timer", "condition", true),
-        ("timer-beats-ordered-condition", "timer", true),
+    for (pair, winner) in [
+        ("child-beats-timer", "child"),
+        ("timer-beats-child", "timer"),
+        ("group-beats-timer", "group"),
+        ("timer-beats-condition", "timer"),
+        ("condition-beats-timer", "condition"),
     ] {
         let fixture = fixture(pair);
         let mut export = export(&fixture);
@@ -100,19 +97,6 @@ fn each_export_records_the_pair_it_names() {
             winner,
             "{pair}"
         );
-        let candidates: Vec<_> = export["history_events"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|event| event["type"] == "SelectionCandidateReady")
-            .collect();
-        assert_eq!(candidates.len(), usize::from(candidate), "{pair}");
-        if candidate {
-            assert_eq!(
-                candidates[0]["payload"]["operation_kind"], "timer",
-                "{pair}"
-            );
-        }
     }
 }
 
@@ -130,11 +114,8 @@ fn swapped_worker(queue: &str) -> Worker {
                     json!([seconds]),
                 )
             };
-            let condition = |timeout: Option<u64>| {
-                let mut options = ConditionWaitOptions::new("approval", "sha256:approve-received");
-                if let Some(timeout) = timeout {
-                    options = options.timeout(Duration::from_secs(timeout));
-                }
+            let condition = || {
+                let options = ConditionWaitOptions::new("approval", "sha256:approve-received");
                 let reads = ctx.clone();
                 ParallelOperation::condition(options, move || {
                     Ok(!reads.signals("approve")?.is_empty())
@@ -152,15 +133,9 @@ fn swapped_worker(queue: &str) -> Worker {
                     ),
                 ],
                 "timer-beats-condition" => {
-                    vec![("approval", condition(None)), ("timer", timer(1))]
+                    vec![("approval", condition()), ("timer", timer(1))]
                 }
-                "condition-beats-timer" => {
-                    vec![("approval", condition(None)), ("timer", timer(60))]
-                }
-                "ordered-condition-beats-timer" => {
-                    vec![("approval", condition(Some(240))), ("timer", timer(4))]
-                }
-                _ => vec![("approval", condition(Some(240))), ("timer", timer(1))],
+                _ => vec![("approval", condition()), ("timer", timer(60))],
             };
             ctx.select_keyed(members).await?;
             Ok(Value::Null)

@@ -157,34 +157,23 @@ fn a_step_recorded_by_another_task_is_still_a_changed_workflow() {
 
 #[test]
 fn a_recorded_wait_returns_the_oldest_unread_signal() {
-    let given = |released: bool| {
-        let mut answer = applied(5, "b", "t3");
-        answer.payload["sequence"] = json!(1);
-        if released {
-            answer.payload["value"] = fixture_envelope(json!(["b"]));
-        }
-        vec![
-            received(1, "a"),
-            applied(2, "a", "t1"),
-            wait_opened(3, 1, "t2"),
-            received(4, "b"),
-            answer,
-        ]
-    };
-    let open = workflow_context(given(false)[..3].to_vec());
+    let mut answer = applied(5, "b", "t3");
+    answer.payload["sequence"] = json!(1);
+    let history = vec![
+        received(1, "a"),
+        applied(2, "a", "t1"),
+        wait_opened(3, 1, "t2"),
+        received(4, "b"),
+        answer,
+    ];
+    let open = workflow_context(history[..3].to_vec());
     returns(&open, "a");
     assert_eq!(records(&open), Vec::<String>::new());
 
-    let answered = workflow_context(given(false));
+    let answered = workflow_context(history);
     returns(&answered, "a");
     returns(&answered, "b");
     assert_eq!(records(&answered), ["b"]);
-
-    // SDK 6.16.0 returned the signal that Server 3.76.0 gave to the wait.
-    let released = workflow_context(given(true));
-    returns(&released, "b");
-    assert!(wait(&released).is_pending());
-    assert_eq!(records(&released), ["open_signal_wait"]);
 }
 
 #[test]

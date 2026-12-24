@@ -251,30 +251,3 @@ fn child_policies_reject_invalid_and_conflicting_history() {
         }
     }
 }
-
-/// Servers up to 3.76.0 recorded `request_cancel`, which is gone. Such a parent
-/// goes on with code that says `RequestCancellation`.
-#[test]
-fn a_recorded_request_cancel_replays_with_request_cancellation() {
-    let worker = policy_worker(
-        ParentClosePolicy::RequestCancellation,
-        CancellationPolicy::TryCancel,
-        "sequential",
-    );
-    let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
-    let mut events = scheduled_policy_history(&commands[0]);
-    events.push(policy_event(
-        "ChildRunStarted",
-        json!({"sequence": 1, "child_workflow_type": "child"}),
-    ));
-    events.push(policy_event(
-        "ChildRunCompleted",
-        json!({"sequence": 1, "result": fixture_envelope(json!("child-result"))}),
-    ));
-    for event in &mut events {
-        event.payload["parent_close_policy"] = json!("request_cancel");
-    }
-    let commands = worker.execute_workflow_task(policy_task(events)).unwrap();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["type"], "complete_workflow");
-}

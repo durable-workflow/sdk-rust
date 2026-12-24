@@ -407,7 +407,7 @@ mod wait_receipts {
 
     fn fixture(name: &str) -> Vec<HistoryEvent> {
         let path = format!(
-            "{}/tests/fixtures/replay-regressions/cancellation-scope-wait-{name}-native-v1.json",
+            "{}/tests/fixtures/recorded-runs/cancellation-scope-wait-{name}.json",
             env!("CARGO_MANIFEST_DIR")
         );
         let fixture: Value = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
@@ -448,7 +448,6 @@ mod wait_receipts {
             ("signal", vec![true]),
             ("condition", vec![true]),
             ("resolved", vec![false, false]),
-            ("kept", vec![false]),
             ("selected", vec![false, true]),
         ] {
             let history = fixture(name);

@@ -98,17 +98,6 @@ impl WorkflowState {
             .is_some_and(|(context, _)| self.shield_holds(context))
     }
 
-    /// Whether a shield holds back the cancellation that history records as
-    /// delivered at `sequence`.
-    pub(super) fn shield_holds_delivery_at(&self, sequence: u64) -> bool {
-        self.scope_delivery
-            .as_ref()
-            .and_then(|replay| replay.canonical.deliveries.get(&sequence))
-            .map_or(self.cancellation_shield_depth > 0, |delivered| {
-                self.shield_holds(&delivered.context)
-            })
-    }
-
     /// Whether the workflow received the cancellation of `scope`.
     fn scope_delivered(&self, scope: &str) -> bool {
         scope != "root"

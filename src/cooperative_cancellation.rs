@@ -1042,8 +1042,6 @@ impl CancellationHistory {
         if state.request.is_none() {
             return Ok(state);
         }
-        let mut condition_occurrences = BTreeMap::new();
-        let mut last_openings = BTreeMap::new();
         for event in &events[..state.request_index] {
             if matches!(
                 event.event_type.as_str(),
@@ -1071,19 +1069,6 @@ impl CancellationHistory {
             else {
                 continue;
             };
-            // Delete this in the first release after the one for Server 3.77.0:
-            // a group's condition that opened again is one member.
-            if event.event_type == "ConditionWaitOpened"
-                && (event.payload["parallel_group_id"].is_string()
-                    || event.payload["parallel_group_path"]
-                        .as_array()
-                        .is_some_and(|path| !path.is_empty()))
-            {
-                if let Some(occurrence) = event.payload["condition_wait_occurrence_id"].as_str() {
-                    let authored = *condition_occurrences.entry(occurrence).or_insert(sequence);
-                    last_openings.insert(authored, sequence);
-                }
-            }
             if matches!(
                 event.event_type.as_str(),
                 "ActivityCompleted"
@@ -1130,14 +1115,6 @@ impl CancellationHistory {
                         .as_u64()
                         .zip(event.payload["selection_group_size"].as_u64()),
                 );
-            }
-        }
-        for (member, last) in last_openings {
-            if state.passed_since_request.contains(&last) {
-                state.passed_since_request.insert(member);
-            }
-            if !state.resolved_before_request.contains(&last) {
-                state.resolved_before_request.remove(&member);
             }
         }
         if let Some(delivery) = &state.delivery {
@@ -1226,12 +1203,6 @@ impl WorkflowState {
         }
         let (base, span) = delivery.range();
         if !self.cancellation_history.eligible(base, span) {
-            return Ok(false);
-        }
-        // An awaited handle belongs to a race that the workflow has passed.
-        if delivery.call_kind != CancellationCallKind::SelectionHandle
-            && earlier_histories::went_on(self, base, span)
-        {
             return Ok(false);
         }
         let payload = json!({

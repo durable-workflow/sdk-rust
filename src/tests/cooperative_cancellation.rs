@@ -1145,7 +1145,7 @@ fn pending_scalar_event(kind: &str) -> HistoryEvent {
         "condition" => event(
             "ConditionWaitOpened",
             json!({"sequence":1,"condition_wait_id":"condition-1",
-            "condition_wait_occurrence_id":"rust:condition-wait:0","condition_key":"ready","condition_definition_fingerprint":"sha256:ready"}),
+            "condition_key":"ready","condition_definition_fingerprint":"sha256:ready"}),
         ),
         _ => unreachable!(),
     }
@@ -1522,38 +1522,6 @@ fn cooperative_intent_rejects_changed_later_leaf_details_before_exporting_delive
 }
 
 #[test]
-fn cooperative_intent_uses_the_pending_physical_condition_reopen() {
-    let payload = |sequence| {
-        json!({"sequence":sequence,"condition_wait_id":format!("condition:{sequence}"),
-        "condition_wait_occurrence_id":"rust:condition-wait:0","condition_key":"ready",
-        "condition_definition_fingerprint":"sha256:ready"})
-    };
-    let mut worker = cancellation_worker();
-    worker.register_workflow("cancel", |ctx, _input| async move {
-        ctx.wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
-            panic!("delivery proposal must suspend before reevaluating the predicate")
-        })
-        .await?;
-        Ok(Value::Null)
-    });
-    let decision = worker
-        .execute_workflow_task_decision_with_cancellation(
-            intent_task(vec![
-                event("ConditionWaitOpened", payload(1)),
-                event("ConditionWaitSatisfied", payload(1)),
-                event("ConditionWaitOpened", payload(2)),
-                canonical_request(),
-            ]),
-            Some(&original_observation()),
-        )
-        .unwrap();
-    assert!(decision.commands.is_empty());
-    let delivery = decision.cancellation_delivery.unwrap();
-    assert_eq!(delivery.call_kind, CancellationCallKind::Condition);
-    assert_eq!(delivery.sequence, 2);
-}
-
-#[test]
 fn cooperative_intent_keeps_explicit_shielded_cleanup_pending_without_delivery() {
     let mut worker = cancellation_worker();
     worker.register_workflow("cancel", |ctx, _input| async move {
@@ -1760,7 +1728,6 @@ fn cooperative_parallel_validates_recorded_timer_signal_and_condition_leaves() {
             })
             .collect::<Vec<_>>();
         events[2].payload["delay_seconds"] = json!(if changed == 1 { 500 } else { 5 });
-        events[4].payload["condition_wait_occurrence_id"] = json!("rust:condition-wait:0");
         events[4].payload["condition_key"] = json!("ready");
         events[4].payload["condition_definition_fingerprint"] = json!(if changed == 2 {
             "changed"
@@ -2105,114 +2072,16 @@ fn cooperative_replay_saga_schedules_cleanup_once_after_committed_delivery() {
 }
 
 #[test]
-fn cooperative_replay_consumes_reopened_condition_once_at_its_physical_delivery() {
+fn cooperative_replay_keeps_adjacent_condition_occurrences_and_cleanup_scopes_separate() {
     let payload = |sequence| {
         json!({"sequence":sequence,"condition_wait_id":format!("condition:{sequence}"),
-        "condition_wait_occurrence_id":"rust:condition-wait:0", "condition_key":"ready",
-        "condition_definition_fingerprint":"sha256:ready"})
-    };
-    let events = vec![
-        event("ConditionWaitOpened", payload(1)),
-        event("ConditionWaitSatisfied", payload(1)),
-        event("ConditionWaitOpened", payload(2)),
-        canonical_request(),
-        canonical_delivery(2, "condition"),
-    ];
-    for _cold_restart in 0..2 {
-        let ctx = workflow_context(events.clone());
-        let mut wait = Box::pin(
-            ctx.wait_condition(ConditionWaitOptions::new("ready", "sha256:ready"), || {
-                Ok(false)
-            }),
-        );
-        let mut cx = TaskContext::from_waker(noop_waker_ref());
-        let Poll::Ready(Err(Error::CooperativeCancellationRequested(cancellation))) =
-            wait.as_mut().poll(&mut cx)
-        else {
-            panic!("reopened condition must receive canonical cancellation")
-        };
-        assert_eq!(cancellation.delivery.sequence, 2);
-        ctx.ensure_history_consumed().unwrap();
-        assert!(ctx.take_commands().unwrap().is_empty());
-    }
-}
-
-fn cancelled_reopened_group_history() -> Vec<HistoryEvent> {
-    let fixture: Value = serde_json::from_str(include_str!(
-        "../../tests/fixtures/replay-regressions/cooperative-grouped-condition-reopen.json"
-    ))
-    .unwrap();
-    let mut events: Vec<HistoryEvent> = serde_json::from_value(fixture["history"].clone()).unwrap();
-    for event in &mut events {
-        if matches!(
-            event.event_type.as_str(),
-            "CooperativeCancellationRequested" | "CooperativeCancellationDelivered"
-        ) {
-            event.payload["workflow_run_id"] = json!("run");
-        }
-    }
-    events
-}
-
-#[test]
-fn cooperative_group_delivery_consumes_pending_physical_condition_without_reopening() {
-    for reopens in 1..=2 {
-        let mut events = cancelled_reopened_group_history();
-        if reopens == 2 {
-            let mut satisfied = events[3].clone();
-            satisfied.event_type = "ConditionWaitSatisfied".into();
-            let mut reopened = events[3].clone();
-            reopened.payload["sequence"] = json!(4);
-            reopened.payload["condition_wait_id"] = json!("condition-4");
-            events.splice(4..4, [satisfied, reopened]);
-        }
-        let ctx = workflow_context(events);
-        let mut call = Box::pin(ctx.parallel(vec![
-            ParallelOperation::timer(Duration::from_secs(300)),
-            ParallelOperation::condition(
-                ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1"),
-                || panic!("canonical cancellation must not reevaluate or reopen the condition"),
-            ),
-        ]));
-        let mut cx = TaskContext::from_waker(noop_waker_ref());
-        assert!(matches!(
-            call.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::CooperativeCancellationRequested(_)))
-        ));
-        ctx.ensure_history_consumed().unwrap();
-        assert!(ctx.take_commands().unwrap().is_empty());
-    }
-}
-
-#[test]
-fn cooperative_group_eligibility_uses_the_latest_physical_condition_result() {
-    for latest_satisfied in [false, true] {
-        let mut events = cancelled_reopened_group_history();
-        events.pop();
-        let mut fired = events[0].clone();
-        fired.event_type = "TimerFired".into();
-        events.insert(4, fired);
-        if latest_satisfied {
-            let mut satisfied = events[3].clone();
-            satisfied.event_type = "ConditionWaitSatisfied".into();
-            events.insert(5, satisfied);
-        }
-        let cancellation = history(&events).unwrap();
-        assert_eq!(cancellation.eligible(1, 2), !latest_satisfied);
-    }
-}
-
-#[test]
-fn cooperative_replay_keeps_adjacent_condition_occurrences_and_cleanup_scopes_separate() {
-    let payload = |sequence, occurrence| {
-        json!({"sequence":sequence,"condition_wait_id":format!("condition:{sequence}"),
-        "condition_wait_occurrence_id":format!("rust:condition-wait:{occurrence}"), "condition_key":"ready",
+        "condition_key":"ready",
         "condition_definition_fingerprint":"sha256:ready"})
     };
     let ctx = workflow_context(vec![
-        event("ConditionWaitOpened", payload(1, 0)),
-        event("ConditionWaitSatisfied", payload(1, 0)),
-        event("ConditionWaitOpened", payload(2, 1)),
+        event("ConditionWaitOpened", payload(1)),
+        event("ConditionWaitSatisfied", payload(1)),
+        event("ConditionWaitOpened", payload(2)),
         canonical_request(),
         canonical_delivery(2, "condition"),
     ]);

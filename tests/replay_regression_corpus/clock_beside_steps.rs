@@ -42,5 +42,5 @@ pub(super) fn worker(client: Client, queue: &str) -> Worker {
 }
 
 pub(super) fn execute(fixture: &Value) -> std::result::Result<Value, String> {
-    signal_clock::replay_recording(fixture, worker)
+    recording::replay_recording(fixture, worker)
 }
