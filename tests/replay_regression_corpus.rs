@@ -72,6 +72,8 @@ mod error_text;
 mod loser_then_cancelled;
 #[path = "replay_regression_corpus/recording.rs"]
 mod recording;
+#[path = "replay_regression_corpus/refused_at_once.rs"]
+mod refused_at_once;
 
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
@@ -661,6 +663,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == loser_then_cancelled::WORKFLOW_TYPE {
         return loser_then_cancelled::execute(fixture);
+    }
+    if workflow_type == refused_at_once::WORKFLOW_TYPE {
+        return refused_at_once::execute(fixture);
     }
     if workflow_type == clock_beside_steps::WORKFLOW_TYPE {
         return clock_beside_steps::execute(fixture);

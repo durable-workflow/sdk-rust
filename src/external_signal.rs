@@ -322,6 +322,8 @@ fn resolution_result(
 fn validate_signal_name(signal_name: &str) -> Result<()> {
     let refusal = if signal_name.trim().is_empty() {
         Some("must not be empty or blank")
+    } else if signal_name.trim() != signal_name {
+        Some("must not have spaces at its ends")
     } else if signal_name.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
         Some("must not contain control characters")
     } else if signal_name.len() > MAX_SIGNAL_NAME_BYTES {
@@ -344,6 +346,11 @@ fn validate(workflow_id: &str, signal_name: &str, run_id: Option<&str>) -> Resul
         return Err(Error::InvalidExternalSignal(format!(
             "workflow_id must be 1 to {MAX_WORKFLOW_ID_CHARS} characters"
         )));
+    }
+    if workflow_id.trim() != workflow_id {
+        return Err(Error::InvalidExternalSignal(
+            "workflow_id must not have spaces at its ends".to_string(),
+        ));
     }
     validate_signal_name(signal_name)?;
     if run_id.is_some_and(str::is_empty) {
@@ -458,6 +465,8 @@ impl Future for ExternalSignalCall {
             Some(Err(error)) => return Poll::Ready(Err(error)),
             None => AvroValue::Array(Vec::new()),
         };
+        // Before the history, so that a workflow that goes on replays.
+        validate(&self.workflow_id, &self.signal_name, self.run_id.as_deref())?;
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
@@ -524,9 +533,6 @@ impl Future for ExternalSignalCall {
             return Poll::Pending;
         }
 
-        if let Err(error) = validate(&self.workflow_id, &self.signal_name, self.run_id.as_deref()) {
-            return Poll::Ready(Err(error));
-        }
         if state.end_at_uncovered_step(UncoveredStep::ExternalSignal) {
             return Poll::Pending;
         }

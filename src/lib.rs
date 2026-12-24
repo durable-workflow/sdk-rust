@@ -262,6 +262,18 @@ fn validate_user_signal_name(signal_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// The Server records a name without the spaces at its ends, so a replay would
+/// find another one, and it refuses an empty name.
+fn validate_name(field: &'static str, name: &str) -> Result<()> {
+    if name.is_empty() || name.trim() != name {
+        return Err(Error::InvalidName {
+            field,
+            name: name.to_owned(),
+        });
+    }
+    Ok(())
+}
+
 const REQUEST_ID_CONFLICT_REASON: &str = "request_id_conflict";
 const REQUEST_ID_AMBIGUOUS_REASON: &str = "request_id_ambiguous";
 const MAX_REQUEST_ID_CHARACTERS: usize = 255;
@@ -434,6 +446,11 @@ pub enum Error {
     /// SDK 6.17.0 can finish it.
     #[error("this run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. Your workflow's code isn't the reason. Let the run end with a worker on SDK 6.17.0, or continue it as new there, and update the SDK afterwards")]
     RunFromAnOlderRelease,
+    /// A name that a Server can't record as it is: it is empty or has spaces at
+    /// its ends. `field` says which one, for example "activity type". Nothing
+    /// was sent.
+    #[error("invalid {field} {name:?}: it must not be empty or have spaces at its ends")]
+    InvalidName { field: &'static str, name: String },
     /// The request failed before the Server's answer was read.
     #[error("transport error: {0}")]
     Transport(#[source] TransportError),
@@ -1944,10 +1961,10 @@ impl ContinueAsNewOptions {
             ("workflow_type", self.workflow_type.as_deref()),
             ("task_queue", self.task_queue.as_deref()),
         ] {
-            if value.is_some_and(|value| value.trim().is_empty()) {
+            if value.is_some_and(|value| value.is_empty() || value.trim() != value) {
                 return Err(ContinueAsNewOptionsError {
                     field,
-                    message: format!("{field} must not be empty"),
+                    message: format!("{field} must not be empty or have spaces at its ends"),
                 });
             }
         }
@@ -4834,6 +4851,7 @@ impl Client {
         duplicate_policy: Option<OpenRunPolicy>,
         input: T,
     ) -> Result<(WorkflowHandle, Value)> {
+        validate_name("workflow type", workflow_type)?;
         options.validate()?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let input_envelope = self.encode_client_payload(&input, Boundary::WorkflowInput)?;
@@ -15746,7 +15764,7 @@ impl WorkflowContext {
             ));
         }
         let stream_name = stream_name.into();
-        if stream_name.is_empty() {
+        if stream_name.trim().is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
             ));
@@ -15818,7 +15836,7 @@ impl WorkflowContext {
         retention_seconds: Option<u64>,
     ) -> Result<()> {
         let error_reason = error_reason.into();
-        if error_reason.is_empty() {
+        if error_reason.trim().is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_error_invalid: error reason must not be empty".to_string(),
             ));
@@ -15832,7 +15850,7 @@ impl WorkflowContext {
         error_reason: Option<String>,
         retention_seconds: Option<u64>,
     ) -> Result<()> {
-        if stream_name.is_empty() {
+        if stream_name.trim().is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
             ));
@@ -15980,15 +15998,7 @@ impl WorkflowContext {
         staged: bool,
     ) -> Result<i32> {
         let change_id = change_id.into();
-        if change_id.trim().is_empty() {
-            return Err(Error::NonDeterministicReplay(ReplayFailure::new(
-                "version_change_id_invalid",
-                None,
-                Some("non-empty change ID".to_string()),
-                Some(change_id),
-                "version markers require a stable non-empty change ID",
-            )));
-        }
+        validate_name("change ID", &change_id)?;
         if min_supported > max_supported {
             return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                 "version_range_invalid",
@@ -17983,8 +17993,12 @@ fn validate_parallel_operations(
         member_path.push(index);
         match operation {
             ParallelOperation::Activity {
-                options, arguments, ..
+                activity_type,
+                options,
+                arguments,
+                ..
             } => {
+                validate_name("activity type", activity_type)?;
                 options.validate().map_err(Error::InvalidActivityOptions)?;
                 if let Err(error) = arguments {
                     return Err(Error::InvalidParallelGroup(ParallelGroupError {
@@ -17995,9 +18009,12 @@ fn validate_parallel_operations(
                 }
             }
             ParallelOperation::ChildWorkflow {
-                options, arguments, ..
+                workflow_type,
+                options,
+                arguments,
             } => {
-                validate_parallel_child_options(options)?;
+                validate_name("child workflow type", workflow_type)?;
+                validate_child_options(options)?;
                 if let Err(error) = arguments {
                     return Err(Error::InvalidParallelGroup(ParallelGroupError {
                         reason: "arguments_invalid",
@@ -18021,6 +18038,7 @@ fn validate_parallel_operations(
                         message: "signal wait name must not be empty".to_string(),
                     }));
                 }
+                validate_name("signal name", signal_name)?;
             }
             ParallelOperation::Condition { options, .. } => {
                 options.validate()?;
@@ -18069,7 +18087,8 @@ fn validate_child_timeout_cleanup(options: &ChildWorkflowOptions) -> Result<()> 
     .map_err(Error::InvalidChildWorkflowOptions)
 }
 
-fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()> {
+/// What no Server accepts, whatever the history says.
+fn validate_child_options(options: &ChildWorkflowOptions) -> Result<()> {
     validate_child_workflow_id(options.workflow_id.as_deref())?;
     if options.task_queue.trim().is_empty() {
         return Err(Error::InvalidChildWorkflowOptions(
@@ -18089,14 +18108,20 @@ fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()>
             )));
         }
     }
-    if options
-        .retry_policy
-        .as_ref()
-        .is_some_and(|policy| policy.max_attempts == Some(0))
-    {
-        return Err(Error::InvalidChildWorkflowOptions(
-            "retry_policy.max_attempts must be at least 1".to_string(),
-        ));
+    if let Some(policy) = &options.retry_policy {
+        if policy.max_attempts == Some(0) {
+            return Err(Error::InvalidChildWorkflowOptions(
+                "retry_policy.max_attempts must be at least 1".to_string(),
+            ));
+        }
+        if policy.max_attempts.is_none()
+            && policy.backoff_seconds.is_empty()
+            && policy.non_retryable_error_types.is_empty()
+        {
+            return Err(Error::InvalidChildWorkflowOptions(
+                "retry_policy must configure at least one field".to_string(),
+            ));
+        }
     }
     validate_child_timeout_cleanup(options)
 }
@@ -20358,6 +20383,10 @@ impl ActivityCall {
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(AvroValue, Option<u64>)>> {
         if !self.scheduled {
+            validate_name("activity type", &self.activity_type)?;
+            if let Some(Err(_)) = &self.args {
+                return Poll::Ready(self.args.take().expect("an error").map(|_| unreachable!()));
+            }
             self.ctx.leave_cancelled_scope();
         }
         let ctx = self.ctx.clone();
@@ -21380,6 +21409,11 @@ impl ChildWorkflowCall {
                 .poll_started_call(self.pending_sequence, CancellationCallKind::Child);
         }
         if !self.scheduled {
+            validate_name("child workflow type", &self.workflow_type)?;
+            validate_child_options(&self.options)?;
+            if let Some(Err(_)) = &self.args {
+                return Poll::Ready(self.args.take().expect("an error").map(|_| unreachable!()));
+            }
             self.ctx.leave_cancelled_scope();
         }
 
@@ -21480,31 +21514,6 @@ impl ChildWorkflowCall {
         }
 
         if !self.scheduled {
-            if self.options.task_queue.trim().is_empty() {
-                return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(
-                    "task_queue must not be empty".to_string(),
-                )));
-            }
-            if let Err(error) = validate_child_workflow_id(self.options.workflow_id.as_deref()) {
-                return Poll::Ready(Err(error));
-            }
-            for (name, value) in [
-                (
-                    "execution_timeout_seconds",
-                    self.options.execution_timeout_seconds,
-                ),
-                ("run_timeout_seconds", self.options.run_timeout_seconds),
-            ] {
-                if value == Some(0) {
-                    return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(format!(
-                        "{name} must be at least 1"
-                    ))));
-                }
-            }
-            if let Err(error) = validate_child_timeout_cleanup(&self.options) {
-                return Poll::Ready(Err(error));
-            }
-
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
                 Err(error) => return Poll::Ready(Err(error)),
@@ -21535,11 +21544,6 @@ impl ChildWorkflowCall {
             if let Some(policy) = &self.options.retry_policy {
                 let mut retry_policy = serde_json::Map::new();
                 if let Some(max_attempts) = policy.max_attempts {
-                    if max_attempts == 0 {
-                        return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(
-                            "retry_policy.max_attempts must be at least 1".to_string(),
-                        )));
-                    }
                     retry_policy.insert("max_attempts".to_string(), json!(max_attempts));
                 }
                 if !policy.backoff_seconds.is_empty() {
@@ -21551,11 +21555,6 @@ impl ChildWorkflowCall {
                         "non_retryable_error_types".to_string(),
                         json!(policy.non_retryable_error_types),
                     );
-                }
-                if retry_policy.is_empty() {
-                    return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(
-                        "retry_policy must configure at least one field".to_string(),
-                    )));
                 }
                 object.insert("retry_policy".to_string(), Value::Object(retry_policy));
             }
@@ -21695,6 +21694,7 @@ impl SignalCall {
             self.ctx.leave_cancelled_scope();
         }
         if !self.runtime_reserved_allowed {
+            validate_name("signal name", &self.signal_name)?;
             if let Err(error) = validate_user_signal_name(&self.signal_name) {
                 return Poll::Ready(Err(error));
             }
@@ -24598,6 +24598,7 @@ mod tests {
     mod protected_steps;
     mod query_failed_run;
     mod query_unfinished_steps;
+    mod refused_at_once;
     mod refused_registration;
     mod replayed_query_scopes;
     mod run_closed_settlement;
@@ -32233,9 +32234,7 @@ mod tests {
             assert!(message.contains("workflow_id"), "{message}");
             assert!(ctx.take_commands().expect("commands").is_empty());
             assert!(matches!(
-                validate_parallel_child_options(
-                    &ChildWorkflowOptions::new("orders").workflow_id(invalid)
-                ),
+                validate_child_options(&ChildWorkflowOptions::new("orders").workflow_id(invalid)),
                 Err(Error::InvalidChildWorkflowOptions(_))
             ));
         }

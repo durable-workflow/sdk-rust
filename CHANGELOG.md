@@ -30,6 +30,24 @@ The run stays open in each case. Start a worker on 6.17.0 again, and it goes on 
 points applies to its run, or if the file has an empty map or a map with the keys `0`, `1` and so on.
 The latter gives "portable history checksum verification failed".
 
+### Changed
+
+- **A name that no Server accepts fails the run at once, and the error names the field.** Until now, the
+  worker repeated the same task without an end. It is a name that is empty or has a space at an end:
+  the type of an activity, a child workflow or a started workflow, a change ID, a signal that the
+  workflow waits for or sends to another workflow, that workflow's ID, and the endpoint, service and
+  operation of a service call. A child workflow's time limit of 0 or 0 attempts, a workflow stream
+  whose name or error reason is only spaces, and a new type or queue with such a space in
+  `continue_as_new` are refused in the same way.
+
+  ```text
+  invalid activity type " work": it must not be empty or have spaces at its ends
+  ```
+
+  A workflow can catch the error and go on. The new error is `Error::InvalidName`. An empty change ID
+  was `NonDeterministicReplay` with the reason `version_change_id_invalid` before.
+- `Client::start_workflow` and the other starts refuse such a workflow type and send nothing.
+
 ### Fixed
 
 - **A cancellation scope didn't open, and the run stood still, without a word in the worker's log.**

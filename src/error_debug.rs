@@ -31,6 +31,7 @@ impl fmt::Debug for Error {
             UnsupportedStagedWorkflowPatch { change_id, recorded_version };
             UnsupportedSdkBehaviorFlag { flag_id, turn_sequence };
             RunFromAnOlderRelease;
+            InvalidName { field, name };
             Transport(a);
             InvalidBaseUrl;
             InvalidStaticCredential { option };

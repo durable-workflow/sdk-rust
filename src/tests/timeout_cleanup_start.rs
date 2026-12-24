@@ -351,7 +351,7 @@ fn a_child_allowance_outside_its_own_timeouts_is_refused_before_sending() {
             "{error:?}"
         );
         assert!(ctx.take_commands().expect("commands").is_empty());
-        let error = validate_parallel_child_options(&options).expect_err("parallel member");
+        let error = validate_child_options(&options).expect_err("parallel member");
         assert!(
             matches!(&error, Error::InvalidChildWorkflowOptions(text) if text.contains(message)),
             "{error:?}"

@@ -9,7 +9,7 @@ use serde_json::{json, Value};
 
 use super::{
     cancelled_scope::UncoveredStep, command_mismatch, decode_wire_avro_value,
-    encode_typed_envelope, invalid_recorded_history, payload_string, AvroValue,
+    encode_typed_envelope, invalid_recorded_history, payload_string, validate_name, AvroValue,
     CancellationCallKind, Error, HistoryEvent, RecordedCommand, Result, WorkflowContext,
     WorkflowIdentity,
 };
@@ -464,6 +464,26 @@ impl Future for NexusServiceCall {
         if self.suspended {
             return Poll::Pending;
         }
+        // Before the history, so that a workflow that goes on replays.
+        validate_name("service endpoint", &self.endpoint_name)?;
+        validate_name("service name", &self.service_name)?;
+        validate_name("service operation", &self.operation_name)?;
+        for (field, value) in [
+            ("target namespace", &self.options.target_namespace),
+            ("service idempotency key", &self.options.idempotency_key),
+        ] {
+            if let Some(value) = value {
+                validate_name(field, value)?;
+            }
+        }
+        if let Some(Err(_)) = &self.arguments {
+            return Poll::Ready(
+                self.arguments
+                    .take()
+                    .expect("an error")
+                    .map(|_| unreachable!()),
+            );
+        }
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
@@ -541,28 +561,6 @@ impl Future for NexusServiceCall {
             state.observation_pending = true;
             self.suspended = true;
             return Poll::Pending;
-        }
-        if [
-            self.endpoint_name.as_str(),
-            self.service_name.as_str(),
-            self.operation_name.as_str(),
-        ]
-        .iter()
-        .any(|name| name.trim().is_empty())
-            || self
-                .options
-                .target_namespace
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-            || self
-                .options
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-        {
-            return Poll::Ready(Err(Error::WorkerLoop(
-                "Nexus service identity must be non-empty".into(),
-            )));
         }
         if self.options.completion_wait() {
             match state.prepare_scalar_cancellation(
