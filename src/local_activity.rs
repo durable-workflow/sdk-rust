@@ -318,19 +318,54 @@ struct LocalClaim<'a> {
 
 impl LocalClaim<'_> {
     /// Renews the claim, and takes note of a cancellation request.
-    async fn is_active(&self) -> bool {
+    async fn renew(&self) -> Result<()> {
+        let client = &self.worker.client;
+        let lease_over = async {
+            match client.workflow_lease_end() {
+                Some(end) => tokio::time::sleep_until(end).await,
+                None => std::future::pending().await,
+            }
+        };
         let renewed = tokio::select! {
             biased;
-            () = self.worker.local_worker_stopped() => return false,
-            renewed = self.worker.client.heartbeat_workflow_task(self.task, None) => renewed,
+            () = self.worker.local_worker_stopped() => {
+                return Err(Error::WorkerLoop("the worker stops".into()));
+            }
+            renewed = client.heartbeat_workflow_task(self.task, None) => renewed?,
+            () = lease_over => return Err(Error::Timeout),
         };
-        let Ok(renewed) = renewed else { return false };
         if self.listens && renewed.cancellation_request.is_some() {
             if let Ok(mut request) = self.request.lock() {
                 *request = renewed.cancellation_request;
             }
         }
+        Ok(())
+    }
+
+    /// Whether the claim still counts, by the Server's word. Without an answer
+    /// it asks again until the lease is over.
+    async fn is_active(&self) -> bool {
+        let mut tries = 0;
+        while let Err(error) = self.renew().await {
+            let client = &self.worker.client;
+            if !client
+                .try_workflow_task_again(&error, "heartbeat", &mut tries)
+                .await
+            {
+                return false;
+            }
+        }
         true
+    }
+
+    /// Renews the claim while a local activity runs. Without an answer the
+    /// claim counts until the lease is over: nobody else gets the task before.
+    async fn is_held(&self) -> bool {
+        let client = &self.worker.client;
+        match self.renew().await {
+            Ok(()) => true,
+            Err(error) => client.outlasts(&error) && client.workflow_lease_end().is_some(),
+        }
     }
 
     fn cancellation_requested(&self) -> bool {
@@ -561,13 +596,23 @@ impl Worker {
         wire: &mut Value,
         messages: &[(usize, crate::failure_reporting::LocalText)],
     ) -> Result<bool> {
-        match self
-            .externalize_local_command(task, context, index, wire, messages)
-            .await
-        {
-            Ok(()) => Ok(true),
-            Err(error @ Error::FailureReporting(_)) => Err(error),
-            Err(_) => Ok(false),
+        let mut tries = 0;
+        loop {
+            let error = match self
+                .externalize_local_command(task, context, index, wire, messages)
+                .await
+            {
+                Ok(()) => return Ok(true),
+                Err(error @ Error::FailureReporting(_)) => return Err(error),
+                Err(error) => error,
+            };
+            if !self
+                .client
+                .try_workflow_task_again(&error, "external payload", &mut tries)
+                .await
+            {
+                return Ok(false);
+            }
         }
     }
 
@@ -715,24 +760,18 @@ impl Worker {
                         }
                         break result.map_err(|error| local_error(error, failure_details_limit));
                     }
-                    _ = tokio::time::sleep(LEASE_RENEWAL_INTERVAL) => {
-                        tokio::select! {
-                            biased;
-                            _ = &mut timeout => {
-                                if timeout_kind == "heartbeat" && heartbeat_extended(&reports, request.options.heartbeat_timeout)? { continue; }
-                                break Err(LocalAttemptFailure::timeout(timeout_kind));
-                            },
-                            active = claim.is_active() => {
-                                if !active {
-                                    return Ok(LocalOutcome::ClaimLost);
-                                }
-                                if claim.cancels(request) {
-                                    if self.drop_cancelled_activities {
-                                        return Ok(LocalOutcome::Cancelled);
-                                    }
-                                    reports.lock().map_err(|_| Error::WorkflowStatePoisoned)?.cancelled = true;
-                                }
+                    held = async {
+                        tokio::time::sleep(LEASE_RENEWAL_INTERVAL).await;
+                        claim.is_held().await
+                    } => {
+                        if !held {
+                            return Ok(LocalOutcome::ClaimLost);
+                        }
+                        if claim.cancels(request) {
+                            if self.drop_cancelled_activities {
+                                return Ok(LocalOutcome::Cancelled);
                             }
+                            reports.lock().map_err(|_| Error::WorkflowStatePoisoned)?.cancelled = true;
                         }
                     }
                 }

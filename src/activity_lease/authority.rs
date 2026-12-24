@@ -81,7 +81,7 @@ impl State {
             .business_until
             .into_iter()
             .chain(self.heartbeat_until)
-            .chain(self.session.as_ref().map(session::Session::bound))
+            .chain(self.session.as_ref().and_then(session::Session::bound))
             .fold(self.lease_until, Clock::min);
         bound
             .checked_duration_since(Clock::now())
@@ -672,6 +672,15 @@ impl Authority {
         Ok(())
     }
 
+    fn closed_its_session(&self) -> bool {
+        self.state.lock().is_ok_and(|state| {
+            state
+                .session
+                .as_ref()
+                .is_some_and(session::Session::closed_here)
+        })
+    }
+
     /// Ask the Server to extend this claim once. `Ok(false)` reports a
     /// transient failure: the claim stays valid under its last acknowledged
     /// grant and the caller retries within that window.
@@ -729,6 +738,14 @@ impl Authority {
             Ok(value) => value,
             Err(Error::ActivityTaskRejected(refusal)) if refusal.cancel_requested => {
                 return Err(self.cancel());
+            }
+            Err(Error::ActivityTaskRejected(refusal)) if self.closed_its_session() => {
+                self.remaining()?;
+                *self
+                    .last_failure
+                    .lock()
+                    .map_err(|_| lost("claim state poisoned"))? = Some(refusal.reason);
+                return Ok(false);
             }
             Err(error) => return Err(self.invalidate(&error.to_string())),
         };

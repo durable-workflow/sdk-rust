@@ -62,6 +62,7 @@ pub struct WorkflowTaskHeartbeat {
 pub struct CooperativeWorkflowTask {
     task: WorkflowTask,
     times: replay_clock::TaskTimes,
+    lease: Option<workflow_lease::WorkflowLease>,
     cancellation_request: Option<CancellationRequest>,
     sticky_snapshot: Option<sticky_worker::StickySnapshot>,
     verified_payloads: runtime_payloads::VerifiedPayloads,
@@ -137,22 +138,7 @@ impl<'a> ScopePrefix<'a> {
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
         );
-        let receipt = tokio::time::timeout(CONTROL_BUDGET, async {
-            let send = || {
-                client.request_json::<Value, _>(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker("1.20"),
-                    Some(&body),
-                )
-            };
-            match send().await {
-                Err(error) if worker_operation_is_retryable(&error) => send().await,
-                result => result,
-            }
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
+        let receipt = client.checkpoint_turn(&path, "1.20", &body).await?;
         if receipt["checkpointed"] != true
             || receipt["duplicate"].as_bool().is_none()
             || receipt.get("reason") != Some(&Value::Null)
@@ -311,19 +297,10 @@ impl<'a> StagedScopePrefix<'a> {
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
         );
+        let receipt = client
+            .checkpoint_turn(&path, tracked_history::WORKER_PROTOCOL, &body)
+            .await?;
         tokio::time::timeout(CONTROL_BUDGET, async {
-            let send = || {
-                client.request_json::<Value, _>(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL),
-                    Some(&body),
-                )
-            };
-            let receipt = match send().await {
-                Err(error) if worker_operation_is_retryable(&error) => send().await?,
-                result => result?,
-            };
             if receipt["checkpointed"] != true
                 || receipt["duplicate"].as_bool().is_none()
                 || receipt.get("reason") != Some(&Value::Null)
@@ -1817,9 +1794,12 @@ impl Client {
         )
         .await
         .map_err(|_| Error::Timeout)??;
+        let lease = workflow_lease::WorkflowLease::read(&value);
+        let mut leased = self.clone();
+        leased.workflow_lease.clone_from(&lease);
         let hydration =
             workflow_hydration::HydrationClaim::from_poll(&value, worker_id, &self.namespace)?;
-        let loading = workflow_hydration::HydrationClaim::protect(hydration, self, async {
+        let loading = workflow_hydration::HydrationClaim::protect(hydration, &leased, async {
             let mut verified_payloads = runtime_payloads::VerifiedPayloads::new();
             self.resolve_runtime_payloads_with_cache(
                 &mut value,
@@ -1848,6 +1828,7 @@ impl Client {
                 let mut claim = CooperativeWorkflowTask {
                     task,
                     times: replay_clock::TaskTimes::read(&value["task"]),
+                    lease,
                     cancellation_request,
                     sticky_snapshot: None,
                     verified_payloads,
@@ -2023,6 +2004,9 @@ impl Client {
             let expires = text(&response, "lease_expires_at")?;
             if !wire_time::is_valid(expires) {
                 return Err(invalid("workflow heartbeat lease expiry must include a timezone"));
+            }
+            if let Some(lease) = &self.workflow_lease {
+                lease.renewed(expires);
             }
             let run_status = text(&response, "run_status")?;
             if !matches!(run_status, "pending" | "running" | "waiting") {
@@ -2365,6 +2349,10 @@ impl Worker {
             // Anchor the immutable cleanup deadline once, before replay. Deferring
             // completion must not grant another cleanup budget on each retry.
             let mut completion_worker = self.clone();
+            completion_worker
+                .client
+                .workflow_lease
+                .clone_from(&claim.lease);
             if let (Some(request), Some(admission)) = (
                 claim.cancellation_request.as_ref(),
                 completion_worker.client.worker_storage_admission.as_mut(),

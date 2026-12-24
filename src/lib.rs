@@ -102,6 +102,7 @@ mod worker_capacity;
 mod worker_payload;
 mod worker_session;
 mod workflow_hydration;
+mod workflow_lease;
 mod workflow_logging;
 mod workflow_turn_replay;
 pub use namespaces::{
@@ -4480,6 +4481,8 @@ pub struct Client {
     /// Cap on one decoded response body (`ClientBuilder::max_response_bytes`).
     max_response_bytes: usize,
     worker_storage_admission: Option<WorkerStorageAdmission>,
+    /// Set on the client of a claimed workflow task.
+    workflow_lease: Option<workflow_lease::WorkflowLease>,
     /// Set on a running worker's Client.
     refused_token: Option<Arc<refused_token::RefusedToken>>,
     worker_task_slot: Option<Arc<worker_capacity::TaskSlotMarker>>,
@@ -7098,8 +7101,18 @@ impl Client {
                     unexternalized = Some(body.clone());
                 }
                 if payloads.externalize {
-                    self.externalize_runtime_payloads(&mut body, path, protocol)
-                        .await?;
+                    let mut tries = 0;
+                    while let Err(error) = self
+                        .externalize_runtime_payloads(&mut body, path, protocol)
+                        .await
+                    {
+                        if !self
+                            .resend_workflow_task_report(&error, path, &mut tries)
+                            .await
+                        {
+                            return Err(error);
+                        }
+                    }
                 }
                 self.check_activity_lease_request(path, Some(&body))?;
             }
@@ -7447,7 +7460,7 @@ impl Client {
 
     /// A managed worker resends the identical workflow-task completion or
     /// failure (same task, lease owner and attempt: the same serialized
-    /// request) after a transient failure, within its retry budget, honoring
+    /// request) after a transient failure while it holds the task, honoring
     /// the Server's `Retry-After`. The Server answers a copy it already
     /// recorded with its duplicate receipt or a not-recorded `task_not_leased`
     /// receipt, so the resend is idempotent. Activity reports are resent by
@@ -7458,38 +7471,7 @@ impl Client {
         path: &str,
         resends: &mut usize,
     ) -> bool {
-        let Some(admission) = self.worker_storage_admission.as_ref() else {
-            return false;
-        };
-        if !is_workflow_task_report(path)
-            || !self.outlasts(error)
-            || *resends >= admission.policy.max_retries
-            || admission.stop.load(Ordering::SeqCst)
-        {
-            return false;
-        }
-        *resends += 1;
-        let delay = self
-            .retry_after
-            .honor(worker_retry_delay(admission.policy, *resends))
-            .max(Duration::from_millis(1));
-        if admission
-            .workflow_completion_retry_deadline
-            .is_some_and(|deadline| tokio::time::Instant::now() + delay >= deadline)
-        {
-            return false;
-        }
-        tracing::warn!(
-            target: "durable_workflow::worker",
-            path,
-            error = %error,
-            retry_in_ms = delay.as_millis() as u64,
-            "transient failure reporting a workflow task; resending the same report"
-        );
-        tokio::select! {
-            _ = server_retry_after::sleep(delay) => !admission.stop.load(Ordering::SeqCst),
-            _ = wait_for_worker_stop(&admission.stop) => false,
-        }
+        is_workflow_task_report(path) && self.try_workflow_task_again(error, path, resends).await
     }
 
     async fn wait_for_storage_admission(
@@ -8084,12 +8066,12 @@ fn worker_operation_is_retryable(error: &Error) -> bool {
 }
 
 /// A failure a running worker outlives (sdk-php#448, cloud#752): a connection
-/// refused, reset, broken off in the answer or timed out; a 500, 502, 503 or 504 without a typed reason
-/// (an upstream or framework error page, or an untyped JSON error) or with the
-/// generic reason `server_error` (the Server's answer when its database is
-/// unavailable during authentication, as in a failover); a 503 whose reason
-/// is `storage_unavailable` or `backend_unavailable`; or any 5xx or 429 that
-/// says `retryable: true`. An explicit `retryable: false`, 401, 403, every
+/// refused, reset, broken off in the answer or timed out; a 503, whatever its
+/// reason; a 500, 502 or 504 without a typed reason (an upstream or framework
+/// error page, or an untyped JSON error) or with the generic reason
+/// `server_error` (the Server's answer when its database is unavailable during
+/// authentication, as in a failover); or any 5xx or 429 that says
+/// `retryable: true`. An explicit `retryable: false`, 401, 403, every
 /// other 4xx and every other typed refusal stay fatal.
 pub(crate) fn worker_error_is_transient(error: &Error) -> bool {
     let (status, body) = match error {
@@ -8108,8 +8090,7 @@ pub(crate) fn worker_error_is_transient(error: &Error) -> bool {
     }
     matches!(
         (status, field("reason").and_then(Value::as_str)),
-        (503, Some("storage_unavailable" | "backend_unavailable"))
-            | (500 | 502..=504, None | Some("server_error"))
+        (503, _) | (500 | 502 | 504, None | Some("server_error"))
     )
 }
 
@@ -8851,6 +8832,7 @@ impl ClientBuilder {
             avro_json: avro_json.then(Arc::default),
             retry_after: Arc::default(),
             activity_lease_authority: None,
+            workflow_lease: None,
             #[cfg(feature = "telemetry")]
             execution_telemetry: None,
             #[cfg(feature = "telemetry")]
@@ -10214,7 +10196,8 @@ pub struct WorkerHeartbeatObservation {
 /// completion retries remain bounded by the original cleanup deadline.
 /// [`Worker::recover_transient_outages`] (on by default) keeps a long-running
 /// worker retrying transient poll, heartbeat and registration failures beyond
-/// this budget. `run_once` stays bounded, and `max_retries = 0` disables
+/// this budget. The report of a workflow task or an activity is sent again
+/// until its lease is over. `run_once` stays bounded, and `max_retries = 0` disables
 /// ordinary retries in either mode. A `Retry-After` header on a 429 or 5xx
 /// answer lengthens any retry delay to at least that long, capped at 30 s.
 #[derive(Clone, Copy, Debug)]
@@ -14164,8 +14147,8 @@ impl Worker {
             if let Some(session) = session {
                 tokio::select! {
                     biased;
-                    _ = session.wait_until_unavailable() => Err(Error::ActivityExecutionAbandoned("worker-session lease or TTL expired, closed or became uncertain".into())),
-                    result = callback => if session.active() { result } else {
+                    _ = session.wait_until_unavailable() => Err(Error::ActivityExecutionAbandoned("worker-session lease or TTL expired or became uncertain".into())),
+                    result = callback => if session.usable() { result } else {
                         Err(Error::ActivityExecutionAbandoned("worker-session authority ended before callback settlement".into()))
                     },
                 }

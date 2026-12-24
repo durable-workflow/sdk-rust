@@ -813,6 +813,8 @@ jobs:
           grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
       - name: Cancel runs at every kind of step, clean up and cold-replay
         run: cargo test --locked --features payload-protection --test cancellation_server -- --ignored --nocapture --test-threads=1
+      - name: Run each step once while the Server is away, and in a closed session
+        run: cargo test --locked --test lease_server -- --ignored --nocapture --test-threads=1
       - name: Retry a failed activity without a policy
         run: cargo test --locked --test retry_by_default_server -- --ignored --nocapture --test-threads=1
       - name: Keep what payload protection doesn't cover inside the worker

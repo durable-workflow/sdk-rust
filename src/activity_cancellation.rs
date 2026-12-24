@@ -106,11 +106,16 @@ impl ActivityContext {
         details: T,
     ) -> Result<ActivityHeartbeatResponse> {
         let abandoned = |reason: &str| Err(Error::ActivityExecutionAbandoned(reason.to_owned()));
-        if self
-            .worker_session
-            .as_ref()
-            .is_some_and(|session| !session.active())
-        {
+        let session = self.worker_session.as_ref();
+        if session.is_some_and(worker_session::WorkerSession::closed_here) {
+            // The Server records no heartbeat for a closed session.
+            return Ok(ActivityHeartbeatResponse {
+                can_continue: Some(true),
+                reason: Some("worker_session_closed".into()),
+                ..Default::default()
+            });
+        }
+        if session.is_some_and(|session| !session.active()) {
             return abandoned("worker-session lease or TTL is no longer active");
         }
         let reply = tokio::time::timeout(

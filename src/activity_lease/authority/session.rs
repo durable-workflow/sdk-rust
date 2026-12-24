@@ -46,8 +46,15 @@ impl Session {
         Ok(Some(session))
     }
 
-    pub(super) fn bound(&self) -> Clock {
-        self.ttl_until.min(self.lease_until)
+    /// The end of the session, unless this worker closed it.
+    pub(super) fn bound(&self) -> Option<Clock> {
+        (!self.closed_here()).then(|| self.ttl_until.min(self.lease_until))
+    }
+
+    /// The Server renews no activity of a closed session. The lease that the
+    /// activity has still counts.
+    pub(super) fn closed_here(&self) -> bool {
+        self.handle.as_ref().is_some_and(WorkerSession::closed_here)
     }
 
     pub(super) fn snapshot(&self) -> &Value {
@@ -60,6 +67,9 @@ impl Session {
         server: Timestamp,
         started: Clock,
     ) -> Result<()> {
+        if self.closed_here() {
+            return Ok(());
+        }
         let options: WorkerSessionOptions = serde_json::from_value(value.clone())?;
         let expiry = timestamp(&value["lease_expires_at"])?;
         if options.to_wire()? != self.options

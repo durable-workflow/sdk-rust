@@ -78,6 +78,12 @@ upgrade to 6.16.0 before.
   in an error of your own, it counts as a failed cleanup.
 - **Worker sessions:** when a worker stops, the next worker takes over its sessions. A session that
   your code closes stays closed.
+- **An activity can close its own session.** It then reports its end as usual. Before, its result
+  was dropped, and the run stood still.
+- **A local activity no longer runs twice because the Server was away for a few seconds.** The
+  worker sends the end of a workflow task again until its lease is over, 60 seconds by default,
+  and no longer only 5 times. A lease that it can't renew for a moment no longer stops the local
+  activity that runs. `max_retries(0)` still turns the repeats off.
 - **`cancel` gives the workflow time to clean up, `terminate` ends it at once.** Before, `cancel`
   ended it at once too.
   - `Client::cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take

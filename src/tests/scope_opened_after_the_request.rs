@@ -132,6 +132,7 @@ async fn replay(
     let mut observation = run["history"][2]["payload"]["cancellation"].clone();
     observation["history_refresh_page_token"] = json!("page");
     let claim = CooperativeWorkflowTask {
+        lease: None,
         task,
         times: Default::default(),
         cancellation_request: Some(CancellationRequest::from_observation(&observation).unwrap()),

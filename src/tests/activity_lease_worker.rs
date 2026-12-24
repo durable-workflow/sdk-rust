@@ -736,6 +736,47 @@ async fn acknowledged_same_session_renewal_keeps_the_callback_session_live() {
     assert_eq!(server.request_count(COMPLETE), 1);
 }
 
+/// The Server renews no activity of a closed session, and takes its result.
+#[tokio::test]
+async fn an_activity_that_closes_its_session_reports_its_end() {
+    fn closed(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        static CLOSED: AtomicBool = AtomicBool::new(false);
+        match path {
+            "/api/worker/sessions/original-session" => {
+                CLOSED.store(true, Ordering::SeqCst);
+                let mut session = required_session();
+                session["status"] = json!("closed");
+                session["namespace"] = json!("named-test");
+                let reply = json!({"admitted":true,"outcome":"closed","session":session});
+                Some(("200 OK", reply.to_string()))
+            }
+            RENEW | HEARTBEAT if CLOSED.load(Ordering::SeqCst) => Some((
+                "409 Conflict",
+                json!({"task_id":"lease-task","activity_attempt_id":"lease-attempt",
+                    "lease_owner":"lease-worker","lease_renewed":false,"can_continue":false,
+                    "cancel_requested":false,"heartbeat_recorded":false,
+                    "reason":"session_not_active"})
+                .to_string(),
+            )),
+            _ => session_replies(path, body, number),
+        }
+    }
+    let server = server(closed);
+    let mut worker = worker(&server).worker_sessions(true);
+    worker.registered.store(true, Ordering::SeqCst);
+    worker.register_activity("LeaseActivity", |ctx, _args| async move {
+        ctx.worker_session().unwrap().close("done").await?;
+        assert!(!ctx.worker_session().unwrap().active());
+        // Long enough for a refused renewal.
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        assert!(!ctx.heartbeat(json!("still here")).await?.should_stop());
+        Ok(json!(true))
+    });
+    worker.poll_activity_once().await.unwrap();
+    assert_eq!(server.request_count(COMPLETE), 1);
+    assert_eq!(server.request_count(FAIL), 0);
+}
+
 #[tokio::test]
 async fn missing_required_session_renewal_abandons_without_running_user_code() {
     fn missing(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {

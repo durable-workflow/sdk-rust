@@ -59,7 +59,12 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             "heartbeat_recorded"
         };
         if request.get("reason").is_some() {
-            session["status"] = json!("closed");
+            // The sessions of a stopping worker stay open for the next one.
+            session["status"] = json!(if request["reason"] == "worker_shutdown" {
+                "orphaned"
+            } else {
+                "closed"
+            });
             outcome = "closed";
         }
         if path.starts_with("/wrong-holder/") {

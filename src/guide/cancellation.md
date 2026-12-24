@@ -44,7 +44,8 @@ worker.register_workflow("order", |ctx, _input| async move {
 Return the error unchanged after the cleanup. The run then ends as cancelled. When the time
 for the cleanup is over, the Server closes the run, also as cancelled.
 
-If the workflow returns another error, also one that wraps the cancellation, the cleanup failed. The run still ends as cancelled, and
+If the workflow returns another error, also one that wraps the cancellation, the cleanup
+failed. The run still ends as cancelled, and
 [`WorkflowHandle::result`](crate::WorkflowHandle::result) returns
 [`Error::WorkflowCancelled`](crate::Error::WorkflowCancelled) with the reason `cleanup_failed`
 and that error in its message.

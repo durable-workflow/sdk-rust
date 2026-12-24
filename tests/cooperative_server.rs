@@ -178,6 +178,8 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         .worker_id(format!("{queue}-successor"))
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
+        // Its code never ends, and the compensation needs the slot.
+        .drop_cancelled_activities(true)
         .poll_timeout(Duration::from_secs(1));
     register_process_workflow(&mut successor);
     successor.register_activity(BLOCKED, move |ctx, _| {
