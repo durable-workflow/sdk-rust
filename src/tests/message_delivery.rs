@@ -43,6 +43,16 @@ fn message_wait(step: u64) -> HistoryEvent {
     event("SignalWaitOpened", MESSAGE_STREAM_SIGNAL, 100 + step, extra)
 }
 
+/// The Server takes one position per stream from each task.
+fn cursor(stream: &str, position: u64, task: &str) -> HistoryEvent {
+    let payload = json!({
+        "stream_key": stream,
+        "new_position": position,
+        "task": {"id": task},
+    });
+    history_event("MessageCursorAdvanced", payload)
+}
+
 fn timer(step: u64) -> HistoryEvent {
     let payload = json!({"sequence": step, "timer_id": "timer", "delay_seconds": 1});
     history_event("TimerScheduled", payload)
@@ -92,6 +102,59 @@ fn a_recorded_wait_returns_a_message_that_names_no_wait() {
         assert_eq!(ctx.state.lock().unwrap().command_cursor, 1);
         assert!(ctx.take_commands().unwrap().is_empty());
     }
+}
+
+#[test]
+fn a_task_that_read_two_batches_waits_where_it_did() {
+    let wait = |step: u64, task: &str| {
+        let mut wait = message_wait(step);
+        wait.payload["task"] = json!({"id": task});
+        wait
+    };
+    let ctx = workflow_context(numbered(vec![
+        message(1, None),
+        message(2, None),
+        message(3, None),
+        message(4, None),
+        message_applied(1, json!({})),
+        message_applied(2, json!({})),
+        message_applied(3, json!({})),
+        wait(1, "first"),
+        cursor("inbox", 3, "first"),
+        message_applied(4, json!({"sequence": 1})),
+        wait(2, "second"),
+        cursor("inbox", 4, "second"),
+    ]));
+    assert_eq!(receive(&ctx, 1), Poll::Ready(vec![1]));
+    assert_eq!(receive(&ctx, 10), Poll::Ready(vec![2, 3]));
+    assert_eq!(ctx.state.lock().unwrap().command_cursor, 0);
+    assert_eq!(receive(&ctx, 10), Poll::Ready(vec![4]));
+    assert_eq!(ctx.state.lock().unwrap().command_cursor, 1);
+    assert!(receive(&ctx, 10).is_pending());
+    assert!(ctx.take_commands().unwrap().is_empty());
+}
+
+/// Server 3.76.0 handed a message over while the workflow waited for something
+/// else, and recorded only how many of the run's messages it had handed over.
+#[test]
+fn a_message_from_before_the_upgrade_is_read_after_it() {
+    let placed = |id: u64, place: u64| {
+        let mut message = message(id, None);
+        message.payload["command"] = json!({"message_sequence": place});
+        message
+    };
+    let ctx = workflow_context(numbered(vec![
+        placed(1, 1),
+        placed(2, 3),
+        placed(3, 4),
+        cursor("instance:run", 3, "old"),
+        received(9),
+        applied(9, json!({})),
+        // From here on, this position says nothing.
+        cursor("instance:run", 5, "new"),
+    ]));
+    assert_eq!(receive(&ctx, 10), Poll::Ready(vec![1, 2]));
+    assert!(receive(&ctx, 10).is_pending());
 }
 
 #[test]

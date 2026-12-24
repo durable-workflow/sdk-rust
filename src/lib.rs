@@ -14526,7 +14526,9 @@ struct StreamReads {
     /// The position of each received message that isn't applied, by signal ID.
     received: HashMap<String, u64>,
     /// The place of each message that Server 3.76.0 received among all messages
-    /// of the run, and its position in the stream.
+    /// of the run, and its position in the stream. The places ascend, because the
+    /// Server assigns one and records the receipt in the same transaction, and
+    /// runs one such transaction at a time.
     places: VecDeque<(u64, u64)>,
     /// The highest position that the workflow can read.
     available: u64,
