@@ -59,7 +59,7 @@ in_rust() {
     -e DW_ENDPOINT="http://$prefix-server:8080" -e DW_AUTH_TOKEN="$token" \
     -e DR_PREFIX="$prefix-$(date +%s)" -e DR_EXTERNAL_ROOT=/external "$rust_image" "$@"
 }
-in_rust sh -c 'rustc --version && cargo generate-lockfile -q && cargo build -q --locked --jobs 4' > "$results/build.txt"
+in_rust sh -c 'rustc --version && cargo generate-lockfile -q && cargo test -q --locked --jobs 4 && cargo build -q --locked --jobs 4' > "$results/build.txt"
 cp "$work/fixture/Cargo.lock" "$results/Cargo.lock"
 status=0
 # external_payload runs last: it enables namespace external storage.

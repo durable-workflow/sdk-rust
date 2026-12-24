@@ -353,16 +353,16 @@ impl Harness {
     }
 
     /// Drives the incompatible worker until the run reports two fenced faults.
-    /// Lets the worker fault twice. `applied` names the events that Native
-    /// records itself when the first task is claimed. Nothing else may follow
-    /// `prefix`.
+    /// Lets the worker fault twice. `claimed` says whether the events after
+    /// `prefix` are the ones that Native records itself when the first task is
+    /// claimed. Nothing may follow them.
     async fn fault_twice(
         &mut self,
         worker: &Worker,
         wid: &str,
         rid: &str,
         prefix: &[Value],
-        applied: &[&str],
+        claimed: impl Fn(&[Value]) -> bool,
     ) {
         let mut expected = prefix.to_vec();
         let deadline = Instant::now() + Duration::from_secs(60);
@@ -378,10 +378,10 @@ impl Harness {
             self.step(worker, wid, rid).await;
             if self.faults.len() > before {
                 let events = self.events(wid, rid).await;
-                if before == 0 && events.len() == prefix.len() + applied.len() {
-                    let claimed = &events[prefix.len()..];
-                    prefix_preserved &= claimed.iter().map(kind).eq(applied.iter().copied());
-                    expected.extend_from_slice(claimed);
+                if before == 0 {
+                    let added = events.get(prefix.len()..).unwrap_or_default();
+                    prefix_preserved &= claimed(added);
+                    expected.extend_from_slice(added);
                 }
                 prefix_preserved &= events == expected;
                 open &= !terminal(&self.describe(wid, rid).await);
@@ -675,7 +675,8 @@ async fn activity_case(name: &str, external: bool) -> bool {
     if external {
         tampered = Some(tamper(&mut h, &events, completed));
     }
-    h.fault_twice(&a, &wid, &rid, &prefix, &[]).await;
+    h.fault_twice(&a, &wid, &rid, &prefix, <[Value]>::is_empty)
+        .await;
     h.deregister(&a_id).await;
     drop(a);
     if let Some((path, original)) = &tampered {
@@ -817,6 +818,55 @@ fn signal_worker(h: &Harness, queue: &str, id: &str, flow: &str, compatible: boo
     worker
 }
 
+/// Whether `added` is what Native records when it hands out the task for
+/// `signal`, and no more: the signal's own `SignalApplied`, then the step of the
+/// run's message cursor to it.
+fn handed_out(signal: &Value, added: &[Value]) -> bool {
+    let [applied, cursor] = added else {
+        return false;
+    };
+    let id = &signal["payload"]["signal_id"];
+    let position = &signal["payload"]["command"]["message_sequence"];
+    let stream = cursor["payload"]["stream_key"].as_str();
+    kind(signal) == "SignalReceived"
+        && kind(applied) == "SignalApplied"
+        && id.is_string()
+        && applied["payload"]["signal_id"] == *id
+        && kind(cursor) == "MessageCursorAdvanced"
+        && stream.is_some_and(|key| key.starts_with("instance:"))
+        && position.is_u64()
+        && cursor["payload"]["new_position"] == *position
+}
+
+#[test]
+fn only_the_signals_own_two_events_may_follow_it() {
+    let event = |kind: &str, payload: Value| json!({"event_type": kind, "payload": payload});
+    let command = json!({"message_sequence": 3});
+    let signal = event(
+        "SignalReceived",
+        json!({"signal_id": "s", "command": command}),
+    );
+    let applied = |id: &str| event("SignalApplied", json!({"signal_id": id}));
+    let cursor = |stream: &str, position: u64| {
+        let payload = json!({"stream_key": stream, "new_position": position});
+        event("MessageCursorAdvanced", payload)
+    };
+    let own = [applied("s"), cursor("instance:w", 3)];
+    assert!(handed_out(&signal, &own));
+    for wrong in [
+        vec![],
+        vec![own[0].clone()],
+        vec![own[1].clone(), own[0].clone()],
+        vec![own[0].clone(), own[1].clone(), applied("s")],
+        [own.clone(), own.clone()].concat(),
+        vec![applied("other"), own[1].clone()],
+        vec![own[0].clone(), cursor("instance:w", 4)],
+        vec![own[0].clone(), cursor("orders", 3)],
+    ] {
+        assert!(!handed_out(&signal, &wrong), "{wrong:?}");
+    }
+}
+
 async fn signal_case() -> bool {
     let mut h = Harness::new("signal_input").await;
     let queue = h.prefix.clone();
@@ -850,8 +900,9 @@ async fn signal_case() -> bool {
     let received = sequence_of(&events, "SignalReceived");
     assert_ne!(received, 0, "the signal was not recorded");
     let prefix = through(&events, received);
-    let applied = ["SignalApplied", "MessageCursorAdvanced"];
-    h.fault_twice(&a, &wid, &rid, &prefix, &applied).await;
+    let signal = prefix.last().unwrap().clone();
+    h.fault_twice(&a, &wid, &rid, &prefix, |added| handed_out(&signal, added))
+        .await;
     h.deregister(&a_id).await;
     drop(a);
     let b_id = format!("{queue}-b");
@@ -991,7 +1042,8 @@ async fn update_case() -> bool {
     let a_id = format!("{queue}-a");
     let a = update_worker(&h, &queue, &a_id, &flow, false, applied.clone());
     a.register().await.unwrap();
-    h.fault_twice(&a, &wid, &rid, &prefix, &[]).await;
+    h.fault_twice(&a, &wid, &rid, &prefix, <[Value]>::is_empty)
+        .await;
     h.deregister(&a_id).await;
     drop(a);
     let b2_id = format!("{queue}-b2");
@@ -1112,7 +1164,8 @@ async fn child_case() -> bool {
     }
     let events = h.events(&wid, &rid).await;
     let prefix = through(&events, completed);
-    h.fault_twice(&a, &wid, &rid, &prefix, &[]).await;
+    h.fault_twice(&a, &wid, &rid, &prefix, <[Value]>::is_empty)
+        .await;
     h.deregister(&a_id).await;
     drop(a);
     let b_id = format!("{queue}-b");
