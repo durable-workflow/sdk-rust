@@ -768,7 +768,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-activity-identity-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 20
+    timeout-minutes: 35
     env:
       # Published native Server 3.76.0. Retried remote, cooperative, local and
       # session activities keep their logical identity and cold-replay (#496).
@@ -811,6 +811,10 @@ jobs:
           cargo test --locked --test activity_identity_server -- --ignored --nocapture --test-threads=1 2>&1 | tee activity-identity-results.log
           test "$(grep -c 'published activity identity passed: mode=' activity-identity-results.log)" = 4
           grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Cancel runs at every kind of step, clean up and cold-replay
+        run: cargo test --locked --features payload-protection --test cancellation_server -- --ignored --nocapture --test-threads=1
+      - name: Keep what payload protection doesn't cover inside the worker
+        run: cargo test --locked --features payload-protection --test payload_protection_server -- --ignored --nocapture --test-threads=1
       - name: Show the runtime log on failure
         if: ${{ failure() }}
         run: docker logs --tail 100 sdk-rust-identity-runtime
