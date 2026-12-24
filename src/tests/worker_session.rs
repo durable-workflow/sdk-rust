@@ -65,6 +65,9 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             } else {
                 "closed"
             });
+            if path.starts_with("/lease-over/") {
+                session["status"] = json!("expired");
+            }
             outcome = "closed";
         }
         if path.starts_with("/wrong-holder/") {
@@ -285,6 +288,18 @@ async fn worker_session_task_affinity_reaches_activity_without_extra_create() {
         1
     );
     assert_eq!(worker.session_available(), 9);
+}
+
+#[tokio::test]
+async fn worker_session_whose_lease_ran_out_lets_the_worker_stop() {
+    let (server, worker) = setup("lease-over");
+    worker.register().await.unwrap();
+    let session = worker.worker_session(options()).unwrap();
+    session.create().await.unwrap();
+    worker.run_until(async {}).await.unwrap();
+    assert!(!session.active());
+    let left = "/lease-over/api/worker/registrations/session-worker/deregister";
+    assert_eq!(server.request_count(left), 1);
 }
 
 #[tokio::test]

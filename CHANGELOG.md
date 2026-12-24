@@ -30,6 +30,20 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 time. A run whose last task was done by 6.15.0 or earlier can differ. Let such runs end first, or
 upgrade to 6.16.0 before.
 
+**A signal that a run skipped under 6.16.0 stays skipped after the upgrade.** The workflow has read a
+later signal of the same name, but never the one before it. If it needs one more, it waits.
+
+- **Which signals:** one that Server 3.76.0 gave to a wait that was already over, because the wait's
+  scope was cancelled or its race was lost. This was seen in runs that got several signals of one
+  name before their first task.
+- **How to recognize it:** in the run's history, the signal's `SignalApplied` has the `sequence` of
+  such a wait. It comes after that wait's `CancellationScopeDelivered` or its race's
+  `SelectionResolved`. Not every such signal was skipped: check whether the workflow has read it.
+- **What to do:** if the wait's scope was cancelled and the run still waits for the signal, send it
+  again with a new request ID. With the old request ID, nothing happens. For a signal that went to a
+  wait of a lost race, sending it again hasn't been tested. Check in the history whether the workflow
+  has read it then.
+
 ### Added
 
 - `ActivityRetryPolicy::unlimited()`: no limit on the attempts, with your own waits or error types.

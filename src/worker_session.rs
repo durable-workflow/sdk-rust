@@ -129,11 +129,12 @@ impl WorkerSession {
             .client
             .close_worker_session(&self.worker_id, self.options.session_id(), reason)
             .await?;
-        // The sessions of a stopping worker stay open for the next one.
+        // The sessions of a stopping worker stay open for the next one. A session
+        // whose lease ran out before has already expired.
         self.validate_receipt(
             &response,
             &["closed", "already_closed"],
-            &["closed", "orphaned"],
+            &["closed", "orphaned", "expired"],
         )?;
         let mut state = self
             .state

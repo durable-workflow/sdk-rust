@@ -17763,7 +17763,8 @@ fn recorded_activity_execution_mode(
 
 impl RecordedCommand {
     /// Whether every step between the command before `index` and `sequence` is
-    /// an update handler's request, which isn't a command of the workflow.
+    /// known: an update handler's request, which isn't a command of the workflow,
+    /// or another opening of a condition.
     fn follows(
         commands: &[Self],
         index: usize,
@@ -17778,7 +17779,10 @@ impl RecordedCommand {
             };
             previous.sequence().saturating_add(span)
         });
-        next <= sequence && (next..sequence).all(requested_by_update)
+        // A condition that Server 3.76.0 opened again took more than one step.
+        let reopened = commands[..index].iter().map(last_sequence).max();
+        let known = |step| reopened >= Some(step) || requested_by_update(step);
+        next <= sequence && (next..sequence).all(known)
     }
 
     fn sequence(&self) -> u64 {
