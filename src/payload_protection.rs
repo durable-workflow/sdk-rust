@@ -105,6 +105,8 @@ pub struct PayloadProtection {
     allow_plaintext: bool,
     /// Whether the log says that the reason of a scope's cancellation was left out.
     reason_reported: AtomicBool,
+    details_reported: AtomicBool,
+    heartbeat_reported: AtomicBool,
 }
 
 impl std::fmt::Debug for PayloadProtection {
@@ -141,6 +143,8 @@ impl PayloadProtection {
             active_key_id,
             allow_plaintext: false,
             reason_reported: AtomicBool::new(false),
+            details_reported: AtomicBool::new(false),
+            heartbeat_reported: AtomicBool::new(false),
         })
     }
 
@@ -151,6 +155,27 @@ impl PayloadProtection {
             tracing::warn!(
                 target: "durable_workflow::worker",
                 "payload protection doesn't cover the reason of a cancellation scope's cancellation, so the worker leaves it out"
+            );
+        }
+    }
+
+    /// The details of a failure would leave the worker in the clear, so it
+    /// reports the failure without them, and the log says so once.
+    pub(crate) fn report_left_out_details(&self) {
+        if !self.details_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                "reported a failure without its details, because payload protection doesn't cover them"
+            );
+        }
+    }
+
+    /// A heartbeat goes out without its details, and the log says so once.
+    pub(crate) fn report_left_out_heartbeat_details(&self) {
+        if !self.heartbeat_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                "sent a heartbeat without its details, because payload protection doesn't cover them"
             );
         }
     }

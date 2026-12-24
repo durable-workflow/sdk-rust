@@ -241,14 +241,32 @@ impl Client {
     }
 
     pub(super) fn confirm_worker_checkpoint_is_supported(&self, details: &Value) -> Result<()> {
-        if !details.is_null()
-            && !details
-                .as_object()
-                .is_some_and(|details| details.is_empty())
-        {
+        if has_heartbeat_details(details) {
             self.refuse_unsupported_protected_boundary()?;
         }
         Ok(())
+    }
+
+    /// The details that a heartbeat sends: none while protection is on.
+    pub(super) fn heartbeat_details(&self, details: Value) -> Value {
+        #[cfg(feature = "payload-protection")]
+        if let Some(protection) = &self.payload_protection {
+            if has_heartbeat_details(&details) {
+                protection.report_left_out_heartbeat_details();
+            }
+            return Value::Null;
+        }
+        details
+    }
+
+    /// Say once that a failure's details stay in the worker.
+    pub(super) fn note_left_out_details(&self, _error: &crate::Error) {
+        #[cfg(feature = "payload-protection")]
+        if let Some(protection) = &self.payload_protection {
+            if crate::activity_error::has_details(_error) {
+                protection.report_left_out_details();
+            }
+        }
     }
 
     pub(super) fn seal_worker_payload(
@@ -456,6 +474,13 @@ fn project_payload(client: &Client, value: &mut Value, boundary: Boundary) -> Re
     }
     *value = encode_typed_envelope(&plain, DEFAULT_CODEC)?;
     Ok(())
+}
+
+fn has_heartbeat_details(details: &Value) -> bool {
+    !details.is_null()
+        && !details
+            .as_object()
+            .is_some_and(|details| details.is_empty())
 }
 
 #[cfg(feature = "payload-protection")]

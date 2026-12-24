@@ -16,6 +16,9 @@ use std::sync::Arc;
 
 const CAPABILITIES: [&str; 2] = ["workflow_task_turns", "staged_workflow_patches"];
 const GROUPED_INPUTS: &str = "grouped_workflow_turn_inputs";
+/// Marks a run in which the Server records which turn applies each result of a
+/// group. It does so only with its setting for that, and not for older runs.
+const GROUPED_INPUTS_RECORDED: &str = "grouped_workflow_turn_inputs_required";
 pub(super) const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
 
 #[derive(Clone)]
@@ -281,6 +284,7 @@ pub(super) struct Replay {
     timers: BTreeMap<u64, u64>,
     activities: BTreeMap<u64, u64>,
     grouped_children: BTreeMap<u64, u64>,
+    group_inputs_recorded: bool,
     signal_receipts: BTreeMap<u64, u64>,
     markers: BTreeMap<u64, u64>,
     patches: BTreeMap<String, StagedPatchReadiness>,
@@ -532,6 +536,9 @@ impl Replay {
             timers,
             activities,
             grouped_children,
+            group_inputs_recorded: events
+                .iter()
+                .any(|event| event.payload[GROUPED_INPUTS_RECORDED] == true),
             signal_receipts,
             markers,
             patches,
@@ -555,17 +562,40 @@ impl Replay {
                     .or_else(|| self.group_outcome(sequence))
                     .copied()
             })
-            .filter(|event| self.inputs.contains_key(event))
             .collect();
-        for event in &events {
-            self.consume_input(Some(*event));
+        let turns: Vec<_> = events
+            .iter()
+            .filter_map(|event| self.inputs.get(event).copied())
+            .collect();
+        let turn = match turns.into_iter().max() {
+            Some(turn) => Some(turn),
+            None => self.first_turn_with(events.into_iter().max()),
+        };
+        if let Some(turn) = turn {
+            self.current = self.current.max(turn);
         }
-        !events.is_empty()
+        turn.is_some()
     }
 
-    pub(super) fn has_group_outcome_application(&self, command_sequence: u64) -> bool {
-        self.group_outcome(&command_sequence)
-            .is_some_and(|event| self.inputs.contains_key(event))
+    /// The first turn that saw this result of a group, in a run in which the
+    /// Server doesn't record that.
+    fn first_turn_with(&self, event: Option<u64>) -> Option<usize> {
+        let event = event.filter(|_| !self.group_inputs_recorded)?;
+        let turn = self
+            .turns
+            .partition_point(|turn| turn.history_start_sequence < event);
+        (turn < self.turns.len()).then_some(turn)
+    }
+
+    /// The order in which failed members of a group count, or none for one that
+    /// no turn has seen. The Server records only the member that counts, and
+    /// without that record it's the first one in history.
+    pub(super) fn group_failure_order(&self, command_sequence: u64) -> Option<u64> {
+        let event = *self.group_outcome(&command_sequence)?;
+        if self.inputs.contains_key(&event) {
+            return Some(0);
+        }
+        self.first_turn_with(Some(event)).map(|_| event)
     }
 
     pub(super) fn group_outcome_is_visible(&self, command_sequence: u64) -> bool {
@@ -606,6 +636,19 @@ impl Replay {
     fn consume_input(&mut self, event: Option<u64>) {
         if let Some(turn) = event.and_then(|event| self.inputs.get(&event)) {
             self.current = self.current.max(*turn);
+        }
+    }
+
+    /// The Server records only some results as inputs of a turn. Without that
+    /// record, a result belongs to the first turn that began after it.
+    pub(super) fn reach(&mut self, event: Option<u64>) {
+        let Some(event) = event else { return };
+        let first = self
+            .turns
+            .partition_point(|turn| turn.history_start_sequence < event);
+        let turn = self.inputs.get(&event).copied().unwrap_or(first);
+        if turn < self.turns.len() {
+            self.current = self.current.max(turn);
         }
     }
 

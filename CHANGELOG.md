@@ -69,6 +69,10 @@ upgrade to 6.16.0 before.
     `WaitCancellationCompleted` it waits until the activity has ended.
   - It also works with `Worker::local_activities(true)` and with payload protection. Neither could
     be combined with it before.
+    With payload protection, the reason that workflow code gives when it cancels a scope isn't
+    sent, so the workflow sees none. The worker's log says so once.
+- **Worker sessions:** when a worker stops, the next worker takes over its sessions. A session that
+  your code closes stays closed.
 - **`cancel` gives the workflow time to clean up, `terminate` ends it at once.** Before, `cancel`
   ended it at once too.
   - `Client::cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take
@@ -153,24 +157,27 @@ upgrade to 6.16.0 before.
 - A run that was cancelled between two steps in a scope could stand still with
   `cooperative_cancellation_call_mismatch`, for example after a shield in that scope. Its cleanup
   didn't run.
-- **With payload protection on, the reason of a scope's cancellation left the worker unencrypted.**
-  It's now left out, so the workflow sees no reason, and the worker's log says so once.
-  - **Who is affected:** workflows with payload protection that call `cancel` on a scope with a
-    reason, or `request_scope_cancellation` in an update handler.
-  - **What to do:** update. A reason that is already in the history of a run stays there until the
-    run is deleted.
-- **With payload protection on, steps right before a cancellation scope left the worker
-  unencrypted:** the arguments of activities and child workflows, the results of side effects and
-  the items of workflow streams.
-  - **Who is affected:** workflows with payload protection that take such a step in the same task in
-    which a scope opens or gets its cancellation.
-  - **What to do:** update. What is already in the history of a run stays readable for operators
-    until the run is deleted.
+- **Staged patches: a run stood still after most kinds of step.** This only affects workers with
+  `Worker::supported_patch_ids` on a Server with `DW_WORKFLOW_TURN_ENROLLMENT=true`.
+  - **After which steps:** a child workflow, a signal to another workflow, a Nexus call, a race,
+    or a group. With `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING=true` as well, a single group of
+    activities worked, but two at the same time didn't.
+  - **How to recognize it:** the worker's log says `workflow_turn_mismatch` and "the run waits until
+    you repair it". For two groups at the same time it can say instead that the Server refused the
+    task with HTTP 422, "The commands field is required".
+  - **What to do:** update. These runs then go on by themselves and need no `dw workflow:repair`.
+    `DW_WORKFLOW_TURN_ENROLLMENT` alone is enough now.
+  - A run that took the old branch by mistake stays on it.
 - With payload protection on, a run stood still at a local activity, a signal to another workflow,
   a Nexus call, a write to a workflow stream or a read from a message stream, and its task was tried
   again without end. The run now ends at that step, with an error that names it. Compensation for
   earlier steps doesn't run. A run that read a message stream before protection was turned on goes
   on with that stream.
+- With payload protection on, `ctx.heartbeat` with details returned an error, and an activity that
+  passed it on with `?` failed in every attempt. The heartbeat is now sent without the details, the
+  worker's log says so once, and the activity goes on. A later attempt gets no details.
+- With payload protection on, an activity's error is reported without its details, as before. The
+  worker's log now says so once.
 - With payload protection on, a client refuses the answer to a query or an update, or the result of
   a workflow, that names another workflow, run, query or update than the one it asked for.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that

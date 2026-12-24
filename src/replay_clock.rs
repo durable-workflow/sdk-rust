@@ -167,6 +167,8 @@ fn is_result(event: &HistoryEvent) -> bool {
 #[derive(Debug)]
 pub(super) struct Clock {
     time: Option<Timestamp>,
+    /// The last event that the workflow has gone on with.
+    seen: Option<usize>,
     /// Whether a cancellation has been delivered, so that its budget runs.
     cancelled: bool,
     /// The latest signal that a member of the open group has taken.
@@ -183,6 +185,7 @@ pub(super) struct Clock {
 impl Clock {
     pub(super) fn new(history: &[HistoryEvent]) -> Self {
         let mut clock = Self {
+            seen: None,
             time: history
                 .iter()
                 .find(|event| event.event_type == "WorkflowStarted")
@@ -256,6 +259,7 @@ impl Clock {
     }
 
     fn see(&mut self, history: &[HistoryEvent], index: Option<usize>) {
+        self.seen = self.seen.max(index);
         self.advance(
             index
                 .and_then(|index| history.get(index))
@@ -279,6 +283,28 @@ impl Clock {
 }
 
 impl WorkflowState {
+    /// The workflow is at least in the turn that first saw what it went on with.
+    fn reach_seen_turn(&mut self) {
+        self.reach_turn_of(self.replay_clock.seen);
+    }
+
+    fn reach_turn_of(&mut self, index: Option<usize>) {
+        let event = index.and_then(|index| self.history_events.get(index));
+        if let (Some(turn), Some(event)) = (self.turn_replay.as_mut(), event) {
+            turn.reach(recorded_history_sequence(event));
+        }
+    }
+
+    /// A call to another workflow or service goes on with one of these events.
+    /// That doesn't move the workflow's time, but it can be another turn.
+    pub(super) fn consume_call_outcome(&mut self, sequence: u64, kinds: &[&str]) {
+        let index = self.history_events.iter().position(|event| {
+            kinds.contains(&event.event_type.as_str())
+                && durable_event_sequence(event) == Some(sequence)
+        });
+        self.reach_turn_of(index);
+    }
+
     /// Take the start of the run from the workflow task. Call it once, before
     /// the workflow runs.
     pub(super) fn adopt_replay_entry(&mut self, start: Option<Timestamp>) {
@@ -296,6 +322,7 @@ impl WorkflowState {
             self.replay_clock
                 .see_steps(&self.history_events, &[sequence], None);
         }
+        self.reach_seen_turn();
     }
 
     pub(super) fn consume_replay_group(&mut self, sequences: &[u64], failed: Option<u64>) {
@@ -306,6 +333,7 @@ impl WorkflowState {
         }
         self.replay_clock
             .see_steps(&self.history_events, sequences, failed);
+        self.reach_seen_turn();
     }
 
     /// The selection is decided: by a condition, or by another member.
@@ -320,6 +348,7 @@ impl WorkflowState {
                 clock.see(&self.history_events, index);
             }
         }
+        self.reach_seen_turn();
     }
 
     /// This task found the condition true.
@@ -334,6 +363,7 @@ impl WorkflowState {
         let key = (group.to_owned(), sequence);
         let index = self.replay_clock.cancellations.get(&key).copied();
         self.replay_clock.see(&self.history_events, index);
+        self.reach_seen_turn();
     }
 
     pub(super) fn consume_replay_handle(&mut self, handle: &DurableOperationHandle, failed: bool) {
@@ -348,6 +378,7 @@ impl WorkflowState {
             .min_by_key(|step| clock.results.get(step))
             .copied();
         clock.see_steps(&self.history_events, &steps, failure);
+        self.reach_seen_turn();
     }
 
     /// A condition has become true, or its time is up.

@@ -353,7 +353,18 @@ impl Harness {
     }
 
     /// Drives the incompatible worker until the run reports two fenced faults.
-    async fn fault_twice(&mut self, worker: &Worker, wid: &str, rid: &str, prefix: &[Value]) {
+    /// Lets the worker fault twice. `applied` names the events that Native
+    /// records itself when the first task is claimed. Nothing else may follow
+    /// `prefix`.
+    async fn fault_twice(
+        &mut self,
+        worker: &Worker,
+        wid: &str,
+        rid: &str,
+        prefix: &[Value],
+        applied: &[&str],
+    ) {
+        let mut expected = prefix.to_vec();
         let deadline = Instant::now() + Duration::from_secs(60);
         let mut prefix_preserved = true;
         let mut open = true;
@@ -367,7 +378,12 @@ impl Harness {
             self.step(worker, wid, rid).await;
             if self.faults.len() > before {
                 let events = self.events(wid, rid).await;
-                prefix_preserved &= events == prefix;
+                if before == 0 && events.len() == prefix.len() + applied.len() {
+                    let claimed = &events[prefix.len()..];
+                    prefix_preserved &= claimed.iter().map(kind).eq(applied.iter().copied());
+                    expected.extend_from_slice(claimed);
+                }
+                prefix_preserved &= events == expected;
                 open &= !terminal(&self.describe(wid, rid).await);
             }
         }
@@ -387,7 +403,7 @@ impl Harness {
         self.report["incompatible_completions_for_faulted_tasks"] = json!(completions);
         self.report["prefix_preserved_during_faults"] = json!(prefix_preserved);
         self.report["run_open_during_faults"] = json!(open);
-        self.stale_fence(wid, rid, prefix).await;
+        self.stale_fence(wid, rid, &expected).await;
     }
 
     /// Resubmits the first fault's exact request after the second claim:
@@ -659,7 +675,7 @@ async fn activity_case(name: &str, external: bool) -> bool {
     if external {
         tampered = Some(tamper(&mut h, &events, completed));
     }
-    h.fault_twice(&a, &wid, &rid, &prefix).await;
+    h.fault_twice(&a, &wid, &rid, &prefix, &[]).await;
     h.deregister(&a_id).await;
     drop(a);
     if let Some((path, original)) = &tampered {
@@ -834,7 +850,8 @@ async fn signal_case() -> bool {
     let received = sequence_of(&events, "SignalReceived");
     assert_ne!(received, 0, "the signal was not recorded");
     let prefix = through(&events, received);
-    h.fault_twice(&a, &wid, &rid, &prefix).await;
+    let applied = ["SignalApplied", "MessageCursorAdvanced"];
+    h.fault_twice(&a, &wid, &rid, &prefix, &applied).await;
     h.deregister(&a_id).await;
     drop(a);
     let b_id = format!("{queue}-b");
@@ -974,7 +991,7 @@ async fn update_case() -> bool {
     let a_id = format!("{queue}-a");
     let a = update_worker(&h, &queue, &a_id, &flow, false, applied.clone());
     a.register().await.unwrap();
-    h.fault_twice(&a, &wid, &rid, &prefix).await;
+    h.fault_twice(&a, &wid, &rid, &prefix, &[]).await;
     h.deregister(&a_id).await;
     drop(a);
     let b2_id = format!("{queue}-b2");
@@ -1095,7 +1112,7 @@ async fn child_case() -> bool {
     }
     let events = h.events(&wid, &rid).await;
     let prefix = through(&events, completed);
-    h.fault_twice(&a, &wid, &rid, &prefix).await;
+    h.fault_twice(&a, &wid, &rid, &prefix, &[]).await;
     h.deregister(&a_id).await;
     drop(a);
     let b_id = format!("{queue}-b");

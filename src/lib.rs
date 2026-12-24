@@ -6882,7 +6882,7 @@ impl Client {
         details: T,
     ) -> Result<Value> {
         let details = AvroValue::from_serialize(&details)?.into_json()?;
-        self.confirm_worker_checkpoint_is_supported(&details)?;
+        let details = self.heartbeat_details(details);
         let body = json!({
             "activity_attempt_id": activity_attempt_id,
             "lease_owner": lease_owner,
@@ -12102,7 +12102,7 @@ impl Worker {
             .as_ref()
             .map(|_| tracked_history::WORKER_PROTOCOL);
         let reported = match decision {
-            Ok(decision) if decision.commands.is_empty() && protocol.is_none() => {
+            Ok(decision) if decision.commands.is_empty() => {
                 // The workflow waits for something that history already shows.
                 self.client
                     .fail_workflow_task_with_type(
@@ -12476,6 +12476,7 @@ impl Worker {
             }
             Err(error) => {
                 self.log_failed_activity(&label, &error);
+                self.client.note_left_out_details(&error);
                 let failure = activity_error::ActivityFailureReport::remote_wire(
                     &error,
                     "RustActivityFailure",
@@ -18360,11 +18361,16 @@ impl ParallelCall {
         } else if !failures.is_empty() {
             let mut failures = failures.into_iter();
             let failure = match state.turn_replay.as_ref() {
-                Some(turn) if self.activity_only() => failures.find(|(index, _)| {
-                    turn.has_group_outcome_application(self.leaves[*index].sequence)
-                }),
+                Some(turn) if self.activity_only() => failures
+                    .filter_map(|(index, error)| {
+                        let order = turn.group_failure_order(self.leaves[index].sequence)?;
+                        Some((order, index, error))
+                    })
+                    .min_by_key(|(order, ..)| *order)
+                    .map(|(_, index, error)| (index, error)),
                 Some(turn) if self.child_only() => failures.min_by_key(|(index, _)| {
-                    !turn.has_group_outcome_application(self.leaves[*index].sequence)
+                    turn.group_failure_order(self.leaves[*index].sequence)
+                        .unwrap_or(u64::MAX)
                 }),
                 _ => failures.next(),
             };
@@ -18387,8 +18393,10 @@ impl ParallelCall {
                 .leaves
                 .iter()
                 .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)));
-            if (timer_group || self.activity_only()) && !turn.consume_group_applications(&sequences)
-            {
+            // The Server doesn't record the turn of a group that waits for all.
+            let recorded = self.failure_policy != Some(ParallelFailurePolicy::Settle)
+                && (timer_group || self.activity_only());
+            if recorded && !turn.consume_group_applications(&sequences) {
                 return Poll::Pending;
             }
         }
@@ -21877,6 +21885,9 @@ impl ActivityContext {
     /// Record the activity's progress. The next attempt can read it with
     /// [`ActivityContext::last_heartbeat_checkpoint`].
     ///
+    /// While payload protection is on, the heartbeat is sent without `details`,
+    /// because they can't be encrypted, and the next attempt gets none.
+    ///
     /// If the activity was cancelled, or the attempt is over for another reason,
     /// this returns [`Error::ActivityExecutionAbandoned`]. Clean up and return,
     /// or pass the error on with `?`. The worker reports no result any more.
@@ -25043,12 +25054,16 @@ mod tests {
         };
         // An unbound outcome stays pending. A pending or checkpointed
         // application selects the same failure before the patch is evaluated.
-        for (pending, applied) in [
-            (vec![], vec![]),
-            (vec![application], vec![]),
-            (vec![], vec![application]),
+        // A Server that doesn't record applications sets no mark either, and
+        // then the turn that saw the first failure applies it.
+        for (marked, pending, applied) in [
+            (true, vec![], vec![]),
+            (true, vec![application], vec![]),
+            (true, vec![], vec![application]),
+            (false, vec![], vec![]),
         ] {
-            let bound = !pending.is_empty() || !applied.is_empty();
+            let bound = !marked || !pending.is_empty() || !applied.is_empty();
+            events[1].payload["grouped_workflow_turn_inputs_required"] = json!(marked);
             let history = TrackedWorkflowTaskHistory {
                 task_id: "task".into(),
                 workflow_task_attempt: 1,
@@ -25135,12 +25150,14 @@ mod tests {
             history_sequence: 4,
             turn_sequence: 2,
         };
-        for (pending, applied) in [
-            (vec![], vec![]),
-            (vec![cancellation], vec![]),
-            (vec![], vec![cancellation]),
+        for (marked, pending, applied) in [
+            (true, vec![], vec![]),
+            (true, vec![cancellation], vec![]),
+            (true, vec![], vec![cancellation]),
+            (false, vec![], vec![]),
         ] {
-            let bound = !pending.is_empty() || !applied.is_empty();
+            let bound = !marked || !pending.is_empty() || !applied.is_empty();
+            events[1].payload["grouped_workflow_turn_inputs_required"] = json!(marked);
             let history = TrackedWorkflowTaskHistory {
                 task_id: "task".into(),
                 workflow_task_attempt: 1,

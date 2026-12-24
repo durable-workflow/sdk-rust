@@ -11,10 +11,10 @@ on:
     inputs:
       native_image:
         description: Published Native image
-        default: ghcr.io/durable-workflow/server:3.53.0
+        default: ghcr.io/durable-workflow/server:3.77.0
       sdk_version:
-        description: Exact crates.io durable-workflow version (empty for the fixture pin)
-        default: ''
+        description: Exact crates.io durable-workflow version
+        required: true
 
 permissions:
   contents: read
@@ -25,17 +25,20 @@ concurrency:
 
 jobs:
   native:
-    name: Published payload decode recovery on Native
+    name: Payload decode recovery on Native
     runs-on: ubuntu-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      # A pull request tests its own source. A run by hand installs the given
+      # version from crates.io.
       - name: Run the five shared cases
         env:
-          NATIVE_IMAGE: ${{ inputs.native_image || 'ghcr.io/durable-workflow/server:3.53.0' }}
+          NATIVE_IMAGE: ${{ inputs.native_image || 'ghcr.io/durable-workflow/server@sha256:@@DIGEST_3_77_0@@' }}
           DR_SDK_VERSION: ${{ inputs.sdk_version }}
+          DR_SDK_SOURCE: ${{ github.event_name == 'pull_request' && github.workspace || '' }}
         run: scripts/acceptance/decode-recovery/run.sh "$NATIVE_IMAGE" "$RUNNER_TEMP/decode-recovery"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: ${{ always() }}

@@ -502,9 +502,10 @@ pub(super) fn settle_activity_heartbeat(
 
 /// Routing and lifetime options for one worker-held session.
 ///
-/// A holder replacement must rebuild its local resources. TTL expiry and explicit
-/// close are terminal for the session identity, even when lease reacquisition is
-/// enabled. Options do not create a session until sent to Server.
+/// When a worker stops, the next worker takes over its sessions, and has to rebuild
+/// what the session holds locally. A session ends for good when its TTL is over or
+/// when your code closes it, whatever `allow_reacquire_after_failure` says. Options
+/// don't create a session until the worker sends them to the Server.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerSessionOptions {
     session_id: String,
@@ -716,7 +717,8 @@ impl Client {
         .await
     }
 
-    /// Close one holder's session. A closed identity cannot be reacquired.
+    /// Close one holder's session. No worker can take it over then, unless the
+    /// `reason` is `worker_shutdown`, which a worker gives when it stops.
     pub async fn close_worker_session(
         &self,
         worker_id: &str,

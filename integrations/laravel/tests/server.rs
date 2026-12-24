@@ -20,7 +20,7 @@ use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use durable_workflow::{Uuid, Value, WorkflowResultOptions, json};
+use durable_workflow::{Error, Uuid, Value, WorkflowResultOptions, json};
 use durable_workflow_laravel::{DurableWorkflow, StartOptions};
 use laravel::config::Env;
 use laravel::testing::MakesHttpRequests;
@@ -253,6 +253,14 @@ async fn a_laravel_app_runs_workflows_on_a_real_server() {
         .await
         .expect("the workflow addressed by ID completes");
     assert_eq!(first_receipt.order_id, first);
+    // The workflow is closed, so the Server refuses to cancel it, and the app sees why.
+    let error = workflows.cancel(&workflow_id, Some("too late")).await;
+    let error = error.expect_err("a closed workflow can't be cancelled");
+    let Some(Error::WorkflowCommandRejected(refusal)) = error.sdk() else {
+        panic!("{error:?}");
+    };
+    assert_eq!(refusal.status, 409, "{refusal:?}");
+    assert!(!refusal.reason.is_empty(), "{refusal:?}");
 
     // The entry point's own handle: start, signal and wait for the typed result.
     let second = order_id();

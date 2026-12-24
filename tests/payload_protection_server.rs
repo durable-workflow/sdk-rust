@@ -3,10 +3,17 @@
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use durable_workflow::payload_protection::PayloadProtection;
 use durable_workflow::{
-    json, Client, ConditionWaitOptions, Error, Value, Worker, WorkflowContext,
-    WorkflowResultOptions, WorkflowStreamAppendItem,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, AvroValue, Client,
+    ConditionWaitOptions, Error, Value, Worker, WorkflowContext, WorkflowResultOptions,
+    WorkflowStreamAppendItem,
 };
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 use tokio::time::{sleep, timeout};
 
 const NAME: &str = "Ada Lovelace";
@@ -268,4 +275,90 @@ async fn a_run_goes_on_when_protection_is_turned_on() {
     let ended = client.workflow_handle(&id, None);
     let ended = ended.result(WorkflowResultOptions::default()).await;
     println!("result {}", ended.unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn details_stay_in_the_worker() {
+    let queue = format!("details-{}", durable_workflow::Uuid::new_v4());
+    let details = || AvroValue::String(NAME.into());
+    let build = |client: Client| {
+        let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
+        let attempts = Arc::new(AtomicUsize::new(0));
+        let count = attempts.clone();
+        worker.register_activity("fails", move |ctx, input| {
+            let attempt = count.fetch_add(1, Ordering::SeqCst);
+            async move {
+                match input[0].as_str().unwrap() {
+                    "panics" => panic!("{NAME} panics"),
+                    "heartbeat" => {
+                        ctx.heartbeat(json!({"name": NAME})).await?;
+                        match (attempt, ctx.last_heartbeat_details()) {
+                            (0, _) => Err(ActivityError::new("Interrupted", "again").into()),
+                            (_, Err(_)) => Ok(json!("done")),
+                            (_, Ok(details)) => panic!("{details:?}"),
+                        }
+                    }
+                    _ => {
+                        let failure = ActivityError::new("Declined", "no").non_retryable(true);
+                        Err(failure.with_details(details()).into())
+                    }
+                }
+            }
+        });
+        worker.register_workflow("fails", move |ctx, input| async move {
+            if input[0] == "workflow" {
+                let failure = ActivityError::new("Declined", "no");
+                return Err(failure.with_details(details()).into());
+            }
+            let options = ActivityOptions::new().retry_policy(
+                ActivityRetryPolicy::new(3).backoff_intervals([Duration::from_secs(1)]),
+            );
+            ctx.activity_with_options("fails", options, input).await
+        });
+        (worker, attempts)
+    };
+    let client = client();
+    let mut ids = Vec::new();
+    let (worker, attempts) = build(client.clone());
+    let running =
+        tokio::spawn(async move { worker.run_until(sleep(Duration::from_secs(40))).await });
+    sleep(Duration::from_secs(1)).await;
+    for (kind, wanted_attempts, wanted) in [
+        ("details", 1, "no"),
+        ("panics", 3, ""),
+        ("workflow", 0, "no"),
+    ] {
+        let id = format!("{kind}-{queue}");
+        let before = attempts.load(Ordering::SeqCst);
+        let run = client
+            .start_workflow("fails", &queue, &id, json!([kind]))
+            .await
+            .unwrap();
+        let ended = run.result(WorkflowResultOptions::new().timeout(Duration::from_secs(15)));
+        let ended = ended.await;
+        let Err(Error::WorkflowFailed(failed)) = ended else {
+            panic!("{kind}: {ended:?}");
+        };
+        let message = failed.message.unwrap();
+        let attempts = attempts.load(Ordering::SeqCst) - before;
+        println!("{kind}: {attempts} attempts, {message}");
+        assert!(message.contains(wanted), "{kind}: {message}");
+        assert_eq!(attempts, wanted_attempts, "{kind}");
+        ids.push(id);
+    }
+    attempts.store(0, Ordering::SeqCst);
+    let id = format!("heartbeat-{queue}");
+    let run = client.start_workflow("fails", &queue, &id, json!(["heartbeat"]));
+    let run = run.await.unwrap();
+    let ended = run.result(WorkflowResultOptions::new().timeout(Duration::from_secs(9)));
+    assert_eq!(ended.await.unwrap(), json!("done"));
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    ids.push(id);
+    running.await.unwrap().unwrap();
+    for id in ids {
+        let run = client.describe_workflow(&id).await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&id, &run).await.unwrap();
+        assert!(!holds(&export, NAME), "{id}");
+    }
 }

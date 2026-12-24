@@ -4,14 +4,16 @@ Runs the five cases of the shared
 [payload decode-recovery corpus](https://github.com/durable-workflow/.github/blob/main/conformance/payloads/payload-decode-recovery-v1.json)
 (the copy in `tests/fixtures`, SHA-256
 `14870e1ce672fe54ff26c3bb57ec6401152bdb019c1385ebc07350cc5d451852`) with an
-exact crates.io `durable-workflow` release and a published Native image, using
-SQLite:
+exact crates.io `durable-workflow` release, or a source tree, and a published
+Native image, using SQLite:
 
 ```sh
-scripts/acceptance/decode-recovery/run.sh ghcr.io/durable-workflow/server:3.53.0 /tmp/decode-recovery
+DR_SDK_VERSION=6.17.0 scripts/acceptance/decode-recovery/run.sh \
+  ghcr.io/durable-workflow/server:3.77.0 /tmp/decode-recovery
 ```
 
-`DR_SDK_VERSION` selects another registry version; the fixture pins 5.12.1.
+`DR_SDK_SOURCE` with the path of a source tree tests that tree instead, as pull
+requests do. `sdk.txt` in the results says which one ran.
 `DR_CASES` limits the run to named cases. The script needs only Docker: it
 builds the consumer in `rust:1.99` (`DR_RUST_IMAGE`) and records the server
 digest, the toolchain and the resolved `Cargo.lock` (with the crate checksum)
@@ -40,7 +42,9 @@ when:
 - the run description shows `workflow_task_retry.consecutive_fault_count` 1
   then 2, and the second failure is sent at least 1 s after the first receipt;
 - the run stays open, no completion is sent for a faulted task, and the
-  committed history is unchanged during the faults and after repair;
+  committed history is unchanged during the faults and after repair, apart from
+  the `SignalApplied` and `MessageCursorAdvanced` that Native records when a
+  worker first claims the signal's task;
 - resubmitting the first failure after the second claim returns 409
   `task_not_leased` with `recorded: false` and leaves history unchanged;
 - a compatible worker (or the restored object) completes the same run with

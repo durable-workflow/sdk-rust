@@ -66,6 +66,8 @@ mod already_true_waits;
 #[path = "replay_regression_corpus/cancelled_groups.rs"]
 mod cancelled_groups;
 
+#[path = "replay_regression_corpus/clock_beside_steps.rs"]
+mod clock_beside_steps;
 #[path = "replay_regression_corpus/clock_of_every_step.rs"]
 mod clock_of_every_step;
 #[path = "replay_regression_corpus/condition_waits.rs"]
@@ -76,6 +78,8 @@ mod error_text;
 mod refused_race;
 #[path = "replay_regression_corpus/signal_clock.rs"]
 mod signal_clock;
+#[path = "replay_regression_corpus/staged_patch_after_child.rs"]
+mod staged_patch_after_child;
 
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
@@ -665,6 +669,12 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
+    }
+    if workflow_type == staged_patch_after_child::WORKFLOW_TYPE {
+        return staged_patch_after_child::execute(fixture);
+    }
+    if workflow_type == clock_beside_steps::WORKFLOW_TYPE {
+        return clock_beside_steps::execute(fixture);
     }
     if workflow_type == clock_of_every_step::WORKFLOW_TYPE {
         return clock_of_every_step::execute(fixture);

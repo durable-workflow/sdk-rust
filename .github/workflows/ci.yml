@@ -768,7 +768,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-activity-identity-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 35
+    timeout-minutes: 45
     env:
       # Published native Server 3.76.0. Retried remote, cooperative, local and
       # session activities keep their logical identity and cold-replay (#496).
@@ -817,6 +817,26 @@ jobs:
         run: cargo test --locked --test retry_by_default_server -- --ignored --nocapture --test-threads=1
       - name: Keep what payload protection doesn't cover inside the worker
         run: cargo test --locked --features payload-protection --test payload_protection_server -- --ignored --nocapture --test-threads=1
+      - name: Apply staged patches after every kind of step
+        env:
+          DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8081
+        run: |
+          set -euo pipefail
+          for grouped in false true; do
+            docker run --detach --init --name "sdk-rust-turns-$grouped" \
+              --cpus 1 --memory 512m --pids-limit 256 \
+              --publish 127.0.0.1:8081:8080 \
+              --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
+              --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
+              --env DW_WORKFLOW_TURN_ENROLLMENT=true \
+              --env DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING="$grouped" \
+              "$SERVER_IMAGE"
+            curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
+            filter=()
+            if [ "$grouped" = false ]; then filter=(a_staged_patch_takes_effect_after_every_kind_of_step); fi
+            cargo test --locked --test workflow_testing_server -- --ignored --nocapture --test-threads=1 "${filter[@]}"
+            docker rm --force "sdk-rust-turns-$grouped"
+          done
       - name: Show the runtime log on failure
         if: ${{ failure() }}
         run: docker logs --tail 100 sdk-rust-identity-runtime

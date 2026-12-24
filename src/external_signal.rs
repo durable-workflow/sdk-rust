@@ -513,6 +513,7 @@ impl Future for ExternalSignalCall {
             }
             state.command_cursor += 1;
             if let Some(outcome) = outcome {
+                state.consume_call_outcome(sequence, &[DELIVERED, FAILED]);
                 return Poll::Ready(Ok(outcome));
             }
             // The outcome is recorded in the request's own transaction, so a

@@ -193,6 +193,11 @@ leaves the worker. The workflow and its history have no reason then, and the wor
 once. The reason that a client gives to `cancel` isn't encrypted: operators see it in Waterline and
 `dw`. Don't put personal data in it.
 
+**Details of activities:** a heartbeat is sent without its details, so an activity that is tried
+again gets none from the attempt before: `last_heartbeat_details` returns an error, and the activity
+has to start from the beginning. An activity error with details is reported with its type and message
+only. The worker's log says each of these once.
+
 **Answers:** a client takes the value of a query, an update or a workflow's result only from the
 encrypted envelope. It refuses an answer that holds a readable value, that has no envelope, whose
 envelope was made for another namespace or another kind of value, or that names another workflow,
