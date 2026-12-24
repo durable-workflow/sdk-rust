@@ -1,11 +1,33 @@
 # Changelog
 
-## Unreleased
+## 0.10.0
+
+**This release needs the Durable Workflow Rust SDK 6.17.0 and Durable Workflow Server 3.77.1.** Stop
+the workers, update the Server, then start the workers with this release. The
+[SDK's changelog](https://github.com/durable-workflow/sdk-rust/blob/main/CHANGELOG.md) says what
+changes for your workflows.
+
+**0.9.0 doesn't compile with SDK 6.17.0.** Cargo reports `mismatched types` in its `src/client.rs`.
+Update to 0.10.0. To stay on 0.9.0 for now, keep Server 3.76.0 and add this to `Cargo.toml`:
+
+```toml
+durable-workflow = "=6.16.0"
+```
 
 ### Changed
 
+- Requires Laravel for Rust 0.5.0. Update the application's `laravel-rust`
+  requirement to `=0.5.0`, keep its framework features, and apply the changes
+  in Laravel for Rust's bundled `docs/upgrade.md`. For example, awaiting
+  `laravel::queue::dispatch` now returns `Option<JobId>`. (#696)
+- `cancel` gives the workflow time to clean up. Before, it ended the run at once.
 - A refused `cancel` is now `Error::WorkflowCommandRejected` of the SDK, with `status` and `reason`,
   not `Error::Http`. `Error::sdk()` returns it as before.
+
+### Removed
+
+- `DurableWorkflow::signal_urls_supported()`. Every Server that this release works with delivers
+  signal URLs, so remove the call.
 
 ## 0.9.0
 
