@@ -1,7 +1,4 @@
-//! Conditions and messages, recorded live by `tests/condition_waits_server.rs`
-//! and, for the runs that crossed the upgrade, with the same workflows.
-//!
-//! Delete the `condition-3-76-*` cases with `src/earlier_histories.rs`.
+//! Conditions and messages, recorded live by `tests/condition_waits_server.rs`.
 
 use super::*;
 use durable_workflow::testing::WorkflowEnvironment;
@@ -9,7 +6,7 @@ use durable_workflow::testing::WorkflowEnvironment;
 #[path = "../condition_waits/mod.rs"]
 mod workflow;
 
-pub(super) use workflow::{THEN_CANCELLED, THEN_SCOPE, WORKFLOW_TYPE};
+pub(super) use workflow::{THEN_CANCELLED, WORKFLOW_TYPE};
 
 pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
     let queue = fixture["workflow"]["task_queue"]

@@ -11,7 +11,8 @@
             "ScopedWaitCancellation::members",
             "ScopedChildCancellation::members"
         ],
-        "input_fixture_sha256": "85320e25c7c19521bca4a1cff138911df1f19f76471ea033e961695e8ed761be"
+        "input_fixture_sha256": "85320e25c7c19521bca4a1cff138911df1f19f76471ea033e961695e8ed761be",
+        "adapted": "The rows have the form that Server 3.77.1 records: waits have no occurrence ID, and children are closed with request_cancellation. The descriptor hashes were computed anew."
     },
     "timer": {
         "task": {
@@ -1282,7 +1283,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -1311,7 +1312,6 @@
                     "condition_wait_id": "original-wait",
                     "condition_key": "ready",
                     "timeout_seconds": 30,
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "condition_definition_fingerprint": "sha256:3b2b1ad635030d842ab378e8bf021f4613ee6d221dafb4743565467800def433"
                 }
             },
@@ -1327,7 +1327,6 @@
                     "timer_id": "original-timeout",
                     "timer_kind": "condition_timeout",
                     "condition_wait_id": "original-wait",
-                    "condition_wait_occurrence_id": "original-occurrence",
                     "delay_seconds": 30,
                     "fire_at": "2026-10-04T00:00:32.123456Z"
                 }
@@ -1689,7 +1688,7 @@
                                 {
                                     "sequence": 11,
                                     "timer_id": "original-timeout",
-                                    "descriptor_hash": "72ff6f4ce79da9fa15a173cd173c2ffc79f791f1b3af7a44f2cdad0cdbf9bc0c"
+                                    "descriptor_hash": "fa579ce77b91f9e3c75cc12fe318e10c2c5d2cac6a6ef8d6a16033f85eed44e9"
                                 }
                             ],
                             "wait_members": [
@@ -1698,7 +1697,7 @@
                                     "sequence": 11,
                                     "wait_id": "original-wait",
                                     "timer_id": "original-timeout",
-                                    "descriptor_hash": "c51fd1d0e85fb66892f7b623278b7c89da4bccb287ff4397494ac596adf8da84"
+                                    "descriptor_hash": "1a05426a7d59210944b7f53532c6f1c92f8fb7e39153dbf2d6de6ca8f7296336"
                                 }
                             ],
                             "child_members": [
@@ -1708,7 +1707,7 @@
                                     "child_workflow_instance_id": "original-child-instance",
                                     "child_workflow_run_id": "original-child-run",
                                     "cancellation_policy": "wait_cancellation_completed",
-                                    "descriptor_hash": "a482bfd51e2c03fe2a285880a24e614586e621aa3ad21fb67db151503514834e"
+                                    "descriptor_hash": "8cdf07c2c329e00cd5d577c6176148b3cedcde318ca7dcbb99a5ad0a2d0e2f15"
                                 }
                             ]
                         }
@@ -2245,7 +2244,7 @@
                     "child_workflow_run_id": "original-child-run",
                     "child_workflow_type": "original-child",
                     "cancellation_policy": "wait_cancellation_completed",
-                    "parent_close_policy": "request_cancel"
+                    "parent_close_policy": "request_cancellation"
                 }
             },
             {
@@ -2611,7 +2610,7 @@
                                     "child_workflow_instance_id": "original-child-instance",
                                     "child_workflow_run_id": "original-child-run",
                                     "cancellation_policy": "wait_cancellation_completed",
-                                    "descriptor_hash": "30bd3db70d54bc9c67e4f961bccbca06ee1f3749d2842022610e0e2d4f11bd66"
+                                    "descriptor_hash": "df1c1eacf8043b8cca0426a55e48430e3c06450e6273d7d9e1b907a5323f7d5d"
                                 }
                             ]
                         }

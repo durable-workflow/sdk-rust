@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::early_signal::{applied, encode_fixture, event, received, step};
+use super::early_signal::{applied, received};
 use super::*;
 
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
@@ -31,24 +31,6 @@ fn commands(ctx: &WorkflowContext) -> Vec<String> {
 }
 
 const HELD: [&str; 2] = ["open_condition_wait", "resolve_condition_wait"];
-
-/// The winner of a decided selection as SDK 6.16.0 recorded it.
-fn decided(position: u64, sequence: u64, winner: i64, signal: Option<&str>) -> HistoryEvent {
-    let mut record = BTreeMap::from([(
-        "durable_workflow.selection_winner".to_owned(),
-        AvroValue::Long(winner),
-    )]);
-    if let Some(id) = signal {
-        record.insert("signal_id".to_owned(), AvroValue::String(id.to_owned()));
-    }
-    let result = json!({"codec": "avro", "blob": encode_fixture(AvroValue::Map(record))});
-    event(
-        position,
-        "SideEffectRecorded",
-        "",
-        json!({"sequence": sequence, "result": result}),
-    )
-}
 
 #[test]
 fn the_first_decided_member_wins_and_nothing_starts() {
@@ -109,45 +91,6 @@ fn a_signal_that_the_server_has_not_applied_is_waited_for_alone() {
         commands,
         [json!({"type": "open_signal_wait", "signal_name": "go"})]
     );
-}
-
-#[test]
-fn replay_returns_the_winner_that_sdk_6_16_0_recorded() {
-    // Both hold on replay, but the first one didn't when the selection began.
-    let ctx = workflow_context(vec![decided(1, 1, 1, None), step(2, 2, "t2")]);
-    let race = || vec![condition("late", true), condition("early", true)];
-    assert_eq!(select(&ctx, race()).index, 1);
-    assert_eq!(ctx.state.lock().unwrap().command_cursor, 1);
-    assert!(commands(&ctx).is_empty());
-
-    let ctx = workflow_context(vec![
-        received(1, "a"),
-        received(2, "b"),
-        applied(3, "a", "t1"),
-        applied(4, "b", "t2"),
-        decided(5, 1, 1, Some("a")),
-    ]);
-    let race = || vec![child(), ParallelOperation::signal("go")];
-    let value = |id| Some(ParallelResult::Signal(vec![json!(id)]));
-    assert_eq!(select(&ctx, race()).value, value("a"));
-    assert_eq!(select(&ctx, race()).value, value("b"));
-}
-
-#[test]
-fn a_changed_selection_is_refused() {
-    for (winner, signal) in [(0, None), (1, Some("a")), (1, None), (7, None)] {
-        let ctx = workflow_context(vec![decided(1, 1, winner, signal)]);
-        let race = vec![child(), ParallelOperation::signal("go")];
-        assert!(
-            matches!(
-                poll(&mut ctx.select(race)),
-                Poll::Ready(Err(Error::NonDeterministicReplay(_)))
-            ),
-            "{winner} {signal:?}"
-        );
-    }
-    let ctx = workflow_context(vec![decided(1, 1, 0, None)]);
-    assert!(ctx.side_effect(|| json!(1)).is_err());
 }
 
 #[test]

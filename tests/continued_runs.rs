@@ -1,6 +1,6 @@
 //! Runs that go on after an upgrade or with changed code, and cancelled ones.
-//! `scope-after-signal` and `changed-options` are shared with the other SDKs: `conformance/continued-runs` in
-//! `durable-workflow/.github` describes them.
+//! `changed-options` is shared with the other SDKs: `conformance/continued-runs`
+//! in `durable-workflow/.github` describes it.
 //!
 //! Delete a file here once the Server that recorded it is older than the
 //! previous release.
@@ -44,11 +44,6 @@ fn continues(name: &str, waiting: &[usize], all: usize, changed: bool) {
 }
 
 #[test]
-fn a_scope_that_stands_before_the_signal_that_led_to_it() {
-    continues("scope-after-signal", &[8], 9, false);
-}
-
-#[test]
 fn changed_options_of_activities_children_timers_and_scopes() {
     for changed in [false, true] {
         continues("changed-options", &[3, 6, 9, 12], 14, changed);
@@ -58,7 +53,7 @@ fn changed_options_of_activities_children_timers_and_scopes() {
 #[test]
 fn changed_options_of_conditions_races_and_groups() {
     for changed in [false, true] {
-        continues("changed-waits", &[4, 8, 13, 18, 21, 22], 24, changed);
+        continues("changed-waits", &[4, 8, 13, 18, 21, 22], 25, changed);
     }
 }
 
@@ -71,19 +66,11 @@ fn cancelled_runs_clean_up_again() {
         "held-scope-race",
         "shielded-race",
         "shielded-group",
-        "reopened-race",
-        "reopened-race-held",
-        "reopened-group-held",
-        "reopened-scope-race",
-        "reopened-scope-race-held",
-        "reopened-scope-race-update",
         "run-cancelled-before-a-true-condition",
         "true-condition-in-a-cancelled-scope",
         "scope-cancelled-in-a-shield",
         "scope-cancelled-in-a-shielded-cleanup",
         "run-cancelled-in-a-shielded-scope",
-        "scope-in-a-shield-6.16.0",
-        "scope-in-a-shield-without-flag-6.16.0",
     ] {
         let last = replay(name, usize::MAX, false);
         assert!(last.completed, "{name}");

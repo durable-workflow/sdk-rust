@@ -30,6 +30,7 @@ impl fmt::Debug for Error {
             ReplayClockUnavailable;
             UnsupportedStagedWorkflowPatch { change_id, recorded_version };
             UnsupportedSdkBehaviorFlag { flag_id, turn_sequence };
+            RunFromAnOlderRelease;
             Transport(a);
             InvalidBaseUrl;
             InvalidStaticCredential { option };

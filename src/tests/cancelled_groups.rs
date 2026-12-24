@@ -5,10 +5,12 @@
 use super::*;
 use std::path::Path;
 
+const SELECT: &str = "fixture.scoped-select";
+
 fn decide(name: &str, failing: bool) -> WorkflowTaskDecision {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("src/tests/fixtures")
-        .join(format!("cancelled-group-{name}.json"));
+        .join("tests/fixtures/recorded-runs")
+        .join(format!("cancelled-after-a-{name}.json"));
     let fixture: Value = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
     let history = fixture["history"].as_array().unwrap();
     // The task that finds the request: the delivery isn't recorded yet.
@@ -25,14 +27,14 @@ fn decide(name: &str, failing: bool) -> WorkflowTaskDecision {
             serde_json::from_value(event).unwrap()
         })
         .collect();
-    let mut task = workflow_task("cancelled-group", events, DEFAULT_CODEC);
+    let mut task = workflow_task(SELECT, events, DEFAULT_CODEC);
     let run = &fixture["history_export"]["workflow"];
     task.workflow_id = run["instance_id"].as_str().map(Into::into);
     task.run_id = run["run_id"].as_str().map(Into::into);
 
     let queue = fixture["workflow"]["task_queue"].as_str().unwrap();
     let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), queue);
-    worker.register_workflow("cancelled-group", move |ctx, _| async move {
+    worker.register_workflow(SELECT, move |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(false).await?;
         let ctx = scope.context();
         let timer = ParallelOperation::timer(Duration::from_secs(600));
@@ -47,7 +49,7 @@ fn decide(name: &str, failing: bool) -> WorkflowTaskDecision {
         ctx.sleep(Duration::from_secs(300)).await?;
         Ok(Value::Null)
     });
-    worker.register_update("cancelled-group", "stop", |ctx, args| async move {
+    worker.register_update(SELECT, "stop", |ctx, args| async move {
         ctx.request_scope_cancellation(args[0].as_str().unwrap_or_default(), Some("stop"))?;
         Ok(args[0].clone())
     });
@@ -56,7 +58,7 @@ fn decide(name: &str, failing: bool) -> WorkflowTaskDecision {
 
 #[test]
 fn the_step_after_a_group_with_open_members_takes_the_cancellation() {
-    for (name, failing) in [("won", false), ("group-failed", true)] {
+    for (name, failing) in [("race", false), ("failed-group", true)] {
         let decision = decide(name, failing);
         assert!(decision.commands.is_empty(), "{name}");
         let boundary = decision.cancellation_scope_delivery.expect(name).boundary;

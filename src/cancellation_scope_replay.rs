@@ -204,15 +204,6 @@ fn validate_scoped_group_definition(
 }
 
 impl ScopeReplay {
-    /// Delete this in the first release after the one for Server 3.77.0: where
-    /// the requests stand once these positions are left out of the history.
-    pub fn leave_out(&mut self, positions: &[usize]) {
-        for request in self.canonical.pending_requests.values_mut() {
-            let index = request.history_index;
-            request.history_index -= positions.iter().filter(|left| **left < index).count();
-        }
-    }
-
     /// Whether the delivery recorded at `sequence` cancels the scope whose code
     /// runs, as its own scope or as one around it.
     pub fn cancels_active_scope_at(&self, sequence: u64) -> bool {
@@ -474,18 +465,6 @@ impl WorkflowState {
                 self.validate_scoped_group_members(descriptors, &original)?;
                 original
             };
-            let conditions = descriptors
-                .iter()
-                .filter(|descriptor| {
-                    matches!(descriptor.operation, ParallelOperation::Condition { .. })
-                })
-                .count() as u64;
-            self.condition_calls =
-                self.condition_calls
-                    .checked_add(conditions)
-                    .ok_or_else(|| {
-                        invalid(sequence, "scoped condition occurrence counter overflowed")
-                    })?;
             self.recorded_commands.splice(index..=index, original);
             return self
                 .replay_scope_cancellation_at(index, CancellationCallKind::Parallel)
@@ -505,7 +484,6 @@ impl WorkflowState {
         if replay.contexts.contains_key(request.context.scope_id())
             || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
-            || earlier_histories::went_on(self, sequence, span)
         {
             return Ok(false);
         }
@@ -753,7 +731,6 @@ impl WorkflowState {
         }
         if self.ended_before(sequence, request)
             || self.passed_since(sequence, request)
-            || earlier_histories::went_on(self, sequence, 1)
             || path
                 .first()
                 .is_some_and(|group| self.group_ended_before(group, request))
@@ -883,8 +860,6 @@ impl WorkflowState {
         if replay.contexts.contains_key(request.context.scope_id())
             || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
-            || self.cancellation_shield_depth > 0
-                && earlier_histories::went_on(self, handle.base_sequence, handle.size as u64)
         {
             return Ok(false);
         }

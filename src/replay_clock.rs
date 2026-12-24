@@ -6,8 +6,7 @@
 
 use super::{
     durable_event_sequence, recorded_history_sequence, DurableOperationHandle, Error, HistoryEvent,
-    ParallelGroupMetadata, QueryContext, RecordedCommand, Result, Value, WorkflowContext,
-    WorkflowState,
+    ParallelGroupMetadata, QueryContext, Result, Value, WorkflowContext, WorkflowState,
 };
 use crate::wire_time::{self, Timestamp};
 use std::{
@@ -16,9 +15,6 @@ use std::{
     sync::{Arc, Mutex, Weak},
 };
 
-/// The version marker that 6.16 recorded at the first time read after a signal.
-/// Delete it in the first release after the one for Server 3.77.0.
-const SIGNAL_CLOCK: &str = "durable-workflow:signal-clock";
 const ENTRY_SCHEMA: &str = "durable-workflow.worker-replay-clock/v1";
 
 thread_local! {
@@ -464,17 +460,10 @@ impl WorkflowContext {
         if !is_active(&self.state) {
             return Err(Error::ReplayClockUnavailable);
         }
-        let mut state = self
-            .state
+        self.state
             .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if matches!(
-            state.recorded_commands.get(state.command_cursor),
-            Some(RecordedCommand::VersionMarker { change_id, .. }) if change_id == SIGNAL_CLOCK
-        ) {
-            state.command_cursor += 1;
-        }
-        state.replay_time()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .replay_time()
     }
 }
 

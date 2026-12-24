@@ -299,69 +299,6 @@ impl SelectCall {
             })
             .collect()
     }
-
-    /// Delete this in the first release after the one for Server 3.77.0: the
-    /// result of a selection whose winner SDK 6.16.0 recorded as a side effect.
-    pub(super) fn earlier_decision(
-        &self,
-        descriptors: &[ParallelDescriptor],
-        members: &[SelectionMemberPlan],
-    ) -> Result<Option<(usize, UnstartedMember)>> {
-        let mut state = self
-            .ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let Some(RecordedCommand::SideEffect { sequence, value }) =
-            state.recorded_commands.get(state.command_cursor)
-        else {
-            return Ok(None);
-        };
-        let Some((index, signal)) = earlier_histories::recorded_winner(value) else {
-            return Ok(None);
-        };
-        let sequence = *sequence;
-        let changed = || {
-            invalid_recorded_history(
-                "selection_member_shape_mismatch",
-                sequence,
-                "winner member matching current workflow code",
-                &format!("member {index}"),
-                "recorded selection winner differs from the authored member identity",
-            )
-        };
-        let member = members.get(index).ok_or_else(changed)?;
-        let leaves = leaves(descriptors, member);
-        let value = match (&leaves[0].operation, &signal) {
-            (ParallelOperation::Signal(name), Some(id)) if member.kind == "signal" => {
-                let signal = state.untaken_signal(name, id)?.ok_or_else(changed)?;
-                state.take_early_signal(name, &signal.arguments)?;
-                ParallelAvroResult::Signal(signal.arguments.values)
-            }
-            (_, None)
-                if leaves
-                    .iter()
-                    .all(|leaf| matches!(leaf.operation, ParallelOperation::Condition { .. })) =>
-            {
-                parallel_results_for_shape(
-                    &member.shape,
-                    &mut std::iter::repeat_with(|| {
-                        ParallelAvroResult::Condition(ConditionWaitResult::Satisfied)
-                    }),
-                )
-            }
-            _ => return Err(changed()),
-        };
-        state.command_cursor += 1;
-        state.condition_calls += descriptors
-            .iter()
-            .filter(|leaf| matches!(leaf.operation, ParallelOperation::Condition { .. }))
-            .count() as u64;
-        Ok(Some((
-            index,
-            UnstartedMember::new(Member::Succeeded(value.into_json_result()?)),
-        )))
-    }
 }
 
 /// The conditions of a member that lost its selection, by their sequence.

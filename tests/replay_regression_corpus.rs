@@ -39,9 +39,6 @@ mod server_fields;
 #[path = "replay_regression_corpus/workflow_logging.rs"]
 mod workflow_logging;
 
-#[path = "replay_regression_corpus/typed_signals.rs"]
-mod typed_signals;
-
 #[path = "replay_regression_corpus/typed_children.rs"]
 mod typed_children;
 
@@ -60,9 +57,6 @@ mod cancellation_scope_queries;
 #[path = "replay_regression_corpus/cancelled_run_query.rs"]
 mod cancelled_run_query;
 
-#[path = "replay_regression_corpus/already_true_waits.rs"]
-mod already_true_waits;
-
 #[path = "replay_regression_corpus/cancelled_groups.rs"]
 mod cancelled_groups;
 
@@ -74,12 +68,8 @@ mod clock_of_every_step;
 mod condition_waits;
 #[path = "replay_regression_corpus/error_text.rs"]
 mod error_text;
-#[path = "replay_regression_corpus/refused_race.rs"]
-mod refused_race;
-#[path = "replay_regression_corpus/signal_clock.rs"]
-mod signal_clock;
-#[path = "replay_regression_corpus/staged_patch_after_child.rs"]
-mod staged_patch_after_child;
+#[path = "replay_regression_corpus/recording.rs"]
+mod recording;
 
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
@@ -664,14 +654,8 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == cancellation_scope_queries::WORKFLOW_TYPE {
         return cancellation_scope_queries::execute(fixture).await;
     }
-    if workflow_type == already_true_waits::WORKFLOW_TYPE {
-        return already_true_waits::execute(fixture);
-    }
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
-    }
-    if workflow_type == staged_patch_after_child::WORKFLOW_TYPE {
-        return staged_patch_after_child::execute(fixture);
     }
     if workflow_type == clock_beside_steps::WORKFLOW_TYPE {
         return clock_beside_steps::execute(fixture);
@@ -679,18 +663,11 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == clock_of_every_step::WORKFLOW_TYPE {
         return clock_of_every_step::execute(fixture);
     }
-    if workflow_type == signal_clock::WORKFLOW_TYPE {
-        return signal_clock::execute(fixture);
-    }
     if workflow_type == error_text::WORKFLOW_TYPE {
         return error_text::execute(fixture);
     }
-    if workflow_type == refused_race::WORKFLOW_TYPE {
-        return refused_race::execute(fixture);
-    }
     if [
         condition_waits::WORKFLOW_TYPE,
-        condition_waits::THEN_SCOPE,
         condition_waits::THEN_CANCELLED,
     ]
     .contains(&workflow_type)
@@ -716,7 +693,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.duplicate-registration"
             | "corpus.update-snapshot"
             | "corpus.workflow-stream"
-            | "corpus.message-stream-batch"
             | "corpus.message-stream-partial-batches"
             | "corpus.nested-parallel"
             | PARALLEL_CANCEL
@@ -725,7 +701,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.memo-signed-zero"
             | "corpus.search-attribute-type-mismatch"
             | "corpus.condition-search"
-            | "corpus.grouped-condition-reopen"
             | "corpus.durable-selection"
             | "corpus.durable-selection-portable-affinity"
             | "corpus.selection-cancel-request"
@@ -734,7 +709,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.redrive-reused-timer"
             | "corpus.redrive-reused-cancellation-clock"
             | "corpus.redrive-reused-upserts"
-            | "corpus.redrive-reused-signal-wait"
             | "corpus.redrive-successor-markers"
             | "corpus.redrive-successor-timer-cancellation"
             | "corpus.child-policy-author"
@@ -753,11 +727,8 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.activity-lease-loss"
             | "corpus.activity-result-type-mismatch"
             | "corpus.activity-result-marker-type-mismatch"
-            | "corpus.signal-external-applied-value"
-            | typed_signals::WORKFLOW
             | typed_children::WORKFLOW
             | "corpus.wait-signal"
-            | "corpus.decided-race"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -859,9 +830,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     let completion_storage_refusals = fixture["worker_task"]["completion_storage_refusals"]
         .as_u64()
         .unwrap_or(0);
-    let external_path = if workflow_type == "corpus.signal-external-applied-value" {
-        Some("/history_events/2/payload/value")
-    } else if fixture["worker_task"]["external_input"] == true {
+    let external_path = if fixture["worker_task"]["external_input"] == true {
         Some("/arguments")
     } else {
         None
@@ -1081,13 +1050,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 }))
             });
         }
-        "corpus.signal-external-applied-value" => {
-            worker.register_workflow_avro_value(workflow_type, |ctx, _input| async move {
-                Ok(AvroValue::Array(
-                    ctx.wait_signal_avro_value("restore").await?,
-                ))
-            });
-        }
         "corpus.side-effect-version" => {
             worker.register_workflow(workflow_type, move |ctx, _input| {
                 let observed_calls = Arc::clone(&observed_calls);
@@ -1117,15 +1079,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 Ok(json!("done"))
             });
         }
-        "corpus.message-stream-batch" => {
-            worker.register_workflow(workflow_type, |ctx, _input| async move {
-                let messages = ctx.message_stream("orders")?.receive(2).await?;
-                Ok(json!(messages
-                    .into_iter()
-                    .map(|message| message.message_id)
-                    .collect::<Vec<_>>()))
-            });
-        }
         "corpus.message-stream-partial-batches" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 let stream = ctx.message_stream("orders")?;
@@ -1141,19 +1094,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                         .map(|message| message.message_id)
                         .collect::<Vec<_>>(),
                 ]))
-            });
-        }
-        "corpus.grouped-condition-reopen" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(300)),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1"),
-                        || Ok(false),
-                    ),
-                ])
-                .await?;
-                Ok(Value::Null)
             });
         }
         "corpus.nested-parallel" => {
@@ -1367,21 +1307,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 .await
             });
         }
-        "corpus.redrive-reused-signal-wait" => {
-            // Core's TestRedriveSignalWorkflow up to its first activity,
-            // where the successor's own cancellation request is delivered.
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let approved_by = ctx.wait_signal("approve").await?;
-                let received = ctx.signals("approve")?;
-                redrive_successor_cancellation_cleanup(
-                    &ctx,
-                    "Tests\\Fixtures\\V2\\TestRedriveFirstActivity",
-                    json!(["Taylor"]),
-                    vec![json!(approved_by), json!(received)],
-                )
-                .await
-            });
-        }
         "corpus.redrive-successor-markers" => {
             // Core's TestRedriveMarkersWorkflow, redriven at its second
             // activity. The reused values must reach the workflow unchanged.
@@ -1471,7 +1396,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 }))
             });
         }
-        typed_signals::WORKFLOW => typed_signals::register(&mut worker),
         typed_children::WORKFLOW => typed_children::register(&mut worker),
         "corpus.wait-signal" => {
             // sdk-rust#680: a signal can arrive before the wait, and steps follow.
@@ -1481,30 +1405,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 ctx.activity("corpus.wait-signal.work", json!([])).await?;
                 ctx.sleep(Duration::from_secs(1)).await?;
                 Ok(signal[0]["v"].clone())
-            });
-        }
-        "corpus.decided-race" => {
-            // .github#942: "stop" and "go" arrive during the first activity, so
-            // both races are decided when they begin.
-            worker.register_workflow(workflow_type, |ctx, _input| async move {
-                ctx.activity("corpus.decided-race.work", json!([])).await?;
-                let mut winners = Vec::new();
-                for needed in 1..=2 {
-                    let reads = ctx.clone();
-                    let winner = ctx
-                        .select(vec![
-                            ParallelOperation::timer(Duration::from_secs(2)),
-                            ParallelOperation::signal("go"),
-                            ParallelOperation::condition(
-                                ConditionWaitOptions::new("stop", "v1"),
-                                move || Ok(reads.signals("stop")?.len() >= needed),
-                            ),
-                        ])
-                        .await?;
-                    winners.push(winner.kind);
-                }
-                ctx.activity("corpus.decided-race.work", json!([])).await?;
-                Ok(json!(winners))
             });
         }
         "corpus.condition-search" => {
@@ -2104,6 +2004,29 @@ async fn checked_in_replay_regression_corpus_uses_official_worker_replay() {
     }
 }
 
+/// Runs that SDK 6.17.0 recorded live on Server 3.77.1, in the format of the
+/// corpus. A run survives the step to the next release, so once the previous
+/// release is a newer one, record them again with that one.
+fn recorded_runs() -> Vec<PathBuf> {
+    let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/recorded-runs");
+    let files = fs::read_dir(folder).expect("the recorded runs");
+    let mut paths: Vec<_> = files.map(|file| file.unwrap().path()).collect();
+    paths.sort();
+    paths
+}
+
+#[tokio::test]
+async fn runs_of_the_previous_release_go_on() {
+    let paths = recorded_runs();
+    assert!(!paths.is_empty());
+    for path in paths {
+        let fixture: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+        execute_fixture(&fixture)
+            .await
+            .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    }
+}
+
 /// How the cleanup of a cancelled run ended says nothing about its steps. A
 /// replay goes on when a Server gives an outcome or a reason that is new.
 #[tokio::test]
@@ -2133,7 +2056,7 @@ async fn a_replay_accepts_every_way_in_which_a_cleanup_can_end() {
         }
     }
     let mut runs = 0;
-    for path in fixture_paths().unwrap() {
+    for path in fixture_paths().unwrap().into_iter().chain(recorded_runs()) {
         let recorded = fs::read_to_string(&path).unwrap();
         if !recorded.contains("\"cancellation_cleanup\"") {
             continue;
@@ -2158,7 +2081,7 @@ async fn a_replay_accepts_every_way_in_which_a_cleanup_can_end() {
             result.unwrap_or_else(|error| panic!("{} {outcome}: {error}", path.display()));
         }
     }
-    assert!(runs >= 12, "{runs}");
+    assert!(runs >= 6, "{runs}");
 }
 
 #[tokio::test]
@@ -2644,11 +2567,6 @@ const NON_SUCCESSOR_REDRIVE_FIXTURES: &[(&str, &str, &str)] = &[
         "workflow_instance_id",
         "redrive-successor-reused-upserts-cancellation-clock.json",
     ),
-    (
-        "redrive-reused-signal-wait-clock.json",
-        "workflow_instance_id",
-        "redrive-successor-reused-signal-cancellation-clock.json",
-    ),
     // Shipped in 4.11.1: no redrive WorkflowStarted, and the cancellation
     // before the reused prefix.
     (
@@ -2674,16 +2592,10 @@ const REDRIVE_SOURCE_FIXTURES: &[&str] = &["redrive-activity-failure-boundary.js
 
 /// Complete cancellation metadata for existing replay scenarios. These are
 /// successor-evidence vectors, not distinct replay semantics or corpus growth.
-const REDRIVE_COMPLETION_FIXTURES: &[(&str, &str)] = &[
-    (
-        "redrive-successor-reused-upserts-cancellation-clock.json",
-        "db8b1321953b0683b69e96109183622802d1894a83adc00f5ec6c25e02f365ac",
-    ),
-    (
-        "redrive-successor-reused-signal-cancellation-clock.json",
-        "7994edd538ba49f689dfa5f0ac63647c4ef435968806c2ff6dbf378c95ecd40f",
-    ),
-];
+const REDRIVE_COMPLETION_FIXTURES: &[(&str, &str)] = &[(
+    "redrive-successor-reused-upserts-cancellation-clock.json",
+    "db8b1321953b0683b69e96109183622802d1894a83adc00f5ec6c25e02f365ac",
+)];
 
 fn redrive_successor_fixture_path(name: &str) -> PathBuf {
     let directory = if REDRIVE_COMPLETION_FIXTURES
@@ -2708,7 +2620,6 @@ const REDRIVE_SUCCESSOR_FIXTURES: &[(&str, u64)] = &[
         "redrive-successor-reused-upserts-cancellation-clock.json",
         3,
     ),
-    ("redrive-successor-reused-signal-cancellation-clock.json", 2),
 ];
 
 fn mentions_redrive(fixture: &Value) -> bool {
@@ -2821,7 +2732,6 @@ fn successor_event(event_type: &str, recorded_at: &str, payload: Value) -> Value
 }
 
 const CANCELLATION_SUCCESSOR: &str = "redrive-successor-reused-cancellation-clock.json";
-const SIGNAL_SUCCESSOR: &str = "redrive-successor-reused-signal-cancellation-clock.json";
 const SOURCE_RUN: &str = "01JBREDRIVESOURCERUN000000";
 
 /// The cancellation successor with its second activity (step 3) completed by
@@ -2859,20 +2769,6 @@ fn redrive_successor_check_accepts_valid_successor_variants() {
         let start = &mut fixture["history"][0]["payload"];
         start["execution_deadline_at"] = json!("2026-11-03T00:00:00+00:00");
         start["run_deadline_at"] = json!("2026-11-03T00:10:00.000000Z");
-    });
-    // SignalReceived has no workflow step: a sequence injected into it does
-    // not move the expected resume step (still 2) ...
-    assert_successor_check_accepts(SIGNAL_SUCCESSOR, |fixture| {
-        history_event(fixture, "SignalReceived")["payload"]["sequence"] = json!(99);
-    });
-    // ... and cannot justify a resume step after it.
-    assert_successor_check_rejects(SIGNAL_SUCCESSOR, "resume_step_sequence", |fixture| {
-        history_event(fixture, "SignalReceived")["payload"]["sequence"] = json!(99);
-        fixture["history"][0]["payload"]["resume_step_sequence"] = json!(100);
-    });
-    // A step-bearing reused event with that sequence is not ignored.
-    assert_successor_check_rejects(SIGNAL_SUCCESSOR, "in order from 1", |fixture| {
-        history_event(fixture, "SignalApplied")["payload"]["sequence"] = json!(99);
     });
 }
 
@@ -3368,14 +3264,6 @@ fn redrive_successor_check_binds_every_event_identity() {
             history_event(fixture, "TimerFired")["payload"]["reused_recorded_at"] = json!(time);
         });
     }
-    assert_successor_check_rejects(SIGNAL_SUCCESSOR, "keeps the source run id", |fixture| {
-        history_event(fixture, "SignalReceived")["payload"]["workflow_run_id"] =
-            json!("regression-corpus-run");
-    });
-    assert_successor_check_rejects(SIGNAL_SUCCESSOR, "another workflow instance", |fixture| {
-        history_event(fixture, "SignalReceived")["payload"]["workflow_instance_id"] =
-            json!("another-instance");
-    });
 
     // The successor cancellation binds its run, request and instance
     // positively, rather than passing by omission: these fields are required.
@@ -4332,21 +4220,3 @@ async fn redriven_reused_upserts_keep_values_and_never_reach_remaining() {
 }
 
 const CHANGED_MEMO_BLOB: &str = "wwHioz3/VYAiNw4EEGN1c3RvbWVyCgxUYXlsb3gKc3RhZ2UKEGdyZWV0aW5nAA==";
-
-#[tokio::test]
-async fn redriven_reused_signal_wait_keeps_its_value() {
-    assert_valid_redrive_successor("redrive-successor-reused-signal-cancellation-clock.json", 2);
-    let observed = redrive_reused_fixture_replays_identically_on_cold_workers(
-        "redrive-successor-reused-signal-cancellation-clock.json",
-        &["SignalWaitOpened", "SignalReceived", "SignalApplied"],
-    )
-    .await;
-    // The wait is not reopened, and the first activity received the
-    // cancellation: the only new command is the shielded cleanup.
-    let commands = observed["command_sequence"].as_array().expect("commands");
-    assert_eq!(commands.len(), 1, "{commands:?}");
-    assert_eq!(commands[0]["activity_type"], "corpus.redrive.cleanup");
-    // The applied value and the received signal come from the source run;
-    // remaining() is the deadline (00:05:31) less the delivery (00:05:02).
-    assert_eq!(observed["arguments"], json!([["Grace"], [["Grace"]], 29.0]));
-}

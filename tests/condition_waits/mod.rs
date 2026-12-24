@@ -1,6 +1,5 @@
 //! Workflows that wait for conditions and read messages: for the live test, and
-//! for the recorded runs in the corpus. Some of those began on Server 3.76.0
-//! with SDK 6.16.0 and ended on Server 3.77.0, so this code can't change.
+//! for the recorded runs in the corpus, so this code can't change.
 use durable_workflow::{
     json, ConditionWaitOptions, Error, ParallelOperation, Result, Value, Worker, WorkflowContext,
 };
@@ -8,7 +7,6 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const WORKFLOW_TYPE: &str = "corpus.condition-waits";
-pub const THEN_SCOPE: &str = "corpus.wait-then-scope";
 pub const THEN_CANCELLED: &str = "corpus.condition-then-cancelled";
 
 /// What replays saw that the first run hadn't.
@@ -150,43 +148,6 @@ async fn waits(ctx: WorkflowContext, input: Value, differences: Differences) -> 
     Ok(json!(run.notes))
 }
 
-/// Waits for a signal, or for a condition that a signal or an update makes
-/// true, and then at once opens a scope with a timer. Server 3.76.0 recorded
-/// the scope before the signal that ended the wait. The timer's length holds
-/// what the workflow saw, so a replay that sees something else fails.
-async fn wait_then_scope(ctx: WorkflowContext, input: Value) -> Result<Value> {
-    let reads = ctx.clone();
-    let seen = move || -> Result<(usize, usize)> {
-        Ok((reads.signals("vote")?.len(), reads.updates("edit")?.len()))
-    };
-    let options = || ConditionWaitOptions::new("seen", "v1").timeout(Duration::from_secs(3600));
-    let check = seen.clone();
-    match input[0].as_str().unwrap_or_default() {
-        "signal" => {
-            ctx.wait_signal("vote").await?;
-        }
-        "condition" => {
-            ctx.wait_condition(options(), move || Ok(check()?.0 > 0))
-                .await?;
-        }
-        _ => {
-            ctx.wait_condition(options(), move || Ok(check()?.1 > 0))
-                .await?;
-        }
-    }
-    let (votes, edits) = seen()?;
-    let scope = ctx.open_cancellation_scope(false).await?;
-    let length = input[1].as_u64().unwrap_or(20) + 10 * votes as u64 + edits as u64;
-    let slept = scope.context().sleep(Duration::from_secs(length)).await;
-    let cancelled = slept.is_err();
-    let _shield = match slept {
-        Err(error) if error.is_cancellation() => Some(ctx.cancellation_shield()?),
-        slept => slept.map(|()| None)?,
-    };
-    ctx.activity("echo", json!(["after"])).await?;
-    Ok(json!([votes, edits, cancelled]))
-}
-
 /// The second vote ends the first condition. The second condition is open when
 /// the run is cancelled, and the workflow cleans up.
 async fn condition_then_cancelled(ctx: WorkflowContext) -> Result<Value> {
@@ -208,14 +169,13 @@ async fn condition_then_cancelled(ctx: WorkflowContext) -> Result<Value> {
 
 /// Registers the workflows and returns what the replays saw differently.
 pub fn register(worker: &mut Worker) -> Differences {
-    worker.register_workflow(THEN_SCOPE, wait_then_scope);
     worker.register_workflow(THEN_CANCELLED, |ctx, _| condition_then_cancelled(ctx));
     let differences = Differences::default();
     let found = differences.clone();
     worker.register_workflow(WORKFLOW_TYPE, move |ctx, input| {
         waits(ctx, input, found.clone())
     });
-    for workflow in [WORKFLOW_TYPE, THEN_SCOPE, THEN_CANCELLED] {
+    for workflow in [WORKFLOW_TYPE, THEN_CANCELLED] {
         worker.register_update(workflow, "edit", |ctx, _| async move {
             Ok(json!(ctx.signals("vote").len()))
         });

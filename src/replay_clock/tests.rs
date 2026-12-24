@@ -226,7 +226,7 @@ fn a_group_ends_with_its_last_member_or_its_failure() {
 
 #[test]
 fn a_condition_that_times_out_ends_with_its_timer() {
-    let wait = json!({"sequence":1,"condition_wait_id":"w","condition_wait_occurrence_id":"rust:condition-wait:0",
+    let wait = json!({"sequence":1,"condition_wait_id":"w",
         "condition_key":"ready","condition_definition_fingerprint":"v1","timeout_seconds":5});
     let mut timer = wait.clone();
     timer["timer_id"] = json!("t");

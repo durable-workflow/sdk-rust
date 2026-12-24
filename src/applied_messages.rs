@@ -40,9 +40,6 @@ pub(super) struct Messages {
     received_at: HashMap<u64, usize>,
     /// How far each stream was read, and the event that says so.
     pub(super) stream_cursors: HashMap<String, Vec<(usize, u64)>>,
-    /// See [`earlier_histories::upgraded_at`].
-    pub(super) upgraded_at: usize,
-    given_by_3_76_0: HashSet<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -83,16 +80,7 @@ fn is_message(event: &HistoryEvent) -> bool {
 }
 
 impl Messages {
-    /// Whether history records a new step after the event at `index`.
-    pub(super) fn has_step_after(&self, index: usize) -> bool {
-        self.steps.values().any(|step| *step > index)
-    }
-
-    pub(super) fn read(
-        history: &[HistoryEvent],
-        commands: &[RecordedCommand],
-        earlier: bool,
-    ) -> Self {
+    pub(super) fn read(history: &[HistoryEvent], commands: &[RecordedCommand]) -> Self {
         let mut steps = HashMap::new();
         for (index, event) in history.iter().enumerate() {
             let sequence = event.payload.get("sequence").and_then(value_as_u64);
@@ -105,17 +93,10 @@ impl Messages {
             .filter_map(|command| steps.get(&command.sequence()).copied())
             .collect();
         positions.sort_unstable();
-        // Delete this in the first release after the one for Server 3.77.0.
-        let seen = if earlier {
-            earlier_histories::first_seen(history, &positions)
-        } else {
-            HashMap::new()
-        };
         let left = LeftWaits::read(history);
         let mut arrived: HashMap<&str, usize> = HashMap::new();
         let mut messages = Self {
             steps,
-            upgraded_at: earlier_histories::upgraded_at(history),
             settled_updates: update_replay::settled_arguments(history),
             ..Self::default()
         };
@@ -138,16 +119,6 @@ impl Messages {
             );
             if arrival {
                 arrived.insert(id, index);
-                // The step at that position sees the message.
-                if let Some(step) = seen.get(id) {
-                    taken.insert(id, list.len());
-                    list.push(Message {
-                        event: index,
-                        applied: step.saturating_sub(1).max(index),
-                        wait: None,
-                        received: recorded_history_sequence(event),
-                    });
-                }
                 continue;
             }
             let source = arrived.get(id).copied().unwrap_or(index);
@@ -198,9 +169,6 @@ impl Messages {
                     self.received_at.entry(place).or_insert(index);
                 }
             }
-            "SignalApplied" if earlier_histories::is_earlier(event) => {
-                self.given_by_3_76_0.extend(durable_event_sequence(event));
-            }
             "MessageCursorAdvanced" => {
                 let position = event.payload["new_position"].as_u64();
                 if let Some((stream, position)) = text(event, "stream_key").zip(position) {
@@ -210,10 +178,6 @@ impl Messages {
             }
             _ => {}
         }
-    }
-
-    pub(super) fn first_event_of(&self, sequence: u64) -> Option<usize> {
-        self.steps.get(&sequence).copied()
     }
 
     /// The receipt that stands at this place in the history.
@@ -283,15 +247,11 @@ pub(super) fn unapplied(history: &[HistoryEvent]) -> HashSet<&str> {
     let mut waiting = HashSet::new();
     for event in history {
         match event.event_type.as_str() {
-            // The `workflow_sequence` shows in a history from 3.76.0 that a
-            // condition's wait took the signal.
-            "SignalReceived" if event.payload.get("workflow_sequence").is_none() => {
+            "SignalReceived" => {
                 waiting.extend(text(event, "signal_id"));
             }
-            "SignalApplied" | "ConditionWaitSatisfied" => {
-                for field in ["signal_id", "workflow_signal_id"] {
-                    text(event, field).map(|id| waiting.remove(id));
-                }
+            "SignalApplied" => {
+                text(event, "signal_id").map(|id| waiting.remove(id));
             }
             _ => {}
         }
@@ -401,9 +361,8 @@ impl WorkflowState {
         let own = self.messages.given.get(&sequence).copied();
         let own = own.filter(|position| self.is_visible(&self.messages.signals[*position]));
         let first = own.into_iter().chain(self.first_unread(name)).min();
-        // Delete the check in the first release after the one for Server 3.77.0.
         let returned = match first {
-            Some(position) if !self.messages.given_by_3_76_0.contains(&sequence) => {
+            Some(position) => {
                 let message = self.messages.signals[position];
                 Some(SignalArguments::from_event(
                     &self.history_events[message.event],

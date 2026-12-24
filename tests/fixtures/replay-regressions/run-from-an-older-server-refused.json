@@ -1,0 +1,217 @@
+{
+ "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+ "fixture_schema": "durable-workflow.replay-regression/v1",
+ "id": "run-from-an-older-server-refused",
+ "description": "A run that SDK 6.16.0 began on Server 3.76.0. The worker refuses it before any workflow code runs, and says why.",
+ "protocol_version": "1.20",
+ "bindings": [
+  "rust"
+ ],
+ "workflow": {
+  "type": "corpus.wait-signal",
+  "input": [],
+  "payload_codec": "avro"
+ },
+ "history": [
+  {
+   "event_type": "StartAccepted",
+   "payload": {
+    "workflow_type": "corpus.wait-signal"
+   },
+   "recorded_at": "2026-12-23T00:39:30.132000Z",
+   "sequence": 1
+  },
+  {
+   "event_type": "WorkflowStarted",
+   "payload": {
+    "workflow_type": "corpus.wait-signal"
+   },
+   "recorded_at": "2026-12-23T00:39:30.133000Z",
+   "sequence": 2
+  },
+  {
+   "event_type": "ActivityScheduled",
+   "payload": {
+    "activity_execution_id": "01MAG5DGKT70KVE6D7F4H969MC",
+    "activity_type": "corpus.wait-signal.work",
+    "sequence": 1,
+    "task": {
+     "id": "01MAG5DGJNYCY9H8QCEZ4GJ52D"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.170000Z",
+   "sequence": 3
+  },
+  {
+   "event_type": "ActivityStarted",
+   "payload": {
+    "activity_execution_id": "01MAG5DGKT70KVE6D7F4H969MC",
+    "activity_type": "corpus.wait-signal.work",
+    "sequence": 1,
+    "task": {
+     "id": "01MAG5DGKVFGPYQ8GAGH2VEHVG"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.198000Z",
+   "sequence": 4
+  },
+  {
+   "event_type": "SignalReceived",
+   "payload": {
+    "signal_id": "01MAG5DGN1GMN7QBHT1VK5XDV4",
+    "signal_name": "go",
+    "signal_wait_id": "signal-command:01MAG5DGN1GMN7QBHT1VK5XDV3",
+    "arguments": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNwwCDgICdgoCeAAA"
+    },
+    "payload_codec": "avro"
+   },
+   "recorded_at": "2026-12-23T00:39:30.210000Z",
+   "sequence": 5
+  },
+  {
+   "event_type": "ActivityCompleted",
+   "payload": {
+    "activity_execution_id": "01MAG5DGKT70KVE6D7F4H969MC",
+    "activity_type": "corpus.wait-signal.work",
+    "sequence": 1,
+    "result": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNwoEb2s="
+    },
+    "payload_codec": "avro",
+    "task": {
+     "id": "01MAG5DGKVFGPYQ8GAGH2VEHVG"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.341000Z",
+   "sequence": 6
+  },
+  {
+   "event_type": "MessageCursorAdvanced",
+   "payload": {
+    "task": {
+     "id": "01MAG5DGN3SN6W68B9R64SMP74"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.379000Z",
+   "sequence": 7
+  },
+  {
+   "event_type": "SignalApplied",
+   "payload": {
+    "signal_id": "01MAG5DGN1GMN7QBHT1VK5XDV4",
+    "signal_name": "go",
+    "value": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNw4CAnYKAngA"
+    },
+    "signal_wait_id": "signal-command:01MAG5DGN1GMN7QBHT1VK5XDV3",
+    "task": {
+     "id": "01MAG5DGN3SN6W68B9R64SMP74"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.379000Z",
+   "sequence": 8
+  },
+  {
+   "event_type": "SideEffectRecorded",
+   "payload": {
+    "sequence": 2,
+    "result": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNw4COmR1cmFibGVfd29ya2Zsb3cuc2lnbmFsX3Rha2VuCjQwMU1BRzVER04xR01ON1FCSFQxVks1WERWNAA="
+    },
+    "task": {
+     "id": "01MAG5DGN3SN6W68B9R64SMP74"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.380000Z",
+   "sequence": 9
+  },
+  {
+   "event_type": "ActivityScheduled",
+   "payload": {
+    "activity_execution_id": "01MAG5DGTCYAXD7ZW9YSEQNCXK",
+    "activity_type": "corpus.wait-signal.work",
+    "sequence": 3,
+    "task": {
+     "id": "01MAG5DGN3SN6W68B9R64SMP74"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.380000Z",
+   "sequence": 10
+  },
+  {
+   "event_type": "ActivityStarted",
+   "payload": {
+    "activity_execution_id": "01MAG5DGTCYAXD7ZW9YSEQNCXK",
+    "activity_type": "corpus.wait-signal.work",
+    "sequence": 3,
+    "task": {
+     "id": "01MAG5DGTCYAXD7ZW9YSEQNCXN"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.412000Z",
+   "sequence": 11
+  },
+  {
+   "event_type": "ActivityCompleted",
+   "payload": {
+    "activity_execution_id": "01MAG5DGTCYAXD7ZW9YSEQNCXK",
+    "activity_type": "corpus.wait-signal.work",
+    "sequence": 3,
+    "result": {
+     "codec": "avro",
+     "blob": "wwHioz3/VYAiNwoEb2s="
+    },
+    "payload_codec": "avro",
+    "task": {
+     "id": "01MAG5DGTCYAXD7ZW9YSEQNCXN"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.536000Z",
+   "sequence": 12
+  },
+  {
+   "event_type": "TimerScheduled",
+   "payload": {
+    "timer_id": "01MAG5DH5J2ZJSY49BJY98AMK4",
+    "sequence": 4,
+    "delay_seconds": 1,
+    "fire_at": "2026-12-23T00:39:31.738000Z",
+    "task": {
+     "id": "01MAG5DGZ971PMN8JWCJMD6EYY"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:30.738000Z",
+   "sequence": 13
+  },
+  {
+   "event_type": "TimerFired",
+   "payload": {
+    "timer_id": "01MAG5DH5J2ZJSY49BJY98AMK4",
+    "sequence": 4,
+    "delay_seconds": 1,
+    "fire_at": "2026-12-23T00:39:31.738000Z",
+    "task": {
+     "id": "01MAG5DH5J2ZJSY49BJY98AMK6"
+    }
+   },
+   "recorded_at": "2026-12-23T00:39:31.944000Z",
+   "sequence": 14
+  }
+ ],
+ "command_sequence": [
+  {
+   "type": "complete_workflow",
+   "result": "x"
+  }
+ ],
+ "expected": {
+  "type": "complete_workflow",
+  "result": "x"
+ },
+ "expected_failure": "this run began before Durable Workflow Server 3.77.1"
+}

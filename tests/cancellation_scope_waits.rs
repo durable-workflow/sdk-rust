@@ -1,4 +1,4 @@
-//! sdk-rust#572: replay of the Native 3.63.2 exports in which signal and
+//! sdk-rust#572: replay of recorded runs in which signal and
 //! condition waits join a cancellation scope (Server #1808), and the
 //! refusals of a changed workflow or an edited history.
 
@@ -10,7 +10,7 @@ mod support;
 
 fn fixture(name: &str) -> Value {
     let path = format!(
-        "{}/tests/fixtures/replay-regressions/cancellation-scope-wait-{name}-native-v1.json",
+        "{}/tests/fixtures/recorded-runs/cancellation-scope-wait-{name}.json",
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -58,7 +58,7 @@ fn refused(name: &str, edit: impl FnOnce(&mut Value)) -> String {
 }
 
 #[test]
-fn native_scoped_wait_exports_replay() {
+fn recorded_scoped_waits_replay() {
     for name in [
         "signal",
         "condition",

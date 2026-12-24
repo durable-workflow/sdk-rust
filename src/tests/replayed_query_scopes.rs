@@ -59,18 +59,6 @@ fn closed_history() -> Vec<Value> {
     history
 }
 
-/// Native 3.65.0 leaves each event's namespace out of query history (Server #1920).
-fn without_namespace(history: &[Value]) -> Vec<Value> {
-    history
-        .iter()
-        .cloned()
-        .map(|mut event| {
-            event.as_object_mut().unwrap().remove("namespace");
-            event
-        })
-        .collect()
-}
-
 #[derive(Clone, Debug, Default)]
 struct Progress {
     scopes: Vec<String>,
@@ -205,34 +193,6 @@ async fn replayed_query_reads_a_run_whose_scope_closed() {
 }
 
 #[tokio::test]
-async fn query_history_without_namespaces_takes_the_workers_namespace() {
-    // Native before Server #1920 sends query history without per-event
-    // namespaces. The task was claimed in the worker's namespace.
-    let worker = scoped_worker();
-    for (history, expected) in [
-        (
-            open_history(),
-            json!({"scopes": [OUTER, INNER], "after_scope": false, "waiting_in": INNER}),
-        ),
-        (
-            closed_history(),
-            json!({"scopes": [OUTER, INNER], "after_scope": true, "waiting_in": null}),
-        ),
-    ] {
-        let answer = worker
-            .execute_query_task(query("progress", without_namespace(&history)))
-            .await
-            .expect("query history without namespaces");
-        assert_eq!(answer.into_json().unwrap(), expected);
-    }
-    let waiting_in = worker
-        .execute_query_task(query("waiting_in", without_namespace(&open_history())))
-        .await
-        .expect("snapshot query without namespaces");
-    assert_eq!(waiting_in.into_json().unwrap(), json!(INNER));
-}
-
-#[tokio::test]
 async fn cancellation_scope_id_reports_a_scope_history_it_cannot_read() {
     let worker = scoped_worker();
     // One event names another namespace: the scope history is not canonical.
@@ -346,9 +306,8 @@ async fn update_validators_read_scopes_and_report_an_unreadable_history() {
                 }
             });
         }
-        // Native 3.65.0's validation history, without namespaces.
         worker
-            .decide_update_validation(validation(without_namespace(&open_history())))
+            .decide_update_validation(validation(open_history()))
             .await
             .unwrap_or_else(|(reason, rejection)| panic!("{replayed}: {reason} {rejection:?}"));
         let (reason, _) = worker
@@ -370,12 +329,12 @@ async fn update_validators_read_scopes_and_report_an_unreadable_history() {
     }
 }
 
-/// Native 3.60.1's history of `tests.rust-scope-update-cancelled`, as its
+/// Server 3.77.1's history of `tests.rust-scope-update-cancelled`, as its
 /// export: a scope waits on a timer, an update cancels the scope, the timer
 /// returns the scope's cancellation and the run goes on outside the scope.
 fn update_cancelled() -> Value {
     serde_json::from_str(include_str!(
-        "../../tests/fixtures/replay-regressions/cancellation-scope-update-cancel-native-v1.json"
+        "../../tests/fixtures/recorded-runs/cancellation-scope-update-cancel.json"
     ))
     .unwrap()
 }
@@ -420,9 +379,13 @@ async fn replayed_queries_follow_a_scope_through_its_cancellation() {
         }))
     });
     let worker = advertised(worker);
-    let scope = json!("01MA0EESAS4JW5T9K253GRDPAK");
+    let scope = json!("01MAMXPC6HBTG2V3BRE4F6ZHRV");
     let stopped = json!("the stop update arrived");
-    let events = source["history"].as_array().unwrap();
+    let mut events = source["history"].as_array().unwrap().clone();
+    for event in &mut events {
+        // The worker API names each event's namespace; an export doesn't.
+        event["namespace"] = json!("default");
+    }
     for (through, expected) in [
         // The scope's timer is open.
         (

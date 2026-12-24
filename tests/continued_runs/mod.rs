@@ -11,13 +11,6 @@ const fn seconds(count: u64) -> Duration {
     Duration::from_secs(count)
 }
 
-async fn scope_after_signal(ctx: WorkflowContext, _: Value) -> Result<Value> {
-    ctx.wait_signal("go").await?;
-    let scope = ctx.open_cancellation_scope(false).await?;
-    scope.context().sleep(seconds(5)).await?;
-    Ok(json!("done"))
-}
-
 /// The options of a recorded step apply, whatever the code says now.
 async fn changed_options(ctx: WorkflowContext, changed: bool) -> Result<Value> {
     let hour_or = |recorded| seconds(if changed { 3600 } else { recorded });
@@ -91,24 +84,13 @@ async fn changed_waits(ctx: WorkflowContext, changed: bool) -> Result<Value> {
 }
 
 /// A cancellation that arrives while a worker holds the task in which a
-/// condition becomes true ("held"), while a race or a group is open in a
-/// shielded scope, or while one is open that Server 3.76.0 opened again. In
-/// `reopened-scope-race-update` an update cancels only the scope.
-async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result<Value> {
-    let recorded = |index: usize| input[index].as_u64().unwrap_or_default();
-    let (shape, held, key, last) = if reopened {
-        let shape = ["race", "group", "race", "race"][recorded(0) as usize / 2];
-        (shape, recorded(1) == 1, "two", 900)
-    } else {
-        let kind = input[0].as_str().unwrap();
-        let shape = kind.rsplit('-').next().unwrap();
-        let last = if kind.starts_with("held") { 86_400 } else { 5 };
-        (shape, kind.starts_with("held"), "voted", last)
-    };
-    let name = input[0].as_str().unwrap_or_default();
-    let shielded = name.starts_with("shielded");
-    let scoped = shielded || name.contains("scope") || reopened && recorded(0) % 2 == 1;
-    let scope = match scoped {
+/// condition becomes true ("held"), or while a race or a group is open in a
+/// shielded scope.
+async fn cancelled(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let name = input[0].as_str().unwrap();
+    let (held, shielded) = (name.starts_with("held"), name.starts_with("shielded"));
+    let last = if held { 86_400 } else { 5 };
+    let scope = match shielded || name.contains("scope") {
         true => ctx
             .open_cancellation_scope(shielded)
             .await?
@@ -116,62 +98,33 @@ async fn cancelled(ctx: WorkflowContext, input: Value, reopened: bool) -> Result
             .clone(),
         false => ctx.clone(),
     };
-    // Two votes, if the input names no other number.
-    let votes = if reopened {
-        recorded(2).max(2) as usize
-    } else {
-        1
-    };
     let reads = ctx.clone();
-    let voted = move || Ok(reads.signals("vote")?.len() >= votes);
-    let version = if reopened { "sha256:two" } else { "v1" };
-    let mut options = ConditionWaitOptions::new(key, version);
-    if reopened {
-        options = options.timeout(seconds(3600));
-    }
-    let ended = match shape {
+    let voted = move || Ok(!reads.signals("vote")?.is_empty());
+    let options = ConditionWaitOptions::new("voted", "v1");
+    let timer = |length| ParallelOperation::timer(seconds(length));
+    match name.rsplit('-').next().unwrap() {
         "race" => {
-            let mut members = vec![
-                ParallelOperation::condition(options, voted),
-                ParallelOperation::timer(seconds(last)),
-            ];
-            if reopened && recorded(0) / 2 == 0 {
-                members.reverse();
-            }
-            scope.select(members).await.map(|_| ())
-        }
-        "group" => {
             let condition = ParallelOperation::condition(options, voted);
-            let timer = |length| ParallelOperation::timer(seconds(length));
-            let members = match reopened {
-                true => vec![timer(1), condition],
-                false => vec![timer(1), timer(5)],
-            };
-            scope.parallel(members).await.map(|_| ())
+            scope.select(vec![condition, timer(last)]).await.map(drop)
         }
-        _ => scope.wait_condition(options, voted).await.map(|_| ()),
-    };
+        "group" => scope.parallel(vec![timer(1), timer(5)]).await.map(drop),
+        _ => scope.wait_condition(options, voted).await.map(drop),
+    }?;
     let stopped = if held {
-        ended?;
         scope.sleep(seconds(last)).await
-    } else if shielded {
-        ended?;
+    } else {
         scope.activity("slow", json!([])).await?;
         ctx.sleep(seconds(86_400)).await
-    } else {
-        ended
     };
     match stopped {
         Err(error) if error.is_cancellation() => {}
         stopped => return stopped.map(|()| json!("not cancelled")),
     }
     let _shield = ctx.cancellation_shield()?;
-    let version = if reopened { "sha256:held" } else { "v1" };
-    ctx.wait_condition(ConditionWaitOptions::new("held", version), || Ok(true))
+    ctx.wait_condition(ConditionWaitOptions::new("held", "v1"), || Ok(true))
         .await?;
-    let clean = if reopened { "clean" } else { "release" };
-    ctx.activity("echo", json!([clean])).await?;
-    Ok(json!(clean))
+    ctx.activity("echo", json!(["release"])).await?;
+    Ok(json!("release"))
 }
 
 /// The next call after a cancellation waits for a condition that is already
@@ -291,48 +244,19 @@ async fn shielded(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!(seen))
 }
 
-/// With SDK 6.16.0, a shield also held back the cancellation of a scope that
-/// was opened in it. Such a run keeps what it did.
-async fn went_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
-    let mut seen = Vec::new();
-    {
-        let _shield = ctx.cancellation_shield()?;
-        let scope = ctx.open_cancellation_scope(input[0] == true).await?;
-        scope.cancel(Some("too slow"))?;
-        let first = scope
-            .context()
-            .sleep(Duration::from_secs(input[1].as_u64().unwrap_or(4)))
-            .await;
-        seen.push(first.is_err());
-        let race = vec![
-            ParallelOperation::condition(ConditionWaitOptions::new("never", "v1"), || Ok(false)),
-            ParallelOperation::timer(Duration::from_secs(4)),
-        ];
-        seen.push(scope.context().select(race).await.is_err());
-        ctx.activity("release", json!([seen])).await?;
-    }
-    ctx.activity("release", json!(["after"])).await?;
-    Ok(json!(seen))
-}
-
 pub fn register(worker: Worker, changed: bool) -> Worker {
     let mut worker = worker.parallel_group_policies([
         ParallelFailurePolicy::Propagate,
         ParallelFailurePolicy::CancelRemaining,
     ]);
-    worker.register_workflow("shared.scope-after-signal", scope_after_signal);
     worker.register_workflow("shared.changed-options", move |ctx, _| {
         changed_options(ctx, changed)
     });
     worker.register_workflow("rust.changed-waits", move |ctx, _| {
         changed_waits(ctx, changed)
     });
-    worker.register_workflow("corpus.condition-cleanup", |ctx, input| {
-        cancelled(ctx, input, false)
-    });
-    worker.register_workflow("reopened", |ctx, input| cancelled(ctx, input, true));
+    worker.register_workflow("corpus.condition-cleanup", cancelled);
     worker.register_workflow("true-next", true_next);
     worker.register_workflow("shielded", shielded);
-    worker.register_workflow("went-on-in-a-shield", went_on);
     worker
 }

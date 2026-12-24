@@ -1,4 +1,4 @@
-//! sdk-rust#600: replay of the Native 3.67.0 exports in which a scoped
+//! sdk-rust#600: replay of recorded runs in which a scoped
 //! activity uses the `abandon` cancellation policy (Server #1808), and the
 //! refusals of a changed workflow or an edited history.
 //!
@@ -18,7 +18,7 @@ mod support;
 
 fn fixture(name: &str) -> Value {
     let path = format!(
-        "{}/tests/fixtures/replay-regressions/cancellation-scope-abandon-{name}-native-v1.json",
+        "{}/tests/fixtures/recorded-runs/cancellation-scope-abandon-{name}.json",
         env!("CARGO_MANIFEST_DIR")
     );
     serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap()
@@ -96,7 +96,7 @@ fn refused(name: &str, worker: Worker, edit: impl FnOnce(&mut Value)) -> String 
 }
 
 #[test]
-fn native_scoped_abandon_exports_replay() {
+fn recorded_scoped_abandons_replay() {
     for name in ["held", "update", "after", "elsewhere", "open"] {
         let fixture = fixture(name);
         let result = replay(worker(&fixture), export(&fixture))

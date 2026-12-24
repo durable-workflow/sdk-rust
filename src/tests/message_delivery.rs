@@ -134,29 +134,6 @@ fn a_task_that_read_two_batches_waits_where_it_did() {
     assert!(ctx.take_commands().unwrap().is_empty());
 }
 
-/// Server 3.76.0 handed a message over while the workflow waited for something
-/// else, and recorded only how many of the run's messages it had handed over.
-#[test]
-fn a_message_from_before_the_upgrade_is_read_after_it() {
-    let placed = |id: u64, place: u64| {
-        let mut message = message(id, None);
-        message.payload["command"] = json!({"message_sequence": place});
-        message
-    };
-    let ctx = workflow_context(numbered(vec![
-        placed(1, 1),
-        placed(2, 3),
-        placed(3, 4),
-        cursor("instance:run", 3, "old"),
-        received(9),
-        applied(9, json!({})),
-        // From here on, this position says nothing.
-        cursor("instance:run", 5, "new"),
-    ]));
-    assert_eq!(receive(&ctx, 10), Poll::Ready(vec![1, 2]));
-    assert!(receive(&ctx, 10).is_pending());
-}
-
 #[test]
 fn a_message_that_cannot_be_decoded_does_not_hold_back_an_earlier_one() {
     let ctx = workflow_context(numbered(vec![
@@ -234,7 +211,7 @@ fn signals_are_read_in_order_whichever_wait_they_name() {
         let mut state = ctx.state.lock().unwrap();
         state.recorded_commands = commands.collect();
         let commands = &state.recorded_commands;
-        state.messages = applied_messages::Messages::read(&history, commands, false);
+        state.messages = applied_messages::Messages::read(&history, commands);
         state.history_events = Arc::new(history);
         // The race is over.
         state.command_cursor = 2;
