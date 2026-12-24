@@ -407,15 +407,9 @@ impl WorkflowState {
         received: Option<u64>,
         path: &[ParallelGroupMetadata],
     ) {
-        let arrived = self
-            .history_events
-            .iter()
-            .find(|event| {
-                event.event_type == "SignalReceived"
-                    && received.is_some()
-                    && recorded_history_sequence(event) == received
-            })
-            .and_then(recorded_time);
+        let arrived = received
+            .and_then(|place| self.messages.receipt_at(place))
+            .and_then(|index| recorded_time(&self.history_events[index]));
         if path.is_empty() {
             self.observation_pending = false;
             self.replay_clock.advance(arrived);

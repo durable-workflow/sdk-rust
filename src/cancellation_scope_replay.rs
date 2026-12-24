@@ -505,7 +505,7 @@ impl WorkflowState {
         if replay.contexts.contains_key(request.context.scope_id())
             || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
-            || earlier_histories::went_on_in_shield(self, sequence, span)
+            || earlier_histories::went_on(self, sequence, span)
         {
             return Ok(false);
         }
@@ -753,7 +753,7 @@ impl WorkflowState {
         }
         if self.ended_before(sequence, request)
             || self.passed_since(sequence, request)
-            || earlier_histories::went_on_in_shield(self, sequence, 1)
+            || earlier_histories::went_on(self, sequence, 1)
             || path
                 .first()
                 .is_some_and(|group| self.group_ended_before(group, request))
@@ -883,7 +883,8 @@ impl WorkflowState {
         if replay.contexts.contains_key(request.context.scope_id())
             || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
-            || earlier_histories::went_on_in_shield(self, handle.base_sequence, handle.size as u64)
+            || self.cancellation_shield_depth > 0
+                && earlier_histories::went_on(self, handle.base_sequence, handle.size as u64)
         {
             return Ok(false);
         }

@@ -14,8 +14,11 @@ struct Message {
     event: usize,
     /// The workflow sees the message in a step recorded after this event.
     applied: usize,
-    /// A signal wait that history records took this signal.
-    waited: bool,
+    /// The step whose wait the Server gave this signal to, unless the workflow
+    /// had left that wait.
+    wait: Option<u64>,
+    /// The place of its receipt in the history.
+    received: Option<u64>,
 }
 
 /// The run's applied messages in the order in which they were applied.
@@ -27,6 +30,35 @@ pub(super) struct Messages {
     steps: HashMap<u64, usize>,
     /// A condition that is still open sees everything that is applied.
     live: bool,
+    by_name: HashMap<String, MessagesOfOneName>,
+    updates_by_name: HashMap<String, MessagesOfOneName>,
+    settled_updates: HashMap<String, update_replay::SettledArguments>,
+    /// The signal that the Server gave to the wait at each step.
+    given: HashMap<u64, usize>,
+    /// The receipts by signal ID and by their place in the history.
+    receipts: HashMap<String, usize>,
+    received_at: HashMap<u64, usize>,
+    /// How far each stream was read, and the event that says so.
+    pub(super) stream_cursors: HashMap<String, Vec<(usize, u64)>>,
+    /// See [`earlier_histories::upgraded_at`].
+    pub(super) upgraded_at: usize,
+    given_by_3_76_0: HashSet<u64>,
+}
+
+#[derive(Debug, Default)]
+struct MessagesOfOneName {
+    /// Positions in the list of signals or updates.
+    all: Vec<usize>,
+    /// A wait has returned all signals before this one, or later ones.
+    unread: usize,
+    /// The arguments of the first messages, as far as the workflow read them.
+    decoded: Vec<Option<SignalArguments>>,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum MessageKind {
+    Signal,
+    Update,
 }
 
 fn text<'a>(event: &'a HistoryEvent, field: &str) -> Option<&'a str> {
@@ -79,13 +111,17 @@ impl Messages {
         } else {
             HashMap::new()
         };
+        let left = LeftWaits::read(history);
         let mut arrived: HashMap<&str, usize> = HashMap::new();
         let mut messages = Self {
             steps,
+            upgraded_at: earlier_histories::upgraded_at(history),
+            settled_updates: update_replay::settled_arguments(history),
             ..Self::default()
         };
-        let mut taken = HashSet::new();
+        let mut taken: HashMap<&str, usize> = HashMap::new();
         for (index, event) in history.iter().enumerate() {
+            messages.note(index, event);
             let (id, list) = match event.event_type.as_str() {
                 "SignalReceived" | "SignalApplied" => {
                     (text(event, "signal_id"), &mut messages.signals)
@@ -104,36 +140,125 @@ impl Messages {
                 arrived.insert(id, index);
                 // The step at that position sees the message.
                 if let Some(step) = seen.get(id) {
-                    taken.insert(id);
+                    taken.insert(id, list.len());
                     list.push(Message {
                         event: index,
                         applied: step.saturating_sub(1).max(index),
-                        waited: false,
+                        wait: None,
+                        received: recorded_history_sequence(event),
                     });
                 }
                 continue;
             }
             let source = arrived.get(id).copied().unwrap_or(index);
-            let waited = event.event_type == "SignalApplied"
-                && ["sequence", "workflow_sequence"].iter().any(|field| {
-                    event
-                        .payload
-                        .get(*field)
-                        .is_some_and(|value| !value.is_null())
-                });
-            if taken.insert(id) {
+            let wait = ["sequence", "workflow_sequence"]
+                .iter()
+                .find_map(|field| event.payload.get(*field).and_then(value_as_u64))
+                .filter(|_| event.event_type == "SignalApplied" && !left.contains(event, index));
+            if let Some(message) = taken.get(id).map(|position| &mut list[*position]) {
+                message.wait = message.wait.or(wait);
+            } else {
+                taken.insert(id, list.len());
                 list.push(Message {
                     event: source,
                     applied: index,
-                    waited,
+                    wait,
+                    received: recorded_history_sequence(&history[source]),
                 });
-            } else if let Some(message) = list.iter_mut().find(|message| message.event == source) {
-                message.waited |= waited;
             }
         }
         messages.signals.sort_by_key(|message| message.applied);
         messages.updates.sort_by_key(|message| message.applied);
+        for (position, message) in messages.updates.iter().enumerate() {
+            if let Some(name) = text(&history[message.event], "update_name") {
+                let updates = messages.updates_by_name.entry(name.to_owned());
+                updates.or_default().all.push(position);
+            }
+        }
+        for (position, message) in messages.signals.iter().enumerate() {
+            if let Some(name) = text(&history[message.event], "signal_name") {
+                let signals = messages.by_name.entry(name.to_owned()).or_default();
+                signals.all.push(position);
+            }
+            if let Some(wait) = message.wait {
+                messages.given.entry(wait).or_insert(position);
+            }
+        }
         messages
+    }
+
+    /// Notes what a read looks up, so that no read has to search the history.
+    fn note(&mut self, index: usize, event: &HistoryEvent) {
+        match event.event_type.as_str() {
+            "SignalReceived" => {
+                if let Some(id) = text(event, "signal_id") {
+                    self.receipts.entry(id.to_owned()).or_insert(index);
+                }
+                if let Some(place) = recorded_history_sequence(event) {
+                    self.received_at.entry(place).or_insert(index);
+                }
+            }
+            "SignalApplied" if earlier_histories::is_earlier(event) => {
+                self.given_by_3_76_0.extend(durable_event_sequence(event));
+            }
+            "MessageCursorAdvanced" => {
+                let position = event.payload["new_position"].as_u64();
+                if let Some((stream, position)) = text(event, "stream_key").zip(position) {
+                    let cursors = self.stream_cursors.entry(stream.to_owned()).or_default();
+                    cursors.push((index, position));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn first_event_of(&self, sequence: u64) -> Option<usize> {
+        self.steps.get(&sequence).copied()
+    }
+
+    /// The receipt that stands at this place in the history.
+    pub(super) fn receipt_at(&self, place: u64) -> Option<usize> {
+        self.received_at.get(&place).copied()
+    }
+}
+
+/// The signal waits that the workflow left before their signal reached it: a
+/// cancellation was delivered there, or the wait's race was decided. The next
+/// wait for the name returns such a signal.
+#[derive(Default)]
+struct LeftWaits {
+    cancelled: HashSet<u64>,
+    /// The event that decided each race, by the race's first step.
+    decided: HashMap<u64, usize>,
+}
+
+impl LeftWaits {
+    fn read(history: &[HistoryEvent]) -> Self {
+        let mut left = Self::default();
+        for (index, event) in history.iter().enumerate() {
+            match event.event_type.as_str() {
+                "CooperativeCancellationDelivered" | "CancellationScopeDelivered" => {
+                    left.cancelled.extend(event.payload["sequence"].as_u64());
+                }
+                "SelectionResolved" => {
+                    if let Some(race) = event.payload["selection_group_base_sequence"].as_u64() {
+                        left.decided.entry(race).or_insert(index);
+                    }
+                }
+                _ => {}
+            }
+        }
+        left
+    }
+
+    fn contains(&self, applied: &HistoryEvent, index: usize) -> bool {
+        let field = |name: &str| applied.payload[name].as_u64();
+        let race = field("parallel_group_base_sequence");
+        let mut steps = field("sequence").into_iter().chain(race);
+        steps.any(|step| self.cancelled.contains(&step))
+            || race
+                .and_then(|race| self.decided.get(&race))
+                .is_some_and(|decided| *decided < index)
     }
 }
 
@@ -198,12 +323,8 @@ pub(super) fn evaluate(
 impl WorkflowState {
     /// The name of the received signal `id`.
     pub(super) fn received_signal_name(&self, id: &str) -> Option<&str> {
-        self.history_events
-            .iter()
-            .find(|event| {
-                event.event_type == "SignalReceived" && text(event, "signal_id") == Some(id)
-            })
-            .and_then(|event| text(event, "signal_name"))
+        let receipt = *self.messages.receipts.get(id)?;
+        text(&self.history_events[receipt], "signal_name")
     }
 
     /// The position of the workflow's next recorded step.
@@ -214,56 +335,124 @@ impl WorkflowState {
             .find_map(|command| self.messages.steps.get(&command.sequence()).copied())
     }
 
-    fn visible<'a>(&'a self, messages: &'a [Message]) -> impl Iterator<Item = Message> + 'a {
+    /// The arguments of the visible signals or updates of this name. Each one is
+    /// decoded once in a replay. `None` stands for an update that was refused.
+    pub(super) fn visible_arguments(
+        &mut self,
+        kind: MessageKind,
+        name: &str,
+    ) -> Result<&[Option<SignalArguments>]> {
         let next = self.next_step().filter(|_| !self.messages.live);
-        messages
+        let messages = &mut self.messages;
+        let (list, names) = match kind {
+            MessageKind::Signal => (&messages.signals, &mut messages.by_name),
+            MessageKind::Update => (&messages.updates, &mut messages.updates_by_name),
+        };
+        let Some(named) = names.get_mut(name) else {
+            return Ok(&[]);
+        };
+        let applied = |position: &usize| list[*position].applied;
+        let visible = named
+            .all
+            .partition_point(|position| next.is_none_or(|next| applied(position) < next));
+        while named.decoded.len() < visible {
+            let message = list[named.all[named.decoded.len()]];
+            let event = &self.history_events[message.event];
+            let arguments = match kind {
+                MessageKind::Signal => {
+                    let place = message.received;
+                    SignalArguments::from_event(event, &self.payload_codec, place).map(Some)
+                }
+                MessageKind::Update => update_replay::visible_arguments(
+                    event,
+                    &self.payload_codec,
+                    &messages.settled_updates,
+                ),
+            };
+            named.decoded.push(arguments?);
+        }
+        Ok(&named.decoded[..visible])
+    }
+
+    /// Whether the wait that took this signal still counted for the workflow.
+    pub(super) fn wait_returns(&self, signal: &SignalArguments) -> bool {
+        self.messages
+            .signals
+            .iter()
+            .any(|message| message.wait.is_some() && message.received == signal.history_sequence)
+    }
+
+    /// Whether a wait that is still open has this signal.
+    fn is_waited_for(&self, message: &Message) -> bool {
+        message
+            .wait
+            .is_some_and(|wait| !self.returned_waits.contains(&wait))
+    }
+
+    /// What the wait at step `sequence` returns: the signal that was applied
+    /// first, of those that it was given and those that no other wait has. The
+    /// Server can apply a signal without giving it to the wait that is open.
+    pub(super) fn signal_at_wait(
+        &mut self,
+        name: &str,
+        sequence: u64,
+        given: Option<SignalArguments>,
+    ) -> Result<Option<SignalArguments>> {
+        let own = self.messages.given.get(&sequence).copied();
+        let own = own.filter(|position| self.is_visible(&self.messages.signals[*position]));
+        let first = own.into_iter().chain(self.first_unread(name)).min();
+        // Delete the check in the first release after the one for Server 3.77.0.
+        let returned = match first {
+            Some(position) if !self.messages.given_by_3_76_0.contains(&sequence) => {
+                let message = self.messages.signals[position];
+                Some(SignalArguments::from_event(
+                    &self.history_events[message.event],
+                    &self.payload_codec,
+                    message.received,
+                )?)
+            }
+            _ => given,
+        };
+        if returned.is_some() {
+            self.returned_waits.insert(sequence);
+        }
+        Ok(returned)
+    }
+
+    fn is_visible(&self, message: &Message) -> bool {
+        self.messages.live || self.next_step().is_none_or(|next| message.applied < next)
+    }
+
+    /// The position of the first applied signal of this name that no wait has.
+    fn first_unread(&self, name: &str) -> Option<usize> {
+        let last = self.taken_signals.get(name).copied();
+        let signals = self.messages.by_name.get(name)?;
+        let next = self.next_step().filter(|_| !self.messages.live);
+        signals.all[signals.unread..]
             .iter()
             .copied()
-            .filter(move |message| next.is_none_or(|next| message.applied < next))
-    }
-
-    pub(super) fn visible_signals<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> impl Iterator<Item = &'a HistoryEvent> + 'a {
-        self.visible(&self.messages.signals)
-            .map(|message| &self.history_events[message.event])
-            .filter(move |event| text(event, "signal_name") == Some(name))
-    }
-
-    pub(super) fn visible_updates<'a>(
-        &'a self,
-        name: &'a str,
-    ) -> impl Iterator<Item = &'a HistoryEvent> + 'a {
-        self.visible(&self.messages.updates)
-            .map(|message| &self.history_events[message.event])
-            .filter(move |event| text(event, "update_name") == Some(name))
+            .map(|position| (position, &self.messages.signals[position]))
+            .take_while(|(_, message)| next.is_none_or(|next| message.applied < next))
+            .find(|(_, message)| message.received > last && !self.is_waited_for(message))
+            .map(|(position, _)| position)
     }
 
     /// The oldest applied signal that no wait returned, if this one or a later
     /// one wasn't returned yet.
     pub(super) fn early_signal(&self, name: &str) -> Result<Option<EarlySignal>> {
-        let last = self.taken_signals.get(name).copied();
-        let Some(event) = self
-            .visible(&self.messages.signals)
-            .filter(|message| !message.waited)
-            .map(|message| &self.history_events[message.event])
-            .filter(|event| text(event, "signal_name") == Some(name))
-            .find(|event| recorded_history_sequence(event) > last)
-        else {
+        let Some(position) = self.first_unread(name) else {
             return Ok(None);
         };
+        let event = &self.history_events[self.messages.signals[position].event];
         self.untaken_signal(name, text(event, "signal_id").unwrap_or_default())
     }
 
     /// The received signal `id`, if no earlier `wait_signal` has returned it or
     /// a later one of the same name.
     pub(super) fn untaken_signal(&self, name: &str, id: &str) -> Result<Option<EarlySignal>> {
-        let Some(event) = self.history_events.iter().find(|event| {
-            event.event_type == "SignalReceived"
-                && text(event, "signal_id") == Some(id)
-                && text(event, "signal_name") == Some(name)
-        }) else {
+        let receipt = self.messages.receipts.get(id);
+        let receipt = receipt.map(|receipt| &self.history_events[*receipt]);
+        let Some(event) = receipt.filter(|event| text(event, "signal_name") == Some(name)) else {
             return Ok(None);
         };
         let sequence = recorded_history_sequence(event);
@@ -304,6 +493,12 @@ impl WorkflowState {
         if let Some(sequence) = arguments.history_sequence {
             let last = self.taken_signals.entry(name.to_owned()).or_default();
             *last = (*last).max(sequence);
+            let last = Some(*last);
+            if let Some(signals) = self.messages.by_name.get_mut(name) {
+                let read = signals.all[signals.unread..].iter();
+                let read = read.map(|position| self.messages.signals[*position].received);
+                signals.unread += read.take_while(|received| *received <= last).count();
+            }
         }
     }
 }

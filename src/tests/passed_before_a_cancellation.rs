@@ -85,6 +85,46 @@ fn the_step_after_a_true_condition_takes_the_cancellation() {
     }
 }
 
+/// Server 3.76.0 recorded that the wait had its message only together with the
+/// timer after it, so the request stands before both.
+#[test]
+fn a_wait_that_the_workflow_passed_takes_no_cancellation() {
+    let recorded = include_str!("../../tests/fixtures/passed-wait-3-76.json");
+    let mut history: Vec<HistoryEvent> = serde_json::from_str(recorded).unwrap();
+    for (event, position) in history.iter_mut().zip(1..) {
+        // The worker API has these fields; the history endpoint doesn't.
+        let id = format!("{position:026}");
+        event.raw.insert("id".into(), json!(id));
+        event.raw.insert("namespace".into(), json!("default"));
+    }
+    for (end, sequence, kind) in [
+        (5, 1, CancellationCallKind::Signal),
+        (9, 2, CancellationCallKind::Timer),
+    ] {
+        let mut task = workflow_task("orders.read", history[..end].to_vec(), DEFAULT_CODEC);
+        let started = &task.history_events[0].payload;
+        let field = |name: &str| started[name].as_str().map(str::to_owned);
+        (task.workflow_id, task.run_id) = (field("workflow_instance_id"), field("workflow_run_id"));
+        task.lease_owner = Some("worker".into());
+        task.workflow_task_attempt = 1;
+        let request = &task.history_events[4].payload["cancellation"];
+        let mut observation = request.clone();
+        observation["history_refresh_page_token"] = json!("page");
+        let observation = CancellationRequest::from_observation(&observation).unwrap();
+        let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+        worker.register_workflow("orders.read", |ctx, _| async move {
+            ctx.message_stream("other")?.receive_one().await?;
+            ctx.sleep(Duration::from_secs(600)).await?;
+            Ok(Value::Null)
+        });
+        let decision = worker
+            .execute_workflow_task_decision_with_cancellation(task, Some(&observation))
+            .unwrap();
+        let delivery = decision.cancellation_delivery.expect("a delivery");
+        assert_eq!((delivery.sequence, delivery.call_kind), (sequence, kind));
+    }
+}
+
 /// The race took three sequences, because Server 3.76.0 opened its condition
 /// again. The cleanup counts on from there.
 #[test]

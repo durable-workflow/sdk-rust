@@ -163,7 +163,7 @@ pub use cooperative_cancellation::{
 
 use std::{
     any::{type_name, Any, TypeId},
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
     future::Future,
     io::{self, Read},
     panic::Location,
@@ -14493,6 +14493,47 @@ pub struct MessageStreamMessage {
     pub arguments: Vec<AvroValue>,
 }
 
+/// The messages of one stream that the workflow hasn't read.
+#[derive(Debug, Default)]
+struct UnreadMessages {
+    by_position: BTreeMap<u64, MessageStreamMessage>,
+    ids: HashSet<String>,
+}
+
+impl UnreadMessages {
+    fn insert(&mut self, message: MessageStreamMessage) {
+        if !self.by_position.contains_key(&message.position)
+            && self.ids.insert(message.message_id.clone())
+        {
+            self.by_position.insert(message.position, message);
+        }
+    }
+
+    /// Takes the first message, if it's at a wanted position.
+    fn take(&mut self, wanted: impl Fn(u64) -> bool) -> Option<MessageStreamMessage> {
+        let first = self.by_position.first_entry()?;
+        let message = wanted(*first.key()).then(|| first.remove())?;
+        self.ids.remove(&message.message_id);
+        Some(message)
+    }
+}
+
+/// What history says about one stream up to an event.
+#[derive(Clone, Debug, Default)]
+struct StreamReads {
+    /// The number of events that were looked at.
+    seen: usize,
+    /// The position of each received message that isn't applied, by signal ID.
+    received: HashMap<String, u64>,
+    /// The place of each message that Server 3.76.0 received among all messages
+    /// of the run, and its position in the stream.
+    places: VecDeque<(u64, u64)>,
+    /// The highest position that the workflow can read.
+    available: u64,
+    /// The highest position that a wait returned to a read.
+    returned: u64,
+}
+
 #[derive(Clone, Debug)]
 pub struct MessageStream {
     ctx: WorkflowContext,
@@ -14508,6 +14549,7 @@ impl MessageStream {
             )));
         }
         loop {
+            self.ctx.buffer_applied_stream_messages(&self.name)?;
             if let Some(batch) = self.ctx.take_message_stream_batch(&self.name, max_items)? {
                 return Ok(batch);
             }
@@ -14517,8 +14559,20 @@ impl MessageStream {
             }
             self.ctx.record_message_stream_wait(&self.name)?;
             let replay_wait_sequence = self.ctx.next_message_stream_wait_sequence()?;
-            let arguments = self.ctx.wait_runtime_signal(MESSAGE_STREAM_SIGNAL).await?;
-            self.ctx.buffer_message_stream_delivery(arguments)?;
+            let mut wait = self.ctx.wait_runtime_signal(MESSAGE_STREAM_SIGNAL);
+            let arguments = std::future::poll_fn(|cx| match Pin::new(&mut wait).poll(cx) {
+                // The Server can apply a message without giving it to this wait.
+                Poll::Pending
+                    if replay_wait_sequence
+                        .is_some_and(|wait| self.ctx.reads_at_recorded_wait(&self.name, wait)) =>
+                {
+                    Poll::Ready(Ok(Vec::new()))
+                }
+                polled => polled,
+            })
+            .await?;
+            self.ctx
+                .take_message_stream_delivery(&self.name, arguments)?;
             if let Some(sequence) = replay_wait_sequence {
                 self.ctx.buffer_message_stream_history_for_wait(sequence)?;
             }
@@ -14672,17 +14726,11 @@ impl WorkflowContext {
         if message.position <= cursor {
             return Ok(());
         }
-        let pending = state
+        let unread = state
             .message_stream_messages
             .entry(message.stream_name.clone())
             .or_default();
-        if pending.iter().any(|candidate| {
-            candidate.position == message.position || candidate.message_id == message.message_id
-        }) {
-            return Ok(());
-        }
-        pending.push(message);
-        pending.sort_by_key(|candidate| candidate.position);
+        unread.insert(message);
         Ok(())
     }
 
@@ -14718,25 +14766,150 @@ impl WorkflowContext {
         })
     }
 
-    fn buffer_message_stream_history_for_wait(&self, wait_sequence: u64) -> Result<()> {
-        let (history, payload_codec) = {
-            let state = self
+    /// A stream message is available to the workflow from its `SignalApplied` on,
+    /// whatever the workflow waited for then, and so is every earlier message of
+    /// its stream. A read has what is available before the next recorded step.
+    fn buffer_applied_stream_messages(&self, stream: &str) -> Result<()> {
+        let (history, payload_codec, mut reads, upgraded, end) = {
+            let mut state = self
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             (
                 Arc::clone(&state.history_events),
                 state.payload_codec.clone(),
+                state.stream_reads.remove(stream).unwrap_or_default(),
+                state.messages.upgraded_at,
+                state.next_step().unwrap_or(state.history_events.len()),
             )
         };
+        while reads.seen < end {
+            let event = &history[reads.seen];
+            reads.seen += 1;
+            if let Some(reached) = earlier_histories::run_cursor(event) {
+                let places = reads.places.iter();
+                let reached = places.take_while(|message| message.0 <= reached).count();
+                if reads.seen <= upgraded {
+                    for (_, position) in reads.places.drain(..reached) {
+                        reads.available = reads.available.max(position);
+                    }
+                }
+                continue;
+            }
+            if event.payload["signal_name"] != MESSAGE_STREAM_SIGNAL {
+                continue;
+            }
+            let id = event.payload["signal_id"].as_str().unwrap_or_default();
+            if event.event_type == "SignalReceived" {
+                let arguments = signal_event_json_arguments(event, &payload_codec)?;
+                let delivery = arguments.first().cloned().unwrap_or_default();
+                let position = delivery["position"].as_u64();
+                if let Some(position) = position.filter(|_| delivery["stream_name"] == stream) {
+                    let place = event.payload["command"]["message_sequence"].as_u64();
+                    if let Some(place) = place.filter(|_| reads.seen <= upgraded) {
+                        reads.places.push_back((place, position));
+                    }
+                    reads.received.insert(id.to_string(), position);
+                    // A message that can't be decoded fails where a wait returns it.
+                    let _ = self.buffer_message_stream_delivery(arguments);
+                }
+            } else if event.event_type == "SignalApplied"
+                && (!earlier_histories::is_earlier(event)
+                    || durable_event_sequence(event).is_some())
+            {
+                let applied = reads.received.remove(id).unwrap_or(0);
+                reads.available = reads.available.max(applied);
+            }
+        }
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        state.stream_reads.insert(stream.to_string(), reads);
+        Ok(())
+    }
 
-        let Some(opened_index) = history.iter().position(|event| {
-            event.event_type == "SignalWaitOpened"
-                && durable_event_sequence(event) == Some(wait_sequence)
-                && event.payload.get("signal_name").and_then(Value::as_str)
-                    == Some(MESSAGE_STREAM_SIGNAL)
-        }) else {
-            return Ok(());
+    fn take_message_stream_delivery(&self, stream: &str, arguments: Vec<Value>) -> Result<()> {
+        let delivery = arguments.first().cloned().unwrap_or_default();
+        self.buffer_message_stream_delivery(arguments)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let cursor = state.message_stream_cursors.get(stream).copied();
+        let next = cursor.unwrap_or(0) + 1;
+        if delivery["stream_name"] == stream && delivery["position"] == next {
+            let reads = state.stream_reads.entry(stream.to_string()).or_default();
+            reads.returned = next;
+        }
+        Ok(())
+    }
+
+    /// Whether the workflow reads a message at the recorded wait `wait`, which
+    /// it has just passed without one.
+    fn reads_at_recorded_wait(&self, stream: &str, wait: u64) -> bool {
+        let passed =
+            !matches!(self.next_message_stream_wait_sequence(), Ok(Some(next)) if next == wait);
+        if !passed || self.buffer_applied_stream_messages(stream).is_err() {
+            return false;
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        // A cancellation that is delivered at the wait comes first.
+        if state.cancellation_delivery_pending() {
+            return false;
+        }
+        let cursor = state.message_stream_cursors.get(stream).copied();
+        let next = cursor.unwrap_or(0) + 1;
+        let reads = state.stream_reads.get(stream);
+        let messages = state.message_stream_messages.get(stream);
+        let unread = reads.is_some_and(|reads| reads.available >= next)
+            && messages.is_some_and(|messages| messages.by_position.contains_key(&next))
+            && self.scope_cancelled_wait(&state, wait).is_none();
+        if unread {
+            state.consume_signal_delivery(None, &[]);
+        }
+        unread
+    }
+
+    /// SDK 6.16.0 read this message without a wait of its own.
+    fn read_received_delivery(&self, arguments: Vec<Value>) -> Result<()> {
+        let delivery = arguments.first().cloned().unwrap_or_default();
+        self.buffer_message_stream_delivery(arguments)?;
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        if let (Some(stream), Some(position)) = (
+            delivery["stream_name"].as_str(),
+            delivery["position"].as_u64(),
+        ) {
+            let reads = state.stream_reads.entry(stream.to_string()).or_default();
+            reads.available = reads.available.max(position);
+        }
+        Ok(())
+    }
+
+    /// Delete this in the first release after the one for Server 3.77.0: SDK
+    /// 6.16.0 read a stream message from its `SignalReceived` on.
+    fn buffer_message_stream_history_for_wait(&self, wait_sequence: u64) -> Result<()> {
+        let (history, payload_codec, opened_index, upgraded) = {
+            let state = self
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            let upgraded = state.messages.upgraded_at;
+            let opened = state.messages.first_event_of(wait_sequence);
+            let Some(opened) = opened.filter(|opened| *opened < upgraded) else {
+                return Ok(());
+            };
+            (
+                Arc::clone(&state.history_events),
+                state.payload_codec.clone(),
+                opened,
+                upgraded,
+            )
         };
         let boundary_index = history
             .iter()
@@ -14748,6 +14921,9 @@ impl WorkflowContext {
                 .then_some(index)
             })
             .unwrap_or(history.len());
+        if boundary_index > upgraded {
+            return Ok(());
+        }
 
         for event in history[opened_index + 1..boundary_index]
             .iter()
@@ -14757,11 +14933,7 @@ impl WorkflowContext {
                         == Some(MESSAGE_STREAM_SIGNAL)
             })
         {
-            let arguments = decode_signal_event_arguments(event, &payload_codec)?
-                .into_iter()
-                .map(AvroValue::into_json)
-                .collect::<Result<Vec<_>>>()?;
-            self.buffer_message_stream_delivery(arguments)?;
+            self.read_received_delivery(signal_event_json_arguments(event, &payload_codec)?)?;
         }
         Ok(())
     }
@@ -14776,8 +14948,11 @@ impl WorkflowContext {
             .entry(name.to_string())
             .or_default();
         *cursor = (*cursor).max(through_position);
-        if let Some(pending) = state.message_stream_messages.get_mut(name) {
-            pending.retain(|message| message.position > through_position);
+        if let Some(unread) = state.message_stream_messages.get_mut(name) {
+            while unread
+                .take(|position| position <= through_position)
+                .is_some()
+            {}
         }
         Ok(())
     }
@@ -14792,16 +14967,30 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         let cursor = state.message_stream_cursors.get(name).copied().unwrap_or(0);
-        let pending = state
+        let available = state
+            .stream_reads
+            .get(name)
+            .map_or(0, |reads| reads.available);
+        let available = match state.stream_cursor_before_recorded_wait(name) {
+            Some(read) => read.min(available),
+            None => available,
+        };
+        let unread = state
             .message_stream_messages
             .entry(name.to_string())
             .or_default();
-        let count = contiguous_message_stream_count(pending, cursor, max_items);
-        if count == 0 {
+        let mut batch = Vec::new();
+        let mut position = cursor;
+        while batch.len() < max_items && position < available {
+            let Some(message) = unread.take(|next| next == position + 1) else {
+                break;
+            };
+            position += 1;
+            batch.push(message);
+        }
+        if batch.is_empty() {
             return Ok(None);
         }
-        let batch = pending.drain(..count).collect::<Vec<_>>();
-        let position = batch.last().map(|message| message.position).unwrap_or(0);
         state
             .message_stream_cursors
             .insert(name.to_string(), position);
@@ -15306,7 +15495,8 @@ impl WorkflowContext {
 
     /// Lossless fixed Avro Value view of committed signals with the given name.
     pub fn signals_avro_value(&self, signal_name: &str) -> Result<Vec<Vec<AvroValue>>> {
-        self.read_signal_history(signal_name, decode_signal_event_arguments)
+        let signals = self.visible_arguments(applied_messages::MessageKind::Signal, signal_name)?;
+        Ok(signals.into_iter().map(|signal| signal.values).collect())
     }
 
     /// Bind each committed signal argument list to a Rust type in history order.
@@ -15315,28 +15505,38 @@ impl WorkflowContext {
     /// inside a condition predicate. Each `T` represents one positional
     /// argument list, as in [`wait_signal_as`](Self::wait_signal_as).
     pub fn signals_as<T: DeserializeOwned>(&self, signal_name: &str) -> Result<Vec<T>> {
-        let signals = self.read_signal_history(signal_name, |event, codec| {
-            SignalArguments::from_event(event, codec, recorded_history_sequence(event))
-        })?;
-        signals
+        self.visible_arguments(applied_messages::MessageKind::Signal, signal_name)?
             .into_iter()
             .map(|signal| signal.bind(self))
             .collect()
     }
 
-    fn read_signal_history<T>(
+    fn visible_arguments(
         &self,
-        signal_name: &str,
-        mut read: impl FnMut(&HistoryEvent, &str) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        let state = self
+        kind: applied_messages::MessageKind,
+        name: &str,
+    ) -> Result<Vec<SignalArguments>> {
+        let mut state = self
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        state
-            .visible_signals(signal_name)
-            .map(|event| read(event, &state.payload_codec))
-            .collect()
+        let visible = state.visible_arguments(kind, name)?;
+        Ok(visible.iter().flatten().cloned().collect())
+    }
+
+    /// The visible signal at this position, and how many there are.
+    fn visible_signal(
+        &self,
+        name: &str,
+        position: usize,
+    ) -> Result<(Option<Vec<AvroValue>>, usize)> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let signals = state.visible_arguments(applied_messages::MessageKind::Signal, name)?;
+        let signal = signals.get(position).and_then(Option::as_ref);
+        Ok((signal.map(|signal| signal.values.clone()), signals.len()))
     }
 
     /// Return the earliest signal named `signal_name` that no earlier
@@ -15409,10 +15609,8 @@ impl WorkflowContext {
 
     /// Lossless fixed Avro Value view of committed updates with the given name.
     pub fn updates_avro_value(&self, update_name: &str) -> Result<Vec<Vec<AvroValue>>> {
-        self.read_update_history(update_name, |event, codec| {
-            decode_update_event_arguments(event, codec)
-                .map_err(|error| update_replay::payload_error(event, error))
-        })
+        let updates = self.visible_arguments(applied_messages::MessageKind::Update, update_name)?;
+        Ok(updates.into_iter().map(|update| update.values).collect())
     }
 
     /// Bind each committed update's positional argument list in history order.
@@ -15422,17 +15620,11 @@ impl WorkflowContext {
     /// faults the workflow task so a compatible worker can resume this run.
     /// Reading committed arguments does not execute update handlers.
     pub fn updates_as<T: DeserializeOwned>(&self, update_name: &str) -> Result<Vec<T>> {
-        let updates = self.read_update_history(update_name, |event, codec| {
-            let arguments = decode_update_event_arguments(event, codec)
-                .map_err(|error| update_replay::payload_error(event, error))?;
-            Ok((
-                recorded_history_sequence(event),
-                AvroValue::Array(arguments),
-            ))
-        })?;
-        updates
+        self.visible_arguments(applied_messages::MessageKind::Update, update_name)?
             .into_iter()
-            .map(|(sequence, arguments)| {
+            .map(|update| {
+                let sequence = update.history_sequence;
+                let arguments = AvroValue::Array(update.values);
                 arguments.deserialize_binding().map_err(|error| {
                     let value_kind_mismatch = is_avro_kind_mismatch(&error);
                     self.record_payload_binding_fault(PayloadBindingFault::Update {
@@ -15446,34 +15638,6 @@ impl WorkflowContext {
                 })
             })
             .collect()
-    }
-
-    fn read_update_history<T>(
-        &self,
-        update_name: &str,
-        mut read: impl FnMut(&HistoryEvent, &str) -> Result<T>,
-    ) -> Result<Vec<T>> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let settled = update_replay::settled_arguments(&state.history_events);
-        let mut updates = Vec::new();
-        for event in state.visible_updates(update_name) {
-            let disposition = update_replay::accepted_argument_disposition(event, &settled);
-            if event.payload.get("arguments").is_none()
-                || disposition == Some(update_replay::SettledArguments::DecodeRefused)
-            {
-                continue;
-            }
-            match read(event, &state.payload_codec) {
-                Ok(update) => updates.push(update),
-                // This task refuses the update.
-                Err(_) if disposition == Some(update_replay::SettledArguments::Unanswered) => {}
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(updates)
     }
 
     /// Wait for a deterministic predicate to become true or for its durable
@@ -16410,22 +16574,11 @@ impl WorkflowContext {
     }
 }
 
-fn contiguous_message_stream_count(
-    pending: &[MessageStreamMessage],
-    cursor: u64,
-    max_items: usize,
-) -> usize {
-    pending
-        .iter()
-        .take(max_items)
-        .enumerate()
-        .take_while(|(offset, message)| {
-            u64::try_from(*offset)
-                .ok()
-                .and_then(|offset| cursor.checked_add(offset + 1))
-                == Some(message.position)
-        })
-        .count()
+fn signal_event_json_arguments(event: &HistoryEvent, payload_codec: &str) -> Result<Vec<Value>> {
+    decode_signal_event_arguments(event, payload_codec)?
+        .into_iter()
+        .map(AvroValue::into_json)
+        .collect()
 }
 
 fn is_authored_command_open_event(event: &HistoryEvent) -> bool {
@@ -16505,11 +16658,14 @@ struct WorkflowState {
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
     local_activity_requests: Vec<local_activity::Request>,
-    message_stream_messages: HashMap<String, Vec<MessageStreamMessage>>,
+    message_stream_messages: HashMap<String, UnreadMessages>,
     message_stream_cursors: HashMap<String, u64>,
     /// The message streams that history names.
     message_stream_names: HashSet<String>,
     message_stream_waits: HashMap<String, u64>,
+    stream_reads: HashMap<String, StreamReads>,
+    /// The steps of the signal waits that returned a signal.
+    returned_waits: HashSet<u64>,
     argument_check: Option<argument_comparison::Check>,
     parallel_policies: parallel_policy::Policies,
     recorded_parallel_policies: parallel_policy::Recorded,
@@ -16915,6 +17071,8 @@ impl WorkflowState {
             message_stream_cursors,
             message_stream_names,
             message_stream_waits: HashMap::new(),
+            stream_reads: HashMap::new(),
+            returned_waits: HashSet::new(),
             argument_check: None,
             parallel_policies: parallel_policy::Policies::default(),
             recorded_parallel_policies,
@@ -18969,6 +19127,9 @@ impl std::fmt::Debug for DurableOperationHandle {
 
 impl DurableOperationHandle {
     /// Await this member after another member has already won the selection.
+    ///
+    /// The next [`wait_signal`](WorkflowContext::wait_signal) for its name also
+    /// returns a signal that arrives for this member then. Use only one of them.
     pub fn await_result(&self) -> DurableOperationAwaitCall {
         DurableOperationAwaitCall {
             handle: self.clone(),
@@ -20867,7 +21028,15 @@ impl Future for ConditionWaitCall {
             return self.poll_unrecorded_condition(&options);
         }
         // Delete this in the first release after the one for Server 3.77.0.
-        if alone && earlier_histories::follows_true_condition(&state, number) {
+        if alone
+            && earlier_histories::follows_true_condition(&state, number)
+            && !(state.next_step().is_none() && {
+                drop(state);
+                let waits = !applied_messages::evaluate(&ctx, self.predicate.as_ref(), false)?;
+                state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+                waits
+            })
+        {
             // The next recorded step belongs to later code, and so do its scope
             // and any cancellation delivered there.
             if state.cancellation_delivery_pending() {
@@ -21063,11 +21232,8 @@ impl NextSignalCall {
     }
 
     fn signal_at(&self, position: usize) -> Result<Option<Vec<AvroValue>>> {
-        Ok(self
-            .ctx
-            .signals_avro_value(&self.signal_name)?
-            .into_iter()
-            .nth(position))
+        let (signal, _) = self.ctx.visible_signal(&self.signal_name, position)?;
+        Ok(signal)
     }
 
     fn poll_avro_value(
@@ -21104,7 +21270,7 @@ impl NextSignalCall {
                 let reads = self.ctx.clone();
                 let signal_name = self.signal_name.clone();
                 self.wait = Some(Box::pin(self.ctx.wait_condition(options, move || {
-                    Ok(reads.signals_avro_value(&signal_name)?.len() > position)
+                    Ok(reads.visible_signal(&signal_name, position)?.1 > position)
                 })));
                 position
             }
@@ -21116,8 +21282,8 @@ impl NextSignalCall {
         };
         match wait.as_mut().poll(cx) {
             Poll::Pending => Poll::Pending,
-            Poll::Ready(Err(error)) => Poll::Ready(Err(error)),
-            Poll::Ready(Ok(ConditionWaitResult::TimedOut)) => {
+            // The limit passed, or a cancellation was delivered here.
+            Poll::Ready(ended @ (Err(_) | Ok(ConditionWaitResult::TimedOut))) => {
                 self.wait = None;
                 // Release the position so the next call returns the signal
                 // this one did not.
@@ -21128,7 +21294,7 @@ impl NextSignalCall {
                         }
                     }
                 }
-                Poll::Ready(Ok(None))
+                Poll::Ready(ended.map(|_| None))
             }
             Poll::Ready(Ok(ConditionWaitResult::Satisfied)) => {
                 self.wait = None;
@@ -21276,6 +21442,33 @@ impl ConditionWaitCall {
 }
 
 impl WorkflowState {
+    /// If the next recorded step waits for a stream message: how far the task
+    /// that opened that wait had read the stream. It had no more messages, or it
+    /// wouldn't have waited.
+    fn stream_cursor_before_recorded_wait(&self, stream: &str) -> Option<u64> {
+        let wait = self.next_step()?;
+        let opened = &self.history_events[wait];
+        if opened.event_type != "SignalWaitOpened"
+            || opened.payload["signal_name"] != MESSAGE_STREAM_SIGNAL
+        {
+            return None;
+        }
+        let task = |event: &HistoryEvent| event.payload["task"]["id"].clone();
+        let cursors = self.messages.stream_cursors.get(stream);
+        let cursors = cursors.map(Vec::as_slice).unwrap_or_default();
+        let after = cursors.partition_point(|(index, _)| *index < wait);
+        // The task records its cursor after the wait.
+        let own = cursors.get(after);
+        let own = own.filter(|(index, _)| task(&self.history_events[*index]) == task(opened));
+        let read = own.or(cursors[..after].last());
+        let read = read.map_or(0, |(_, position)| *position);
+        // A redriven run has the messages, but not how far they were read.
+        let returned = self.stream_reads.get(stream);
+        returned
+            .is_none_or(|reads| reads.returned <= read)
+            .then_some(read)
+    }
+
     /// End the wait of a condition that is true, and go on with the workflow.
     fn resolve_condition(
         &mut self,
@@ -21689,8 +21882,15 @@ impl SignalCall {
         };
 
         let cursor = state.command_cursor;
-        if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
-            return state.end_step(error);
+        // History doesn't say in which scope the workflow took an early signal.
+        let taken = self.takes_early_signals()
+            && matches!(state.recorded_commands.get(cursor),
+                Some(RecordedCommand::SideEffect { value, .. })
+                    if applied_messages::taken_id(value).is_some());
+        if !taken {
+            if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
+                return state.end_step(error);
+            }
         }
         let recorded = match state.cancellation_replay_command(cursor, CancellationCallKind::Signal)
         {
@@ -21759,6 +21959,11 @@ impl SignalCall {
                         }
                     }
                     state.command_cursor += 1;
+                    let value = if self.takes_early_signals() && !scope_cancelled {
+                        state.signal_at_wait(&self.signal_name, sequence, value)?
+                    } else {
+                        value
+                    };
                     if let Some(value) = value {
                         state
                             .consume_turn_signal(value.history_sequence, &self.parallel_group_path);
@@ -21766,7 +21971,10 @@ impl SignalCall {
                             value.history_sequence,
                             &self.parallel_group_path,
                         );
-                        state.signal_taken(&self.signal_name, &value);
+                        // The losing wait of a decided race returns nothing.
+                        if self.parallel_group_path.is_empty() || state.wait_returns(&value) {
+                            state.signal_taken(&self.signal_name, &value);
+                        }
                         return Poll::Ready(Ok(value));
                     }
                     state.matched_recorded_pending = true;
@@ -24570,6 +24778,7 @@ mod tests {
     mod history_transaction_limit;
     mod interceptors;
     mod local_activity;
+    mod message_delivery;
     mod namespaces;
     mod nexus;
     mod observation_side_effect;

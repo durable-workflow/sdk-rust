@@ -1217,6 +1217,12 @@ impl WorkflowState {
         if !self.cancellation_history.eligible(base, span) {
             return Ok(false);
         }
+        // An awaited handle belongs to a race that the workflow has passed.
+        if delivery.call_kind != CancellationCallKind::SelectionHandle
+            && earlier_histories::went_on(self, base, span)
+        {
+            return Ok(false);
+        }
         let payload = json!({
             "workflow_command_id":delivery.request_id, "sequence":delivery.sequence,
             "call_kind":delivery.call_kind, "sequence_span":delivery.sequence_span,
@@ -2599,7 +2605,13 @@ impl Worker {
             }
             let snapshot = tracked.as_ref().map(|tracked| &tracked.snapshot);
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
-                if !decision.commands.is_empty() {
+                // An answer to an update brings no other task, so the delivery
+                // comes first. The next replay answers the update again.
+                let answers = |command: &Value| {
+                    let kind = command["type"].as_str();
+                    matches!(kind, Some("complete_update" | "fail_update"))
+                };
+                if !decision.commands.iter().all(answers) {
                     decision.cancellation_scope_delivery = None;
                     return Ok(Some(decision));
                 }

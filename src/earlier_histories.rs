@@ -33,7 +33,7 @@ fn text<'a>(event: &'a HistoryEvent, field: &str) -> Option<&'a str> {
 }
 
 /// Whether an event shows that Server 3.76.0 recorded it.
-fn is_earlier(event: &HistoryEvent) -> bool {
+pub(super) fn is_earlier(event: &HistoryEvent) -> bool {
     match event.event_type.as_str() {
         "SignalApplied" => event.payload.get("value").is_some(),
         "ConditionWaitOpened" => text(event, OCCURRENCE).is_some(),
@@ -42,8 +42,18 @@ fn is_earlier(event: &HistoryEvent) -> bool {
     }
 }
 
+/// How many of the run's messages Server 3.76.0 had handed over, if this event
+/// says so. From the first event of Server 3.77.0 on, it says nothing.
+pub(super) fn run_cursor(event: &HistoryEvent) -> Option<u64> {
+    (event.event_type == "MessageCursorAdvanced"
+        && text(event, "stream_key").is_some_and(|key| key.starts_with("instance:")))
+    .then(|| event.payload["new_position"].as_u64())?
+}
+
 /// The position of the first event that only Server 3.77.0 records. An earlier
 /// step can lack a condition that was true.
+///
+/// The workflow's state has it in [`applied_messages::Messages`].
 pub(super) fn upgraded_at(history: &[HistoryEvent]) -> usize {
     history
         .iter()
@@ -179,10 +189,11 @@ pub(super) fn first_seen(history: &[HistoryEvent], steps: &[usize]) -> HashMap<S
         let Some(id) = id else { continue };
         let arrived = time(event.raw.get("recorded_at"));
         // The task that recorded a step saw what had arrived when it began.
-        let step = steps
+        let later = steps.partition_point(|step| *step <= index);
+        let step = steps[later..]
             .iter()
             .copied()
-            .filter(|step| *step > index && *step < upgraded)
+            .take_while(|step| *step < upgraded)
             .find(|step| {
                 let began = time(history[*step].payload["task"].get("leased_at"));
                 arrived
@@ -205,11 +216,11 @@ pub(super) fn first_seen(history: &[HistoryEvent], steps: &[usize]) -> HashMap<S
 /// Whether SDK 6.16.0 can have recorded the next step, or the end of the run.
 fn next_step_is_earlier(state: &WorkflowState) -> bool {
     match state.next_step() {
-        Some(position) => position < upgraded_at(&state.history_events),
+        Some(position) => position < state.messages.upgraded_at,
         None => {
             state.observation_terminal
                 && state.command_cursor >= state.recorded_commands.len()
-                && upgraded_at(&state.history_events) == state.history_events.len()
+                && state.messages.upgraded_at == state.history_events.len()
         }
     }
 }
@@ -246,13 +257,13 @@ pub(super) fn follows_true_condition(state: &WorkflowState, number: u64) -> bool
             .is_none_or(|command| follows(state, command, number))
 }
 
-/// Whether the workflow went on past the call at `base` while a shield stood.
-/// SDK 6.16.0 held every cancellation back there, also that of a scope opened in
-/// the shield, so the call isn't where this one is delivered.
-pub(super) fn went_on_in_shield(state: &WorkflowState, base: u64, span: u64) -> bool {
-    if state.cancellation_shield_depth == 0 {
-        return false;
-    }
+/// Whether the workflow went on past the call at `base`: it ended, and history
+/// has a step that came later. A cancellation isn't delivered there any more.
+///
+/// The request can stand before the end of that call. Server 3.76.0 recorded a
+/// signal only with the steps of the task that it was handed to, and SDK 6.16.0
+/// held a cancellation back in a shield.
+pub(super) fn went_on(state: &WorkflowState, base: u64, span: u64) -> bool {
     let mut ended = BTreeMap::new();
     let mut won = None;
     for (index, event) in state.history_events.iter().enumerate() {
@@ -314,12 +325,25 @@ pub(super) fn settle_group(
     descriptors: Vec<ParallelDescriptor>,
     base_sequence: u64,
 ) -> Result<(Vec<ParallelDescriptor>, Vec<Settled>)> {
-    let unrecorded = {
+    let (unrecorded, closed) = {
         let state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        unrecorded_conditions(&state, &descriptors, base_sequence)
+        (
+            unrecorded_conditions(&state, &descriptors, base_sequence),
+            state.next_step().is_none(),
+        )
     };
     if unrecorded.is_empty() {
         return Ok((descriptors, Vec::new()));
+    }
+    // The run was closed before this group opened.
+    if closed {
+        for descriptor in &descriptors {
+            if let ParallelOperation::Condition { predicate, .. } = &descriptor.operation {
+                if !applied_messages::evaluate(ctx, predicate.as_ref(), false)? {
+                    return Ok((descriptors, Vec::new()));
+                }
+            }
+        }
     }
     let mut number = ctx
         .state

@@ -1,6 +1,7 @@
 use crate::{
-    applied_messages, decode_task_avro_arguments, durable_event_sequence, history_signal_events,
-    json, replay_clock, value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result,
+    applied_messages, decode_task_avro_arguments, decode_update_event_arguments,
+    durable_event_sequence, history_signal_events, json, recorded_history_sequence, replay_clock,
+    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result, SignalArguments,
     UpdateHandler, Value, WorkflowTask,
 };
 use futures_util::task::noop_waker_ref;
@@ -18,7 +19,7 @@ pub(super) fn event_id(event: &HistoryEvent) -> Option<&str> {
         .filter(|id| !id.is_empty())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SettledArguments {
     Succeeded,
     DecodeRefused,
@@ -73,6 +74,29 @@ pub(super) fn accepted_argument_disposition(
         return event_id(event).and_then(|id| settled.get(id).copied());
     }
     None
+}
+
+/// The arguments that the workflow sees of an update, or `None` if the update
+/// was refused, or this task refuses it.
+pub(super) fn visible_arguments(
+    event: &HistoryEvent,
+    codec: &str,
+    settled: &HashMap<String, SettledArguments>,
+) -> Result<Option<SignalArguments>> {
+    let disposition = accepted_argument_disposition(event, settled);
+    if event.payload.get("arguments").is_none()
+        || disposition == Some(SettledArguments::DecodeRefused)
+    {
+        return Ok(None);
+    }
+    match decode_update_event_arguments(event, codec) {
+        Ok(values) => Ok(Some(SignalArguments {
+            values,
+            history_sequence: recorded_history_sequence(event),
+        })),
+        Err(_) if disposition == Some(SettledArguments::Unanswered) => Ok(None),
+        Err(error) => Err(payload_error(event, error)),
+    }
 }
 
 pub(super) fn require_committed_payload(

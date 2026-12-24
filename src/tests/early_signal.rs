@@ -156,26 +156,35 @@ fn a_step_recorded_by_another_task_is_still_a_changed_workflow() {
 }
 
 #[test]
-fn a_wait_that_an_earlier_release_opened_stays_as_recorded() {
-    let mut answer = applied(5, "b", "t3");
-    answer.payload["sequence"] = json!(1);
-    answer.payload["arguments"] = fixture_envelope(json!(["b"]));
-    let history = vec![
-        received(1, "a"),
-        applied(2, "a", "t1"),
-        wait_opened(3, 1, "t2"),
-        received(4, "b"),
-        answer,
-    ];
-    let open = workflow_context(history[..3].to_vec());
-    assert!(wait(&open).is_pending());
+fn a_recorded_wait_returns_the_oldest_unread_signal() {
+    let given = |released: bool| {
+        let mut answer = applied(5, "b", "t3");
+        answer.payload["sequence"] = json!(1);
+        if released {
+            answer.payload["value"] = fixture_envelope(json!(["b"]));
+        }
+        vec![
+            received(1, "a"),
+            applied(2, "a", "t1"),
+            wait_opened(3, 1, "t2"),
+            received(4, "b"),
+            answer,
+        ]
+    };
+    let open = workflow_context(given(false)[..3].to_vec());
+    returns(&open, "a");
     assert_eq!(records(&open), Vec::<String>::new());
 
-    let answered = workflow_context(history);
+    let answered = workflow_context(given(false));
+    returns(&answered, "a");
     returns(&answered, "b");
-    // The skipped signal is older than the returned one. It doesn't come back.
-    assert!(wait(&answered).is_pending());
-    assert_eq!(records(&answered), ["open_signal_wait"]);
+    assert_eq!(records(&answered), ["b"]);
+
+    // SDK 6.16.0 returned the signal that Server 3.76.0 gave to the wait.
+    let released = workflow_context(given(true));
+    returns(&released, "b");
+    assert!(wait(&released).is_pending());
+    assert_eq!(records(&released), ["open_signal_wait"]);
 }
 
 #[test]
