@@ -6,8 +6,8 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, CancelOptions, CancellationPolicy, Client, Value, Worker, WorkflowHandle,
-    WorkflowResultOptions,
+    json, CancelOptions, CancellationPolicy, Client, ParallelOperation, SearchAttributeUpdate,
+    Value, Worker, WorkflowHandle, WorkflowResultOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1386,5 +1386,116 @@ async fn server_scope_abandon_delivered_at_another_call_raises_the_cancellation(
     replays(
         scope_worker(&client, &queue, CancellationPolicy::TryCancel),
         export,
+    );
+}
+
+const READ_THEN_SCOPE: &str = "tests.rust-scope-after-a-stream-read";
+
+/// Reads a message of a stream, and takes the step `before` directly before it
+/// opens a scope.
+fn stream_then_scope_worker(client: &Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(200));
+    worker.register_workflow(READ_THEN_SCOPE, |ctx, input: Value| async move {
+        ctx.message_stream("orders")?.receive_one().await?;
+        // The update and the timer come before the next task.
+        ctx.sleep(Duration::from_secs(1)).await?;
+        for _ in 0..2 {
+            match input[0].as_str().unwrap() {
+                "side effect" => drop(ctx.side_effect(|| 1)?),
+                "version marker" => drop(ctx.get_version("change", 0, 1)?),
+                "memo" => ctx.upsert_memo(json!({"step": "scope"}))?,
+                "search attribute" => ctx.upsert_search_attributes(
+                    SearchAttributeUpdate::new().keyword("Step", "scope")?,
+                )?,
+                "cancelled loser" => {
+                    let quick = ParallelOperation::activity("quick", json!([]));
+                    let race = vec![quick, ParallelOperation::timer(Duration::from_secs(600))];
+                    let loser = ctx.select(race).await?.handles.remove(1);
+                    loser.cancel().await?;
+                    ctx.side_effect(|| 1)?;
+                    loser.cancel().await?;
+                }
+                "many" => {
+                    for number in 0..150 {
+                        ctx.side_effect(|| number)?;
+                    }
+                }
+                _ => {}
+            }
+            ctx.open_cancellation_scope(false).await?;
+        }
+        Ok(json!("done"))
+    });
+    worker.register_activity("quick", |_, _| async { Ok(json!(1)) });
+    worker.register_update(READ_THEN_SCOPE, "touch", |_, _| async {
+        Ok(json!("touched"))
+    });
+    worker
+}
+
+/// sdk-rust#726: the task ended with the step alone, and the scope never opened.
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_scope_opens_after_any_step_of_a_run_that_has_read_a_stream() {
+    let client = client();
+    let mut stuck = Vec::new();
+    for before in [
+        "update",
+        "side effect",
+        "version marker",
+        "memo",
+        "search attribute",
+        "many",
+        "cancelled loser",
+    ] {
+        let queue = queue();
+        let worker = stream_then_scope_worker(&client, &queue);
+        worker.register().await.unwrap();
+        let handle = client
+            .start_workflow(READ_THEN_SCOPE, &queue, &queue, json!([before]))
+            .await
+            .unwrap();
+        client
+            .append_message_stream(&queue, "orders", "one", json!({"n": 1}))
+            .await
+            .unwrap();
+        tick_until_recorded(&worker, &client, &handle, "TimerScheduled").await;
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let (updated, workflow) = (client.clone(), queue.clone());
+        let update = (before == "update").then(|| {
+            tokio::spawn(async move {
+                updated
+                    .update_workflow(&workflow, "touch", json!([]), None)
+                    .await
+            })
+        });
+        if update.is_some() {
+            recorded(&client, &handle, "UpdateAccepted").await;
+        }
+        // A race takes some more tasks: its activity, and the turn after it.
+        for _ in 0..if before == "cancelled loser" { 5 } else { 1 } {
+            tick(&worker).await;
+        }
+        let result = handle
+            .result(WorkflowResultOptions::new().timeout(Duration::from_secs(2)))
+            .await;
+        let export = export(&client, &handle, "scope-after-a-stream-read").await;
+        if result.is_err() {
+            stuck.push((before, events(&export, "CancellationScopeOpened").len()));
+            continue;
+        }
+        assert_eq!(
+            events(&export, "CancellationScopeOpened").len(),
+            2,
+            "{before}"
+        );
+        if let Some(update) = update {
+            assert_eq!(update.await.unwrap().unwrap(), "touched");
+        }
+        replays(stream_then_scope_worker(&client, &queue), export);
+    }
+    assert!(
+        stuck.is_empty(),
+        "these stand still, with so many scopes: {stuck:?}"
     );
 }

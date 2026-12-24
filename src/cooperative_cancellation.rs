@@ -80,14 +80,14 @@ pub(super) struct CooperativeTrackedClaim {
 /// before the opening or delivery. Without it, the turn would complete
 /// without the opening, and a prefix that wakes nothing (a side effect, a
 /// marker, a memo) would leave the run waiting.
-pub(super) struct ScopePrefix<'a> {
+pub(super) struct ScopePrefix {
     start: u64,
     boundary: u64,
-    commands: &'a [Value],
+    commands: Vec<Value>,
 }
 
-impl<'a> ScopePrefix<'a> {
-    pub(super) fn before_boundary(decision: &'a WorkflowTaskDecision) -> Option<Self> {
+impl ScopePrefix {
+    pub(super) fn before_boundary(decision: &WorkflowTaskDecision) -> Option<Self> {
         let boundary = decision
             .cancellation_scope_opening
             .as_ref()
@@ -98,23 +98,24 @@ impl<'a> ScopePrefix<'a> {
                     .as_ref()
                     .map(|delivery| delivery.boundary.sequence)
             })?;
-        let commands = &decision.commands;
+        let opens = decision.cancellation_scope_opening.is_some();
         // The step of a delivery can be in history already. An answer to an
         // update adds no step before it, so there is nothing to checkpoint.
-        if decision.cancellation_scope_opening.is_none() && commands.iter().all(answers_update) {
+        if !opens && decision.commands.iter().all(answers_update) {
             return None;
         }
-        if commands.is_empty()
-            || commands.len() > 100
-            || !decision.message_stream_cursors.is_empty()
-            || !decision.message_stream_waits.is_empty()
-            || !scope_prefix(commands)
-        {
+        let mut commands = decision.commands.clone();
+        commands.retain(|command| !(opens && cancels_loser(command)));
+        // How far the streams were read goes with the task's completion. It
+        // doesn't keep a command back: without the opening, nothing might wake
+        // the run again (sdk-rust#726).
+        if commands.is_empty() || !scope_prefix(&commands) {
             return None;
         }
         let start = boundary
-            .checked_sub(steps(commands))
+            .checked_sub(steps(&commands))
             .filter(|start| *start > 0)?;
+        let boundary = boundary.min(start + steps(first_checkpoint(&mut commands)));
         Some(Self {
             start,
             boundary,
@@ -132,7 +133,7 @@ impl<'a> ScopePrefix<'a> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
         let checkpoint_id = format!("rust-scope-prefix-{}", self.start);
-        let mut commands = self.commands.to_vec();
+        let mut commands = self.commands.clone();
         client.seal_workflow_commands(&mut commands)?;
         let body = json!({
             "checkpoint_id":checkpoint_id, "start_sequence":self.start,
@@ -216,6 +217,22 @@ fn scope_prefix(commands: &[Value]) -> bool {
     })
 }
 
+/// The Server takes at most 100 commands at once. The replay after this
+/// checkpoint finds the next ones. A condition's wait and its end stay together.
+fn first_checkpoint(commands: &mut Vec<Value>) -> &[Value] {
+    if commands.len() > 100 {
+        let splits = commands[99]["type"] == "open_condition_wait";
+        commands.truncate(if splits { 99 } else { 100 });
+    }
+    commands
+}
+
+/// The cancellation of a race's loser. It takes no step, and only a completion
+/// may carry it. So a scope opens first, and the next replay sends it.
+fn cancels_loser(command: &Value) -> bool {
+    command["type"] == "cancel_selection_operation"
+}
+
 fn answers_update(command: &Value) -> bool {
     let kind = command["type"].as_str();
     matches!(kind, Some("complete_update" | "fail_update"))
@@ -246,8 +263,6 @@ impl<'a> StagedScopePrefix<'a> {
         let frozen = tracked.history.staged_patch_state.as_ref()?;
         if commands.is_empty()
             || commands.len() > 100
-            || !decision.message_stream_cursors.is_empty()
-            || !decision.message_stream_waits.is_empty()
             || commands.iter().any(|command| {
                 let readiness = command["change_id"]
                     .as_str()
@@ -2642,7 +2657,7 @@ impl Worker {
                 decision.cancellation_delivery.as_ref(),
                 decision.cancellation_scope_opening.as_ref(),
             ) {
-                if !decision.commands.is_empty() {
+                if !decision.commands.iter().all(cancels_loser) {
                     decision.cancellation_scope_opening = None;
                     return Ok(Some(decision));
                 }
@@ -2847,13 +2862,53 @@ mod scope_prefix_tests {
         assert_eq!(checkpoint.commands.len(), 3);
     }
 
+    /// Without the checkpoint, the task ended with these commands alone. None of
+    /// them wakes the run, so the scope never opened (sdk-rust#726).
+    #[test]
+    fn a_stream_that_was_read_keeps_no_command_from_its_checkpoint() {
+        for (command, steps) in [
+            (json!({"type":"complete_update","update_id":"u"}), 0),
+            (json!({"type":"fail_update","update_id":"u"}), 0),
+            (json!({"type":"record_side_effect"}), 1),
+            (json!({"type":"record_version_marker"}), 1),
+            (json!({"type":"upsert_memo"}), 1),
+            (json!({"type":"upsert_search_attributes"}), 1),
+        ] {
+            let mut read = decision(vec![command.clone()], 4);
+            read.message_stream_cursors = vec![json!({"stream_name":"s","through_position":1})];
+            read.message_stream_waits = vec![json!({"stream_name":"t","after_position":0})];
+            let checkpoint = ScopePrefix::before_boundary(&read);
+            let checkpoint = checkpoint.unwrap_or_else(|| panic!("{command}"));
+            let found = (checkpoint.start, checkpoint.boundary);
+            assert_eq!(found, (4 - steps, 4), "{command}");
+        }
+    }
+
+    #[test]
+    fn more_commands_than_one_request_takes_go_in_several() {
+        let effect = || json!({"type":"record_side_effect"});
+        let first = |commands: Vec<Value>| {
+            let boundary = 1 + steps(&commands);
+            let decision = decision(commands, boundary);
+            let checkpoint = ScopePrefix::before_boundary(&decision).unwrap();
+            assert_eq!(checkpoint.start, 1);
+            (checkpoint.commands.len(), checkpoint.boundary)
+        };
+        assert_eq!(first(vec![effect(); 100]), (100, 101));
+        assert_eq!(first(vec![effect(); 250]), (100, 101));
+        // The wait of a condition that is true isn't sent without its end.
+        let mut commands = vec![effect(); 99];
+        commands.push(json!({"type":"open_condition_wait"}));
+        commands.push(json!({"type":"resolve_condition_wait","sequence":100}));
+        assert_eq!(first(commands), (99, 100));
+    }
+
     #[test]
     fn completion_only_commands_keep_the_opening_for_a_later_turn() {
         for command in [
             json!({"type":"open_signal_wait","signal_name":"go"}),
             json!({"type":"open_condition_wait"}),
             json!({"type":"request_scope_cancellation","scope_id":"s"}),
-            json!({"type":"cancel_selection_operation"}),
             json!({"type":"signal_external_workflow"}),
             json!({"type":"start_child_workflow","await":"started"}),
         ] {
