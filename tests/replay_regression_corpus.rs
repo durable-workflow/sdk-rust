@@ -2104,6 +2104,63 @@ async fn checked_in_replay_regression_corpus_uses_official_worker_replay() {
     }
 }
 
+/// How the cleanup of a cancelled run ended says nothing about its steps. A
+/// replay goes on when a Server gives an outcome or a reason that is new.
+#[tokio::test]
+async fn a_replay_accepts_every_way_in_which_a_cleanup_can_end() {
+    fn end(value: &mut Value, outcome: &str, reason: &str, ended: &mut usize) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    end(item, outcome, reason, ended);
+                }
+            }
+            Value::Object(fields) => {
+                if fields.get("closed_reason").is_some_and(Value::is_string) {
+                    fields["closed_reason"] = json!(reason);
+                }
+                for (key, item) in fields.iter_mut() {
+                    if key == "cancellation_cleanup" && item.get("outcome").is_some() {
+                        item["outcome"] = json!(outcome);
+                        item["error"] = json!({"type": "RefundFailed", "message": "no"});
+                        *ended += 1;
+                    } else {
+                        end(item, outcome, reason, ended);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut runs = 0;
+    for path in fixture_paths().unwrap() {
+        let recorded = fs::read_to_string(&path).unwrap();
+        if !recorded.contains("\"cancellation_cleanup\"") {
+            continue;
+        }
+        for (outcome, reason) in [("failed", "cleanup_failed"), ("moonlit", "by_moonlight")] {
+            let mut fixture: Value = serde_json::from_str(&recorded).unwrap();
+            let mut ended = 0;
+            end(&mut fixture, outcome, reason, &mut ended);
+            if ended == 0 {
+                continue;
+            }
+            runs += 1;
+            let result = execute_fixture(&fixture).await;
+            if outcome == "failed"
+                && fixture["expected"]["commands"][0]["type"] == "complete_workflow"
+            {
+                // A cleanup can't have failed if the workflow returned a result.
+                let error = result.expect_err("a result behind a failed cleanup");
+                assert!(error.contains("workflow_terminal_mismatch"), "{error}");
+                continue;
+            }
+            result.unwrap_or_else(|error| panic!("{} {outcome}: {error}", path.display()));
+        }
+    }
+    assert!(runs >= 12, "{runs}");
+}
+
 #[tokio::test]
 async fn typed_entry_refusal_before_history_preserves_the_task_claim() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))

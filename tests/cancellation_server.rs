@@ -928,10 +928,11 @@ async fn a_shield_keeps_out_only_what_comes_from_outside() {
 }
 
 /// What the Server answers when no worker has picked up the run, when the
-/// workflow has gone on in a later run, and when the cleanup takes too long.
+/// workflow has gone on in a later run, and when the cleanup takes too long or
+/// fails.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated Server"]
-async fn a_cancellation_can_end_in_three_other_ways() {
+async fn a_cancellation_can_end_in_four_other_ways() {
     let client = client();
     let queue = format!("cancel-answers-{}", durable_workflow::Uuid::new_v4());
     let id = |name: &str| format!("{queue}-{name}");
@@ -950,20 +951,8 @@ async fn a_cancellation_can_end_in_three_other_ways() {
     assert_eq!(answer.cancellation_request, None);
     assert_eq!(ended(untaken).await, "cancelled");
 
-    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(500));
-    worker.register_workflow("later-run", |ctx, input| async move {
-        if input[0] == true {
-            return ctx.continue_as_new(json!([false]));
-        }
-        ctx.sleep(DAY).await?;
-        Ok(Value::Null)
-    });
-    worker.register_workflow("slow-cleanup", |ctx, _| async move {
-        let stopped = ctx.sleep(DAY).await;
-        let _shield = ctx.cancellation_shield()?;
-        ctx.sleep(DAY).await?;
-        stopped.map(|()| Value::Null)
-    });
+    let worker =
+        other_ends(Worker::new(client.clone(), &queue)).poll_timeout(Duration::from_millis(500));
     let (stop, stopped) = oneshot::channel::<()>();
     let running =
         tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
@@ -997,7 +986,243 @@ async fn a_cancellation_can_end_in_three_other_ways() {
         .await
         .unwrap();
     assert!(answer.cancellation_request.is_some());
+    let run = slow.run_id.clone().unwrap();
     assert_eq!(ended(slow).await, "cleanup_timed_out");
+    let mut export = client
+        .export_workflow_history(&id("slow"), &run)
+        .await
+        .unwrap();
+    replay_end(&export).unwrap();
+    // An outcome that is new says as little about the steps.
+    let events = export["history_events"].as_array_mut().unwrap();
+    let end = events.last_mut().unwrap();
+    assert_eq!(
+        end["payload"]["cancellation_cleanup"]["outcome"],
+        "deadline_expired"
+    );
+    end["payload"]["cancellation_cleanup"]["outcome"] = json!("moonlit");
+    replay_end(&export).unwrap();
+
+    let failed = client
+        .start_workflow("failed-cleanup", &queue, &id("failed"), json!([]))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(2)).await;
+    failed
+        .cancel(CancelOptions::new().reason("wrong address"))
+        .await
+        .unwrap();
+    let run = failed.run_id.clone().unwrap();
+    let outcome = match failed.result(WorkflowResultOptions::default()).await {
+        Err(Error::WorkflowCancelled(outcome)) => outcome,
+        other => panic!("{other:?}"),
+    };
+    println!("{outcome}");
+    assert_eq!(outcome.reason, "cleanup_failed");
+    assert!(outcome.to_string().contains("no account"), "{outcome}");
+    assert_eq!(outcome.raw["stop_reason"], "wrong address");
+    let export = client
+        .export_workflow_history(&id("failed"), &run)
+        .await
+        .unwrap();
+    replay_end(&export).unwrap();
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
+}
+
+/// Wherever the cancellation reaches a workflow, a run that ends with it ended
+/// cleanly. Only another error is a failed cleanup. Each way to end is tried in
+/// a run of its own and in a child that is cancelled with its parent.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn only_another_error_is_a_failed_cleanup() {
+    let client = client();
+    let queue = format!("cancel-ends-{}", durable_workflow::Uuid::new_v4());
+    let build = |client: &Client| {
+        let children = queue.clone();
+        let mut worker = other_ends(Worker::new(client.clone(), &queue));
+        worker.register_activity("ok", |_, _| async { Ok(json!(1)) });
+        worker.register_workflow("refund-child", |ctx, _| async move {
+            ctx.activity("refund", json!([])).await
+        });
+        let parents = queue.clone();
+        worker.register_workflow("parent", move |ctx, input| {
+            let options = ChildWorkflowOptions::new(&parents)
+                .workflow_id(input[1].as_str().unwrap())
+                .cancellation_policy(CancellationPolicy::WaitCancellationCompleted);
+            async move {
+                ctx.start_child_workflow("ends", options, json!([input[0]]))
+                    .await?;
+                Ok(Value::Null)
+            }
+        });
+        worker.register_workflow("ends", move |ctx, input| {
+            let children = children.clone();
+            async move {
+                let day = || ParallelOperation::timer(DAY);
+                let form = input[0].as_str().unwrap().to_string();
+                let stopped = match form.as_str() {
+                    "group" => ctx.parallel(vec![day(), day()]).await.map(drop),
+                    "race" => {
+                        let options = ConditionWaitOptions::new("never", "v1");
+                        let never = ParallelOperation::condition(options, || Ok(false));
+                        ctx.select(vec![never, day()]).await.map(drop)
+                    }
+                    "scope" | "failed refund after a scope" => {
+                        ctx.cancellation_scope(false, |scope| async move { scope.sleep(DAY).await })
+                            .await
+                    }
+                    "group in a scope" => {
+                        let scope = ctx.open_cancellation_scope(false).await?;
+                        let group = scope.context().parallel(vec![day(), day()]);
+                        group.await.map(drop)
+                    }
+                    "saga" | "failed saga" => {
+                        let undo = if form == "saga" { "ok" } else { "refund" };
+                        let mut saga = ctx.saga();
+                        saga.add_compensation(undo, json!([]))?;
+                        let stopped = ctx.sleep(DAY).await;
+                        saga.finish(stopped).await
+                    }
+                    _ => ctx.sleep(DAY).await,
+                };
+                let _shield = ctx.cancellation_shield()?;
+                match form.as_str() {
+                    "result" => return Ok(json!("cleaned up")),
+                    "failed child" => drop(
+                        ctx.start_child_workflow(
+                            "refund-child",
+                            ChildWorkflowOptions::new(&children),
+                            json!([]),
+                        )
+                        .await?,
+                    ),
+                    "failed refund" | "failed refund after a scope" => {
+                        ctx.activity("refund", json!([])).await?;
+                    }
+                    "own error" => {
+                        let error = stopped.unwrap_err();
+                        return Err(Error::Codec(format!("no refund: {error}")));
+                    }
+                    _ => {}
+                }
+                stopped.map(|()| Value::Null)
+            }
+        });
+        worker
+    };
+    let worker = build(&client).poll_timeout(Duration::from_millis(500));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running =
+        tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
+    let (mut runs, mut parents) = (Vec::new(), Vec::new());
+    for (form, end) in [
+        ("sleep", "completed"),
+        ("group", "completed"),
+        ("race", "completed"),
+        ("scope", "completed"),
+        ("group in a scope", "completed"),
+        ("saga", "completed"),
+        ("result", "completed"),
+        ("failed refund", "failed"),
+        ("failed refund after a scope", "failed"),
+        ("failed saga", "failed"),
+        ("failed child", "failed"),
+        ("own error", "failed"),
+    ] {
+        let id = format!("{queue}-{}", form.replace(' ', "-"));
+        let run = client.start_workflow("ends", &queue, &id, json!([form]));
+        runs.push((form, end, run.await.unwrap()));
+        let (parent, child) = (format!("{id}-parent"), format!("{id}-child"));
+        let run = client.start_workflow("parent", &queue, &parent, json!([form, child]));
+        parents.push((form, end, run.await.unwrap(), child));
+    }
+    sleep(Duration::from_secs(6)).await;
+    for run in runs
+        .iter()
+        .map(|it| &it.2)
+        .chain(parents.iter().map(|it| &it.2))
+    {
+        run.cancel(CancelOptions::new()).await.unwrap();
+    }
+    let mut wrong = Vec::new();
+    for (form, end, run, child) in parents {
+        let (id, run_id) = (run.workflow_id.clone(), run.run_id.clone().unwrap());
+        let ended = run.result(WorkflowResultOptions::default()).await;
+        let export = client.export_workflow_history(&id, &run_id).await.unwrap();
+        let events = export["history_events"].as_array().unwrap();
+        let of_child = |event: &&Value| event["type"] == "ChildRunCancelled";
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].as_str()).collect();
+        let reason = events.iter().find(of_child);
+        let reason = reason.map_or(json!(kinds), |it| it["payload"]["closed_reason"].clone());
+        let expected = ["cancelled", "cleanup_failed"][usize::from(end == "failed")];
+        let own = &events.last().unwrap()["payload"]["cancellation_cleanup"]["outcome"];
+        let history = WorkflowHistory::from_export(export.clone()).unwrap();
+        let replayed = WorkflowEnvironment::from_worker(build(&client)).replay(&history);
+        println!("parent of {form}: child {reason}, parent {own}, {ended:?}");
+        if reason != expected || own != "completed" || replayed.is_err() {
+            wrong.push(format!(
+                "parent of {form}: {reason}, {own}, {:?}",
+                replayed.err()
+            ));
+        }
+        runs.push((form, end, client.workflow_handle(child, None)));
+    }
+    for (_, end, run) in runs {
+        let id = run.workflow_id.clone();
+        let run_id = run.describe().await.unwrap().run_id.unwrap();
+        let error = match run.result(WorkflowResultOptions::default()).await {
+            Err(Error::WorkflowCancelled(outcome)) => outcome.to_string(),
+            other => format!("{other:?}"),
+        };
+        let export = client.export_workflow_history(&id, &run_id).await.unwrap();
+        let events = export["history_events"].as_array().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].as_str()).collect();
+        let cleanup = &events.last().unwrap()["payload"]["cancellation_cleanup"];
+        let history = WorkflowHistory::from_export(export.clone()).unwrap();
+        let replayed = WorkflowEnvironment::from_worker(build(&client)).replay(&history);
+        println!("{id}: {error} | {cleanup} | {}", json!(kinds));
+        let named = error.contains("the cleanup failed");
+        if cleanup["outcome"] != end || named != (end == "failed") || replayed.is_err() {
+            wrong.push(format!("{id}: {error}, {cleanup}, {:?}", replayed.err()));
+        }
+    }
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+fn other_ends(mut worker: Worker) -> Worker {
+    worker.register_workflow("later-run", |ctx, input| async move {
+        if input[0] == true {
+            return ctx.continue_as_new(json!([false]));
+        }
+        ctx.sleep(DAY).await?;
+        Ok(Value::Null)
+    });
+    worker.register_workflow("slow-cleanup", |ctx, _| async move {
+        let stopped = ctx.sleep(DAY).await;
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(DAY).await?;
+        stopped.map(|()| Value::Null)
+    });
+    worker.register_activity("refund", |_, _| async {
+        let error = durable_workflow::ActivityError::new("RefundFailed", "no account");
+        Err::<Value, _>(error.non_retryable(true).into())
+    });
+    worker.register_workflow("failed-cleanup", |ctx, _| async move {
+        let stopped = ctx.sleep(DAY).await;
+        let _shield = ctx.cancellation_shield()?;
+        ctx.activity("refund", json!([])).await?;
+        stopped.map(|()| Value::Null)
+    });
+    worker
+}
+
+fn replay_end(export: &Value) -> durable_workflow::Result<()> {
+    let worker = other_ends(Worker::new(client(), "replay"));
+    let history = WorkflowHistory::from_export(export.clone())?;
+    WorkflowEnvironment::from_worker(worker)
+        .replay(&history)
+        .map(drop)
 }

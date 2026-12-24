@@ -5931,23 +5931,70 @@ fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
     assert_unmarked(&commands);
 }
 
-#[test]
-fn timeout_cleanup_ordinary_explicit_and_descendant_cancellations_are_not_marked() {
-    let descendant = with_cause(context_snapshot(), json!("timeout"));
-    for snapshot in [
+/// The histories of a run that was cancelled by a client or by its parent.
+fn cancelled_histories() -> Vec<Vec<HistoryEvent>> {
+    [
         root_timeout_snapshot(None),
         root_timeout_snapshot(Some("cancellation")),
-        descendant,
-    ] {
-        let commands = timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| {
-            sleep_through(ctx)
-        });
-        assert_unmarked(&commands);
+        with_cause(context_snapshot(), json!("timeout")),
+    ]
+    .iter()
+    .map(timeout_cleanup_history)
+    .collect()
+}
+
+/// Server #2195: without the marker, a clean cancellation would look like a
+/// failed cleanup.
+#[test]
+fn a_cancellation_that_ends_the_workflow_is_marked() {
+    let marker = json!({"interruption": "cancellation"});
+    for history in cancelled_histories() {
+        let commands = timeout_cleanup_commands(history.clone(), |ctx, _| sleep_through(ctx));
+        assert_eq!(sole_failure(&commands)["failure"], marker);
         assert_eq!(
             commands[0]["exception_type"],
             "WorkflowCancellationRequested"
         );
+        let mut compensated = history;
+        compensated.extend(completed_activity(2, "undo", Value::Null));
+        let commands = timeout_cleanup_commands(compensated, |ctx, _| async move {
+            let mut saga = ctx.saga();
+            saga.add_compensation("undo", json!([]))?;
+            let ended = ctx.sleep(Duration::from_secs(10)).await;
+            saga.finish(ended).await?;
+            Ok(Value::Null)
+        });
+        assert_eq!(sole_failure(&commands)["failure"], marker);
     }
+}
+
+#[test]
+fn a_failed_cleanup_of_a_cancelled_run_is_not_marked() {
+    for history in cancelled_histories() {
+        let commands = timeout_cleanup_commands(history.clone(), |ctx, _| async move {
+            let _ = ctx.sleep(Duration::from_secs(10)).await;
+            Err(Error::Codec("the refund failed".into()))
+        });
+        assert_unmarked(&commands);
+        let commands = timeout_cleanup_commands(history, |ctx, _| async move {
+            let cancelled = ctx.sleep(Duration::from_secs(10)).await.unwrap_err();
+            Err(Error::ParallelFailed(ParallelFailure {
+                group_id: "group".into(),
+                member_path: vec![0],
+                group_path: Vec::new(),
+                completed: Vec::new(),
+                cause: Box::new(cancelled),
+            }))
+        });
+        assert_unmarked(&commands);
+    }
+    // Nothing asked this run to stop, so its error is an ordinary one.
+    let commands = timeout_cleanup_commands(Vec::new(), |_, _| async {
+        Err(Error::WorkflowCancellationRequested(
+            WorkflowCancellationRequested,
+        ))
+    });
+    assert_unmarked(&commands);
 }
 
 #[test]

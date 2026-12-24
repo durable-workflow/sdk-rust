@@ -41,8 +41,13 @@ worker.register_workflow("order", |ctx, _input| async move {
 # }
 ```
 
-Return the error after the cleanup. The run then ends as cancelled. When the time for the
-cleanup is over, the Server closes the run, also as cancelled.
+Return the error unchanged after the cleanup. The run then ends as cancelled. When the time
+for the cleanup is over, the Server closes the run, also as cancelled.
+
+If the workflow returns another error, also one that wraps the cancellation, the cleanup failed. The run still ends as cancelled, and
+[`WorkflowHandle::result`](crate::WorkflowHandle::result) returns
+[`Error::WorkflowCancelled`](crate::Error::WorkflowCancelled) with the reason `cleanup_failed`
+and that error in its message.
 
 [`Client::terminate_workflow`](crate::Client::terminate_workflow) ends a run at once, without
 cleanup.
@@ -103,11 +108,16 @@ worker.register_workflow("order", |ctx, _input| async move {
     }
     let _ = (payment.await, hold.await);
     // The workflow keeps running after its scope was cancelled.
+    let _shield = ctx.cancellation_shield()?;
+    ctx.activity("refund", json!([42])).await?;
     Ok(Value::Null)
 });
 # }
 ```
 
+- Take the guard of `ctx.cancellation_shield()` before you clean up. The run itself may have been
+  cancelled, and without the guard the first cleanup step then receives that cancellation and
+  never starts. A [`Saga`](crate::Saga) shields its compensations itself.
 - Steps that you start from `scope.context()` belong to the scope.
 - [`ctx.start`](crate::WorkflowContext::start) starts a step without waiting for it. Await
   what it returns later.
@@ -121,8 +131,8 @@ worker.register_workflow("order", |ctx, _input| async move {
 
 ### Clean up a scope
 
-A cancelled scope starts no new steps. Clean up after the scope, or inside it while you
-hold the guard that
+A cancelled scope starts no new steps. Clean up after the scope or inside it, in both cases
+while you hold the guard that
 [`ctx.cancellation_shield()`](crate::WorkflowContext::cancellation_shield) returns.
 
 ### Wait for a signal or a condition in a scope

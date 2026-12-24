@@ -382,6 +382,13 @@ fn validate_terminal(
             .find_map(|event| match event.event_type.as_str() {
                 "WorkflowCompleted" => Some((event, "complete_workflow")),
                 "WorkflowFailed" => Some((event, "fail_workflow")),
+                // Any other way in which a cancelled run ended, also one that is
+                // new, says nothing about the last decision.
+                "WorkflowCancelled"
+                    if event.payload["cancellation_cleanup"]["outcome"] == "failed" =>
+                {
+                    Some((event, "fail_workflow"))
+                }
                 "WorkflowContinuedAsNew" => Some((event, "continue_as_new")),
                 _ => None,
             })

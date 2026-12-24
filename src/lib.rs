@@ -568,6 +568,10 @@ pub enum Error {
     WorkflowCommandRejected(Box<WorkflowCommandRejection>),
     #[error(transparent)]
     WorkflowFailed(Box<WorkflowTerminalOutcome>),
+    /// The run was cancelled. If its cleanup failed, `reason` is
+    /// `cleanup_failed` and `message` names the error. `raw["cleanup_failure"]`
+    /// holds its `type` and `message`, and `raw["stop_reason"]` the reason that
+    /// the caller gave.
     #[error(transparent)]
     WorkflowCancelled(Box<WorkflowTerminalOutcome>),
     #[error(transparent)]
@@ -9467,6 +9471,22 @@ impl WorkflowDescription {
         )
     }
 
+    /// How the run ended. A `closed_reason` that this version doesn't know, such
+    /// as the reason why a cleanup ended, leaves it to the `status`.
+    fn terminal_kind(&self) -> WorkflowTerminalKind {
+        [&self.closed_reason, &self.status]
+            .into_iter()
+            .flatten()
+            .find_map(|value| match value.to_ascii_lowercase().as_str() {
+                "cancelled" | "canceled" => Some(WorkflowTerminalKind::Cancelled),
+                "terminated" => Some(WorkflowTerminalKind::Terminated),
+                "timed_out" | "timedout" => Some(WorkflowTerminalKind::TimedOut),
+                "failed" => Some(WorkflowTerminalKind::Failed),
+                _ => None,
+            })
+            .unwrap_or(WorkflowTerminalKind::Failed)
+    }
+
     fn decode_payloads(&mut self) -> Result<()> {
         if let Some(envelope) = &self.output_envelope {
             let value = decode_wire_avro_value(envelope, DEFAULT_CODEC)?;
@@ -9540,19 +9560,7 @@ fn workflow_terminal_outcome(
     workflow_id: &str,
     run_id: Option<&str>,
 ) -> WorkflowTerminalOutcome {
-    let terminal_kind = description
-        .closed_reason
-        .as_deref()
-        .or(description.status.as_deref())
-        .unwrap_or("failed")
-        .to_ascii_lowercase();
-    let kind = match terminal_kind.as_str() {
-        // The second: the time for the cleanup was over.
-        "cancelled" | "canceled" | "cleanup_timed_out" => WorkflowTerminalKind::Cancelled,
-        "terminated" => WorkflowTerminalKind::Terminated,
-        "timed_out" | "timedout" => WorkflowTerminalKind::TimedOut,
-        _ => WorkflowTerminalKind::Failed,
-    };
+    let kind = description.terminal_kind();
     let default_reason = match kind {
         WorkflowTerminalKind::Failed => "workflow_failed",
         WorkflowTerminalKind::Cancelled => "cancelled",
@@ -9595,9 +9603,19 @@ fn workflow_terminal_outcome(
             .and_then(Value::as_str)
             .map(str::to_string)
     };
-    let message = description
-        .error
-        .clone()
+    let cleanup_failure = description
+        .raw
+        .get("cleanup_failure")
+        .filter(|_| kind == WorkflowTerminalKind::Cancelled)
+        .and_then(|failure| {
+            let message = failure.get("message")?.as_str()?;
+            Some(match failure.get("type").and_then(Value::as_str) {
+                Some(kind) => format!("the cleanup failed: {kind}: {message}"),
+                None => format!("the cleanup failed: {message}"),
+            })
+        });
+    let message = cleanup_failure
+        .or_else(|| description.error.clone())
         .or_else(|| string_field("message"))
         .or_else(|| exception_field("message"));
     let reason = description
@@ -35390,6 +35408,21 @@ mod tests {
                 "cleanup_timed_out",
             ),
             (
+                "wf-cleanup-failed",
+                WorkflowTerminalKind::Cancelled,
+                "cleanup_failed",
+            ),
+            (
+                "wf-by-moonlight",
+                WorkflowTerminalKind::Cancelled,
+                "by_moonlight",
+            ),
+            (
+                "wf-moonlit-failure",
+                WorkflowTerminalKind::Failed,
+                "by_moonlight",
+            ),
+            (
                 "wf-terminated",
                 WorkflowTerminalKind::Terminated,
                 "forced stop",
@@ -35413,11 +35446,20 @@ mod tests {
                 Error::WorkflowCancelled(outcome) => outcome,
                 Error::WorkflowTerminated(outcome) => outcome,
                 Error::WorkflowTimedOut(outcome) => outcome,
+                Error::WorkflowFailed(outcome) => outcome,
                 other => panic!("unexpected terminal error: {other}"),
             };
             assert_eq!(outcome.kind, expected_kind);
             assert_eq!(outcome.workflow_id, workflow_id);
             assert_eq!(outcome.reason, expected_reason);
+            if workflow_id == "wf-cleanup-failed" {
+                assert_eq!(
+                    outcome.to_string(),
+                    "workflow wf-cleanup-failed run run-cancelled ended as Cancelled \
+                     (cleanup_failed): the cleanup failed: RefundFailed: no account"
+                );
+                assert_eq!(outcome.raw["stop_reason"], "wrong address");
+            }
         }
 
         let wait_timeout = WorkflowHandle {
@@ -40322,6 +40364,18 @@ mod tests {
             "/api/workflows/wf-cleanup-timed-out" => (
                 "200 OK",
                 r#"{"workflow_id":"wf-cleanup-timed-out","run_id":"run-cancelled","status":"cancelled","closed_reason":"cleanup_timed_out"}"#,
+            ),
+            "/api/workflows/wf-cleanup-failed" => (
+                "200 OK",
+                r#"{"workflow_id":"wf-cleanup-failed","run_id":"run-cancelled","status":"cancelled","closed_reason":"cleanup_failed","stop_reason":"wrong address","cleanup_failure":{"type":"RefundFailed","message":"no account"}}"#,
+            ),
+            "/api/workflows/wf-by-moonlight" => (
+                "200 OK",
+                r#"{"workflow_id":"wf-by-moonlight","run_id":"run-cancelled","status":"cancelled","closed_reason":"by_moonlight"}"#,
+            ),
+            "/api/workflows/wf-moonlit-failure" => (
+                "200 OK",
+                r#"{"workflow_id":"wf-moonlit-failure","run_id":"run-failed","status":"failed","closed_reason":"by_moonlight","error":"late"}"#,
             ),
             "/api/workflows/wf-cancelled" => (
                 "200 OK",

@@ -71,6 +71,11 @@ upgrade to 6.16.0 before.
     be combined with it before.
     With payload protection, the reason that workflow code gives when it cancels a scope isn't
     sent, so the workflow sees none. The worker's log says so once.
+- **A cleanup that fails is named.** If a cancelled workflow returns another error than its
+  cancellation, the run is still cancelled, with the reason `cleanup_failed`.
+  `Error::WorkflowCancelled` then says which error it was, for example "the cleanup failed:
+  RefundFailed: no account". For a clean end, return the cancellation unchanged. If you wrap it
+  in an error of your own, it counts as a failed cleanup.
 - **Worker sessions:** when a worker stops, the next worker takes over its sessions. A session that
   your code closes stays closed.
 - **`cancel` gives the workflow time to clean up, `terminate` ends it at once.** Before, `cancel`

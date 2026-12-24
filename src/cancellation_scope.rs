@@ -343,7 +343,8 @@ impl WorkflowContext {
     ///
     /// After the scope's cancellation arrived, no new step starts in it: each one
     /// returns the same [`Error::CancellationScopeRequested`] at once. Run cleanup
-    /// after the scope, or under [`WorkflowContext::cancellation_shield`].
+    /// under [`WorkflowContext::cancellation_shield`], also after the scope: if the
+    /// run was cancelled, the first step without it receives that cancellation.
     pub async fn cancellation_scope<F, Fut, T>(&self, shield_parent: bool, body: F) -> Result<T>
     where
         F: FnOnce(WorkflowContext) -> Fut,

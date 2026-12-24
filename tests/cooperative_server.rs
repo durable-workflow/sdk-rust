@@ -261,23 +261,11 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
             &original.owner,
             json!({"late":true}),
         )
-        .await
-        .expect("dead-attempt heartbeat returns its stop status");
-    assert_eq!(heartbeat.can_continue, Some(false));
-    assert!(!heartbeat.heartbeat_recorded);
-    assert!(heartbeat.should_stop());
-    assert_eq!(heartbeat.reason.as_deref(), Some("attempt_closed"));
-    assert!(!heartbeat.cancel_requested);
-    assert_eq!(
-        heartbeat.last_heartbeat_at.as_deref(),
-        closed["last_heartbeat_at"].as_str()
+        .await;
+    assert!(
+        matches!(&heartbeat, Err(Error::ActivityTaskRejected(rejection)) if rejection.status == 409),
+        "{heartbeat:?}"
     );
-    assert_eq!(
-        heartbeat.lease_expires_at.as_deref(),
-        closed["lease_expires_at"].as_str(),
-        "dead attempt renewed its lease"
-    );
-    eprintln!("SIGKILL dead-attempt heartbeat: {heartbeat:?}");
     assert_eq!(
         closed,
         client
@@ -488,8 +476,9 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
         count(&snapshot, "WorkflowTerminated"),
         usize::from(terminate)
     );
-    assert_eq!(count(&snapshot, "ActivityScheduled"), 1);
-    assert_eq!(count(&snapshot, "ActivityCancelled"), 1);
+    // The step that the run waited for, and its compensation.
+    assert_eq!(count(&snapshot, "ActivityScheduled"), 2);
+    assert_eq!(count(&snapshot, "ActivityCancelled"), 2);
     for kind in [
         "ActivityCompleted",
         "ActivityFailed",

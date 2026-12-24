@@ -298,14 +298,21 @@ impl<'a> Run<'a> {
             }
             if let Some(result) = turn.result {
                 if let Err(error) = &result {
-                    let cancelled = self.cancellation.as_ref().is_some_and(|it| it.delivered)
-                        && error.is_cancellation();
+                    let mut payload = json!({"message": error.to_string()});
+                    let cancelled = self.cancellation.as_ref().is_some_and(|it| it.delivered);
+                    if cancelled {
+                        payload["closed_reason"] = json!(if error.is_cancellation() {
+                            "cancelled"
+                        } else {
+                            "cleanup_failed"
+                        });
+                    }
                     let kind = if cancelled {
                         "WorkflowCancelled"
                     } else {
                         "WorkflowFailed"
                     };
-                    self.append(kind, json!({"message": error.to_string()}))?;
+                    self.append(kind, payload)?;
                 }
                 return Ok(End::Returned(result));
             }
