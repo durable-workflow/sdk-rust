@@ -232,3 +232,21 @@ fn a_condition_is_known_by_the_key_that_the_server_records() {
         assert!(ctx.take_commands().unwrap().is_empty(), "{key:?}");
     }
 }
+
+/// A handler with such a name would never get a task that it can do.
+#[tokio::test]
+async fn a_worker_with_such_a_handler_does_not_start() {
+    for name in NAMES {
+        for kind in ["workflow type", "activity type"] {
+            let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+            if kind == "workflow type" {
+                worker.register_workflow(name, |_, _| async { Ok(json!(1)) });
+            } else {
+                worker.register_activity(name, |_, input| async move { Ok(input) });
+            }
+            let error = worker.register().await.unwrap_err();
+            let refused = matches!(&error, Error::InvalidName { field, .. } if *field == kind);
+            assert!(refused, "{kind} {name:?}: {error}");
+        }
+    }
+}

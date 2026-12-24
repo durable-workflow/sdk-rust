@@ -44,6 +44,9 @@ The latter gives "portable history checksum verification failed".
   invalid activity type " work": it must not be empty, or begin or end with a space or an invisible character
   ```
 
+  A worker whose own workflow or activity has such a name doesn't start and returns the same error. The
+  Server gave it tasks under the trimmed name, and it had no handler for them.
+
   The new error is `Error::InvalidName`. A workflow can catch it and go on. Only a refused change ID
   always ends the run, because a replay couldn't tell it from a version that was added later. A run
   that already has a later step at that place goes on as before.

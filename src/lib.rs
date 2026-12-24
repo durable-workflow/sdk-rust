@@ -11405,6 +11405,13 @@ impl Worker {
     pub async fn register(&self) -> Result<RegisterWorkerResponse> {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
+        // The Server would hand out tasks for a name that no handler has.
+        for name in self.workflows.keys() {
+            validate_name("workflow type", name)?;
+        }
+        for name in self.activities.keys() {
+            validate_name("activity type", name)?;
+        }
         if !self.registrations.renewing() {
             self.forget_registration()?;
         }
