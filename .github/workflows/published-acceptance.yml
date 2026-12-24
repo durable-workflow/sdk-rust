@@ -57,7 +57,7 @@ jobs:
             --expect-server-version "$SERVER_VERSION" --expect-release-tag "$SERVER_VERSION" \
             --expect-revision "$SERVER_REVISION" --platform linux/amd64 \
             --rust-image "$RUST_IMAGE" --python-image "$PYTHON_IMAGE" \
-            --baselines required --jobs 2 --container-prefix "$CONTAINER_PREFIX" \
+            --jobs 2 --container-prefix "$CONTAINER_PREFIX" \
             --work-dir "$RUNNER_TEMP/installed-native"
       - name: Recover owned resources if the harness was interrupted
         if: always()

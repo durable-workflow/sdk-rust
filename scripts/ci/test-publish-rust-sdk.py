@@ -412,7 +412,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
                         "file_list_sha256": file_list, "vcs_info": {"git": {"sha1": RELEASE_COMMIT}, "path_in_vcs": ""},
                         "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)"},
             "crate": {"sha256": digest, "lock_checksum": digest, "source_commit": RELEASE_COMMIT,
-                      "registry_published": False, "baselines": {"pass": True}},
+                      "registry_published": False},
             "cells": {name: {"outcome": "pass", "cluster_info": {"version": "3.0.5"}} for name in ("lifecycle", "deadline")},
             "cleanup": {"pass": True, "errors": [], "local_leftovers": [], "leftover_containers": [], "leftover_networks": []},
             "finished_at": ACCEPTANCE["finished_at"],

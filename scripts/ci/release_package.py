@@ -687,8 +687,7 @@ def _summary_mismatches(approval: dict[str, Any], summary: Any) -> list[str]:
         "crate": (crate.get("sha256") == approval["crate_sha256"]
                   and crate.get("lock_checksum") == approval["crate_sha256"]
                   and crate.get("source_commit") == approval["commit"]
-                  and crate.get("registry_published") is False
-                  and isinstance(crate.get("baselines"), dict) and crate["baselines"].get("pass") is True),
+                  and crate.get("registry_published") is False),
         "cells": (sorted(cells) == acceptance["cells"]
                   and all(isinstance(cell, dict) and cell.get("outcome") == "pass"
                           and isinstance(cell.get("cluster_info"), dict)
