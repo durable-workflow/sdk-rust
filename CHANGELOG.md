@@ -42,6 +42,10 @@ The latter gives "portable history checksum verification failed".
   awaited the loser of a race that already had its result, and its next step was cancelled. The
   same happened in a cancelled scope with the losers of two races. Such a run goes on with this
   release.
+- **A workflow reads all waiting messages of a stream in one or a few workflow tasks,** and no longer
+  one in each. For 1,000 waiting messages that took minutes (#718). The Server now also gives the run
+  a task when a message of a stream arrives while the workflow does something else, as it does for a
+  declared signal.
 
 ## [6.17.0] - 2026-12-24
 
