@@ -152,6 +152,10 @@ later signal of the same name, but never the one before it. If it needs one more
     `cleanup_timed_out`.
   - **What to do:** where a run has to stop at once, call `terminate_workflow` instead of
     `cancel_workflow`.
+- **Search attributes keep the spaces at the ends of a text**, a keyword or a list item. Before, the
+  SDK removed them. A search for `x` no longer finds a run whose value was given as `"x "`. If you
+  don't want the spaces, trim the value in your program. Only a value that is over its limit because
+  of the spaces still loses them. Runs that 6.16.0 began go on.
 - `Worker::run_once` registers the worker if it isn't registered yet.
 - `ActivityContext::heartbeat` no longer fails while the Server can't be reached. It returns
   `heartbeat_recorded: false`, and the activity goes on.
@@ -257,6 +261,11 @@ later signal of the same name, but never the one before it. If it needs one more
 - **Long runs replay faster.** A replay decodes the arguments of each signal and update once. It took
   0.4 s of CPU time for a run that waited 2,000 times in a condition with `ctx.signals` or
   `ctx.updates`, and 0.2 s with `next_signal`.
+- **An error without a message** could keep a run from going on. It concerns an `ActivityError` whose
+  message is empty or only spaces, from a local activity or an update handler: the task failed on
+  every retry. The message now names the type: "shop.out_of_stock was returned without a message."
+  The type, the details and `non_retryable` of an activity's error stay. Runs that stand still go
+  on by themselves.
 - With payload protection on, a run stood still at a local activity, a signal to another workflow,
   a Nexus call, a write to a workflow stream or a read from a message stream, and its task was tried
   again without end. The run now ends at that step, with an error that names it. Compensation for

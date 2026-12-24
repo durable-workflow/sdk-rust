@@ -495,3 +495,16 @@ pub(super) fn recorded_winner(value: &AvroValue) -> Option<(usize, Option<String
     };
     Some((usize::try_from(*index).ok()?, signal))
 }
+
+/// Search attributes as SDK 6.16.0 sent them: every text without the spaces at its ends.
+pub(super) fn trimmed_texts(attributes: &Value) -> Value {
+    match attributes {
+        Value::String(text) => text.trim().into(),
+        Value::Array(items) => items.iter().map(trimmed_texts).collect(),
+        Value::Object(fields) => {
+            let trimmed = |(key, value): (&String, &Value)| (key.clone(), trimmed_texts(value));
+            Value::Object(fields.iter().map(trimmed).collect())
+        }
+        other => other.clone(),
+    }
+}

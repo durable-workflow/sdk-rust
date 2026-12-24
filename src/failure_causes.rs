@@ -168,6 +168,16 @@ fn trimmed(ch: char) -> bool {
         '\u{1d173}'..='\u{1d17a}' | '\u{e0020}')
 }
 
+/// The message of a failure report. The Server refuses a blank one, and with it the
+/// type, the details and whether the error is worth a retry.
+pub(crate) fn reported_message(message: String, failure_type: &str) -> String {
+    if message.chars().all(trimmed) {
+        format!("{} was returned without a message.", failure_type.trim())
+    } else {
+        message
+    }
+}
+
 fn representable(text: &str, maximum_bytes: usize) -> bool {
     text.len() <= maximum_bytes && !text.contains('\0') && !text.chars().all(trimmed)
 }

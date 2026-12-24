@@ -156,7 +156,7 @@ async fn create_sends_every_set_field_and_returns_the_named_handle() {
     assert_eq!(body["memo"], json!({"owner": "finance"}));
     assert_eq!(
         body["search_attributes"],
-        json!({"Region": "eu", "Priority": 2})
+        json!({"Region": " eu ", "Priority": 2})
     );
     assert_eq!(body["paused"], true);
     assert_eq!(body["note"], "quiet");

@@ -485,6 +485,36 @@ async fn local_heartbeat_report_budget_is_enforced_even_when_handler_ignores_err
     );
 }
 
+/// The Server refuses the whole task over a blank message, and the run stood still.
+#[tokio::test]
+async fn a_local_activity_that_fails_without_a_message_is_reported() {
+    let (_server, mut worker, task) = setup("blank-message");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        let Err(Error::ActivityFailed(failure)) = ctx.local_activity("fail", json!([])).await
+        else {
+            panic!("the activity fails");
+        };
+        assert_eq!(failure.exception_type.as_deref(), Some("shop.out_of_stock"));
+        Ok(json!(failure.message))
+    });
+    worker.register_activity("fail", |_, _| async {
+        Err(ActivityError::new("shop.out_of_stock", "  ")
+            .non_retryable(true)
+            .into())
+    });
+    let decision = worker
+        .execute_workflow_with_local_activities(task, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempts = decision.commands[0]["attempts"].as_array().unwrap();
+    assert_eq!(attempts.len(), 1);
+    assert_eq!(
+        attempts[0]["message"],
+        "shop.out_of_stock was returned without a message."
+    );
+}
+
 #[tokio::test]
 async fn local_non_retryable_type_and_missing_registration_do_not_retry() {
     for registered in [true, false] {

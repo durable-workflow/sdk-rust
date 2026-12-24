@@ -167,6 +167,29 @@ fn an_update_handler_sees_the_signals_applied_before_its_update() {
     );
 }
 
+/// The Server refuses the whole task over a blank message, and the run stood still.
+#[test]
+fn an_update_that_fails_without_a_message_is_answered() {
+    let arguments = encode_typed_envelope(&AvroValue::Array(vec![]), DEFAULT_CODEC).unwrap();
+    let update = json!({"update_id":"a", "update_name":"record", "arguments":arguments});
+    let events = vec![
+        update_event("UpdateAccepted", 1, update.clone()),
+        update_event("UpdateApplied", 2, update),
+    ];
+    let mut worker = test_worker();
+    worker.register_update(WORKFLOW, "record", |_, _| async {
+        Err::<Value, _>(ActivityError::new("shop.out_of_stock", " ").into())
+    });
+    let commands = worker
+        .execute_workflow_task(workflow_task(WORKFLOW, events, DEFAULT_CODEC))
+        .unwrap();
+    assert_eq!(commands[0]["type"], "fail_update");
+    assert_eq!(
+        commands[0]["message"],
+        "shop.out_of_stock was returned without a message."
+    );
+}
+
 #[test]
 fn an_update_handler_sees_the_updates_before_its_own() {
     let update = |kind: &str, sequence: u64, id: &str| {

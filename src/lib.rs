@@ -1296,11 +1296,14 @@ impl SearchAttributeValue {
     }
 
     fn normalized(self, key: &str) -> std::result::Result<Self, SearchAttributeUpdateError> {
-        let normalize_string = |value: String, kind: &'static str, limit: usize| {
-            let value = value.trim().to_string();
-            if value.is_empty() {
-                return Err(SearchAttributeUpdateError::EmptyString(key.to_string()));
-            }
+        // A value goes out as written. Only one that is too long because of the
+        // spaces at its ends loses them.
+        let fit = |value: String, kind: &'static str, limit: usize| {
+            let value = if value.len() > limit {
+                failure_reporting::committed_message(&value).to_string()
+            } else {
+                value
+            };
             if value.len() > limit {
                 return Err(SearchAttributeUpdateError::ValueTooLong {
                     key: key.to_string(),
@@ -1310,14 +1313,20 @@ impl SearchAttributeValue {
             }
             Ok(value)
         };
+        let fit_text = |value: String, kind: &'static str, limit: usize| {
+            if value.trim().is_empty() {
+                return Err(SearchAttributeUpdateError::EmptyString(key.to_string()));
+            }
+            fit(value, kind, limit)
+        };
 
         match self {
-            Self::String(value) => Ok(Self::String(normalize_string(
+            Self::String(value) => Ok(Self::String(fit_text(
                 value,
                 "string",
                 MAX_SEARCH_ATTRIBUTE_STRING_LENGTH,
             )?)),
-            Self::Keyword(value) => Ok(Self::Keyword(normalize_string(
+            Self::Keyword(value) => Ok(Self::Keyword(fit_text(
                 value,
                 "keyword",
                 MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH,
@@ -1326,15 +1335,11 @@ impl SearchAttributeValue {
                 let values = values
                     .into_iter()
                     .map(|value| {
-                        let value = value.trim().to_string();
-                        if value.len() > MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH {
-                            return Err(SearchAttributeUpdateError::ValueTooLong {
-                                key: key.to_string(),
-                                kind: "keyword-list entry",
-                                limit: MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH,
-                            });
-                        }
-                        Ok(value)
+                        fit(
+                            value,
+                            "keyword-list entry",
+                            MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH,
+                        )
                     })
                     .collect::<std::result::Result<Vec<_>, _>>()?;
                 Ok(Self::KeywordList(values))
@@ -1343,8 +1348,8 @@ impl SearchAttributeValue {
                 Err(SearchAttributeUpdateError::NonFiniteFloat(key.to_string()))
             }
             Self::DateTime(value) => {
-                let value =
-                    normalize_string(value, "datetime", MAX_SEARCH_ATTRIBUTE_STRING_LENGTH)?;
+                let value = value.trim().to_string();
+                let value = fit_text(value, "datetime", MAX_SEARCH_ATTRIBUTE_STRING_LENGTH)?;
                 if !wire_time::is_valid(&value) {
                     return Err(SearchAttributeUpdateError::InvalidDateTime(key.to_string()));
                 }
@@ -14120,7 +14125,7 @@ impl Worker {
             Poll::Ready(Err(error)) => Ok(vec![json!({
                 "type": "fail_update",
                 "update_id": update_id,
-                "message": error.to_string(),
+                "message": activity_error::reported_message(&error, error.to_string(), "UpdateFailed"),
                 "exception_type": "UpdateFailed",
                 "non_retryable": true,
             })]),
@@ -15997,7 +16002,9 @@ impl WorkflowContext {
                     attributes: recorded_attributes,
                     attribute_types: recorded_attribute_types,
                 } => {
-                    if recorded_attributes != attributes {
+                    if recorded_attributes != attributes
+                        && recorded_attributes != earlier_histories::trimmed_texts(&attributes)
+                    {
                         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                             "search_attribute_value_mismatch",
                             Some(sequence),
@@ -24094,6 +24101,7 @@ fn workflow_failure_command(
     protection: bool,
 ) -> Value {
     let message = reportable_error_message(error, protection);
+    let message = activity_error::reported_message(error, message, "RustWorkflowError");
     let (exception_type, exception_class, properties) = match error {
         Error::NexusOperationFailed(failure) => (
             "NexusOperationFailed",
@@ -30577,6 +30585,50 @@ mod tests {
     }
 
     #[test]
+    fn search_attribute_texts_go_out_as_written() {
+        let long = |length| "x".repeat(length);
+        let update = SearchAttributeUpdate::new()
+            .string("Text", "  x\n")
+            .and_then(|update| update.string("Long", long(2048) + " \0"))
+            .and_then(|update| update.keyword("Key", long(255) + "  "))
+            .and_then(|update| {
+                update.keyword_list("List", ["  a ".into(), "".into(), long(255) + "\t"])
+            })
+            .and_then(|update| update.datetime("Day", " 2026-08-22T04:00:00Z "))
+            .unwrap();
+        let sent = json!({"Text": "  x\n", "Long": long(2048), "Key": long(255),
+            "List": ["  a ", "", long(255)], "Day": "2026-08-22T04:00:00Z"});
+        let ctx = workflow_context(Vec::new());
+        ctx.upsert_search_attributes(update.clone()).unwrap();
+        assert_eq!(ctx.take_commands().unwrap()[0]["attributes"], sent);
+        assert!(SearchAttributeUpdate::new()
+            .keyword("Key", long(256) + " ")
+            .is_err());
+
+        // SDK 6.16.0 sent every text without the spaces at its ends.
+        let mut trimmed = sent.clone();
+        trimmed["Text"] = json!("x");
+        trimmed["List"][0] = json!("a");
+        let mut other = sent.clone();
+        other["Text"] = json!("y");
+        for (recorded, replays) in [(sent, true), (trimmed, true), (other, false)] {
+            let event = json!({"sequence": 1, "attributes": recorded, "merged": {}});
+            let ctx = workflow_context(vec![history_event("SearchAttributesUpserted", event)]);
+            let replayed = ctx.upsert_search_attributes(update.clone());
+            assert_eq!(replayed.is_ok(), replays, "{replayed:?}");
+        }
+    }
+
+    #[test]
+    fn a_workflow_that_fails_without_a_message_names_the_type() {
+        let error = ActivityError::new("shop.out_of_stock", " ").into();
+        let command = workflow_failure_command(&error, None, false);
+        let message = "shop.out_of_stock was returned without a message.";
+        assert_eq!(command["message"], message);
+        assert_eq!(command["exception"]["message"], message);
+    }
+
+    #[test]
     fn typed_search_attribute_updates_validate_emit_and_replay() {
         let update = SearchAttributeUpdate::new()
             .keyword("OrderStatus", " waiting ")
@@ -30602,7 +30654,7 @@ mod tests {
                     "Attempt": 3,
                     "Escalated": false,
                     "LegacyStatus": null,
-                    "OrderStatus": "waiting",
+                    "OrderStatus": " waiting ",
                     "Regions": ["us-east", "eu-west"],
                     "UpdatedAt": "2026-08-22T04:00:00Z",
                 },
@@ -35473,7 +35525,7 @@ mod tests {
             assert_eq!(
                 body["search_attributes"],
                 json!({
-                    "Region": "eu-west",
+                    "Region": " eu-west ",
                     "Priority": 1,
                     "Expedited": true,
                     "Total": 12.5,

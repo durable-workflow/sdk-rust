@@ -171,6 +171,13 @@ pub(crate) struct ActivityFailureReport<'error> {
     pub causes: Vec<(String, String)>,
 }
 
+/// The message of an error that ends a workflow or an update.
+pub(crate) fn reported_message(error: &Error, message: String, fallback_type: &str) -> String {
+    let report = classified_failure(error, fallback_type);
+    let failure_type = report.map_or(fallback_type.into(), |r| r.metadata.exception_type);
+    crate::failure_causes::reported_message(message, &failure_type)
+}
+
 impl<'error> ActivityFailureReport<'error> {
     pub(crate) fn from_error(error: &'error Error, fallback_type: &str, protection: bool) -> Self {
         let Some(mut report) = classified_failure(error, fallback_type) else {
@@ -186,6 +193,10 @@ impl<'error> ActivityFailureReport<'error> {
             report.details = None;
         }
         report.metadata = validated;
+        report.metadata.message = crate::failure_causes::reported_message(
+            report.metadata.message,
+            &report.metadata.exception_type,
+        );
         report
     }
 
@@ -393,6 +404,27 @@ mod tests {
             assert!(protected.get("details").is_none());
             assert_eq!(protected["type"], wire["type"]);
             assert_eq!(protected["non_retryable"], wire["non_retryable"]);
+        }
+    }
+
+    #[test]
+    fn an_empty_message_keeps_the_rest_of_the_report() {
+        for blank in ["", "   ", "\u{a0}\n"] {
+            let error: Error = ActivityError::new("shop.out_of_stock", blank)
+                .non_retryable(true)
+                .with_details(AvroValue::Long(7))
+                .into();
+            let wire =
+                ActivityFailureReport::remote_wire(&error, "RustActivityFailure", false, None);
+            assert_eq!(
+                wire.unwrap(),
+                crate::json!({
+                    "message": "shop.out_of_stock was returned without a message.",
+                    "type": "shop.out_of_stock",
+                    "non_retryable": true,
+                    "details": {"codec": "avro", "blob": "wwHioz3/VYAiNwQO"},
+                })
+            );
         }
     }
 
