@@ -38,6 +38,10 @@ The latter gives "portable history checksum verification failed".
   such steps before a scope did the same in any run, and so did cancelling the loser of a race. Mostly
   the Server helped after about four seconds, but not always. A run that still stands goes on after
   `dw workflow:repair <workflow-id>` (#726).
+- **A cancelled run stood still with `cooperative_cancellation_call_mismatch`** if the workflow had
+  awaited the loser of a race that already had its result, and its next step was cancelled. The
+  same happened in a cancelled scope with the losers of two races. Such a run goes on with this
+  release.
 
 ## [6.17.0] - 2026-12-24
 

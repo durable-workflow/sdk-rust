@@ -1892,6 +1892,45 @@ fn cooperative_selection_handle_delivery_owns_a_late_loser_completion() {
     }
 }
 
+/// The loser had its result before the request came, so the next call got the
+/// cancellation. Offline and with a worker, the await returns the result again.
+#[test]
+fn a_cancellation_after_the_await_of_a_loser_leaves_its_result_alone() {
+    for in_a_shield in [false, true] {
+        let mut events = cancelled_selection_history();
+        events.truncate(4);
+        events.push(selection_activity_event(
+            "ActivityCompleted",
+            0,
+            "slow",
+            Some(json!("late")),
+        ));
+        events.extend([canonical_request(), canonical_delivery(3, "timer")]);
+        let ctx = workflow_context(events);
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        let Poll::Ready(Ok(selected)) = Box::pin(keyed_activity_selection(&ctx))
+            .as_mut()
+            .poll(&mut cx)
+        else {
+            panic!("winner")
+        };
+        let slow = selected.handle(&SelectionKey::Name("slow".into())).unwrap();
+        let shield = in_a_shield.then(|| ctx.cancellation_shield().unwrap());
+        assert!(matches!(
+            Box::pin(slow.await_result()).as_mut().poll(&mut cx),
+            Poll::Ready(Ok(ParallelResult::Activity(value))) if value == json!("late")
+        ));
+        drop(shield);
+        assert!(matches!(
+            Box::pin(ctx.sleep(Duration::from_secs(5)))
+                .as_mut()
+                .poll(&mut cx),
+            Poll::Ready(Err(Error::CooperativeCancellationRequested(_)))
+        ));
+        ctx.ensure_history_consumed().unwrap();
+    }
+}
+
 #[test]
 fn cooperative_selection_handle_rejects_changed_public_identity_and_member_range() {
     for changed in 0..7 {
