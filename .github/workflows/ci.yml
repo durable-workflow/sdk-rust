@@ -954,25 +954,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           persist-credentials: false
-      # The README starts durableworkflow/server:3. That tag can still name the Server before the one that this
-      # SDK is pinned to, so a mirror on this machine gives the pinned one that name. quickstart.yml uses the published tag.
+      # The README starts the image tag "3" and pulls it. That tag can still name the Server before the one that this
+      # SDK is pinned to, so a mirror on this runner answers the pull with the pinned one. quickstart.yml uses the published tag.
       - name: Offer the pinned Server under the name in the README
         run: |
           set -euo pipefail
           digest=$(sed -nE 's/^SERVER = \("[0-9.]+", "(sha256:[0-9a-f]{64})"\)$/\1/p' scripts/acceptance/cross-release-replay/qualify.py)
-          published=$(docker buildx imagetools inspect durableworkflow/server:3 --format 'd {{.Manifest.Digest}}')
           docker run -d --restart always --name mirror -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
-          docker buildx imagetools create --tag 127.0.0.1:5000/durableworkflow/server:3 "durableworkflow/server@$digest"
+          docker buildx imagetools create --tag 127.0.0.1:5000/durableworkflow/server:3 "ghcr.io/durable-workflow/server@$digest"
           test ! -e /etc/docker/daemon.json || sudo cp /etc/docker/daemon.json "$RUNNER_TEMP/daemon.json"
           test -e "$RUNNER_TEMP/daemon.json" || echo '{}' > "$RUNNER_TEMP/daemon.json"
           jq '. + {"registry-mirrors": ["http://127.0.0.1:5000"]}' "$RUNNER_TEMP/daemon.json" | sudo tee /etc/docker/daemon.json > /dev/null
           sudo systemctl restart docker
           curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
-          docker pull -q durableworkflow/server:3
-          docker image inspect durableworkflow/server:3 --format '{{json .RepoDigests}}' | grep -F "durableworkflow/server@$digest"
-          if [ "$published" = "d $digest" ]; then echo "durableworkflow/server:3 is $digest here, as published."
-          else echo "durableworkflow/server:3 is $digest here. The published tag is ${published#d }."; fi
+          offered=$(docker buildx imagetools inspect 127.0.0.1:5000/durableworkflow/server:3 --format 'd {{.Manifest.Digest}}')
+          test "$offered" = "d $digest"
+          published=$(docker buildx imagetools inspect ghcr.io/durable-workflow/server:3 --format 'd {{.Manifest.Digest}}')
+          if [ "$published" = "$offered" ]; then echo "Server:3 is $digest here, as published."
+          else echo "Server:3 is $digest here. The published tag is ${published#d }."; fi
       # quickstart.yml follows the same text with the published crate.
       - name: Follow the README's first workflow literally, with this commit's SDK
         run: python3 scripts/ci/quickstart.py --checkout
