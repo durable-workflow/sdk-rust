@@ -30,6 +30,15 @@ The run stays open in each case. Start a worker on 6.17.0 again, and it goes on 
 points applies to its run, or if the file has an empty map or a map with the keys `0`, `1` and so on.
 The latter gives "portable history checksum verification failed".
 
+### Fixed
+
+- **A cancellation scope didn't open, and the run stood still, without a word in the worker's log.**
+  It happened if the run had read a message of a stream and then, directly before the scope, answered
+  an update or recorded a side effect, a version marker, a memo or a search attribute. More than 100
+  such steps before a scope did the same in any run, and so did cancelling the loser of a race. Mostly
+  the Server helped after about four seconds, but not always. A run that still stands goes on after
+  `dw workflow:repair <workflow-id>` (#726).
+
 ## [6.17.0] - 2026-12-24
 
 **Some programs no longer compile with this release, above all those that cancel workflows.**
