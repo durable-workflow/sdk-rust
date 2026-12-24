@@ -99,6 +99,11 @@ impl<'a> ScopePrefix<'a> {
                     .map(|delivery| delivery.boundary.sequence)
             })?;
         let commands = &decision.commands;
+        // The step of a delivery can be in history already. An answer to an
+        // update adds no step before it, so there is nothing to checkpoint.
+        if decision.cancellation_scope_opening.is_none() && commands.iter().all(answers_update) {
+            return None;
+        }
         if commands.is_empty()
             || commands.len() > 100
             || !decision.message_stream_cursors.is_empty()
@@ -209,6 +214,11 @@ fn scope_prefix(commands: &[Value]) -> bool {
         ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
             || kind == "start_child_workflow" && command["await"] == "started")
     })
+}
+
+fn answers_update(command: &Value) -> bool {
+    let kind = command["type"].as_str();
+    matches!(kind, Some("complete_update" | "fail_update"))
 }
 
 struct StagedScopePrefix<'a> {
@@ -2607,11 +2617,7 @@ impl Worker {
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
                 // An answer to an update brings no other task, so the delivery
                 // comes first. The next replay answers the update again.
-                let answers = |command: &Value| {
-                    let kind = command["type"].as_str();
-                    matches!(kind, Some("complete_update" | "fail_update"))
-                };
-                if !decision.commands.iter().all(answers) {
+                if !decision.commands.iter().all(answers_update) {
                     decision.cancellation_scope_delivery = None;
                     return Ok(Some(decision));
                 }

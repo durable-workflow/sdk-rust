@@ -187,6 +187,30 @@ upgrade to 6.16.0 before.
   - **What to do:** update. These runs then go on by themselves and need no `dw workflow:repair`.
     `DW_WORKFLOW_TURN_ENROLLMENT` alone is enough now.
   - A run that took the old branch by mistake stays on it.
+- **Message streams: a run could stand still, or not get a message.**
+  - **Who is affected:** workflows that call `receive` or `receive_one`, in two cases. A message
+    arrived while the workflow waited for something else, such as a condition: the workflow never
+    read it. Or two messages arrived right after each other: the next replay failed.
+  - **How to recognize it:** the run stays open although its message has arrived.
+  - **What to do:** update. After two quick messages, the runs go on by themselves. A run that waits
+    for a message from before goes on when one more message arrives on the same stream, and then
+    reads both in order. `dw workflow:repair` doesn't help there.
+- **`wait_signal` in a cancellation scope: a run stood still if the signal was already there.**
+  - **Who is affected:** workflows that call `wait_signal` on a scope's context for a signal that
+    arrived earlier, for example during a timer.
+  - **How to recognize it:** the run stays open after the next step. Its history has a
+    `SideEffectRecorded` where the workflow took the signal.
+  - **What to do:** update. These runs go on by themselves.
+- **A cancelled run stood still if its cleanup waited for a signal.**
+  - **Who is affected:** workers with `Worker::cooperative_cancellation(true)`, for workflows that
+    are cancelled while they wait in `next_signal`, and whose cleanup calls `next_signal` or
+    `wait_signal`.
+  - **How to recognize it:** the last step in the history is `CooperativeCancellationDelivered`, and
+    the signals that arrive afterwards change nothing.
+  - **What to do:** update. These runs go on by themselves, and the cleanup gets the first signal.
+- **Long runs replay faster.** A replay decodes the arguments of each signal and update once. It took
+  0.4 s of CPU time for a run that waited 2,000 times in a condition with `ctx.signals` or
+  `ctx.updates`, and 0.2 s with `next_signal`.
 - With payload protection on, a run stood still at a local activity, a signal to another workflow,
   a Nexus call, a write to a workflow stream or a read from a message stream, and its task was tried
   again without end. The run now ends at that step, with an error that names it. Compensation for
@@ -212,6 +236,19 @@ upgrade to 6.16.0 before.
   - **Why:** those Servers compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
     it over the file as it is. The SDK accepts both. A changed file still fails.
   - **What to do:** update the SDK and use the same file again. It needs no new export.
+
+### Known problems
+
+- Reading a message stream is slow while many messages wait
+  ([#718](https://github.com/durable-workflow/sdk-rust/issues/718)). It was the same in 6.16.0.
+  - **Who is affected:** a workflow that calls `receive` or `receive_one` on a stream that already
+    has many messages.
+  - **How to recognize it:** each waiting message takes a workflow task of its own, also with a
+    larger batch. With 1,000 waiting messages, that took 6 minutes, and 4 minutes with a sticky
+    cache. In 6.16.0, it took 7 and 5 minutes. All messages arrive, once each and in order.
+  - **What to do:** let fewer messages wait. Or send them as a signal that the worker declares with
+    `Worker::declare_workflow_signals`: then one task reads all that wait. A signal that isn't
+    declared is as slow as a stream.
 
 ## [6.16.0] - 2026-12-23
 

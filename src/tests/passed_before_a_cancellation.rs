@@ -125,6 +125,60 @@ fn a_wait_that_the_workflow_passed_takes_no_cancellation() {
     }
 }
 
+/// The workflow cancelled its own scope, and an update came before the next
+/// task. The scope's wait is in history already, so the worker can't record the
+/// answers as steps before it. It delivers the cancellation and answers then.
+#[test]
+fn an_update_beside_a_scope_cancellation_is_not_checkpointed() {
+    for (name, signal, updates, sequence) in [
+        ("r138", "a", 4, 5),
+        ("r479", "b", 3, 4),
+        ("r523", "a", 2, 4),
+    ] {
+        let path = format!(
+            "{}/tests/fixtures/scope-update-gap/{name}.json",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        let recorded = fs::read_to_string(path).unwrap();
+        let mut history: Vec<HistoryEvent> = serde_json::from_str(&recorded).unwrap();
+        for (event, position) in history.iter_mut().zip(1..) {
+            // The worker API has these fields; the history endpoint doesn't.
+            let id = format!("{position:026}");
+            event.raw.insert("id".into(), json!(id));
+            event.raw.insert("namespace".into(), json!("default"));
+        }
+        let mut task = workflow_task("matrix.messages", history, DEFAULT_CODEC);
+        let started = &task.history_events[0].payload;
+        let field = |name: &str| started[name].as_str().map(str::to_owned);
+        (task.workflow_id, task.run_id) = (field("workflow_instance_id"), field("workflow_run_id"));
+        let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue");
+        worker.register_workflow("matrix.messages", move |ctx, _| async move {
+            if name == "r138" {
+                let state = ctx.clone();
+                let options = ConditionWaitOptions::new("opens-1", "v1");
+                let opened = move || Ok(!state.signals("open")?.is_empty());
+                ctx.wait_condition(options.timeout(Duration::from_secs(1)), opened)
+                    .await?;
+            }
+            ctx.activity("matrix.step", json!(["step"])).await?;
+            let scope = ctx.open_cancellation_scope(false).await?;
+            scope.cancel(Some("given up"))?;
+            scope.context().wait_signal(signal).await?;
+            Ok(Value::Null)
+        });
+        worker.register_update("matrix.messages", "add", |_, input: Value| async move {
+            Ok(input[0].clone())
+        });
+        let decision = worker.execute_workflow_task_decision(task).unwrap();
+        let kinds = decision.commands.iter().map(|command| &command["type"]);
+        assert!(kinds.eq(vec!["complete_update"; updates]), "{name}");
+        let delivery = decision.cancellation_scope_delivery.as_ref().unwrap();
+        assert_eq!(delivery.boundary.sequence, sequence, "{name}");
+        let prefix = crate::cooperative_cancellation::ScopePrefix::before_boundary(&decision);
+        assert!(prefix.is_none(), "{name}");
+    }
+}
+
 /// The race took three sequences, because Server 3.76.0 opened its condition
 /// again. The cleanup counts on from there.
 #[test]
