@@ -10,7 +10,7 @@ use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::sleep};
 
 mod condition_waits;
-use condition_waits::{register, Differences, WORKFLOW_TYPE};
+use condition_waits::{register, Differences, THEN_CANCELLED, WORKFLOW_TYPE};
 
 const CLEANUP: &str = "corpus.condition-cleanup";
 const LOSERS: &str = "corpus.ended-losers";
@@ -387,6 +387,44 @@ async fn a_cancellation_ends_an_open_race_or_group() {
     for case in ["race", "group"] {
         cancel(case).await;
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server 3.77.0 or later"]
+async fn a_condition_ends_and_the_next_one_is_cancelled() {
+    let client = client();
+    let queue = format!(
+        "condition-then-cancelled-{}",
+        durable_workflow::Uuid::new_v4()
+    );
+    let running = Running::start(&queue);
+    let handle = client
+        .start_workflow(THEN_CANCELLED, &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    for _ in 0..2 {
+        first_wait(&client, &queue).await;
+        handle.signal("vote", json!([])).await.unwrap();
+        sleep(Duration::from_secs(2)).await;
+    }
+    handle.cancel(CancelOptions::new()).await.unwrap();
+    let ended = handle.result(WorkflowResultOptions::default()).await;
+    assert!(
+        matches!(ended, Err(Error::WorkflowCancelled(_))),
+        "{ended:?}"
+    );
+    running.stop().await;
+    let export = replay(&client, &queue, &queue).await;
+    let events = export["history_events"].as_array().unwrap();
+    let count = |kind| events.iter().filter(|event| event["type"] == kind).count();
+    assert_eq!(count("ConditionWaitOpened"), 2);
+    assert_eq!(count("ConditionWaitSatisfied"), 1);
+    let delivered = events
+        .iter()
+        .find(|event| event["type"] == "CooperativeCancellationDelivered")
+        .unwrap();
+    assert_eq!(delivered["payload"]["call_kind"], "condition");
+    assert_eq!(count("ActivityCompleted"), 2);
 }
 
 /// Cancel a run while its workflow waits, and check that it cleaned up.

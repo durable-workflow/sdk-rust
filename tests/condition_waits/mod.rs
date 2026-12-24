@@ -9,6 +9,7 @@ use std::time::Duration;
 
 pub const WORKFLOW_TYPE: &str = "corpus.condition-waits";
 pub const THEN_SCOPE: &str = "corpus.wait-then-scope";
+pub const THEN_CANCELLED: &str = "corpus.condition-then-cancelled";
 
 /// What replays saw that the first run hadn't.
 pub type Differences = Arc<Mutex<Vec<String>>>;
@@ -186,15 +187,35 @@ async fn wait_then_scope(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!([votes, edits, cancelled]))
 }
 
+/// The second vote ends the first condition. The second condition is open when
+/// the run is cancelled, and the workflow cleans up.
+async fn condition_then_cancelled(ctx: WorkflowContext) -> Result<Value> {
+    let votes = |enough| {
+        let ctx = ctx.clone();
+        move || Ok(ctx.signals("vote")?.len() >= enough)
+    };
+    ctx.wait_condition(options("two"), votes(2)).await?;
+    let seen = ctx.signals("vote")?.len();
+    ctx.activity("echo", json!([seen])).await?;
+    let day = Duration::from_secs(86_400);
+    let stopped = ctx
+        .wait_condition(options("nine").timeout(day), votes(9))
+        .await;
+    let _shield = ctx.cancellation_shield()?;
+    ctx.activity("echo", json!(["release"])).await?;
+    Ok(json!(stopped?))
+}
+
 /// Registers the workflows and returns what the replays saw differently.
 pub fn register(worker: &mut Worker) -> Differences {
     worker.register_workflow(THEN_SCOPE, wait_then_scope);
+    worker.register_workflow(THEN_CANCELLED, |ctx, _| condition_then_cancelled(ctx));
     let differences = Differences::default();
     let found = differences.clone();
     worker.register_workflow(WORKFLOW_TYPE, move |ctx, input| {
         waits(ctx, input, found.clone())
     });
-    for workflow in [WORKFLOW_TYPE, THEN_SCOPE] {
+    for workflow in [WORKFLOW_TYPE, THEN_SCOPE, THEN_CANCELLED] {
         worker.register_update(workflow, "edit", |ctx, _| async move {
             Ok(json!(ctx.signals("vote").len()))
         });
