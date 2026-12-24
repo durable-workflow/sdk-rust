@@ -409,6 +409,9 @@ async fn a_scope_opened_in_a_cancelled_one_is_cancelled_after_a_true_condition()
         let (stop, stopped) = oneshot::channel::<()>();
         let running =
             tokio::spawn(async move { running.run_until(async { drop(stopped.await) }).await });
+        // A run that starts before the worker has registered takes no update
+        // until its first task is done, and here that task waits for one.
+        sleep(Duration::from_secs(1)).await;
         let handle = client
             .start_workflow("late-scope", &queue, &queue, json!([case, queue]))
             .await
@@ -733,6 +736,119 @@ async fn steps_that_end_at_once_keep_their_place_in_a_cancelled_run() {
                 println!("{id}: {report:?}");
                 wrong.push(id.clone());
             }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// The cleanup of the run or of a scope takes a local activity, and then waits
+/// for a signal.
+async fn lost_in_cleanup(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
+    let place = if input[0] == "scope" {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        scope.cancel(Some("too slow"))?;
+        scope.context().clone()
+    } else {
+        ctx.clone()
+    };
+    let stopped = place.sleep(DAY).await;
+    assert!(
+        matches!(&stopped, Err(error) if error.is_cancellation()),
+        "{stopped:?}"
+    );
+    ctx.local_activity("tidy", json!([input[0]])).await?;
+    let before = ctx.signals("go")?.len();
+    if input[1] == "condition" {
+        let signals = ctx.clone();
+        ctx.wait_condition(ConditionWaitOptions::new("go", "v1"), move || {
+            Ok(!signals.signals("go")?.is_empty())
+        })
+        .await?;
+    } else {
+        ctx.wait_signal("go").await?;
+    }
+    ctx.activity("release", json!([before])).await?;
+    Ok(json!(before))
+}
+
+/// A worker is lost during the cleanup's local activity. The signal comes
+/// before the next worker takes the task, so it stands between the
+/// cancellation and the activity.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_signal_that_comes_while_a_worker_is_lost_in_the_cleanup_is_seen() {
+    let mut wrong = Vec::new();
+    for (place, wait) in [
+        ("run", "condition"),
+        ("run", "signal"),
+        ("scope", "condition"),
+        ("scope", "signal"),
+    ] {
+        let client = client();
+        let case = format!("{place}-{wait}");
+        let queue = format!("lost-{case}-{}", durable_workflow::Uuid::new_v4());
+        let (begun, began) = std::sync::mpsc::channel::<()>();
+        let worker = |client: Client, begun: Option<std::sync::mpsc::Sender<()>>| {
+            let mut worker = Worker::new(client, &queue)
+                .local_activities(true)
+                .poll_timeout(Duration::from_millis(500));
+            worker.register_workflow("lost-in-cleanup", lost_in_cleanup);
+            worker
+                .declare_workflow_signals("lost-in-cleanup", &["go"])
+                .unwrap();
+            worker.register_activity("tidy", move |_, _| {
+                let begun = begun.clone();
+                async move {
+                    if let Some(begun) = begun {
+                        begun.send(()).unwrap();
+                        std::future::pending::<()>().await;
+                    }
+                    Ok(Value::Null)
+                }
+            });
+            worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+            worker
+        };
+        // The first worker runs in a runtime of its own, which ends without a
+        // word to the Server.
+        let lost = tokio::runtime::Runtime::new().unwrap();
+        let first = worker(client.clone(), Some(begun));
+        lost.spawn(async move { first.run_until(std::future::pending::<()>()).await });
+        sleep(Duration::from_secs(1)).await;
+        let handle = client
+            .start_workflow("lost-in-cleanup", &queue, &queue, json!([place, wait]))
+            .await
+            .unwrap();
+        if place == "run" {
+            sleep(Duration::from_secs(2)).await;
+            handle.cancel(CancelOptions::new()).await.unwrap();
+        }
+        tokio::task::block_in_place(|| began.recv_timeout(Duration::from_secs(20))).unwrap();
+        lost.shutdown_background();
+        handle.signal("go", json!([])).await.unwrap();
+        let second = worker(client.clone(), None);
+        let (stop, stopped) = oneshot::channel::<()>();
+        let second =
+            tokio::spawn(async move { second.run_until(async { drop(stopped.await) }).await });
+        let ended = handle.result(WorkflowResultOptions::new().timeout(Duration::from_secs(120)));
+        println!("{case}: {:?}", ended.await);
+        stop.send(()).unwrap();
+        second.await.unwrap().unwrap();
+        let run = handle.describe().await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&queue, &run).await.unwrap();
+        let events = export["history_events"].as_array().unwrap();
+        let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+        println!("{case}: {}", json!(kinds));
+        let at = |kind: &str| kinds.iter().rposition(|name| name == kind);
+        let released = done(events, "ActivityCompleted", "release").is_some();
+        let delivered = at("CooperativeCancellationDelivered").or(at("CancellationScopeDelivered"));
+        let between = delivered < at("SignalReceived");
+        let offline = worker(Client::new("http://127.0.0.1:9").unwrap(), None);
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap());
+        println!("{case}: replay {report:?}");
+        if !released || !between || !report.is_ok_and(|report| report.completed) {
+            wrong.push(case);
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
