@@ -39,7 +39,9 @@ async fn run_worker(
     let mut worker = Worker::new(client, queue)
         .worker_id(id)
         .poll_timeout(Duration::from_secs(1))
-        .max_concurrent_activity_tasks(1);
+        .max_concurrent_activity_tasks(1)
+        // The latency case measures when the dropped code stops.
+        .drop_cancelled_activities(true);
     if matches!(
         mode,
         "driver" | "cancel-driver" | "failure-driver" | "single-attempt-driver"
