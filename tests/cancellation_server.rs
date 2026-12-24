@@ -4,7 +4,7 @@ use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
     json, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
     ChildWorkflowOptions, Client, ConditionWaitOptions, Error, LocalActivityOptions,
-    ParallelOperation, Value, Worker, WorkflowContext, WorkflowResultOptions,
+    ParallelOperation, StickyCacheOptions, Value, Worker, WorkflowContext, WorkflowResultOptions,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -623,6 +623,119 @@ async fn a_cleanup_reaches_other_workflows_and_services() {
         }
     }
     assert_eq!(wrong, Vec::<&str>::new());
+}
+
+/// The run is cancelled while no worker runs, right before one of `BEFORE`. Its
+/// cleanup begins with one of `CLEANUPS`.
+async fn met_at_once(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
+    let is = |index: usize, wanted: &str| input[index] == wanted;
+    let is_true = |key: &str| {
+        let options = ConditionWaitOptions::new(key, "v1");
+        ParallelOperation::condition(options, || Ok(true))
+    };
+    let nowhere = || ActivityOptions::new().task_queue("no-worker");
+    let charge = || ctx.start(ctx.activity_with_options("charge", nowhere(), json!([])));
+    let early = is(0, "started before").then(charge);
+    ctx.sleep(Duration::from_secs(8)).await?;
+    let result = async {
+        if is(0, "group") {
+            return ctx.parallel(vec![is_true("only")]).await.map(|_| ());
+        }
+        if is(0, "race") {
+            return ctx.select(vec![is_true("only")]).await.map(|_| ());
+        }
+        let started = early.unwrap_or_else(charge);
+        ctx.wait_condition(ConditionWaitOptions::new("true", "v1"), || Ok(true))
+            .await?;
+        started.await.map(|_| ())
+    };
+    let cancelled = matches!(result.await, Err(error) if error.is_cancellation());
+    match input[1].as_str().unwrap() {
+        "condition" => {
+            ctx.wait_condition(ConditionWaitOptions::new("tidy", "v1"), || Ok(true))
+                .await?;
+        }
+        "conditions" => {
+            ctx.parallel(vec![is_true("left"), is_true("right")])
+                .await?;
+        }
+        "group" => {
+            let release = ParallelOperation::activity("release", json!([]));
+            ctx.parallel(vec![is_true("left"), release]).await?;
+        }
+        _ => {
+            let long = ParallelOperation::timer(Duration::from_secs(600));
+            ctx.select(vec![is_true("left"), long]).await?;
+        }
+    }
+    ctx.activity("release", json!([])).await?;
+    Ok(json!(cancelled))
+}
+
+/// The task that gets the cancellation finds steps that end at once, so it may
+/// send nothing before the cleanup. A replay has to number them the same way.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn steps_that_end_at_once_keep_their_place_in_a_cancelled_run() {
+    let mut wrong = Vec::new();
+    for cached in [false, true] {
+        let client = client();
+        let queue = format!("at-once-{cached}-{}", durable_workflow::Uuid::new_v4());
+        let worker = |client: Client| {
+            let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
+            if cached {
+                worker = worker.sticky_cache(StickyCacheOptions::new(50)).unwrap();
+            }
+            worker.register_workflow("met-at-once", met_at_once);
+            worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+            worker
+        };
+        let mut runs = Vec::new();
+        for before in ["started", "started before", "group", "race"] {
+            for cleanup in ["condition", "conditions", "group", "race"] {
+                let id = format!("{before}-{cleanup}-{queue}").replace(' ', "-");
+                let handle = client
+                    .start_workflow("met-at-once", &queue, &id, json!([before, cleanup]))
+                    .await
+                    .unwrap();
+                runs.push((id, handle));
+            }
+        }
+        let first = worker(client.clone());
+        first
+            .run_until(sleep(Duration::from_secs(4)))
+            .await
+            .unwrap();
+        // The timers fire while no worker runs.
+        sleep(Duration::from_secs(8)).await;
+        for (_, handle) in &runs {
+            handle.cancel(CancelOptions::new()).await.unwrap();
+        }
+        let second = worker(client.clone());
+        second
+            .run_until(sleep(Duration::from_secs(15)))
+            .await
+            .unwrap();
+        for (id, handle) in &runs {
+            let run = handle.describe().await.unwrap().run_id.unwrap();
+            let export = client.export_workflow_history(id, &run).await.unwrap();
+            let events = export["history_events"].as_array().unwrap();
+            let kinds: Vec<_> = events.iter().map(|event| event["type"].clone()).collect();
+            println!("{id}: {}", json!(kinds));
+            let delivered = kinds.contains(&json!("CooperativeCancellationDelivered"));
+            let released = kinds.contains(&json!("ActivityCompleted"));
+            let closed = *kinds.last().unwrap() == "WorkflowCancelled";
+            let history = WorkflowHistory::from_export(export).unwrap();
+            let offline = worker(Client::new("http://127.0.0.1:9").unwrap());
+            let report = WorkflowEnvironment::from_worker(offline).replay(&history);
+            let replayed = report.as_ref().is_ok_and(|report| report.completed);
+            if !(delivered && released && closed && replayed) {
+                println!("{id}: {report:?}");
+                wrong.push(id.clone());
+            }
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
 }
 
 /// See `shielded` in `continued_runs/mod.rs`.
