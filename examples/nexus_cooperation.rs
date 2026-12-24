@@ -24,7 +24,6 @@ async fn main() -> Result<()> {
     let qualify_outcomes = std::env::var("NEXUS_QUALIFY_OUTCOMES").as_deref() == Ok("1");
     let qualify_admission = std::env::var("NEXUS_QUALIFY_ADMISSION").as_deref() == Ok("1");
     let mut worker = Worker::new(client, queue)
-        .worker_id(std::env::var("WORKER_ID").unwrap_or_else(|_| format!("nexus-{role}")))
         .poll_timeout(Duration::from_secs(1))
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1);

@@ -107,9 +107,7 @@ async fn wait_for(client: &Client, id: &str, status: &str) -> Result<WorkflowDes
 }
 
 async fn worker(url: &str) -> Result<()> {
-    let mut worker = Worker::new(client(url, true)?, NS)
-        .worker_id("external-rust-worker")
-        .poll_timeout(Duration::from_secs(1));
+    let mut worker = Worker::new(client(url, true)?, NS).poll_timeout(Duration::from_secs(1));
     worker.register_typed_activity(ACTIVITY, |ctx, input: Payload| async move {
         ctx.heartbeat(json!({"bytes": input.text.len()})).await?;
         Ok(input)

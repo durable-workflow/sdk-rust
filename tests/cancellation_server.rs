@@ -957,7 +957,7 @@ async fn a_cancellation_can_end_in_four_other_ways() {
     let running =
         tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
 
-    let first = client
+    let continued = client
         .start_workflow("later-run", &queue, &id("continued"), json!([true]))
         .await
         .unwrap();
@@ -966,7 +966,7 @@ async fn a_cancellation_can_end_in_four_other_ways() {
         .await
         .unwrap();
     sleep(Duration::from_secs(3)).await;
-    match first.cancel(CancelOptions::new()).await {
+    match continued.cancel(CancelOptions::new()).await {
         Err(Error::WorkflowCommandRejected(refusal)) => assert_eq!(
             (refusal.status, refusal.reason.as_str()),
             (409, "selected_run_not_current")
@@ -1026,8 +1026,45 @@ async fn a_cancellation_can_end_in_four_other_ways() {
         .await
         .unwrap();
     replay_end(&export).unwrap();
+
+    // Nobody is there to clean up.
+    let unserved = client
+        .start_workflow("later-run", &queue, &id("unserved"), json!([false]))
+        .await
+        .unwrap();
+    sleep(Duration::from_secs(3)).await;
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
+    unserved
+        .cancel(CancelOptions::new().cleanup_timeout(timeout))
+        .await
+        .unwrap();
+    let run = unserved.run_id.clone().unwrap();
+    assert_eq!(ended(unserved).await, "cleanup_timed_out");
+    let export = client
+        .export_workflow_history(&id("unserved"), &run)
+        .await
+        .unwrap();
+    let events = export["history_events"].as_array().unwrap();
+    assert!(first(events, "TimerScheduled").is_some(), "{events:?}");
+    replay_end(&export).unwrap();
+
+    // A new worker has to replay each closed run to answer a query.
+    let worker =
+        other_ends(Worker::new(client.clone(), &queue)).poll_timeout(Duration::from_millis(500));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running =
+        tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
+    sleep(Duration::from_secs(2)).await;
+    let mut answers = Vec::new();
+    for name in ["slow", "unserved", "failed", "continued"] {
+        let answer = client.query_workflow(&id(name), "state", json!([])).await;
+        println!("query of {name}: {answer:?}");
+        answers.push(answer.ok());
+    }
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+    assert_eq!(answers, vec![Some(json!("closed")); 4]);
 }
 
 /// Wherever the cancellation reaches a workflow, a run that ends with it ended
@@ -1041,6 +1078,7 @@ async fn only_another_error_is_a_failed_cleanup() {
     let build = |client: &Client| {
         let children = queue.clone();
         let mut worker = other_ends(Worker::new(client.clone(), &queue));
+        worker.register_query("ends", "state", |_, _| async { Ok(json!("closed")) });
         worker.register_activity("ok", |_, _| async { Ok(json!(1)) });
         worker.register_workflow("refund-child", |ctx, _| async move {
             ctx.activity("refund", json!([])).await
@@ -1168,6 +1206,7 @@ async fn only_another_error_is_a_failed_cleanup() {
         }
         runs.push((form, end, client.workflow_handle(child, None)));
     }
+    let mut closed = Vec::new();
     for (_, end, run) in runs {
         let id = run.workflow_id.clone();
         let run_id = run.describe().await.unwrap().run_id.unwrap();
@@ -1186,6 +1225,23 @@ async fn only_another_error_is_a_failed_cleanup() {
         if cleanup["outcome"] != end || named != (end == "failed") || replayed.is_err() {
             wrong.push(format!("{id}: {error}, {cleanup}, {:?}", replayed.err()));
         }
+        closed.push(run);
+    }
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
+
+    // A new worker has to replay each closed run to answer a query.
+    let worker = build(&client).poll_timeout(Duration::from_millis(500));
+    let (stop, stopped) = oneshot::channel::<()>();
+    let running =
+        tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
+    sleep(Duration::from_secs(2)).await;
+    for run in closed {
+        let answer = run.query("state", json!([])).await;
+        println!("query of {}: {answer:?}", run.workflow_id);
+        if !matches!(&answer, Ok(value) if value == "closed") {
+            wrong.push(format!("query of {}: {answer:?}", run.workflow_id));
+        }
     }
     stop.send(()).unwrap();
     running.await.unwrap().unwrap();
@@ -1193,6 +1249,9 @@ async fn only_another_error_is_a_failed_cleanup() {
 }
 
 fn other_ends(mut worker: Worker) -> Worker {
+    for name in ["later-run", "slow-cleanup", "failed-cleanup"] {
+        worker.register_query(name, "state", |_, _| async { Ok(json!("closed")) });
+    }
     worker.register_workflow("later-run", |ctx, input| async move {
         if input[0] == true {
             return ctx.continue_as_new(json!([false]));

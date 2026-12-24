@@ -10357,6 +10357,11 @@ impl Worker {
         }
     }
 
+    /// The name of this worker on the Server. Each worker process needs its own.
+    ///
+    /// Without it, every worker gets an ID of its own. With a fixed ID, a second
+    /// process that registers it ends the first one with an error, also for a
+    /// moment in a rolling restart.
     pub fn worker_id(mut self, worker_id: impl Into<String>) -> Self {
         self.worker_id = worker_id.into();
         self.registered = Arc::new(AtomicBool::new(false));
@@ -11608,6 +11613,47 @@ impl Worker {
         F: Future<Output = ()>,
         O: FnOnce(&RegisterWorkerResponse),
     {
+        tokio::pin!(shutdown);
+        let mut on_registered = Some(on_registered);
+        let mut again = false;
+        loop {
+            let (mut registered, mut stopped) = (false, false);
+            let result = self
+                .run_registration(shutdown.as_mut(), drain, &mut stopped, |registration| {
+                    registered = true;
+                    if let Some(on_registered) = on_registered.take() {
+                        on_registered(registration);
+                    }
+                })
+                .await;
+            match result {
+                Err(_) if stopped && again && !registered => return Ok(()),
+                Err(error) if register_again::superseded(&error) => match stopped {
+                    true => return Ok(()),
+                    false => again = true,
+                },
+                result => return result,
+            }
+            tokio::select! {
+                () = self.wait_after_supersession() => {}
+                () = &mut shutdown => return Ok(()),
+            }
+        }
+    }
+
+    /// Runs the worker until its registration ends. Sets `stopped` if that was
+    /// because of `shutdown`.
+    async fn run_registration<F, O>(
+        &self,
+        mut shutdown: std::pin::Pin<&mut F>,
+        drain: Duration,
+        stopped: &mut bool,
+        on_registered: O,
+    ) -> Result<()>
+    where
+        F: Future<Output = ()>,
+        O: FnOnce(&RegisterWorkerResponse),
+    {
         let _clear_cache_on_drop =
             sticky_worker::ClearCacheOnDrop(self.client.sticky_cache.clone());
         let stop = Arc::new(AtomicBool::new(false));
@@ -11623,9 +11669,10 @@ impl Worker {
             worker.client.refused_token = Some(Arc::clone(&refused));
         }
         let worker_stops = Arc::clone(&worker.graceful_stop);
+        let registrations = Arc::clone(&worker.registrations);
+        registrations.begin();
         let run = worker.run_with_storage_admission(Arc::clone(&stop), on_registered);
         tokio::pin!(run);
-        tokio::pin!(shutdown);
         let error = tokio::select! {
             result = &mut run => match (result, refused.take()) {
                 // The refused request can end the run before the notice does.
@@ -11633,6 +11680,14 @@ impl Worker {
                 (result, _) => return result,
             },
             _ = &mut shutdown => {
+                *stopped = true;
+                let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
+                worker_stops.store(true, Ordering::SeqCst);
+                stop.store(true, Ordering::SeqCst);
+                return run.await;
+            }
+            () = registrations.until_id_taken() => {
+                // The Server still takes what the activities report.
                 let _ = drain_deadline.set(tokio::time::Instant::now() + drain);
                 worker_stops.store(true, Ordering::SeqCst);
                 stop.store(true, Ordering::SeqCst);
@@ -11677,9 +11732,13 @@ impl Worker {
     }
 
     /// Let running activities finish and report before the worker ends with
-    /// `error`, if it only lost its registration (sdk-rust#638). Call this
+    /// `error`, or registers again, if it only lost its registration
+    /// (sdk-rust#638). Call this
     /// before setting `run_stop`.
     fn keep_activities_after(&self, error: &Error) {
+        if register_again::id_taken(error) {
+            let _ = self.id_taken_error();
+        }
         if task_containment::registration_lost(error)
             && !self.finish_activities.swap(true, Ordering::SeqCst)
         {
@@ -11687,7 +11746,7 @@ impl Worker {
                 target: "durable_workflow::worker",
                 worker_id = %self.worker_id,
                 task_queue = %self.task_queue,
-                "the worker takes no more tasks; it ends when its running activities have reported"
+                "the worker takes no more tasks until its running activities have reported"
             );
         }
     }
@@ -11743,6 +11802,18 @@ impl Worker {
         let primary = self
             .run_registered_until(stop, registration, on_registered)
             .await;
+        if self.registrations.id_taken() {
+            // The registration and its sessions belong to the other process.
+            if let Ok(mut registration) = self.activity_delivery_registration.lock() {
+                *registration = None;
+            }
+            if let Ok(mut registration) = self.staged_registration.lock() {
+                *registration = None;
+            }
+            self.registered.store(false, Ordering::SeqCst);
+            self.client.clear_sticky_cache()?;
+            return Err(self.id_taken_error());
+        }
         let primary = match (primary, self.close_worker_sessions().await) {
             (Ok(()), result) => result,
             (Err(error), Ok(())) => Err(error),
@@ -11886,6 +11957,8 @@ impl Worker {
                             }
                         }
                         Ok(None) => break,
+                        Err(error) if register_again::id_taken(&error)
+                            && self.registrations.is_stale(seen).await => {}
                         Err(error) => {
                             let error = if register_again::unknown(&error) {
                                 match self.register_again(seen, &stop).await {
@@ -13026,7 +13099,9 @@ impl Worker {
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {
         self.keep_activities_after(error);
-        if let Some(status) = authentication_status(error) {
+        if register_again::id_taken(error) || register_again::superseded(error) {
+            // The log says already, or soon, what the worker does.
+        } else if let Some(status) = authentication_status(error) {
             tracing::error!(
                 target: "durable_workflow::worker",
                 runtime = %log_endpoint_origin(&self.client.base_url),
@@ -13057,6 +13132,11 @@ impl Worker {
     ) -> bool {
         if stop.load(Ordering::SeqCst) {
             return false;
+        }
+        if register_again::id_taken(error) && self.registrations.is_stale(outage.registration).await
+        {
+            // It answers a request from before this worker registered again.
+            return true;
         }
         if !self.outlives(error) {
             self.log_fatal_failure(error, "worker stopping on a non-retryable failure");

@@ -80,6 +80,14 @@ upgrade to 6.16.0 before.
   your code closes stays closed.
 - **An activity can close its own session.** It then reports its end as usual. Before, its result
   was dropped, and the run stood still.
+- **A worker whose tasks the Server gave to others goes on.** That happens when the Server hears
+  nothing from it for a while, for example because the computer slept. The worker lets its running
+  activities finish and report, then registers again. Before, it ended with
+  `worker_registration_superseded`.
+- **Each worker process needs its own worker ID.** If another process registers the same one, the
+  first worker stops as on SIGTERM: its running activities get the usual time to finish and
+  report. Its error now names the ID: "another process has registered the worker ID "orders-1", so
+  this worker stops". Before, the error was the Server's `lease_credential_mismatch`. Without `Worker::worker_id`, every worker gets an ID of its own.
 - **A local activity no longer runs twice because the Server was away for a few seconds.** The
   worker sends the end of a workflow task again until its lease is over, 60 seconds by default,
   and no longer only 5 times. A lease that it can't renew for a moment no longer stops the local
