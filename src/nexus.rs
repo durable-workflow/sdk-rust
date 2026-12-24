@@ -468,22 +468,6 @@ impl Future for NexusServiceCall {
         validate_name("service endpoint", &self.endpoint_name)?;
         validate_name("service name", &self.service_name)?;
         validate_name("service operation", &self.operation_name)?;
-        for (field, value) in [
-            ("target namespace", &self.options.target_namespace),
-            ("service idempotency key", &self.options.idempotency_key),
-        ] {
-            if let Some(value) = value {
-                validate_name(field, value)?;
-            }
-        }
-        if let Some(Err(_)) = &self.arguments {
-            return Poll::Ready(
-                self.arguments
-                    .take()
-                    .expect("an error")
-                    .map(|_| unreachable!()),
-            );
-        }
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
@@ -509,6 +493,17 @@ impl Future for NexusServiceCall {
             Ok(recorded) => recorded,
             Err(error) => return Poll::Ready(Err(error)),
         };
+        if !matches!(recorded, Some(RecordedCommand::ServiceOperation { .. })) {
+            if let Some(namespace) = &self.options.target_namespace {
+                validate_name("target namespace", namespace)?;
+            }
+            // The Server records this one as it is.
+            if let Some(key) = &self.options.idempotency_key {
+                if key.trim().is_empty() {
+                    validate_name("service idempotency key", "")?;
+                }
+            }
+        }
         if let Some(recorded) = recorded {
             let RecordedCommand::ServiceOperation { sequence, call } = recorded else {
                 return Poll::Ready(Err(command_mismatch(&recorded, "service operation")));

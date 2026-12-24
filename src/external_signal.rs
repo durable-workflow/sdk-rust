@@ -322,7 +322,7 @@ fn resolution_result(
 fn validate_signal_name(signal_name: &str) -> Result<()> {
     let refusal = if signal_name.trim().is_empty() {
         Some("must not be empty or blank")
-    } else if signal_name.trim() != signal_name {
+    } else if crate::as_recorded(signal_name) != signal_name {
         Some("must not have spaces at its ends")
     } else if signal_name.bytes().any(|byte| byte < 0x20 || byte == 0x7f) {
         Some("must not contain control characters")
@@ -347,7 +347,7 @@ fn validate(workflow_id: &str, signal_name: &str, run_id: Option<&str>) -> Resul
             "workflow_id must be 1 to {MAX_WORKFLOW_ID_CHARS} characters"
         )));
     }
-    if workflow_id.trim() != workflow_id {
+    if crate::as_recorded(workflow_id) != workflow_id {
         return Err(Error::InvalidExternalSignal(
             "workflow_id must not have spaces at its ends".to_string(),
         ));
@@ -356,6 +356,11 @@ fn validate(workflow_id: &str, signal_name: &str, run_id: Option<&str>) -> Resul
     if run_id.is_some_and(str::is_empty) {
         return Err(Error::InvalidExternalSignal(
             "run_id must not be empty; omit it to signal the current run".to_string(),
+        ));
+    }
+    if run_id.is_some_and(|run_id| crate::as_recorded(run_id) != run_id) {
+        return Err(Error::InvalidExternalSignal(
+            "run_id must not have spaces at its ends".to_string(),
         ));
     }
     Ok(())

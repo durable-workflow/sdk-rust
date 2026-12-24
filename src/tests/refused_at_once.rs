@@ -3,7 +3,16 @@
 
 use super::*;
 
-const NAMES: [&str; 5] = ["", "  ", " order", "order ", "order\n"];
+/// The last two have a character that `str::trim` leaves.
+const NAMES: [&str; 7] = [
+    "",
+    "  ",
+    " order",
+    "order ",
+    "order\n",
+    "order\u{200b}",
+    "\u{feff}order",
+];
 
 /// Every step that names something, with that name.
 async fn step(ctx: WorkflowContext, step: &str, name: &str) -> Result<()> {
@@ -111,9 +120,6 @@ fn what_no_server_accepts_is_refused_before_the_history() {
         "raced activity type",
         "child workflow type",
         "grouped child workflow type",
-        "change ID",
-        "patched change ID",
-        "retired change ID",
         "signal name",
         "raced signal name",
         "signal_name",
@@ -162,20 +168,67 @@ fn what_no_server_accepts_is_refused_before_the_history() {
     }
 }
 
-#[tokio::test]
-async fn a_start_with_such_a_workflow_type_sends_nothing() {
-    let client = Client::new("http://127.0.0.1:9").unwrap();
-    for name in NAMES {
-        let started = client.start_workflow(name, "queue", "id", json!([])).await;
-        assert!(
-            matches!(
-                started,
-                Err(Error::InvalidName {
-                    field: "workflow type",
-                    ..
-                })
-            ),
-            "{name:?}"
-        );
+/// A change ID that is refused ends the run, also if the workflow catches the
+/// error. A replay with a later step there would take the version for one that
+/// was added to a running workflow, as it does today.
+#[test]
+fn a_change_id_that_no_server_accepts_ends_the_run_at_a_new_step_only() {
+    let later = json!({"sequence": 1, "result": fixture_envelope(json!(1))});
+    let later = history_event("SideEffectRecorded", later);
+    for kind in ["change ID", "patched change ID", "retired change ID"] {
+        for name in NAMES {
+            for caught in [false, true] {
+                let mut worker = worker(kind, name, caught);
+                worker.register_workflow("ignored", move |ctx, _| async move {
+                    let version = step(ctx.clone(), kind, name).await;
+                    Ok(json!([version.is_ok(), ctx.side_effect(|| 1)?]))
+                });
+                let run = |workflow, history| {
+                    let task = workflow_task(workflow, history, DEFAULT_CODEC);
+                    worker.execute_workflow_task(task)
+                };
+                let commands = run("refused", Vec::new()).unwrap();
+                assert_eq!(commands.len(), 1, "{kind} {name:?} {commands:?}");
+                assert_eq!(commands[0]["type"], "fail_workflow", "{kind} {name:?}");
+                let message = commands[0]["message"].as_str().unwrap();
+                assert!(message.starts_with("invalid change ID"), "{message}");
+                // A later step: the version from before the change, if the call
+                // allows it. No ID gives an error, and so does a range from 0.
+                let commands = run("ignored", vec![later.clone()]).unwrap();
+                let result = decode_wire_value(&commands[0]["result"], DEFAULT_CODEC).unwrap();
+                let older = !name.trim().is_empty() && kind != "change ID";
+                assert_eq!(result, json!([older, 1]), "{kind} {name:?}");
+            }
+        }
+    }
+}
+
+/// The options of a recorded child apply, whatever the code says now.
+#[test]
+fn a_recorded_child_keeps_its_own_limits() {
+    for kind in ["run_timeout_seconds", "retry_policy.max_attempts"] {
+        let scheduled = json!({"sequence": 1, "child_call_id": "call",
+            "child_workflow_instance_id": "id", "child_workflow_run_id": "run",
+            "child_workflow_type": "child"});
+        let scheduled = history_event("ChildWorkflowScheduled", scheduled);
+        let task = workflow_task("refused", vec![scheduled], DEFAULT_CODEC);
+        let commands = worker(kind, "", false).execute_workflow_task(task).unwrap();
+        assert!(commands.is_empty(), "{kind}: {commands:?}");
+    }
+}
+
+/// The Server takes the characters from the ends of these, too. The SDK does the
+/// same, so the replay finds the condition again.
+#[test]
+fn a_condition_is_known_by_the_key_that_the_server_records() {
+    let opened = json!({"sequence": 1, "condition_wait_id": "wait", "condition_key": "paid",
+        "condition_definition_fingerprint": "v1"});
+    for key in [" paid ", "paid\u{200b}", "\u{feff}paid\n"] {
+        let ctx = workflow_context(vec![history_event("ConditionWaitOpened", opened.clone())]);
+        let options = ConditionWaitOptions::new(key, "v1\u{200b}");
+        let mut wait = Box::pin(ctx.wait_condition(options, || Ok(false)));
+        let mut cx = TaskContext::from_waker(noop_waker_ref());
+        assert!(wait.as_mut().poll(&mut cx).is_pending(), "{key:?}");
+        assert!(ctx.take_commands().unwrap().is_empty(), "{key:?}");
     }
 }

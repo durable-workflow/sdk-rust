@@ -33,23 +33,25 @@ The latter gives "portable history checksum verification failed".
 ### Changed
 
 - **A name that no Server accepts fails the run at once, and the error names the field.** Until now, the
-  worker repeated the same task without an end. It is a name that is empty or has a space at an end:
-  the type of an activity, a child workflow or a started workflow, a change ID, a signal that the
-  workflow waits for or sends to another workflow, that workflow's ID, and the endpoint, service and
-  operation of a service call. A child workflow's time limit of 0 or 0 attempts, a workflow stream
-  whose name or error reason is only spaces, and a new type or queue with such a space in
-  `continue_as_new` are refused in the same way.
+  worker repeated the same task without an end. It is a name that is empty, or that begins or ends
+  with a space, a line end or an invisible character such as `U+200B`: the type of an activity or a
+  child workflow, a change ID, a signal that the workflow waits for, the workflow ID, run ID and signal
+  name in `signal_external_workflow`, and the endpoint, service, operation and namespace of a service
+  call. A child workflow's time limit of 0 or 0 attempts, and a workflow stream with an empty name or
+  error reason, are refused in the same way.
 
   ```text
-  invalid activity type " work": it must not be empty or have spaces at its ends
+  invalid activity type " work": it must not be empty, or begin or end with a space or an invisible character
   ```
 
-  A workflow can catch the error and go on. The new error is `Error::InvalidName`. An empty change ID
-  was `NonDeterministicReplay` with the reason `version_change_id_invalid` before.
-- `Client::start_workflow` and the other starts refuse such a workflow type and send nothing.
+  The new error is `Error::InvalidName`. A workflow can catch it and go on. Only a refused change ID
+  always ends the run, because a replay couldn't tell it from a version that was added later. A run
+  that already has a later step at that place goes on as before.
 
 ### Fixed
 
+- A condition whose key or predicate identity ended with an invisible character such as `U+200B` stood
+  still. The worker now leaves the same characters out as the Server.
 - **A cancellation scope didn't open, and the run stood still, without a word in the worker's log.**
   It happened if the run had read a message of a stream and then, directly before the scope, answered
   an update or recorded a side effect, a version marker, a memo or a search attribute. More than 100

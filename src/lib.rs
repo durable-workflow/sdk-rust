@@ -262,10 +262,25 @@ fn validate_user_signal_name(signal_name: &str) -> Result<()> {
     Ok(())
 }
 
-/// The Server records a name without the spaces at its ends, so a replay would
-/// find another one, and it refuses an empty name.
+/// `text` as the Server records it: without spaces, line ends and invisible
+/// characters at its ends. The Server's set is fixed, and `str::trim` knows
+/// fewer characters.
+fn as_recorded(text: &str) -> &str {
+    text.trim_matches(|ch| {
+        matches!(ch,
+            '\0' | '\t'..='\r' | ' ' | '\u{85}' | '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}'
+            | '\u{115f}' | '\u{1160}' | '\u{1680}' | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+            | '\u{2000}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}'
+            | '\u{2060}'..='\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{2800}' | '\u{3000}'
+            | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{1d159}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0020}')
+    })
+}
+
+/// A replay would find another name than the workflow gives, and the Server
+/// refuses an empty one.
 fn validate_name(field: &'static str, name: &str) -> Result<()> {
-    if name.is_empty() || name.trim() != name {
+    if name.is_empty() || as_recorded(name) != name {
         return Err(Error::InvalidName {
             field,
             name: name.to_owned(),
@@ -446,10 +461,10 @@ pub enum Error {
     /// SDK 6.17.0 can finish it.
     #[error("this run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. Your workflow's code isn't the reason. Let the run end with a worker on SDK 6.17.0, or continue it as new there, and update the SDK afterwards")]
     RunFromAnOlderRelease,
-    /// A name that a Server can't record as it is: it is empty or has spaces at
-    /// its ends. `field` says which one, for example "activity type". Nothing
-    /// was sent.
-    #[error("invalid {field} {name:?}: it must not be empty or have spaces at its ends")]
+    /// A name that a Server can't record as it is: it is empty, or it begins or
+    /// ends with a space, a line end or an invisible character. `field` says which
+    /// name, for example "activity type". Nothing was sent.
+    #[error("invalid {field} {name:?}: it must not be empty, or begin or end with a space or an invisible character")]
     InvalidName { field: &'static str, name: String },
     /// The request failed before the Server's answer was read.
     #[error("transport error: {0}")]
@@ -1141,11 +1156,11 @@ impl ConditionWaitOptions {
     fn validate(
         &self,
     ) -> std::result::Result<ValidatedConditionWaitOptions, ConditionWaitOptionsError> {
-        let condition_key = self.condition_key.trim();
+        let condition_key = as_recorded(&self.condition_key);
         if condition_key.is_empty() {
             return Err(ConditionWaitOptionsError::EmptyKey);
         }
-        let predicate_identity = self.predicate_identity.trim();
+        let predicate_identity = as_recorded(&self.predicate_identity);
         if predicate_identity.is_empty() {
             return Err(ConditionWaitOptionsError::EmptyPredicateIdentity);
         }
@@ -1961,10 +1976,10 @@ impl ContinueAsNewOptions {
             ("workflow_type", self.workflow_type.as_deref()),
             ("task_queue", self.task_queue.as_deref()),
         ] {
-            if value.is_some_and(|value| value.is_empty() || value.trim() != value) {
+            if value.is_some_and(|value| value.trim().is_empty()) {
                 return Err(ContinueAsNewOptionsError {
                     field,
-                    message: format!("{field} must not be empty or have spaces at its ends"),
+                    message: format!("{field} must not be empty"),
                 });
             }
         }
@@ -4851,7 +4866,6 @@ impl Client {
         duplicate_policy: Option<OpenRunPolicy>,
         input: T,
     ) -> Result<(WorkflowHandle, Value)> {
-        validate_name("workflow type", workflow_type)?;
         options.validate()?;
         let input = normalize_avro_arguments(AvroValue::from_serialize(&input)?);
         let input_envelope = self.encode_client_payload(&input, Boundary::WorkflowInput)?;
@@ -15764,7 +15778,7 @@ impl WorkflowContext {
             ));
         }
         let stream_name = stream_name.into();
-        if stream_name.trim().is_empty() {
+        if as_recorded(&stream_name).is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
             ));
@@ -15836,7 +15850,7 @@ impl WorkflowContext {
         retention_seconds: Option<u64>,
     ) -> Result<()> {
         let error_reason = error_reason.into();
-        if error_reason.trim().is_empty() {
+        if as_recorded(&error_reason).is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_error_invalid: error reason must not be empty".to_string(),
             ));
@@ -15850,7 +15864,7 @@ impl WorkflowContext {
         error_reason: Option<String>,
         retention_seconds: Option<u64>,
     ) -> Result<()> {
-        if stream_name.trim().is_empty() {
+        if as_recorded(&stream_name).is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
             ));
@@ -15998,7 +16012,6 @@ impl WorkflowContext {
         staged: bool,
     ) -> Result<i32> {
         let change_id = change_id.into();
-        validate_name("change ID", &change_id)?;
         if min_supported > max_supported {
             return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                 "version_range_invalid",
@@ -16051,6 +16064,24 @@ impl WorkflowContext {
         }
 
         let recorded = state.recorded_commands.get(state.command_cursor).cloned();
+        if let Err(error) = validate_name("change ID", &change_id) {
+            let closed = |event: &HistoryEvent| event.event_type == "WorkflowCompleted";
+            if recorded.is_none() && !state.history_events.iter().any(closed) {
+                // If the workflow could go on, the replay would take the next
+                // step for one from before this version was added.
+                state.end_run_here(validate_name("change ID", &change_id).unwrap_err());
+                return Err(error);
+            }
+            if change_id.trim().is_empty() {
+                return Err(Error::NonDeterministicReplay(ReplayFailure::new(
+                    "version_change_id_invalid",
+                    None,
+                    Some("non-empty change ID".to_string()),
+                    Some(change_id),
+                    "version markers require a stable non-empty change ID",
+                )));
+            }
+        }
         if let Some(turn) = tracked.filter(|turn| staged && turn.has_patch(&change_id)) {
             let recorded_here = matches!(&recorded, Some(RecordedCommand::VersionMarker {
                 sequence, change_id: recorded_change, ..
@@ -16537,7 +16568,7 @@ struct WorkflowState {
     step_fault: Option<Error>,
     payloads_protected: bool,
     /// How many commands came before the step that ends the run, and the step.
-    uncovered_step: Option<(usize, cancelled_scope::UncoveredStep)>,
+    uncovered_step: Option<(usize, Error)>,
     steps_after_delivery: cancelled_scope::StepsAfterDelivery,
     scope_delivery: Option<cancellation_scope_replay::ScopeReplay>,
     recorded_commands: Vec<RecordedCommand>,
@@ -20250,7 +20281,7 @@ impl Saga {
         args: T,
     ) -> Result<&mut Self> {
         let activity_type = activity_type.into();
-        if activity_type.trim().is_empty() || activity_type.trim() != activity_type {
+        if activity_type.is_empty() || as_recorded(&activity_type) != activity_type {
             return Err(Error::Codec(
                 "saga compensation activity type must be non-empty without surrounding whitespace"
                     .to_string(),
@@ -20384,9 +20415,6 @@ impl ActivityCall {
     ) -> Poll<Result<(AvroValue, Option<u64>)>> {
         if !self.scheduled {
             validate_name("activity type", &self.activity_type)?;
-            if let Some(Err(_)) = &self.args {
-                return Poll::Ready(self.args.take().expect("an error").map(|_| unreachable!()));
-            }
             self.ctx.leave_cancelled_scope();
         }
         let ctx = self.ctx.clone();
@@ -21410,10 +21438,6 @@ impl ChildWorkflowCall {
         }
         if !self.scheduled {
             validate_name("child workflow type", &self.workflow_type)?;
-            validate_child_options(&self.options)?;
-            if let Some(Err(_)) = &self.args {
-                return Poll::Ready(self.args.take().expect("an error").map(|_| unreachable!()));
-            }
             self.ctx.leave_cancelled_scope();
         }
 
@@ -21432,6 +21456,10 @@ impl ChildWorkflowCall {
             Ok(recorded) => recorded,
             Err(error) => return Poll::Ready(Err(error)),
         };
+        // The options of a recorded child apply, whatever the code says now.
+        if !self.scheduled && !matches!(recorded, Some(RecordedCommand::ChildWorkflow { .. })) {
+            validate_child_options(&self.options)?;
+        }
         if let Some(recorded) = recorded {
             let sequence = recorded.sequence();
             match recorded {

@@ -12,16 +12,19 @@ pub(super) fn worker(client: Client, queue: &str) -> Worker {
         child.run_timeout_seconds = Some(0);
         let empty = || json!([]);
         let refused = [
-            ctx.activity(" work", empty()).await.is_err(),
+            ctx.activity(" work", empty()).await.map(drop),
             ctx.start_child_workflow("child", child, empty())
                 .await
-                .is_err(),
+                .map(drop),
             ctx.call_nexus_service("", "service", "operation", empty())
                 .await
-                .is_err(),
-            ctx.get_version("change ", 0, 1).is_err(),
-            ctx.wait_signal(" go").await.is_err(),
+                .map(drop),
+            ctx.wait_signal("go\u{200b}").await.map(drop),
         ];
+        // The replay's own error says that the history has another step.
+        let refused = refused.map(|step| step.unwrap_err().to_string().starts_with("invalid"));
+        let paid = ConditionWaitOptions::new("paid\u{200b}", "v1").timeout(Duration::from_secs(1));
+        ctx.wait_condition(paid, || Ok(false)).await?;
         ctx.activity("work", empty()).await?;
         Ok(json!(refused))
     });

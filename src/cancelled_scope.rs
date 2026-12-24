@@ -57,7 +57,11 @@ impl WorkflowState {
                 .into_iter()
                 .take_while(|command| command.get("parallel_group_path").is_none()),
         );
-        commands.push(workflow_failure_command(&step.error(), None, true));
+        commands.push(workflow_failure_command(
+            &step,
+            None,
+            self.payloads_protected,
+        ));
         Some(WorkflowTaskDecision::without_message_streams(commands))
     }
 
@@ -140,11 +144,16 @@ impl WorkflowState {
     /// to a stream doesn't wait, so there the task drops what follows.
     pub(super) fn end_at_uncovered_step(&mut self, step: UncoveredStep) -> bool {
         if self.payloads_protected {
-            self.uncovered_step
-                .get_or_insert((self.commands.len(), step));
-            self.observation_frontier = true;
+            self.end_run_here(step.error());
         }
         self.payloads_protected
+    }
+
+    /// End the run at this new step, whatever the workflow does after it.
+    pub(super) fn end_run_here(&mut self, error: Error) {
+        self.uncovered_step
+            .get_or_insert((self.commands.len(), error));
+        self.observation_frontier = true;
     }
 
     /// How a step ends that couldn't start: it stays pending once the task has
