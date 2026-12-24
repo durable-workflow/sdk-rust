@@ -1,26 +1,47 @@
 # Changelog
 
-## [6.17.0] - 2026-12-23
+## [6.17.0] - 2026-12-24
 
-**This release needs Durable Workflow Server 3.77.0. Stop all workers, update the Server,
-then start the workers with this release.** A worker doesn't start with an older Server and says
-which version it found:
+**Some programs no longer compile with this release, above all those that cancel workflows.**
+`cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take other options and return
+another answer.
+`cargo update` installs 6.17.0 also where `Cargo.toml` says `6.16`. The table below names everything
+that is gone or has changed.
+
+**This release needs Durable Workflow Server 3.77.1.** Stop all workers, update the Server, then
+start the workers with this release. A worker doesn't start with an older Server and says which
+version it found:
 
 ```text
 This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
 ```
 
-**These public names are gone:**
+The message names 3.77.0, but that version was never published. Install 3.77.1.
+
+**If you use `durable-workflow-laravel`, update it to 0.10.0 with this release.** 0.9.0 doesn't compile
+with it.
+
+**To stay on 6.16.0 for now,** keep Server 3.76.0 and pin the SDK in `Cargo.toml`. With
+`durable-workflow-laravel` 0.9.0, add the same line:
+
+```toml
+durable-workflow = "=6.16.0"
+```
+
+**These public names are gone or have another type:**
 
 | Gone | Use instead |
 | --- | --- |
-| `Error::WorkflowVersionUsageUnavailable`, `WorkflowMemoUpdatesUnavailable`, `SignalExternalWorkflowUnavailable`, `ChildWorkflowExplicitIdUnavailable`, `ServiceOperationsUnavailable`, `UpdateOutcomeReadsUnavailable`, `SignalWithStartUnavailable`, `ContinueAsNewTargetUnsupported`, `WorkflowStreamDirectivesUnavailable` | Nothing: Server 3.77.0 has all of these features. A worker reports an older Server with `Error::UnsupportedServer` when it starts |
+| `Error::WorkflowVersionUsageUnavailable`, `WorkflowMemoUpdatesUnavailable`, `SignalExternalWorkflowUnavailable`, `ChildWorkflowExplicitIdUnavailable`, `ServiceOperationsUnavailable`, `UpdateOutcomeReadsUnavailable`, `SignalWithStartUnavailable`, `ContinueAsNewTargetUnsupported`, `WorkflowStreamDirectivesUnavailable` | Nothing: Server 3.77.1 has all of these features. A worker reports an older Server with `Error::UnsupportedServer` when it starts |
 | `WorkerProtocolVersion` and `ClientBuilder::worker_protocol_version` | Nothing: a worker always speaks the current protocol |
 | `Worker::require_query_task_authority` | Nothing: a worker always checks that a query is still wanted |
 | `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported` | Nothing: both are always on |
 | The fields `workflow_signal_id`, `signal_name`, `signal_arguments`, `workflow_update_id` and `update_name` of `WorkflowTask` | The events `SignalReceived`, `SignalApplied` and `UpdateApplied` in `WorkflowTask::history_events` |
 | `Worker::cooperative_cancellation`, `Worker::nexus_cooperative_cancellation`, `Error::CooperativeCancellationUnavailable` and `TestingError::CooperativeCancellationRequired` | Nothing: every worker lets a cancelled workflow clean up. Remove the calls |
 | `Client::request_workflow_cancellation` and `request_workflow_run_cancellation`, `WorkflowHandle::request_cancellation`, `request_selected_run_cancellation` and `cancel_selected_run` | `Client::cancel_workflow` and `cancel_workflow_run`, `WorkflowHandle::cancel`. A refusal is now `Error::WorkflowCommandRejected` with `status` and `reason`, not `Error::Http`. The same goes for `cancel` of the Laravel integration, which passes the error on |
+| `WorkflowCommandOptions` as the argument of `Client::cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` | `CancelOptions`. It has no `request_id`: to cancel again changes nothing |
+| `WorkflowCommandResult` as the answer of these three | `WorkflowCancellationRequest`, with `workflow_id`, `run_id`, `duplicate` and `cancellation_request` |
+| `WorkflowCancellationRequest::cancellation_request` as a `CancellationRequest` | An `Option` of it. `None` means that the run is closed without a cleanup |
 | `CooperativeCancellationOptions` and its `cleanup_timeout_seconds` | `CancelOptions` and its `cleanup_timeout`, a `Duration` |
 | `ParentClosePolicy::RequestCancel` | `ParentClosePolicy::RequestCancellation`: the child gets time to clean up |
 | `ActivityOptionsErrorKind::EmptyRetryPolicy` | Nothing: an empty policy means `ActivityRetryPolicy::unlimited()` |
@@ -44,10 +65,19 @@ later signal of the same name, but never the one before it. If it needs one more
   wait of a lost race, sending it again hasn't been tested. Check in the history whether the workflow
   has read it then.
 
+**A run that 6.16.0 left waiting for a signal that is already there needs one more signal.**
+
+- **Who is affected:** workflows that race two signals with `ctx.select` and then call `wait_signal`
+  more than once for the signal that lost, if two signals of that name arrived after the race.
+- **How to recognize it:** the run stays open at the second `wait_signal`. In its history, a
+  `SignalApplied` with the `sequence` of the wait that lost comes after `SelectionResolved`.
+- **What to do:** after the upgrade, send one more signal of that name with a new request ID. The run
+  then reads the earlier one and goes on. `dw workflow:repair` doesn't help.
+
 ### Added
 
 - `ActivityRetryPolicy::unlimited()`: no limit on the attempts, with your own waits or error types.
-  Waits no longer need a number of attempts. Server 3.77.0 also retries an activity without a
+  Waits no longer need a number of attempts. Server 3.77.1 also retries an activity without a
   policy, after 1 second, then twice as long each time up to 100 seconds. For a step that must not
   run twice, use `ActivityRetryPolicy::new(1)`.
 - The worker's log says when a failed activity runs again: "attempt 3 follows in 2 s". If it
@@ -116,6 +146,8 @@ later signal of the same name, but never the one before it. If it needs one more
     current run. For that, use `Client::cancel_workflow`.
   - `cancellation_request` in their answer is an `Option` now. It is `None` if no worker had
     picked up the run yet. Then there was nothing to clean up, and the run is closed.
+  - A run with more than 10,000 history events closes at once here too, without a cleanup. Let long
+    workflows continue as new before that.
   - If the time for the cleanup is over, the run is cancelled too. `closed_reason` says
     `cleanup_timed_out`.
   - **What to do:** where a run has to stop at once, call `terminate_workflow` instead of
@@ -247,7 +279,7 @@ later signal of the same name, but never the one before it. If it needs one more
     or reads one with `WorkflowHistory::from_portable_export`. It happens with the files of every
     Server from 3.0 to 3.76.0, if they hold an empty map (`{}`), for example in an argument or in
     a memo.
-  - **Why:** those Servers compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
+  - **Why:** those Servers compute the checksum as if an empty map were `[]`. Server 3.77.1 computes
     it over the file as it is. The SDK accepts both. A changed file still fails.
   - **What to do:** update the SDK and use the same file again. It needs no new export.
 

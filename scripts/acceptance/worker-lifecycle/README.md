@@ -6,7 +6,7 @@ held poll reply, lease expiry, a worker's fenced release, a late report refusal,
 and canonical cancellation. The runner uses the shared receipt
 validator at durable-workflow/.github commit
 `6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e` and starts a disposable published
-Native 3.77.0 container by its image index. It reads the release from
+Native 3.77.1 container by its image index. It reads the release from
 `/api/cluster/info`, and records original attempt identity, callback count,
 durable outcomes and elapsed time.
 

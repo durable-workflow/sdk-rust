@@ -9,7 +9,7 @@ Native image, using SQLite:
 
 ```sh
 DR_SDK_VERSION=6.17.0 scripts/acceptance/decode-recovery/run.sh \
-  ghcr.io/durable-workflow/server:3.77.0 /tmp/decode-recovery
+  ghcr.io/durable-workflow/server:3.77.1 /tmp/decode-recovery
 ```
 
 `DR_SDK_SOURCE` with the path of a source tree tests that tree instead, as pull

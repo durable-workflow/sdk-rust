@@ -550,7 +550,8 @@ pub struct WorkflowCancellationRequest {
     pub duplicate: bool,
     /// The request, with the time at which the cleanup has to be over. `None` if
     /// there was nothing to clean up, because no worker has picked up the run
-    /// yet. It is closed then.
+    /// yet. It is closed then. A run with more than 10,000 history events closes
+    /// at once here too, without a cleanup.
     pub cancellation_request: Option<CancellationRequest>,
 }
 
@@ -2247,6 +2248,11 @@ impl Client {
     /// [`CancelOptions::cleanup_timeout`] says
     /// otherwise. When that time is over, the Server closes the run as cancelled.
     /// Cancelling it again changes nothing.
+    ///
+    /// A run with more than 10,000 history events closes at once, without a
+    /// cleanup. The answer then has no
+    /// [`cancellation_request`](WorkflowCancellationRequest::cancellation_request).
+    /// Let long workflows continue as new before that.
     ///
     /// To end a run at once, use [`Client::terminate_workflow`].
     ///

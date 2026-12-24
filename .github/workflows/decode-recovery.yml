@@ -11,7 +11,7 @@ on:
     inputs:
       native_image:
         description: Published Native image
-        default: ghcr.io/durable-workflow/server:3.77.0
+        default: ghcr.io/durable-workflow/server:3.77.1
       sdk_version:
         description: Exact crates.io durable-workflow version
         required: true
@@ -36,7 +36,7 @@ jobs:
       # version from crates.io.
       - name: Run the five shared cases
         env:
-          NATIVE_IMAGE: ${{ inputs.native_image || 'ghcr.io/durable-workflow/server@sha256:@@DIGEST_3_77_0@@' }}
+          NATIVE_IMAGE: ${{ inputs.native_image || 'ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418' }}
           DR_SDK_VERSION: ${{ inputs.sdk_version }}
           DR_SDK_SOURCE: ${{ github.event_name == 'pull_request' && github.workspace || '' }}
         run: scripts/acceptance/decode-recovery/run.sh "$NATIVE_IMAGE" "$RUNNER_TEMP/decode-recovery"
