@@ -44,8 +44,13 @@ The latter gives "portable history checksum verification failed".
   invalid activity type " work": it must not be empty, or begin or end with a space or an invisible character
   ```
 
-  A worker whose own workflow or activity has such a name doesn't start and returns the same error. The
-  Server gave it tasks under the trimmed name, and it had no handler for them.
+  **A worker that registers a workflow or an activity under such a name doesn't start at all.** It
+  returns the same error, and its other handlers don't run either until you correct the name. Check
+  the names in your `register_…` calls before you update.
+
+  **Some runs with such a name did finish:** those whose last workflow task had the change ID or the
+  local activity in it, because they were never replayed. New runs of that kind fail now, too, so
+  correct those names before you update.
 
   The new error is `Error::InvalidName`. A workflow can catch it and go on. Only a refused change ID
   always ends the run, because a replay couldn't tell it from a version that was added later. A run
