@@ -162,7 +162,7 @@ impl Client {
             RequestProtocol::DefaultWorker => {
                 request = request.header(
                     "X-Durable-Workflow-Protocol-Version",
-                    self.worker_protocol_version.as_str(),
+                    WORKER_PROTOCOL_VERSION,
                 )
             }
             RequestProtocol::Worker(version) => {

@@ -7,7 +7,6 @@
 //! signalled or reserved.
 
 use std::collections::BTreeMap;
-use std::sync::atomic::Ordering;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -17,10 +16,6 @@ use crate::{
     validate_user_signal_name, with_request_id, AvroValue, Boundary, Client, Error,
     RequestProtocol, Result, WorkflowStartOptions,
 };
-
-/// The cluster capability that advertises
-/// `POST /workflows/{workflow_id}/signal-with-start/{signal_name}`.
-pub(crate) const SIGNAL_WITH_START_CAPABILITY: &str = "signal_with_start";
 
 /// How a workflow start handles an open run for the same workflow ID.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -230,9 +225,7 @@ impl Client {
     /// and resend it with `send_prepared_command` to preserve both ciphertexts
     /// when recovering a request in another process.
     ///
-    /// Before sending, the client checks discovery and returns
-    /// [`Error::SignalWithStartUnavailable`] when the Server does not
-    /// advertise the capability. Every Server refusal is an [`Error::Http`]
+    /// Every Server refusal is an [`Error::Http`]
     /// whose body `reason` names the cause (for example `run_not_active`,
     /// `workflow_type_conflict`, `task_queue_conflict`, `unknown_signal`); see
     /// [`Error::signal_with_start_refusal`]. Nothing was written for any of
@@ -282,7 +275,6 @@ impl Client {
             &self.encode_client_payload(&signal_input, Boundary::SignalInput)?,
             &request_id,
         );
-        self.require_signal_with_start().await?;
         let body = self.with_observability_context(body);
         let receipt = self
             .request_json(
@@ -302,21 +294,6 @@ impl Client {
     /// not lose the key needed for a safe retry.
     pub fn generate_signal_with_start_request_id() -> String {
         generated_request_id("signal-with-start")
-    }
-
-    /// Refuse a Server that does not advertise `signal_with_start`. Discovery
-    /// runs until a Server advertises it; after that the client remembers it.
-    pub(super) async fn require_signal_with_start(&self) -> Result<()> {
-        if self.signal_with_start_supported.load(Ordering::SeqCst) {
-            return Ok(());
-        }
-        let discovery = self.cluster_info().await?;
-        if discovery["capabilities"][SIGNAL_WITH_START_CAPABILITY] != Value::Bool(true) {
-            return Err(Error::SignalWithStartUnavailable);
-        }
-        self.signal_with_start_supported
-            .store(true, Ordering::SeqCst);
-        Ok(())
     }
 }
 

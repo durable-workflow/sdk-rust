@@ -7,6 +7,7 @@ use crate::{
     DEFAULT_CODEC,
 };
 use serde::Serialize;
+use std::time::Duration;
 
 pub(super) struct Budget {
     remaining: usize,
@@ -21,6 +22,22 @@ impl Budget {
         self.remaining -= 1;
         Ok(())
     }
+}
+
+/// The seconds that the Server waits after each failed attempt, if the policy
+/// names no waits. The last one repeats.
+const DEFAULT_WAITS: [u64; 8] = [1, 2, 4, 8, 16, 32, 64, 100];
+
+/// How an attempt of an activity ended.
+pub(super) enum Attempt {
+    /// The event that ends the activity.
+    Ended(&'static str, Value),
+    /// The payload of `ActivityRetryScheduled`, and when the next one follows.
+    Failed {
+        message: String,
+        retry: Value,
+        wait: Duration,
+    },
 }
 
 impl WorkflowEnvironment {
@@ -51,7 +68,8 @@ impl WorkflowEnvironment {
     ///
     /// The workflow's code runs with the same engine as on a worker. Activities
     /// call the registered handler or its mock, and are tried again as their
-    /// retry policy says. Child workflows need [`Self::mock_child_workflow`].
+    /// retry policy says, or without a limit if it names none. Child
+    /// workflows need [`Self::mock_child_workflow`].
     ///
     /// The run has a clock of its own that jumps to the next timer, so a test
     /// never waits. [`Self::signal_after`] and [`Self::cancel_after`] reach the
@@ -123,12 +141,19 @@ impl WorkflowEnvironment {
             return Err(TestingError::UnsupportedCommand("worker session".into()).into());
         }
         let local = command["type"] == "record_local_activity";
+        // What the policy doesn't name, as the Server fills it in.
+        let max_attempts = command["retry_policy"]["max_attempts"].as_u64();
+        let (max_attempts, waits) = if local {
+            (Some(max_attempts.unwrap_or(1)), json!([]))
+        } else {
+            (max_attempts, json!(DEFAULT_WAITS))
+        };
         payload["activity_execution_id"] = json!(format!("offline-activity-{sequence}"));
         payload["activity"] = json!({
             "queue":command.get("queue").cloned().unwrap_or_else(||json!(self.worker.task_queue)),
             "retry_policy":{
-                "snapshot_version":1,"max_attempts":command["retry_policy"]["max_attempts"].as_u64().unwrap_or(1),
-                "backoff_seconds":command["retry_policy"].get("backoff_seconds").cloned().unwrap_or_else(||json!([])),
+                "snapshot_version":1,"max_attempts":max_attempts,
+                "backoff_seconds":command["retry_policy"].get("backoff_seconds").cloned().unwrap_or(waits),
                 "non_retryable_error_types":command["retry_policy"].get("non_retryable_error_types").cloned().unwrap_or_else(||json!([])),
                 "start_to_close_timeout":command["start_to_close_timeout"],
                 "schedule_to_start_timeout":command["schedule_to_start_timeout"],
@@ -179,15 +204,10 @@ impl WorkflowEnvironment {
         }
     }
 
-    /// Run an activity's attempts. Returns the retries' events and the last one.
-    pub(super) async fn run_activity_step(
-        &self,
-        step: &Step,
-        budget: &mut Budget,
-    ) -> Result<(Vec<Value>, &'static str, Value)> {
+    /// Run one attempt of an activity.
+    pub(super) async fn run_activity_step(&self, step: &Step) -> Result<Attempt> {
         let (command, sequence) = (&step.command, step.sequence);
         let mut payload = step.payload.clone();
-        let mut retries = Vec::new();
         let local = command["type"] == "record_local_activity";
         let fallback = if local {
             "RustActivityError"
@@ -197,111 +217,105 @@ impl WorkflowEnvironment {
         let name = command["activity_type"].as_str().unwrap_or_default();
         let identity = format!("offline-activity-{sequence}");
         let args = decode_task_avro_arguments(command.get("arguments"), DEFAULT_CODEC)?;
-        let policy = &command["retry_policy"];
-        let attempts = policy["max_attempts"].as_u64().unwrap_or(1);
-        let mut local_messages = Vec::new();
-        let mut local_attempts = Vec::new();
-        for attempt in 1..=attempts {
-            budget.spend()?;
-            let result = activity_attempt(
-                &self.worker,
-                name,
-                args.clone(),
-                crate::ActivityRetryInfo::new(
-                    attempt,
-                    if local {
-                        None
-                    } else {
-                        Some(payload["activity"]["retry_policy"].clone())
-                    },
-                ),
-                &identity,
-                command["queue"].as_str().unwrap_or(&self.worker.task_queue),
-                local,
-            )
-            .await;
-            payload["attempt_number"] = json!(attempt);
-            payload["activity_attempt_id"] = json!(format!("{identity}-attempt-{attempt}"));
-            let Err(error) = result else {
-                payload["result"] = encode_typed_envelope(&result?, DEFAULT_CODEC)?;
-                return Ok((retries, "ActivityCompleted", payload));
-            };
-            // The in-memory runner sends nothing to a Server.
-            let report = ActivityFailureReport::from_error(&error, fallback, false);
-            let details = if local {
-                report.details.and_then(|value| {
-                    local_activity::failure_details_envelope(
-                        value,
-                        local_activity::FAILURE_DETAILS_V1_MAX_BYTES,
-                    )
-                })
-            } else {
-                report.details_envelope()?
-            };
-            let causes = crate::failure_causes::bounded(
-                &report.causes,
-                crate::failure_causes::Bounds::native_v1(),
-            );
-            let mut failure = report.metadata;
-            failure.non_retryable |= excluded_failure(policy, &failure.exception_type);
-            if local {
-                local_messages.push((
-                    local_attempts.len(),
-                    crate::failure_reporting::LocalText::new(&failure.message),
-                ));
-                local_attempts.push(json!({"message":failure.message}));
-            }
-            if attempt < attempts && !failure.non_retryable {
-                retries.push(json!({
+        let policy = payload["activity"]["retry_policy"].clone();
+        let attempt = step.failures.len() as u64 + 1;
+        let result = activity_attempt(
+            &self.worker,
+            name,
+            args,
+            crate::ActivityRetryInfo::new(attempt, (!local).then(|| policy.clone())),
+            &identity,
+            command["queue"].as_str().unwrap_or(&self.worker.task_queue),
+            local,
+        )
+        .await;
+        payload["attempt_number"] = json!(attempt);
+        payload["activity_attempt_id"] = json!(format!("{identity}-attempt-{attempt}"));
+        let Err(error) = result else {
+            payload["result"] = encode_typed_envelope(&result?, DEFAULT_CODEC)?;
+            return Ok(Attempt::Ended("ActivityCompleted", payload));
+        };
+        // The in-memory runner sends nothing to a Server.
+        let report = ActivityFailureReport::from_error(&error, fallback, false);
+        let details = if local {
+            report.details.and_then(|value| {
+                local_activity::failure_details_envelope(
+                    value,
+                    local_activity::FAILURE_DETAILS_V1_MAX_BYTES,
+                )
+            })
+        } else {
+            report.details_envelope()?
+        };
+        let causes = crate::failure_causes::bounded(
+            &report.causes,
+            crate::failure_causes::Bounds::native_v1(),
+        );
+        let mut failure = report.metadata;
+        failure.non_retryable |= excluded_failure(&policy, &failure.exception_type);
+        let last = policy["max_attempts"]
+            .as_u64()
+            .is_some_and(|limit| attempt >= limit);
+        if !last && !failure.non_retryable {
+            return Ok(Attempt::Failed {
+                message: failure.message,
+                retry: json!({
                     "sequence":sequence,"attempt_number":attempt,"activity_type":name,
                     "activity_execution_id":identity,
-                }));
-                continue;
-            }
-            if local {
-                let mut body = json!({"commands":[{"type":"record_local_activity","message":failure.message,"attempts":local_attempts}]});
-                crate::failure_reporting::fit_local(
-                    &mut body,
-                    0,
-                    &local_messages,
-                    crate::failure_reporting::REQUEST_BYTES,
-                )?;
-                payload["message"] = json!(crate::failure_reporting::committed_message(
-                    body["commands"][0]["message"]
-                        .as_str()
-                        .expect("local failure message")
-                ));
-            } else {
-                let mut body = json!({"failure":{"message":failure.message,"type":failure.exception_type,"non_retryable":failure.non_retryable}});
-                let mut report = crate::failure_reporting::Prepared::new(
-                    &mut body,
-                    "/worker/activity-tasks/offline/fail",
-                    crate::failure_reporting::REQUEST_BYTES,
-                )?
-                .expect("activity report");
-                report.encode(&mut body, crate::failure_reporting::REQUEST_BYTES)?;
-                payload["message"] = json!(crate::failure_reporting::committed_message(
-                    body["failure"]["message"]
-                        .as_str()
-                        .expect("activity failure message")
-                ));
-                if let Some(diagnostics) = body["failure"].get("diagnostics") {
-                    payload["diagnostics"] = diagnostics.clone();
-                }
-            }
-            payload["exception_type"] = json!(failure.exception_type);
-            payload["non_retryable"] = json!(failure.non_retryable);
-            payload["failure_category"] = json!("activity");
-            if let Some(details) = details {
-                payload["exception"] =
-                    json!({"details": details, "details_payload_codec": DEFAULT_CODEC});
-            }
-            if let Some(causes) = causes.filter(|_| !local) {
-                payload["exception"]["causes"] = causes;
-            }
-            return Ok((retries, "ActivityFailed", payload));
+                }),
+                wait: Duration::from_secs(crate::activity_retry::wait_after(&policy, attempt)),
+            });
         }
-        Err(TestingError::InvalidHistory("activity retry policy has zero attempts".into()).into())
+        if local {
+            let messages = || step.failures.iter().chain([&failure.message]);
+            let local_attempts: Vec<_> = messages()
+                .map(|message| json!({"message": message}))
+                .collect();
+            let local_messages: Vec<_> = messages()
+                .map(|message| crate::failure_reporting::LocalText::new(message))
+                .enumerate()
+                .collect();
+            let mut body = json!({"commands":[{"type":"record_local_activity","message":failure.message,"attempts":local_attempts}]});
+            crate::failure_reporting::fit_local(
+                &mut body,
+                0,
+                &local_messages,
+                crate::failure_reporting::REQUEST_BYTES,
+            )?;
+            payload["message"] = json!(crate::failure_reporting::committed_message(
+                body["commands"][0]["message"]
+                    .as_str()
+                    .expect("local failure message")
+            ));
+        } else {
+            let mut body = json!({"failure":{"message":failure.message,"type":failure.exception_type,"non_retryable":failure.non_retryable}});
+            let mut report = crate::failure_reporting::Prepared::new(
+                &mut body,
+                "/worker/activity-tasks/offline/fail",
+                crate::failure_reporting::REQUEST_BYTES,
+            )?
+            .expect("activity report");
+            report.encode(&mut body, crate::failure_reporting::REQUEST_BYTES)?;
+            payload["message"] = json!(crate::failure_reporting::committed_message(
+                body["failure"]["message"]
+                    .as_str()
+                    .expect("activity failure message")
+            ));
+            if let Some(diagnostics) = body["failure"].get("diagnostics") {
+                payload["diagnostics"] = diagnostics.clone();
+            }
+        }
+        payload["exception_type"] = json!(failure.exception_type);
+        payload["non_retryable"] = json!(failure.non_retryable);
+        payload["failure_category"] = json!("activity");
+        if let Some(details) = details {
+            payload["exception"] =
+                json!({"details": details, "details_payload_codec": DEFAULT_CODEC});
+        }
+        if let Some(causes) = causes.filter(|_| !local) {
+            payload["exception"]["causes"] = causes;
+        }
+        Ok(Attempt::Ended("ActivityFailed", payload))
     }
 }
 
@@ -371,7 +385,6 @@ async fn activity_attempt(
         run_id: None,
         task_queue: queue.into(),
         worker_id: worker.worker_id.clone(),
-        claim_guard: None,
         local_heartbeats: Some(heartbeats),
         worker_session: None,
     };

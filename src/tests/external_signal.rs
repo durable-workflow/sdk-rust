@@ -3,14 +3,7 @@ use super::*;
 
 const WORKFLOW: &str = "signal-sender";
 
-fn advertised() -> Value {
-    json!({
-        "signal_external_workflow": true,
-        "supported_workflow_task_commands": ["schedule_activity", "signal_external_workflow"],
-    })
-}
-
-fn sender(supported: bool, run_id: Option<&'static str>, args: Value) -> Worker {
+fn sender(run_id: Option<&'static str>, args: Value) -> Worker {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
@@ -37,7 +30,6 @@ fn sender(supported: bool, run_id: Option<&'static str>, args: Value) -> Worker 
             }))
         }
     });
-    worker.observe_workflow_poll_capabilities(supported.then(advertised).as_ref());
     worker
 }
 
@@ -108,34 +100,8 @@ fn replay_failure(error: Error) -> ReplayFailure {
 }
 
 #[test]
-fn capability_requires_the_flag_and_the_advertised_command() {
-    assert!(crate::external_signal::runtime_supports(
-        Some(&advertised())
-    ));
-    assert!(crate::external_signal::runtime_supports(Some(&json!({
-        "signal_external_workflow": {"supported": true},
-        "supported_workflow_task_commands": ["signal_external_workflow"],
-    }))));
-    for capabilities in [
-        json!({}),
-        json!({"signal_external_workflow": true}),
-        json!({"supported_workflow_task_commands": ["signal_external_workflow"]}),
-        json!({"signal_external_workflow": false,
-            "supported_workflow_task_commands": ["signal_external_workflow"]}),
-        json!({"signal_external_workflow": "true",
-            "supported_workflow_task_commands": ["signal_external_workflow"]}),
-    ] {
-        assert!(
-            !crate::external_signal::runtime_supports(Some(&capabilities)),
-            "{capabilities}"
-        );
-    }
-    assert!(!crate::external_signal::runtime_supports(None));
-}
-
-#[test]
 fn first_execution_emits_the_exact_contract_command() {
-    let worker = sender(true, None, json!(["manager", 2]));
+    let worker = sender(None, json!(["manager", 2]));
     let commands = worker.execute_workflow_task(task(vec![])).unwrap();
     assert_eq!(commands.len(), 1, "{commands:?}");
     let command = commands[0].as_object().unwrap();
@@ -158,7 +124,7 @@ fn first_execution_emits_the_exact_contract_command() {
 
 #[test]
 fn run_targeting_and_empty_arguments_follow_the_contract() {
-    let worker = sender(true, Some("order-run-1"), Value::Null);
+    let worker = sender(Some("order-run-1"), Value::Null);
     let commands = worker.execute_workflow_task(task(vec![])).unwrap();
     assert_eq!(commands[0]["run_id"], "order-run-1");
     // No arguments are sent as an encoded empty array.
@@ -167,49 +133,12 @@ fn run_targeting_and_empty_arguments_follow_the_contract() {
         json!([])
     );
 
-    let worker = sender(true, None, json!("single"));
+    let worker = sender(None, json!("single"));
     let commands = worker.execute_workflow_task(task(vec![])).unwrap();
     assert_eq!(
         decode_wire_value(&commands[0]["arguments"], DEFAULT_CODEC).unwrap(),
         json!(["single"])
     );
-}
-
-#[test]
-fn an_unadvertised_server_is_refused_in_workflow_code_before_submitting() {
-    let worker = sender(false, None, json!([]));
-    let error = worker.execute_workflow_task(task(vec![])).unwrap_err();
-    assert!(
-        matches!(error, Error::SignalExternalWorkflowUnavailable),
-        "{error:?}"
-    );
-    assert!(error
-        .to_string()
-        .starts_with("signal_external_workflow_unavailable:"));
-
-    // Workflow code can observe the refusal and choose another path; nothing
-    // is submitted for the refused signal.
-    let mut worker = Worker::new(
-        Client::builder("http://127.0.0.1:1").build().unwrap(),
-        "queue",
-    );
-    worker.register_workflow(WORKFLOW, |ctx, _input| async move {
-        match ctx
-            .signal_external_workflow("order-42", "approve", json!([]))
-            .await
-        {
-            Err(Error::SignalExternalWorkflowUnavailable) => Ok(json!("fallback")),
-            other => Ok(json!(format!("unexpected: {other:?}"))),
-        }
-    });
-    let commands = worker.execute_workflow_task(task(vec![])).unwrap();
-    assert_eq!(completed_result(&commands), json!("fallback"));
-
-    // Advertisement is read from each workflow poll.
-    worker.observe_workflow_poll_capabilities(Some(&advertised()));
-    worker.observe_workflow_poll_capabilities(Some(&json!({"signal_external_workflow": true})));
-    let commands = worker.execute_workflow_task(task(vec![])).unwrap();
-    assert_eq!(completed_result(&commands), json!("fallback"));
 }
 
 #[test]
@@ -239,7 +168,6 @@ fn invalid_targets_are_refused_before_submitting() {
                 }
             }
         });
-        worker.observe_workflow_poll_capabilities(Some(&advertised()));
         let commands = worker.execute_workflow_task(task(vec![])).unwrap();
         let message = completed_result(&commands);
         assert!(
@@ -257,7 +185,6 @@ fn invalid_targets_are_refused_before_submitting() {
             .await?;
         Ok(json!("sent"))
     });
-    worker.observe_workflow_poll_capabilities(Some(&advertised()));
     let commands = worker.execute_workflow_task(task(vec![])).unwrap();
     assert_eq!(commands[0]["type"], "signal_external_workflow");
 }
@@ -281,7 +208,6 @@ fn signal_name_outcome(signal_name: String) -> std::result::Result<Value, String
             }
         }
     });
-    worker.observe_workflow_poll_capabilities(Some(&advertised()));
     let commands = worker.execute_workflow_task(task(vec![])).unwrap();
     match commands[0]["type"].as_str() {
         Some("signal_external_workflow") => Ok(commands[0]["signal_name"].clone()),
@@ -342,29 +268,25 @@ fn signal_names_follow_the_server_rule_before_any_command_is_emitted() {
 
 #[test]
 fn delivered_replay_resolves_from_history_without_resending() {
-    // The capability gate applies only to new commands: replay works even
-    // when the polling Server no longer advertises the command.
-    for supported in [true, false] {
-        let worker = sender(supported, None, json!(["manager"]));
-        let commands = worker
-            .execute_workflow_task(task(vec![requested(json!(["manager"])), delivered()]))
-            .unwrap();
-        assert_eq!(
-            completed_result(&commands),
-            json!({
-                "outcome": "delivered",
-                "reason": null,
-                "message": null,
-                "target_workflow_id": "order-42",
-                "target_run_id": "order-run",
-                "signal_name": "approve",
-                "request_id": "workflow-signal:sender-run:1",
-                "target_command_id": "command-7",
-                "target_signal_id": "signal-9",
-                "retained": false,
-            })
-        );
-    }
+    let worker = sender(None, json!(["manager"]));
+    let commands = worker
+        .execute_workflow_task(task(vec![requested(json!(["manager"])), delivered()]))
+        .unwrap();
+    assert_eq!(
+        completed_result(&commands),
+        json!({
+            "outcome": "delivered",
+            "reason": null,
+            "message": null,
+            "target_workflow_id": "order-42",
+            "target_run_id": "order-run",
+            "signal_name": "approve",
+            "request_id": "workflow-signal:sender-run:1",
+            "target_command_id": "command-7",
+            "target_signal_id": "signal-9",
+            "retained": false,
+        })
+    );
 }
 
 #[test]
@@ -403,7 +325,7 @@ fn failed_outcomes_are_returned_values_with_their_reasons() {
         ("rejected", "self_target", Value::Null, Value::Null),
         ("rejected", "request_id_conflict", Value::Null, Value::Null),
     ] {
-        let worker = sender(true, None, json!(["manager"]));
+        let worker = sender(None, json!(["manager"]));
         let commands = worker
             .execute_workflow_task(task(vec![
                 requested(json!(["manager"])),
@@ -424,7 +346,7 @@ fn failed_outcomes_are_returned_values_with_their_reasons() {
 fn retained_delivery_is_reported() {
     let mut event = delivered();
     event["payload"]["retained"] = json!(true);
-    let worker = sender(true, None, json!(["manager"]));
+    let worker = sender(None, json!(["manager"]));
     let commands = worker
         .execute_workflow_task(task(vec![requested(json!(["manager"])), event]))
         .unwrap();
@@ -498,7 +420,7 @@ fn another_command_at_the_recorded_sequence_is_nondeterministic() {
     assert_eq!(failure.reason, "recorded_command_mismatch");
     assert_eq!(failure.expected.as_deref(), Some("external signal"));
 
-    let worker = sender(true, None, json!(["manager"]));
+    let worker = sender(None, json!(["manager"]));
     let side_effect = json!({"event_type": "SideEffectRecorded", "payload": {
         "sequence": 1, "result": encode_value_envelope(&json!(1), DEFAULT_CODEC).unwrap(),
     }});
@@ -513,7 +435,7 @@ fn another_command_at_the_recorded_sequence_is_nondeterministic() {
 
 #[test]
 fn a_request_without_its_outcome_waits_and_never_resends() {
-    let worker = sender(true, None, json!(["manager"]));
+    let worker = sender(None, json!(["manager"]));
     let decision = worker
         .execute_workflow_task_decision(task(vec![requested(json!(["manager"]))]))
         .unwrap();
@@ -522,7 +444,7 @@ fn a_request_without_its_outcome_waits_and_never_resends() {
 
 #[test]
 fn malformed_external_signal_history_is_refused() {
-    let worker = sender(true, None, json!(["manager"]));
+    let worker = sender(None, json!(["manager"]));
     let mut wrong_outcome = delivered();
     wrong_outcome["payload"]["outcome"] = json!("rejected");
     let mut unknown_outcome = failed("lost", "x", Value::Null, Value::Null);
@@ -600,7 +522,6 @@ fn the_next_command_takes_the_following_sequence() {
         let after = ctx.side_effect(|| "after".to_string())?;
         Ok(json!([sent.outcome.as_str(), after]))
     });
-    worker.observe_workflow_poll_capabilities(Some(&advertised()));
     let side_effect = json!({"event_type": "SideEffectRecorded", "payload": {
         "sequence": 2, "result": encode_value_envelope(&json!("after"), DEFAULT_CODEC).unwrap(),
     }});
@@ -625,7 +546,7 @@ fn the_next_command_takes_the_following_sequence() {
 fn environment() -> crate::testing::WorkflowEnvironment {
     // A Worker that never saw the capability: the offline environment does
     // not submit anything, so the Server gate does not apply there.
-    crate::testing::WorkflowEnvironment::from_worker(sender(false, None, json!(["manager"])))
+    crate::testing::WorkflowEnvironment::from_worker(sender(None, json!(["manager"])))
 }
 
 #[test]
@@ -640,7 +561,7 @@ fn offline_replay_resolves_recorded_signals_and_reports_new_ones_as_divergence()
             json!("command-3"),
         ),
     ];
-    let output = sender(true, None, json!(["manager"]))
+    let output = sender(None, json!(["manager"]))
         .execute_workflow_task(task(recorded.clone()))
         .unwrap()[0]["result"]
         .clone();

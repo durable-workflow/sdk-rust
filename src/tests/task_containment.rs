@@ -77,7 +77,7 @@ fn credentials_refused(path: &str, body: &str, number: usize) -> Option<(&'stati
     faulty_then_next(path, body, number)
 }
 
-fn worker(server: &MockWorkerServer, cooperative: bool, panics: bool) -> Worker {
+fn worker(server: &MockWorkerServer, panics: bool) -> Worker {
     let client = Client::builder(server.base_url())
         .timeout(Duration::from_secs(2))
         .build()
@@ -85,8 +85,7 @@ fn worker(server: &MockWorkerServer, cooperative: bool, panics: bool) -> Worker 
     let mut worker = Worker::new(client, "queue")
         .worker_id("contained")
         .max_concurrent_workflow_tasks(1)
-        .poll_timeout(Duration::from_millis(10))
-        .cooperative_cancellation(cooperative);
+        .poll_timeout(Duration::from_millis(10));
     worker.register_workflow("faulty", move |_, _| async move {
         assert!(!panics, "InvalidArgument: a panic in workflow code");
         Ok(Value::Null)
@@ -108,87 +107,80 @@ async fn until_next_task(server: &MockWorkerServer, worker: &Worker) -> Result<(
 
 #[tokio::test]
 async fn a_panic_or_a_refused_command_fails_only_its_own_task() {
-    for cooperative in [false, true] {
-        for (panics, answers, reason, text) in [
-            (
-                true,
-                faulty_then_next as RequestOverride,
-                "workflow_task_panicked",
-                "a panic in workflow code",
-            ),
-            (
-                false,
-                refused as RequestOverride,
-                "workflow_task_refused",
-                "Two activities or two timers",
-            ),
-        ] {
-            let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-                request_override: Some(answers),
-                ..MockWorkerBehavior::default()
-            });
-            let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
-            let worker = worker(&server, cooperative, panics);
-            let _log = tracing::subscriber::set_default(log.clone());
-            until_next_task(&server, &worker)
-                .await
-                .expect("the fault stays in its task");
+    for (panics, answers, reason, text) in [
+        (
+            true,
+            faulty_then_next as RequestOverride,
+            "workflow_task_panicked",
+            "a panic in workflow code",
+        ),
+        (
+            false,
+            refused as RequestOverride,
+            "workflow_task_refused",
+            "Two activities or two timers",
+        ),
+    ] {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            request_override: Some(answers),
+            ..MockWorkerBehavior::default()
+        });
+        let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
+        let worker = worker(&server, panics);
+        let _log = tracing::subscriber::set_default(log.clone());
+        until_next_task(&server, &worker)
+            .await
+            .expect("the fault stays in its task");
 
-            let reports = server.request_bodies(FAULTY_FAIL);
-            assert_eq!(reports.len(), 1, "{reason}, cooperative {cooperative}");
-            assert_eq!(reports[0]["workflow_task_attempt"], 2);
-            assert_eq!(reports[0]["failure"]["reason"], reason);
-            let message = reports[0]["failure"]["message"].as_str().unwrap();
-            assert!(message.contains(text), "{message}");
-            assert!(!message.contains("server_capabilities"), "{message}");
-            let fields = log.fields();
-            for expected in ["workflow-faulty", "run-faulty", text] {
-                assert!(fields.contains(expected), "{expected} in {fields}");
-            }
+        let reports = server.request_bodies(FAULTY_FAIL);
+        assert_eq!(reports.len(), 1, "{reason}");
+        assert_eq!(reports[0]["workflow_task_attempt"], 2);
+        assert_eq!(reports[0]["failure"]["reason"], reason);
+        let message = reports[0]["failure"]["message"].as_str().unwrap();
+        assert!(message.contains(text), "{message}");
+        assert!(!message.contains("server_capabilities"), "{message}");
+        let fields = log.fields();
+        for expected in ["workflow-faulty", "run-faulty", text] {
+            assert!(fields.contains(expected), "{expected} in {fields}");
         }
     }
 }
 
 #[tokio::test]
 async fn a_refused_failure_report_leaves_the_claim_to_expire() {
-    for cooperative in [false, true] {
-        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            request_override: Some(report_refused),
-            ..MockWorkerBehavior::default()
-        });
-        let worker = worker(&server, cooperative, true);
-        until_next_task(&server, &worker)
-            .await
-            .expect("a refused report doesn't stop the worker");
-        assert_eq!(server.request_count(FAULTY_FAIL), 1);
-    }
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(report_refused),
+        ..MockWorkerBehavior::default()
+    });
+    let worker = worker(&server, true);
+    until_next_task(&server, &worker)
+        .await
+        .expect("a refused report doesn't stop the worker");
+    assert_eq!(server.request_count(FAULTY_FAIL), 1);
 }
 
 #[tokio::test]
 async fn a_token_that_stays_refused_stops_the_worker() {
-    for cooperative in [false, true] {
-        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            request_override: Some(credentials_refused),
-            ..MockWorkerBehavior::default()
-        });
-        let worker =
-            worker(&server, cooperative, false).refused_token_timeout(Duration::from_millis(600));
-        let started = std::time::Instant::now();
-        let error = tokio::time::timeout(
-            Duration::from_secs(20),
-            worker.run_until(std::future::pending()),
-        )
-        .await
-        .expect("the worker stops")
-        .expect_err("refused credentials concern the worker");
-        assert!(started.elapsed() >= Duration::from_millis(600));
-        assert!(
-            matches!(&error, Error::WorkerTokenRefused { status: 401, route, .. }
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(credentials_refused),
+        ..MockWorkerBehavior::default()
+    });
+    let worker = worker(&server, false).refused_token_timeout(Duration::from_millis(600));
+    let started = std::time::Instant::now();
+    let error = tokio::time::timeout(
+        Duration::from_secs(20),
+        worker.run_until(std::future::pending()),
+    )
+    .await
+    .expect("the worker stops")
+    .expect_err("refused credentials concern the worker");
+    assert!(started.elapsed() >= Duration::from_millis(600));
+    assert!(
+        matches!(&error, Error::WorkerTokenRefused { status: 401, route, .. }
                 if route.starts_with("/worker/workflow-tasks/")),
-            "{error:?}"
-        );
-        assert_eq!(server.request_count(FAULTY_FAIL), 0);
-    }
+        "{error:?}"
+    );
+    assert_eq!(server.request_count(FAULTY_FAIL), 0);
 }
 
 #[tokio::test]
@@ -207,7 +199,7 @@ async fn a_refused_token_at_startup_stops_the_worker_at_once() {
     });
     let error = tokio::time::timeout(
         Duration::from_secs(5),
-        worker(&server, false, false).run_until(std::future::pending()),
+        worker(&server, false).run_until(std::future::pending()),
     )
     .await
     .expect("the worker stops")
@@ -236,7 +228,7 @@ async fn a_worker_outlasts_a_short_refusal() {
         request_override: Some(refused),
         ..MockWorkerBehavior::default()
     });
-    let mut worker = worker(&server, false, false).max_concurrent_activity_tasks(1);
+    let mut worker = worker(&server, false).max_concurrent_activity_tasks(1);
     worker.register_activity("works", |_, _| async move { Ok(Value::Null) });
     worker
         .run_until(tokio::time::sleep(Duration::from_secs(4)))
@@ -297,7 +289,7 @@ async fn a_panicking_activity_fails_only_its_own_attempt() {
         request_override: Some(panicking_activity),
         ..MockWorkerBehavior::default()
     });
-    let mut worker = worker(&server, false, false).max_concurrent_activity_tasks(1);
+    let mut worker = worker(&server, false).max_concurrent_activity_tasks(1);
     worker.register_activity("panics", |_, _| async move {
         assert!(std::hint::black_box(false), "a panic in activity code");
         Ok(Value::Null)
@@ -347,7 +339,7 @@ async fn a_panicking_query_is_refused_at_once() {
         request_override: Some(panicking_query),
         ..MockWorkerBehavior::default()
     });
-    let mut worker = worker(&server, false, false);
+    let mut worker = worker(&server, false);
     worker.register_query("next", "panics", |_, _| async move {
         assert!(std::hint::black_box(false), "a panic in query code");
         Ok(Value::Null)
@@ -365,79 +357,4 @@ async fn a_panicking_query_is_refused_at_once() {
     assert_eq!(report["query_task_attempt"], 3);
     assert_eq!(report["failure"]["reason"], "query_rejected");
     assert!(report.to_string().contains("a panic in query code"));
-}
-
-/// The run went on while the worker held the update: the first completion is
-/// refused, and the update is delivered again (or not, when the run closed).
-fn queued_behind_wake(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
-    const COMPLETE: &str = "/api/worker/workflow-tasks/update/complete";
-    match (path, number) {
-        (POLL, 1 | 2) => {
-            let history = json!([
-                {"id":"1", "sequence":1, "namespace":"default", "event_type":"WorkflowStarted", "payload":{}},
-                {"id":"2", "sequence":2, "namespace":"default", "event_type":"UpdateAccepted",
-                    "payload":{"update_id":"update-one", "update_name":"rename",
-                        "arguments":fixture_envelope(json!([]))}}]);
-            let (status, task) = workflow_task("update", history)?;
-            let mut task: Value = serde_json::from_str(&task).unwrap();
-            task["task"]["workflow_type"] = json!("next");
-            task["task"]["workflow_wait_kind"] = json!("update");
-            task["task"]["workflow_update_id"] = json!("update-one");
-            Some((status, task.to_string()))
-        }
-        (POLL, 3) => workflow_task("next", json!([])),
-        (COMPLETE, 1) => Some((
-            "409 Conflict",
-            json!({"reason":"update_queued_behind_wake", "recorded":false, "task_id":"update",
-                "run_id":"run-update", "workflow_task_attempt":2, "task_status":"ready"})
-            .to_string(),
-        )),
-        (COMPLETE, _) => recorded(),
-        (POLL, _) => None,
-        _ => faulty_then_next(path, body, number),
-    }
-}
-
-fn queued_and_not_delivered_again(
-    path: &str,
-    body: &str,
-    number: usize,
-) -> Option<(&'static str, String)> {
-    match (path, number) {
-        (POLL, 2) => workflow_task("next", json!([])),
-        (POLL, 3..) => None,
-        _ => queued_behind_wake(path, body, number),
-    }
-}
-
-#[tokio::test]
-async fn an_update_queued_behind_a_wake_is_dropped_until_its_next_delivery() {
-    for cooperative in [false, true] {
-        for (answers, completions) in [
-            (queued_behind_wake as RequestOverride, 2),
-            (queued_and_not_delivered_again as RequestOverride, 1),
-        ] {
-            let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-                request_override: Some(answers),
-                ..MockWorkerBehavior::default()
-            });
-            let mut worker = worker(&server, cooperative, false);
-            worker.register_update("next", "rename", |_, _| async move { Ok(json!("renamed")) });
-            let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
-            let _log = tracing::subscriber::set_default(log.clone());
-            until_next_task(&server, &worker)
-                .await
-                .expect("the refusal is about the update's delivery only");
-            let bodies = server.request_bodies("/api/worker/workflow-tasks/update/complete");
-            assert_eq!(bodies.len(), completions, "cooperative {cooperative}");
-            assert!(bodies
-                .iter()
-                .all(|body| body["commands"][0]["type"] == "complete_update"));
-            assert_eq!(
-                server.request_count("/api/worker/workflow-tasks/update/fail"),
-                0
-            );
-            assert_eq!(log.fields(), "");
-        }
-    }
 }

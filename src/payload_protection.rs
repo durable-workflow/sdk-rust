@@ -1,6 +1,12 @@
 //! Authenticated Avro Value protection for application-held keys.
 
-use std::{collections::BTreeMap, sync::OnceLock};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        OnceLock,
+    },
+};
 
 use apache_avro::{from_avro_datum, to_avro_datum, types::Value as Datum, Schema};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
@@ -87,6 +93,9 @@ pub enum ProtectionError {
     InvalidKeyConfiguration,
     #[error("payload_protection_unavailable")]
     Unavailable,
+    /// Something that the workflow or the worker uses can't be protected.
+    #[error("{0}")]
+    NotCovered(&'static str),
 }
 
 /// A process-local keyring. A missing active key makes this configuration read-only.
@@ -94,6 +103,10 @@ pub struct PayloadProtection {
     keys: BTreeMap<String, XChaCha20Poly1305>,
     active_key_id: Option<String>,
     allow_plaintext: bool,
+    /// Whether the log says that the reason of a scope's cancellation was left out.
+    reason_reported: AtomicBool,
+    details_reported: AtomicBool,
+    heartbeat_reported: AtomicBool,
 }
 
 impl std::fmt::Debug for PayloadProtection {
@@ -129,7 +142,42 @@ impl PayloadProtection {
             keys: ciphers,
             active_key_id,
             allow_plaintext: false,
+            reason_reported: AtomicBool::new(false),
+            details_reported: AtomicBool::new(false),
+            heartbeat_reported: AtomicBool::new(false),
         })
+    }
+
+    /// The reason of a scope's cancellation would leave the worker in the clear,
+    /// so it's left out, and the log says so once.
+    pub(crate) fn report_left_out_reason(&self) {
+        if !self.reason_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                "payload protection doesn't cover the reason of a cancellation scope's cancellation, so the worker leaves it out"
+            );
+        }
+    }
+
+    /// The details of a failure would leave the worker in the clear, so it
+    /// reports the failure without them, and the log says so once.
+    pub(crate) fn report_left_out_details(&self) {
+        if !self.details_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                "reported a failure without its details, because payload protection doesn't cover them"
+            );
+        }
+    }
+
+    /// A heartbeat goes out without its details, and the log says so once.
+    pub(crate) fn report_left_out_heartbeat_details(&self) {
+        if !self.heartbeat_reported.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                "sent a heartbeat without its details, because payload protection doesn't cover them"
+            );
+        }
     }
 
     /// Permit reads of historical plain Avro Value envelopes during migration.

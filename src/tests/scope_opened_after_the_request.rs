@@ -117,10 +117,7 @@ async fn replay(
     let shielded = name == "shielded";
     let (base, seen) = serve(run.clone(), refuse_opening);
     let client = Client::builder(base).build().unwrap();
-    let mut worker = Worker::new(client, "queue")
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+    let mut worker = Worker::new(client, "queue");
     worker.register_workflow("late-scope", move |ctx, _| async move {
         let scope = ctx.open_cancellation_scope(shielded).await?;
         scope.context().sleep(Duration::from_secs(200)).await?;
@@ -135,14 +132,17 @@ async fn replay(
     let mut observation = run["history"][2]["payload"]["cancellation"].clone();
     observation["history_refresh_page_token"] = json!("page");
     let claim = CooperativeWorkflowTask {
+        lease: None,
         task,
-        ordered_condition_claim: Default::default(),
+        times: Default::default(),
         cancellation_request: Some(CancellationRequest::from_observation(&observation).unwrap()),
         sticky_snapshot: None,
         verified_payloads: Default::default(),
         tracked: None,
     };
-    let decision = worker.replay_cooperative_workflow_claim(&claim, None).await;
+    let decision = worker
+        .replay_workflow_claim(&claim, None, None, &AtomicBool::new(false))
+        .await;
     let routes = seen.lock().unwrap().clone();
     (decision, routes)
 }

@@ -8,6 +8,7 @@ use serde_json::Value;
 
 use crate::{
     path_segment, percent_encode_path_segment, Client, RequestProtocol, WorkflowDescription,
+    WorkflowTerminalKind,
 };
 
 /// History pages read to find a terminal event when a description lacks detail.
@@ -28,15 +29,9 @@ impl Client {
         workflow_id: &str,
         selected_run_id: Option<&str>,
     ) -> WorkflowDescription {
-        let terminal = description
-            .closed_reason
-            .as_deref()
-            .or(description.status.as_deref())
-            .unwrap_or_default()
-            .to_ascii_lowercase();
-        let event_type = match terminal.as_str() {
-            "failed" => "WorkflowFailed",
-            "timed_out" | "timedout" => "WorkflowTimedOut",
+        let event_type = match description.terminal_kind() {
+            WorkflowTerminalKind::Failed => "WorkflowFailed",
+            WorkflowTerminalKind::TimedOut => "WorkflowTimedOut",
             _ => return description,
         };
         let has_detail = description.failure.as_ref().is_some_and(Value::is_object)

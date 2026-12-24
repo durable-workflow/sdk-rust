@@ -12,7 +12,6 @@ pub(super) struct HydrationClaim {
     task: WorkflowTask,
     pending: Option<CancellationRequest>,
     namespace: String,
-    cooperative: bool,
 }
 
 fn invalid(detail: &str) -> Error {
@@ -62,7 +61,6 @@ impl HydrationClaim {
         cooperative_cancellation::cancellation_claim(&task)?;
         // Keep only authority, not another copy of application/history data.
         task.arguments = None;
-        task.signal_arguments = None;
         task.history_events.clear();
         let pending = match wire["task"].get("cancellation_request") {
             None | Some(Value::Null) => None,
@@ -74,13 +72,7 @@ impl HydrationClaim {
             task,
             pending,
             namespace: namespace.to_owned(),
-            cooperative: false,
         }))
-    }
-
-    pub(super) fn cooperative(mut self) -> Self {
-        self.cooperative = true;
-        self
     }
 
     async fn confirm(&mut self, client: &Client) -> Result<()> {
@@ -91,15 +83,10 @@ impl HydrationClaim {
             .heartbeat_workflow_task_with_protocol(
                 &self.task,
                 self.pending.as_ref(),
-                client.worker_protocol_version.as_str(),
+                WORKER_PROTOCOL_VERSION,
             )
             .await?;
         self.pending = receipt.cancellation_request;
-        if self.pending.is_some() && !self.cooperative && !client.cooperative_worker_protocol {
-            return Err(invalid(
-                "pending cancellation requires a cooperative Worker",
-            ));
-        }
         Ok(())
     }
 
@@ -465,8 +452,7 @@ mod tests {
         let mut reply = receipt();
         reply["cancellation_request"] = observation.clone();
         let (url, requests) = server(vec![(200, reply.clone()), (200, reply)]).await;
-        let mut client = client(url);
-        client.cooperative_worker_protocol = true;
+        let client = client(url);
         let (_, pending) = HydrationClaim::protect(claim(&wire()), &client, async { Ok(()) })
             .await
             .unwrap();
@@ -475,24 +461,5 @@ mod tests {
             Some(CancellationRequest::from_observation(&observation).unwrap())
         );
         assert_eq!(requests.await.unwrap().len(), 2);
-    }
-
-    #[tokio::test]
-    async fn explicit_protocol_119_is_preserved() {
-        let (url, requests) = server(vec![(200, receipt()), (200, receipt())]).await;
-        let client = Client::builder(url)
-            .namespace("example-ns")
-            .worker_protocol_version(WorkerProtocolVersion::V119)
-            .build()
-            .unwrap();
-        HydrationClaim::protect(claim(&wire()), &client, async { Ok(()) })
-            .await
-            .unwrap();
-        for request in requests.await.unwrap() {
-            assert!(request["headers"]
-                .as_str()
-                .unwrap()
-                .contains("x-durable-workflow-protocol-version: 1.19\r\n"));
-        }
     }
 }

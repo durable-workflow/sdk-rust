@@ -50,14 +50,12 @@ jobs:
       # The runner gives docker run 25 seconds, which an image pull can exceed.
       - name: Pull the Native image
         run: |
-          docker pull -q ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
-      - name: Run the source candidate and the published crate
+          docker pull -q ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
+      - name: Run the source candidate
         run: scripts/acceptance/worker-lifecycle/check-drain.sh "${RUNNER_TEMP}/worker-lifecycle" lifecycle-corpus
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
         if: ${{ always() }}
         with:
           name: native-worker-lifecycle-receipts
-          path: |
-            ${{ runner.temp }}/worker-lifecycle/candidate.json
-            ${{ runner.temp }}/worker-lifecycle/6.15.0.json
+          path: ${{ runner.temp }}/worker-lifecycle/candidate.json
           if-no-files-found: error

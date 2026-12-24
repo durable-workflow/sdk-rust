@@ -41,6 +41,11 @@ at a time, and don't mix it with `wait_signal` for the same name.
 [`ctx.signals(name)`](crate::WorkflowContext::signals) returns all signals of that name so
 far. Use it in conditions.
 
+A workflow sees the signals and updates that arrived before its next recorded step. If one
+arrives while an activity runs, the workflow sees it after the activity. A replay sees the
+same. When a task brings updates, their handlers run first, in order, and then the workflow
+goes on.
+
 ## Signals with types
 
 [`ctx.wait_signal_as::<T>(name)`](crate::WorkflowContext::wait_signal_as) and

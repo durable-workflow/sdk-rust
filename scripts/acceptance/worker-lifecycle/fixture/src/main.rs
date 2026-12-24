@@ -1,6 +1,6 @@
 use durable_workflow::{
-    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, Client,
-    CooperativeCancellationOptions, Error, Result, Worker, WorkflowResultOptions,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
+    Client, Error, Result, Worker, WorkflowResultOptions,
 };
 use std::env;
 use std::fs;
@@ -40,7 +40,8 @@ async fn run_worker(
         .worker_id(id)
         .poll_timeout(Duration::from_secs(1))
         .max_concurrent_activity_tasks(1)
-        .cooperative_cancellation(mode == "cancel" || mode == "cancel-driver");
+        // The latency case measures when the dropped code stops.
+        .drop_cancelled_activities(true);
     if matches!(
         mode,
         "driver" | "cancel-driver" | "failure-driver" | "single-attempt-driver"
@@ -164,14 +165,10 @@ async fn main() -> Result<()> {
         }
         [verb, workflow_id, run_id] if verb == "cancel" => {
             let receipt = client
-                .request_workflow_run_cancellation(
-                    workflow_id,
-                    run_id,
-                    CooperativeCancellationOptions::default(),
-                )
+                .cancel_workflow_run(workflow_id, run_id, CancelOptions::default())
                 .await?;
             json!({
-                "run_id": receipt.run_id, "request_id": receipt.cancellation_request.request_id,
+                "run_id": receipt.run_id, "request_id": receipt.cancellation_request.map(|request| request.request_id),
             })
         }
         [verb, task_id, attempt_id, owner] if verb == "status" => {

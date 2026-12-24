@@ -337,8 +337,7 @@ pub struct ScheduleOptions {
     pub memo: BTreeMap<String, Value>,
     /// Search attribute values seeded on every run the schedule starts and
     /// matched by schedule visibility queries; sent only when there is one.
-    /// Native 3.71.0 and later check each against the namespace's registered
-    /// type.
+    /// The Server checks each against the namespace's registered type.
     pub search_attributes: BTreeMap<String, Value>,
     /// Create the schedule paused.
     pub paused: bool,
@@ -675,8 +674,8 @@ pub struct ScheduleListOptions {
     pub status: Option<String>,
     /// Only schedules that start this workflow type.
     pub workflow_type: Option<String>,
-    /// A visibility query over schedules, at most 2048 bytes. Native 3.71.0
-    /// and later match registered search attributes in it.
+    /// A visibility query over schedules, at most 2048 bytes. It can use
+    /// registered search attributes.
     pub query: Option<String>,
     /// Page size, 1 to 200.
     pub page_size: Option<u32>,

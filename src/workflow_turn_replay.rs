@@ -16,26 +16,15 @@ use std::sync::Arc;
 
 const CAPABILITIES: [&str; 2] = ["workflow_task_turns", "staged_workflow_patches"];
 const GROUPED_INPUTS: &str = "grouped_workflow_turn_inputs";
+/// Marks a run in which the Server records which turn applies each result of a
+/// group. It does so only with its setting for that, and not for older runs.
+const GROUPED_INPUTS_RECORDED: &str = "grouped_workflow_turn_inputs_required";
 pub(super) const UNSUPPORTED_PATCH_REASON: &str = "unsupported_workflow_patch";
 
 #[derive(Clone)]
 pub(super) struct Registration {
     pub(super) token: Arc<str>,
     pub(super) declared: Arc<BTreeSet<String>>,
-    /// The Server acknowledged `sdk_behavior_flags_reader` for this
-    /// registration, so flagged histories may reach it.
-    pub(super) flag_reader: bool,
-}
-
-/// What a registration offers once discovery advertises the turn profile.
-pub(super) struct Offer {
-    pub(super) declared: Arc<BTreeSet<String>>,
-    pub(super) flag_reader: bool,
-}
-
-pub(super) struct Claim {
-    pub(super) registration: Registration,
-    pub(super) replay: Result<Replay>,
 }
 
 pub(super) fn observed_replay(
@@ -49,39 +38,19 @@ pub(super) fn observed_replay(
     let registration = registration.ok_or_else(|| {
         Error::WorkerLoop("tracked workflow observation requires acknowledged protocol 1.24".into())
     })?;
-    Replay::from_observation(
-        events,
-        &observation,
-        &registration.declared,
-        registration.flag_reader,
-    )
-    .map(|replay| Some(Arc::new(replay)))
+    Replay::from_observation(events, &observation, &registration.declared)
+        .map(|replay| Some(Arc::new(replay)))
 }
 
-pub(super) fn supports_staged_turns(values: &Value) -> bool {
-    CAPABILITIES.iter().all(|&name| {
-        values[name]["supported"] == true
-            && values[name]["minimum_protocol_version"] == WORKER_PROTOCOL
-    })
-}
-
-/// Offer the tracked-turn profile and, when discovery advertised it, the SDK
-/// behavior flag reader. The reader is offered only with the turn profile.
-pub(super) fn add_registration_offer(
-    body: &mut Value,
-    change_ids: &BTreeSet<String>,
-    flag_reader: bool,
-) {
+/// Offer the tracked-turn profile and the reader of SDK behavior flags.
+pub(super) fn add_registration_offer(body: &mut Value, change_ids: &BTreeSet<String>) {
     for name in CAPABILITIES.into_iter().chain([GROUPED_INPUTS]) {
         body["capability_manifest"][name] = serde_json::json!({
             "supported": true,
             "minimum_protocol_version": WORKER_PROTOCOL,
         });
     }
-    if flag_reader {
-        body["capability_manifest"][sdk_behavior_flags::CAPABILITY] =
-            sdk_behavior_flags::descriptor();
-    }
+    body["capability_manifest"][sdk_behavior_flags::CAPABILITY] = sdk_behavior_flags::descriptor();
     body["supported_patch_ids"] = serde_json::json!(change_ids);
 }
 
@@ -102,8 +71,7 @@ impl Registration {
         namespace: &str,
         queue: &str,
         declared: Arc<BTreeSet<String>>,
-        offered_flag_reader: bool,
-    ) -> Result<Option<Self>> {
+    ) -> Result<Self> {
         if response["registered"] != true
             || response["worker_id"] != worker_id
             || response["task_queue"] != queue
@@ -116,11 +84,6 @@ impl Registration {
                 "invalid staged workflow registration receipt".into(),
             ));
         }
-        if response["protocol_version"] != WORKER_PROTOCOL
-            || !supports_staged_turns(&response["server_capabilities"])
-        {
-            return Ok(None);
-        }
         let token = response["registration_token"]
             .as_str()
             .filter(|value| {
@@ -132,21 +95,10 @@ impl Registration {
             .ok_or_else(|| {
                 Error::WorkerLoop("invalid staged workflow registration token receipt".into())
             })?;
-        // A reader offer that the accepted registration does not acknowledge
-        // leaves the worker unable to tell flagged work from ordinary work.
-        if offered_flag_reader && !sdk_behavior_flags::advertised(&response["server_capabilities"])
-        {
-            return Err(Error::WorkerLoop(format!(
-                "{}: the Server accepted the workflow turn profile without acknowledging the offered {}",
-                sdk_behavior_flags::REGISTRATION_MISMATCH,
-                sdk_behavior_flags::CAPABILITY,
-            )));
-        }
-        Ok(Some(Self {
+        Ok(Self {
             token: Arc::from(token),
             declared,
-            flag_reader: offered_flag_reader,
-        }))
+        })
     }
 
     pub(super) async fn release_workflow(
@@ -329,13 +281,11 @@ pub(super) struct Replay {
     current: usize,
     read_only: bool,
     inputs: BTreeMap<u64, usize>,
-    consumed: BTreeSet<u64>,
-    input_fault: Option<ReplayFailure>,
     timers: BTreeMap<u64, u64>,
     activities: BTreeMap<u64, u64>,
     grouped_children: BTreeMap<u64, u64>,
+    group_inputs_recorded: bool,
     signal_receipts: BTreeMap<u64, u64>,
-    condition_applications: BTreeMap<u64, u64>,
     markers: BTreeMap<u64, u64>,
     patches: BTreeMap<String, StagedPatchReadiness>,
     flags: Vec<Activation>,
@@ -358,7 +308,6 @@ impl Replay {
     pub(super) fn from_claim(
         history: &TrackedWorkflowTaskHistory,
         declared: &BTreeSet<String>,
-        flag_reader: bool,
     ) -> Result<Self> {
         // Flags are checked first: an unknown effective flag releases the
         // claim before anything else in this history is interpreted.
@@ -367,7 +316,6 @@ impl Replay {
             &history.turns,
             &history.current_turn,
             &history.effective_sdk_behavior_flags,
-            flag_reader,
         )?;
         let state = history
             .staged_patch_state
@@ -392,14 +340,12 @@ impl Replay {
     }
 
     /// A recorded snapshot: offline replay, a query or an update validation.
-    /// `flag_reader` is false only for a live registration without the reader.
     pub(super) fn from_observation(
         events: &[HistoryEvent],
         observation: &Observation,
         declared: &BTreeSet<String>,
-        flag_reader: bool,
     ) -> Result<Self> {
-        let flags = sdk_behavior_flags::check_snapshot(events, &observation.turns, flag_reader)?;
+        let flags = sdk_behavior_flags::check_snapshot(events, &observation.turns)?;
         let mut replay = Self::new(
             events,
             &observation.turns,
@@ -526,8 +472,6 @@ impl Replay {
         let mut grouped_children = BTreeMap::new();
         let mut markers = BTreeMap::new();
         let mut signal_receipts = BTreeMap::new();
-        let mut update_receipts = BTreeMap::new();
-        let mut condition_applications = BTreeMap::new();
         let mut staged_ids = BTreeSet::new();
         for event in events {
             let history_sequence = event
@@ -551,42 +495,6 @@ impl Replay {
                 }
                 "SignalApplied" if input_turns.contains_key(&history_sequence) => {
                     signal_receipts.insert(history_sequence, history_sequence);
-                }
-                "UpdateAccepted" => {
-                    if let Some(application) = event.payload["update_id"]
-                        .as_str()
-                        .and_then(|id| update_applications.get(id))
-                    {
-                        update_receipts.insert(history_sequence, *application);
-                    }
-                }
-                "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => {
-                    let application = if input_turns.contains_key(&history_sequence) {
-                        Some(history_sequence)
-                    } else {
-                        signal_id(event)
-                            .and_then(|id| signal_applications.get(id).copied())
-                            .or_else(|| {
-                                let receipt = event.payload["input_receipt_sequence"].as_u64()?;
-                                signal_receipts
-                                    .get(&receipt)
-                                    .or_else(|| update_receipts.get(&receipt))
-                                    .copied()
-                            })
-                    };
-                    if let (Some(command), Some(application)) =
-                        (durable_event_sequence(event), application)
-                    {
-                        if condition_applications
-                            .insert(command, application)
-                            .is_some()
-                        {
-                            return Err(fault(
-                                Some(history_sequence),
-                                "a condition has two application boundaries",
-                            ));
-                        }
-                    }
                 }
                 _ => {}
             }
@@ -625,51 +533,69 @@ impl Replay {
             current: 0,
             read_only: frozen.is_none(),
             inputs: input_turns,
-            consumed: BTreeSet::new(),
-            input_fault: None,
             timers,
             activities,
             grouped_children,
+            group_inputs_recorded: events
+                .iter()
+                .any(|event| event.payload[GROUPED_INPUTS_RECORDED] == true),
             signal_receipts,
-            condition_applications,
             markers,
             patches,
             flags: Vec::new(),
         })
     }
 
-    pub(super) fn consume_timer(&mut self, sequence: u64) -> Result<()> {
-        let Some(history_sequence) = self.timers.get(&sequence).copied() else {
-            return Err(
-                self.record_input_fault(None, "a completed timer has no recorded history position")
-            );
-        };
-        self.consume_input(history_sequence)
+    pub(super) fn consume_timer(&mut self, sequence: u64) {
+        let event = self.timers.get(&sequence).copied();
+        self.consume_input(event);
     }
 
-    /// Group and selection results consume only outcomes the producer bound
-    /// to a turn.
-    pub(super) fn consume_group_applications(&mut self, sequences: &[u64]) -> Result<bool> {
-        let mut applications: Vec<_> = sequences
+    /// Whether the Server has given these results of a group or a selection to
+    /// a turn, which the workflow has then reached.
+    pub(super) fn consume_group_applications(&mut self, sequences: &[u64]) -> bool {
+        let events: Vec<_> = sequences
             .iter()
             .filter_map(|sequence| {
-                let event = self
-                    .timers
+                self.timers
                     .get(sequence)
-                    .or_else(|| self.group_outcome(sequence))?;
-                self.inputs.get(event).map(|turn| (*turn, *event))
+                    .or_else(|| self.group_outcome(sequence))
+                    .copied()
             })
             .collect();
-        applications.sort_unstable();
-        for &(_, event) in &applications {
-            self.consume_input(event)?;
+        let turns: Vec<_> = events
+            .iter()
+            .filter_map(|event| self.inputs.get(event).copied())
+            .collect();
+        let turn = match turns.into_iter().max() {
+            Some(turn) => Some(turn),
+            None => self.first_turn_with(events.into_iter().max()),
+        };
+        if let Some(turn) = turn {
+            self.current = self.current.max(turn);
         }
-        Ok(!applications.is_empty())
+        turn.is_some()
     }
 
-    pub(super) fn has_group_outcome_application(&self, command_sequence: u64) -> bool {
-        self.group_outcome(&command_sequence)
-            .is_some_and(|event| self.inputs.contains_key(event))
+    /// The first turn that saw this result of a group, in a run in which the
+    /// Server doesn't record that.
+    fn first_turn_with(&self, event: Option<u64>) -> Option<usize> {
+        let event = event.filter(|_| !self.group_inputs_recorded)?;
+        let turn = self
+            .turns
+            .partition_point(|turn| turn.history_start_sequence < event);
+        (turn < self.turns.len()).then_some(turn)
+    }
+
+    /// The order in which failed members of a group count, or none for one that
+    /// no turn has seen. The Server records only the member that counts, and
+    /// without that record it's the first one in history.
+    pub(super) fn group_failure_order(&self, command_sequence: u64) -> Option<u64> {
+        let event = *self.group_outcome(&command_sequence)?;
+        if self.inputs.contains_key(&event) {
+            return Some(0);
+        }
+        self.first_turn_with(Some(event)).map(|_| event)
     }
 
     pub(super) fn group_outcome_is_visible(&self, command_sequence: u64) -> bool {
@@ -683,72 +609,47 @@ impl Replay {
             .or_else(|| self.grouped_children.get(command_sequence))
     }
 
-    pub(super) fn consume_activity(&mut self, sequence: u64) -> Result<()> {
-        let Some(history_sequence) = self.activities.get(&sequence).copied() else {
-            return Err(self
-                .record_input_fault(None, "a settled activity has no recorded history position"));
+    pub(super) fn consume_activity(&mut self, sequence: u64) {
+        let event = self.activities.get(&sequence).copied();
+        self.consume_input(event);
+    }
+
+    pub(super) fn consume_signal(&mut self, receipt: Option<u64>) {
+        let event = receipt.and_then(|receipt| self.signal_receipts.get(&receipt).copied());
+        self.consume_input(event);
+    }
+
+    /// The workflow goes on after a condition that became true, in the turn
+    /// that recorded its next step, or in this one.
+    pub(super) fn consume_condition(&mut self, next_step: Option<u64>) {
+        let turn = match next_step {
+            Some(sequence) => self
+                .turns
+                .partition_point(|turn| turn.history_start_sequence < sequence),
+            None => self.turns.len(),
         };
-        self.consume_input(history_sequence)
+        self.current = self.current.max(turn.saturating_sub(1));
     }
 
-    pub(super) fn consume_signal(&mut self, receipt: Option<u64>) -> Result<()> {
-        let Some(receipt) = receipt else {
-            return Err(self
-                .record_input_fault(None, "a delivered signal has no recorded history position"));
-        };
-        let Some(sequence) = self.signal_receipts.get(&receipt).copied() else {
-            return Err(
-                self.record_input_fault(Some(receipt), "a delivered signal has no applying turn")
-            );
-        };
-        self.consume_input(sequence)
+    /// The workflow reaches the turn that brought this event. An event that
+    /// came earlier, such as a signal that waited, changes nothing.
+    fn consume_input(&mut self, event: Option<u64>) {
+        if let Some(turn) = event.and_then(|event| self.inputs.get(&event)) {
+            self.current = self.current.max(*turn);
+        }
     }
 
-    /// A signal that `wait_signal` returns without a wait. Its applying turn may
-    /// be over already.
-    pub(super) fn consume_early_signal(&mut self, receipt: Option<u64>) -> Result<()> {
-        let applying = receipt
-            .and_then(|receipt| self.signal_receipts.get(&receipt))
-            .and_then(|sequence| self.inputs.get(sequence));
-        if applying.is_some_and(|turn| *turn < self.current) {
-            return Ok(());
+    /// The Server records only some results as inputs of a turn. Without that
+    /// record, a result belongs to the first turn that began after it.
+    pub(super) fn reach(&mut self, event: Option<u64>) {
+        let Some(event) = event else { return };
+        let first = self
+            .turns
+            .partition_point(|turn| turn.history_start_sequence < event);
+        let turn = self.inputs.get(&event).copied().unwrap_or(first);
+        if turn < self.turns.len() {
+            self.current = self.current.max(turn);
         }
-        self.consume_signal(receipt)
-    }
-
-    pub(super) fn consume_condition(&mut self, command_sequence: u64) -> Result<()> {
-        if let Some(input) = self.condition_applications.get(&command_sequence).copied() {
-            self.consume_input(input)?;
-        }
-        Ok(())
-    }
-
-    fn consume_input(&mut self, sequence: u64) -> Result<()> {
-        let Some(turn) = self.inputs.get(&sequence).copied() else {
-            return Err(
-                self.record_input_fault(Some(sequence), "a consumed input has no applying turn")
-            );
-        };
-        if self.consumed.contains(&sequence) {
-            return Ok(());
-        }
-        if turn < self.current {
-            return Err(self.record_input_fault(
-                Some(sequence),
-                "an input was consumed after its applying turn",
-            ));
-        }
-        self.consumed.insert(sequence);
-        self.current = turn;
-        Ok(())
-    }
-
-    fn record_input_fault(&mut self, sequence: Option<u64>, message: &str) -> Error {
-        let failure = failure(sequence, message);
-        if self.input_fault.is_none() {
-            self.input_fault = Some(failure.clone());
-        }
-        Error::NonDeterministicReplay(failure)
     }
 
     pub(super) fn has_patch(&self, change_id: &str) -> bool {
@@ -774,21 +675,6 @@ impl Replay {
             Some(StagedPatchReadiness::Inactive) => (-1, true),
             _ => (-1, false),
         }
-    }
-
-    pub(super) fn verify_completion(&self) -> Result<()> {
-        if let Some(failure) = self.input_fault.as_ref() {
-            return Err(Error::NonDeterministicReplay(failure.clone()));
-        }
-        if (!self.read_only && self.current + 1 != self.turns.len())
-            || self.consumed.len() != self.inputs.len()
-        {
-            return Err(fault(
-                None,
-                "replay did not apply the inputs through the current workflow turn",
-            ));
-        }
-        Ok(())
     }
 }
 
@@ -897,17 +783,17 @@ mod tests {
     fn an_unsupported_marked_change_is_distinct_from_replay_divergence() {
         let mut claim = marker_claim();
         assert!(matches!(
-            Replay::from_claim(&claim, &BTreeSet::new(), true),
+            Replay::from_claim(&claim, &BTreeSet::new()),
             Err(Error::UnsupportedStagedWorkflowPatch { change_id, recorded_version: 1 })
                 if change_id == "pricing-v2"
         ));
         let declared = BTreeSet::from(["pricing-v2".to_owned()]);
-        let replay = Replay::from_claim(&claim, &declared, true).unwrap();
+        let replay = Replay::from_claim(&claim, &declared).unwrap();
         assert!(replay.marker_is_in_current_turn(1));
 
         claim.events[1].payload["version"] = json!(0);
         assert!(matches!(
-            Replay::from_claim(&claim, &BTreeSet::new(), true),
+            Replay::from_claim(&claim, &BTreeSet::new()),
             Err(Error::NonDeterministicReplay(ReplayFailure {
                 sequence: Some(2),
                 ..
@@ -916,7 +802,7 @@ mod tests {
         claim.events[1].payload["version"] = json!(1);
         claim.turns[0].history_end_sequence = Some(1);
         assert!(matches!(
-            Replay::from_claim(&claim, &declared, true),
+            Replay::from_claim(&claim, &declared),
             Err(Error::NonDeterministicReplay(failure)) if failure.message.contains("authoring turn")
         ));
     }
@@ -929,14 +815,14 @@ mod tests {
             turn_sequence: 1,
         });
         assert!(matches!(
-            Replay::from_claim(&claim, &BTreeSet::new(), true),
+            Replay::from_claim(&claim, &BTreeSet::new()),
             Err(Error::NonDeterministicReplay(failure))
                 if failure.sequence == Some(1) && failure.message.contains("non-application")
         ));
     }
 
     #[test]
-    fn signal_receipt_and_condition_result_use_the_same_committed_application() {
+    fn a_condition_that_became_true_begins_its_task_s_turn() {
         let mut claim = marker_claim();
         claim.events[1] = serde_json::from_value(json!({
             "sequence": 2, "event_type": "SignalReceived", "payload": {"signal_id": "release"}
@@ -949,7 +835,7 @@ mod tests {
             .unwrap(),
             serde_json::from_value(json!({
                 "sequence": 4, "event_type": "ConditionWaitSatisfied",
-                "payload": {"sequence": 1, "workflow_signal_id": "release"}
+                "payload": {"sequence": 1}
             }))
             .unwrap(),
         ]);
@@ -965,34 +851,9 @@ mod tests {
             .states
             .insert("pricing-v2".into(), StagedPatchReadiness::Active);
         let declared = BTreeSet::from(["pricing-v2".to_owned()]);
-        let mut replay = Replay::from_claim(&claim, &declared, true).unwrap();
+        let mut replay = Replay::from_claim(&claim, &declared).unwrap();
         assert_eq!(replay.patch_decision("pricing-v2"), (-1, false));
-        assert!(replay.verify_completion().is_err());
-        replay.consume_condition(1).unwrap();
+        replay.consume_condition(None);
         assert_eq!(replay.patch_decision("pricing-v2"), (1, true));
-        replay.consume_signal(Some(2)).unwrap();
-        assert_eq!(replay.consumed, BTreeSet::from([3]));
-        replay.verify_completion().unwrap();
-        assert!(replay.consume_signal(Some(1)).is_err());
-        assert!(matches!(
-            replay.verify_completion(),
-            Err(Error::NonDeterministicReplay(ReplayFailure {
-                sequence: Some(1),
-                ..
-            }))
-        ));
-
-        claim.events.truncate(2);
-        claim.last_history_sequence = 2;
-        claim.applications.clear();
-        claim.pending_input = Some(WorkflowTaskInput {
-            history_sequence: 2,
-            turn_sequence: 2,
-        });
-        let mut pending = Replay::from_claim(&claim, &declared, true).unwrap();
-        assert_eq!(pending.patch_decision("pricing-v2"), (-1, false));
-        pending.consume_signal(Some(2)).unwrap();
-        assert_eq!(pending.patch_decision("pricing-v2"), (1, true));
-        pending.verify_completion().unwrap();
     }
 }

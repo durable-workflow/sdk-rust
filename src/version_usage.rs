@@ -1,7 +1,7 @@
 //! Open-run version usage: which open runs of a workflow type still depend on
 //! versions of one change point below a proposed minimum (Native
-//! `GET /api/workflow-version-usage`, Server 3.12.0 and later, control-plane
-//! OpenAPI `getWorkflowVersionUsage`).
+//! `GET /api/workflow-version-usage`, control-plane OpenAPI
+//! `getWorkflowVersionUsage`).
 //!
 //! The answer is checked against the query and against itself before it is
 //! returned: a page whose identity, counts, order or continuation don't hold
@@ -10,9 +10,6 @@
 use serde_json::Value;
 
 use crate::{Client, Error, RequestProtocol, Result};
-
-/// The cluster capability that advertises the version-usage read.
-pub const WORKFLOW_VERSION_USAGE_CAPABILITY: &str = "workflow_version_usage";
 
 const MAX_WORKFLOW_TYPE_BYTES: usize = 255;
 const MAX_CHANGE_ID_BYTES: usize = 1024;
@@ -240,11 +237,8 @@ impl Client {
     /// start, close or record a decision between pages can change the counts
     /// and the pages. Keep a branch while any run is legacy or unknown.
     ///
-    /// It needs a Server that advertises `workflow_version_usage`, such as
-    /// Native 3.12.0 or later, and an operator or admin token. Options are
-    /// checked first and return [`Error::InvalidVersionUsageOptions`]. Without
-    /// the capability the call returns
-    /// [`Error::WorkflowVersionUsageUnavailable`] after one discovery request.
+    /// It needs an operator or admin token. Options are checked first and
+    /// return [`Error::InvalidVersionUsageOptions`].
     /// A Server refusal, such as `422` for a cursor that doesn't match the
     /// query, is an [`Error::Http`]. An answer that doesn't match the query,
     /// or whose counts, order or token don't hold together, returns
@@ -273,10 +267,6 @@ impl Client {
         options: VersionUsageOptions,
     ) -> Result<VersionUsagePage> {
         let page_size = options.validate()?;
-        let discovery = self.cluster_info().await?;
-        if discovery["capabilities"][WORKFLOW_VERSION_USAGE_CAPABILITY] != Value::Bool(true) {
-            return Err(Error::WorkflowVersionUsageUnavailable);
-        }
         let mut url = reqwest::Url::parse("http://sdk.invalid/workflow-version-usage")
             .expect("static query serializer origin");
         {

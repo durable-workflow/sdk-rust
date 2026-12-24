@@ -41,10 +41,8 @@ where
     Fut: Future<Output = Result<()>> + Send + 'static,
 {
     let client = Client::new("http://unused.invalid").unwrap();
-    let mut worker = Worker::new(client, "late-7957201-b").cooperative_cancellation(true);
-    worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-    *worker.cancellation_scopes.lock().unwrap() =
-        Some(cancellation_scope_capability::ScopeCapability::native_v1());
+    let mut worker = Worker::new(client, "late-7957201-b");
+    worker.registered = Arc::new(AtomicBool::new(true));
     worker.register_workflow("late", move |ctx, _| {
         let after = after.clone();
         async move {
@@ -228,16 +226,12 @@ fn a_loop_in_a_cancelled_scope_fails_the_task() {
 /// task fails with it.
 #[test]
 fn a_refused_step_fails_the_task_and_not_the_workflow() {
-    for (kind, scopes) in [("local activity", true), ("nexus", true), ("scope", false)] {
+    for kind in ["local activity", "nexus"] {
         let seen = Seen::default();
         let noted = Arc::clone(&seen);
         let client = Client::new("http://unused.invalid").unwrap();
-        let mut worker = Worker::new(client, "queue").cooperative_cancellation(scopes);
-        if scopes {
-            worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-            *worker.cancellation_scopes.lock().unwrap() =
-                Some(cancellation_scope_capability::ScopeCapability::native_v1());
-        }
+        let mut worker = Worker::new(client, "queue");
+        worker.registered = Arc::new(AtomicBool::new(true));
         worker.register_workflow("refused", move |ctx, _| {
             let noted = Arc::clone(&noted);
             async move {
@@ -245,7 +239,6 @@ fn a_refused_step_fails_the_task_and_not_the_workflow() {
                 saga.add_compensation("undo", json!([]))?;
                 let refused = async {
                     match kind {
-                        "scope" => step(ctx.clone(), kind).await,
                         "nexus" => {
                             let scope = ctx.open_cancellation_scope(false).await?;
                             scope
@@ -269,17 +262,15 @@ fn a_refused_step_fails_the_task_and_not_the_workflow() {
             "id": "e1", "sequence": 1, "namespace": "default", "event_type": "WorkflowStarted",
             "payload": {"workflow_run_id": "run-one"}
         })];
-        if scopes {
-            history.push(json!({
-                "id": "e2", "sequence": 2, "namespace": "default",
-                "event_type": "CancellationScopeOpened",
-                "payload": {
-                    "schema": "durable-workflow.cancellation-scope/v1", "workflow_run_id": "run-one",
-                    "sequence": 1, "scope_id": "scope-one", "parent_scope_id": "root",
-                    "shield_parent": false
-                }
-            }));
-        }
+        history.push(json!({
+            "id": "e2", "sequence": 2, "namespace": "default",
+            "event_type": "CancellationScopeOpened",
+            "payload": {
+                "schema": "durable-workflow.cancellation-scope/v1", "workflow_run_id": "run-one",
+                "sequence": 1, "scope_id": "scope-one", "parent_scope_id": "root",
+                "shield_parent": false
+            }
+        }));
         let task: WorkflowTask = serde_json::from_value(json!({
             "task_id": "task", "workflow_id": "refused", "run_id": "run-one",
             "workflow_type": "refused", "task_queue": "queue", "payload_codec": "avro",

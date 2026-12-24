@@ -59,14 +59,14 @@ pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
         )
     };
     let actual = json!({
-        "replay": replay(WorkflowEnvironment::from_worker(worker()), export.clone())?,
-        "without_scopes": replay(
-            WorkflowEnvironment::from_worker(worker()).cancellation_scopes_supported(false),
-            export,
-        )
-        .err(),
+        "replay": replay(WorkflowEnvironment::from_worker(worker()), export)?,
     });
-    fixture_matches(&fixture["expected"], &actual, "cancellation scope history")?;
+    let mut expected = fixture["expected"].clone();
+    // Recorded when a worker could still refuse scopes.
+    if let Some(expected) = expected.as_object_mut() {
+        expected.remove("without_scopes");
+    }
+    fixture_matches(&expected, &actual, "cancellation scope history")?;
     Ok(actual)
 }
 
@@ -86,8 +86,7 @@ pub(super) fn execute_after_delivery(fixture: &Value) -> Result<Value, String> {
     let mut worker = Worker::new(
         Client::new("http://127.0.0.1:9").expect("offline client"),
         queue,
-    )
-    .cooperative_cancellation(true);
+    );
     worker.register_workflow("late", move |ctx, _| {
         let counted = Arc::clone(&counted);
         async move {

@@ -2,8 +2,7 @@
 //!
 //! A worker that registers an update validator advertises it in the
 //! workflow command contract's `update_validators` list and the
-//! `update_validation_tasks` capability. A Server that advertises
-//! `synchronous_update_validation` then holds each such update until a
+//! `update_validation_tasks` capability. The Server then holds each such update until a
 //! validator-capable worker approves it. The worker's workflow long poll asks
 //! for `task_kinds: ["workflow", "update_validation"]`, so one capacity
 //! reservation covers either kind. A validation task is answered by
@@ -25,7 +24,6 @@ use std::{
     collections::BTreeMap,
     fmt,
     sync::{atomic::Ordering, Arc, Mutex, PoisonError},
-    time::Duration,
 };
 
 /// The Server's failure reason for a validator that refused the update.
@@ -373,30 +371,6 @@ impl Client {
     }
 }
 
-/// `_server_supports_update_validation_tasks` in the Python SDK: the Server
-/// advertises synchronous validation with an atomic multiplexed workflow poll.
-pub(crate) fn server_supports_update_validation_tasks(info: &Value) -> bool {
-    let capabilities = &info["worker_protocol"]["server_capabilities"];
-    if capabilities["update_validation_tasks"] != true {
-        return false;
-    }
-    let semantics = &capabilities["synchronous_update_validation"];
-    let poll = &semantics["task_poll"];
-    semantics["supported"] == true
-        && semantics["acceptance_boundary"] == "validator_approved"
-        && semantics["worker_capability"] == crate::UPDATE_VALIDATION_TASKS_CAPABILITY
-        && semantics["workflow_contract_field"] == "update_validators"
-        && poll["strategy"] == "multiplexed"
-        && poll["endpoint"] == WORKFLOW_POLL_PATH
-        && poll["request_field"] == "task_kinds"
-        && poll["response_discriminator"] == "task.task_kind"
-        && poll["task_kinds"].as_array().is_some_and(|kinds| {
-            TASK_KINDS
-                .iter()
-                .all(|kind| kinds.iter().any(|offered| offered == kind))
-        })
-}
-
 fn fenced(error: &Error) -> Option<String> {
     let Error::Http { body, .. } = error else {
         return None;
@@ -426,9 +400,7 @@ impl Worker {
     /// read-only [`QueryContext`] over the run's committed history, so it has
     /// no way to schedule durable work. It is not run again on replay. The
     /// update must also be registered with [`Worker::register_update`] (or
-    /// the Avro variant) before [`Worker::register`]; registration refuses a
-    /// Server that does not advertise synchronous update validation. A
-    /// duplicate validator for the same update is reported as the update
+    /// the Avro variant) before [`Worker::register`]. A duplicate validator for the same update is reported as the update
     /// handler name followed by `#validator`.
     ///
     /// A validator cannot schedule durable work; this does not compile:
@@ -573,7 +545,7 @@ impl Worker {
         if !self.worker_needs_update_validation() {
             return Ok(None);
         }
-        if !self.update_validation_confirmed.load(Ordering::SeqCst) {
+        if !self.registered.load(Ordering::SeqCst) {
             return Err(Error::WorkerLoop(
                 "update_validation_registration_unconfirmed: register this validator worker before polling workflow tasks".into(),
             ));
@@ -581,9 +553,8 @@ impl Worker {
         Ok(Some(Arc::default()))
     }
 
-    /// Refuse registration unless every validator has an update handler and
-    /// the Server advertises synchronous validation with multiplexed polling.
-    pub(crate) async fn require_update_validation_support(&self) -> Result<()> {
+    /// Refuse registration unless every validator has an update handler.
+    pub(crate) fn check_update_validators(&self) -> Result<()> {
         for (workflow_type, validators) in &self.update_validators {
             for update_name in validators.keys() {
                 let handled = self.workflows.contains_key(workflow_type)
@@ -607,44 +578,6 @@ impl Worker {
                     }
                 }
             }
-        }
-        // Discovery uses the Worker credential, including worker-only Clients.
-        let info: Value = self
-            .client
-            .retry_cluster_info(|| {
-                self.client
-                    .request_json_unresolved_with_timeout::<Value, Value>(
-                        reqwest::Method::GET,
-                        "/cluster/info",
-                        RequestProtocol::DefaultWorker,
-                        None,
-                        Duration::from_secs(5),
-                    )
-            })
-            .await?;
-        if self.client.protection_enabled()
-            && !self.updates.is_empty()
-            && info["worker_protocol"]["server_capabilities"]
-                [crate::worker_payload::PROTECTED_UPDATE_TASKS]
-                != true
-        {
-            return Err(Error::UpdateValidationUnavailable(
-                "Server does not advertise protected pre-accept update validation".into(),
-            ));
-        }
-        if self.worker_uses_protected_signals()
-            && info["worker_protocol"]["server_capabilities"]
-                [crate::worker_payload::PROTECTED_SIGNAL_VALIDATION]
-                != true
-        {
-            return Err(Error::UpdateValidationUnavailable(
-                "Server does not advertise protected pre-accept signal validation".into(),
-            ));
-        }
-        if !server_supports_update_validation_tasks(&info) {
-            return Err(Error::UpdateValidationUnavailable(
-                "this worker declares update validators, but the Server does not advertise synchronous pre-accept update validation with atomic multiplexed workflow/update-validation polling; refusing registration so validated updates cannot be accepted without validator approval".into(),
-            ));
         }
         Ok(())
     }
@@ -833,7 +766,7 @@ impl Worker {
             .resolve_runtime_payloads(
                 &mut envelope,
                 WORKFLOW_POLL_PATH,
-                RequestProtocol::Worker(self.client.worker_protocol_version.as_str()),
+                RequestProtocol::Worker(crate::WORKER_PROTOCOL_VERSION),
             )
             .await?;
         Ok(envelope["task"].take())
@@ -883,8 +816,8 @@ impl Worker {
             ));
         };
         let (workflow_type, update_name) = (workflow_type.to_string(), update_name.to_string());
-        // Server 3.30.0 (server#1338) and later attest the run's entry
-        // instant on validation tasks, as on query tasks.
+        // The Server attests the run's entry instant on validation tasks, as
+        // on query tasks.
         let replay_entry = crate::replay_clock::entry(&task);
         let task = self
             .resolve_validation_payloads(task)

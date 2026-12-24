@@ -1,8 +1,7 @@
 //! Worker-held session routing. Session memory is never durable workflow state.
 
 use crate::{
-    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, HistoryEvent,
-    RequestProtocol, Result,
+    percent_encode_path_segment, ActivityCall, AvroValue, Client, Error, RequestProtocol, Result,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -14,6 +13,9 @@ struct SessionState {
     expires: Option<Instant>,
     receipt: Option<Value>,
     close_receipt: Option<Value>,
+    /// This worker closed the session. Its running activities still hold their
+    /// own claims, so they go on and report.
+    closed_here: bool,
     original_ttl: Option<crate::wire_time::Timestamp>,
 }
 
@@ -104,6 +106,9 @@ impl WorkerSession {
     }
 
     /// Close the session after its activities drain. Duplicate close reuses its receipt.
+    ///
+    /// An activity can close its own session, best as its last step: it still reports
+    /// its end, but the Server renews its lease no more and takes no heartbeats from it.
     pub async fn close(&self, reason: &str) -> Result<Value> {
         let _operation = self.operation.lock().await;
         if let Some(receipt) = self
@@ -115,19 +120,41 @@ impl WorkerSession {
         {
             return Ok(receipt);
         }
+        self.state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .closed_here = true;
         self.invalidate()?;
         let response = self
             .client
             .close_worker_session(&self.worker_id, self.options.session_id(), reason)
             .await?;
-        self.validate_receipt(&response, &["closed", "already_closed"], "closed")?;
+        // The sessions of a stopping worker stay open for the next one. A session
+        // whose lease ran out before has already expired.
+        self.validate_receipt(
+            &response,
+            &["closed", "already_closed"],
+            &["closed", "orphaned", "expired"],
+        )?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         state.receipt = Some(response["session"].clone());
         state.close_receipt = Some(response.clone());
+        // An answer to an earlier renewal may have come in between.
+        state.closed_here = true;
+        state.expires = None;
         Ok(response)
+    }
+
+    pub(super) fn closed_here(&self) -> bool {
+        self.state.lock().is_ok_and(|state| state.closed_here)
+    }
+
+    /// Whether an activity in this session may go on and report.
+    pub(super) fn usable(&self) -> bool {
+        self.active() || self.closed_here()
     }
 
     fn invalidate(&self) -> Result<()> {
@@ -138,7 +165,12 @@ impl WorkerSession {
         Ok(())
     }
 
-    fn validate_receipt(&self, receipt: &Value, outcomes: &[&str], status: &str) -> Result<()> {
+    fn validate_receipt(
+        &self,
+        receipt: &Value,
+        outcomes: &[&str],
+        statuses: &[&str],
+    ) -> Result<()> {
         let session = &receipt["session"];
         if receipt["admitted"] != true
             || !receipt["outcome"]
@@ -147,7 +179,9 @@ impl WorkerSession {
             || session["session_id"].as_str() != Some(self.options.session_id())
             || session["namespace"].as_str() != Some(self.client.namespace.as_str())
             || session["lease_owner"].as_str() != Some(self.worker_id.as_str())
-            || session["status"].as_str() != Some(status)
+            || !session["status"]
+                .as_str()
+                .is_some_and(|status| statuses.contains(&status))
         {
             return Err(invalid(
                 "Server did not acknowledge this session, namespace, holder and lifecycle outcome",
@@ -157,7 +191,7 @@ impl WorkerSession {
     }
 
     fn accept(&self, receipt: &Value, outcomes: &[&str]) -> Result<()> {
-        self.validate_receipt(receipt, outcomes, "active")?;
+        self.validate_receipt(receipt, outcomes, &["active"])?;
         self.track(&receipt["session"])?;
         Ok(())
     }
@@ -176,14 +210,15 @@ impl WorkerSession {
     }
 
     pub(super) async fn wait_until_unavailable(&self) {
-        while self.active() {
+        while self.usable() {
             let delay = self
                 .state
                 .lock()
                 .ok()
                 .and_then(|state| state.expires)
-                .map(|expires| expires.saturating_duration_since(Instant::now()))
-                .unwrap_or_default()
+                .map_or(Duration::MAX, |expires| {
+                    expires.saturating_duration_since(Instant::now())
+                })
                 .min(Duration::from_millis(100));
             tokio::time::sleep(delay).await;
         }
@@ -221,6 +256,7 @@ impl WorkerSession {
             receipt["namespace"] = json!(self.client.namespace);
         }
         state.close_receipt = None;
+        state.closed_here = false;
         Ok(())
     }
 }
@@ -261,8 +297,6 @@ pub(super) struct SessionActivityTask {
     #[serde(default)]
     pub(super) worker_session: Option<Value>,
     #[serde(skip)]
-    pub(super) hydration_claim: Option<crate::activity_hydration::HydrationClaim>,
-    #[serde(skip)]
     pub(super) activity_lease: Option<Arc<crate::activity_lease::authority::Lease>>,
     #[serde(skip)]
     pub(super) heartbeat_resume: crate::activity_checkpoint::HeartbeatResume,
@@ -278,7 +312,6 @@ pub(super) struct SessionActivityTask {
 
 pub(super) struct ActivityInvocation {
     pub(super) worker_session: Option<WorkerSession>,
-    pub(super) hydration_claim: Option<crate::activity_hydration::HydrationClaim>,
     pub(super) retry_info: crate::ActivityRetryInfo,
     pub(super) heartbeat_resume: crate::activity_checkpoint::HeartbeatResume,
 }
@@ -288,7 +321,6 @@ impl ActivityInvocation {
     pub(super) fn unknown(attempt_number: u64) -> Self {
         Self {
             worker_session: None,
-            hydration_claim: None,
             retry_info: crate::ActivityRetryInfo::new(attempt_number, None),
             heartbeat_resume: Default::default(),
         }
@@ -299,7 +331,6 @@ impl SessionActivityTask {
     pub(super) fn invocation(&self, worker_session: Option<WorkerSession>) -> ActivityInvocation {
         ActivityInvocation {
             worker_session,
-            hydration_claim: self.hydration_claim.clone(),
             retry_info: crate::ActivityRetryInfo::new(
                 self.task.attempt_number,
                 self.retry_policy.clone(),
@@ -341,7 +372,7 @@ impl crate::Worker {
     /// Opt in to remote activity sessions. Sticky execution stays unsupported.
     pub fn worker_sessions(mut self, enabled: bool) -> Self {
         self.client.worker_sessions_enabled = enabled;
-        self.session_registration_confirmed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        self.registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
         self
     }
 
@@ -412,9 +443,7 @@ impl crate::Worker {
 
     pub(super) fn require_session_registration(&self) -> Result<()> {
         if !self.client.worker_sessions_enabled
-            || !self
-                .session_registration_confirmed
-                .load(std::sync::atomic::Ordering::SeqCst)
+            || !self.registered.load(std::sync::atomic::Ordering::SeqCst)
         {
             return Err(invalid(
                 "register a session-capable worker before acquiring session handles or tasks",
@@ -510,9 +539,10 @@ pub(super) fn settle_activity_heartbeat(
 
 /// Routing and lifetime options for one worker-held session.
 ///
-/// A holder replacement must rebuild its local resources. TTL expiry and explicit
-/// close are terminal for the session identity, even when lease reacquisition is
-/// enabled. Options do not create a session until sent to Server.
+/// When a worker stops, the next worker takes over its sessions, and has to rebuild
+/// what the session holds locally. A session ends for good when its TTL is over or
+/// when your code closes it, whatever `allow_reacquire_after_failure` says. Options
+/// don't create a session until the worker sends them to the Server.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerSessionOptions {
     session_id: String,
@@ -724,7 +754,8 @@ impl Client {
         .await
     }
 
-    /// Close one holder's session. A closed identity cannot be reacquired.
+    /// Close one holder's session. No worker can take it over then, unless the
+    /// `reason` is `worker_shutdown`, which a worker gives when it stops.
     pub async fn close_worker_session(
         &self,
         worker_id: &str,
@@ -778,62 +809,6 @@ impl crate::ParallelCall {
         self.worker_session = Some(options);
         self
     }
-}
-
-pub(super) fn recorded_session(
-    events: &[&HistoryEvent],
-    sequence: u64,
-) -> Result<crate::RecordedSnapshotValue<Option<Value>>> {
-    let mut original = None;
-    for event in events {
-        for source in [Some(&event.payload), event.payload.get("activity")]
-            .into_iter()
-            .flatten()
-        {
-            let Some(value) = source.get("worker_session") else {
-                continue;
-            };
-            let session = if value.is_null() {
-                None
-            } else {
-                let mut value = value.clone();
-                if let Some(object) = value.as_object_mut() {
-                    for field in ["lease_seconds", "ttl_seconds", "max_concurrent_activities"] {
-                        if object.get(field).is_some_and(Value::is_null) {
-                            object.remove(field);
-                        }
-                    }
-                }
-                let options = serde_json::from_value::<WorkerSessionOptions>(value)
-                    .and_then(|options| options.to_wire().map_err(serde::de::Error::custom))
-                    .map_err(|error| {
-                        crate::invalid_recorded_history(
-                            "worker_session_invalid",
-                            sequence,
-                            "valid worker-session routing",
-                            &error.to_string(),
-                            "recorded worker-session metadata is invalid",
-                        )
-                    })?;
-                Some(options)
-            };
-            if original.as_ref().is_some_and(|old| old != &session) {
-                return Err(crate::invalid_recorded_history(
-                    "worker_session_conflict",
-                    sequence,
-                    "one worker-session identity",
-                    "conflicting session options",
-                    "activity history changes worker-session routing at one command boundary",
-                ));
-            }
-            original = Some(session);
-        }
-    }
-    // `original` is None only when no event recorded the field at all.
-    Ok(original.map_or(
-        crate::RecordedSnapshotValue::Unknown,
-        crate::RecordedSnapshotValue::Known,
-    ))
 }
 
 #[cfg(test)]

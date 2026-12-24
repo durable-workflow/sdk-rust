@@ -26,9 +26,7 @@ where
     Fut: Future<Output = Result<Value>> + Send + 'static,
 {
     let client = Client::new("http://127.0.0.1:9").unwrap();
-    let mut env = WorkflowEnvironment::from_worker(
-        Worker::new(client, "test").cooperative_cancellation(true),
-    );
+    let mut env = WorkflowEnvironment::from_worker(Worker::new(client, "test"));
     env.register_workflow("steps", move |ctx, _| body(ctx));
     for name in ["charge", "ship", "refund"] {
         env.register_activity(name, move |_, _| async move {
@@ -55,9 +53,14 @@ fn start() -> durable_workflow::jiff::Timestamp {
 }
 
 fn race(ctx: &WorkflowContext) -> impl Future<Output = Result<durable_workflow::SelectionResult>> {
+    let signals = ctx.clone();
+    let approved =
+        ParallelOperation::condition(ConditionWaitOptions::new("approved", "v1"), move || {
+            Ok(!signals.signals("approve")?.is_empty())
+        });
     ctx.select_keyed(vec![
         ("late", ParallelOperation::timer(HOUR)),
-        ("approved", ParallelOperation::signal("approve")),
+        ("approved", approved),
     ])
 }
 
@@ -191,15 +194,15 @@ async fn the_loser_of_a_race_can_be_awaited() {
         let won = ctx
             .select_keyed(vec![
                 ("paid", ParallelOperation::activity("charge", json!([]))),
-                ("shipped", ParallelOperation::activity("ship", json!([]))),
+                ("late", ParallelOperation::timer(MINUTE)),
             ])
             .await?;
         let other = won
-            .handle(&SelectionKey::Name("shipped".into()))
+            .handle(&SelectionKey::Name("late".into()))
             .unwrap()
             .await_result()
             .await?;
-        assert_eq!(other, ParallelResult::Activity(json!("ship done")));
+        assert_eq!(other, ParallelResult::Timer);
         Ok(json!(won.key))
     });
     assert_eq!(run(&mut env).await.unwrap(), json!("paid"));
@@ -437,22 +440,6 @@ async fn a_test_that_cannot_go_on_says_what_the_workflow_waits_for() {
 }
 
 #[tokio::test]
-async fn cancelling_needs_a_cooperative_worker() {
-    let mut env = WorkflowEnvironment::new().unwrap();
-    env.register_workflow("wait", |ctx, _| async move {
-        ctx.sleep(HOUR).await?;
-        Ok(json!(null))
-    });
-    env.cancel("stop");
-    assert!(matches!(
-        env.run_workflow("wait", ()).await,
-        Err(Error::Testing(
-            TestingError::CooperativeCancellationRequired
-        ))
-    ));
-}
-
-#[tokio::test]
 async fn a_group_follows_its_failure_policy() {
     let worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "test")
         .parallel_group_policies([
@@ -544,4 +531,144 @@ async fn steps_keep_their_cancellation_policies() {
     });
     env.mock_child_workflow("kid", |_| async { Ok(Value::Null) });
     assert_eq!(run(&mut env).await.unwrap(), Value::Null);
+}
+
+/// An activity that fails `failures` times, and then the run's time in seconds.
+async fn retried(
+    failures: usize,
+    options: ActivityOptions,
+    race: Option<Duration>,
+) -> durable_workflow::Result<Value> {
+    let mut env = env(move |ctx| {
+        let options = options.clone();
+        async move {
+            let started = ctx.replay_now()?;
+            let key = match race {
+                Some(limit) => {
+                    let charge =
+                        ParallelOperation::activity_with_options("charge", options, json!([]));
+                    let limit = ParallelOperation::timer(limit);
+                    let won = ctx.select_keyed(vec![("charge", charge), ("limit", limit)]);
+                    json!(won.await?.key)
+                }
+                None => {
+                    ctx.activity_with_options("charge", options, json!([]))
+                        .await?;
+                    json!("charge")
+                }
+            };
+            Ok(json!([key, seconds(&ctx, started)?]))
+        }
+    });
+    let calls = Arc::new(Mutex::new(0));
+    env.mock_activity("charge", move |_, _| {
+        let mut calls = calls.lock().unwrap();
+        *calls += 1;
+        let fails = *calls <= failures;
+        async move {
+            if fails {
+                return Err(ActivityError::new("Busy", "try later").into());
+            }
+            Ok(json!("done"))
+        }
+    });
+    run(&mut env).await
+}
+
+#[tokio::test]
+async fn an_activity_without_a_policy_is_retried_like_on_a_server() {
+    let plain = ActivityOptions::new;
+    let policy = |policy| plain().retry_policy(policy);
+    for (failures, options, race, expected) in [
+        (2, plain(), None, json!(["charge", 3])),
+        (
+            9,
+            plain(),
+            None,
+            json!(["charge", 1 + 2 + 4 + 8 + 16 + 32 + 64 + 100 + 100]),
+        ),
+        (200, plain(), Some(HOUR), json!(["limit", 3600])),
+        (
+            2,
+            policy(ActivityRetryPolicy::new(3)),
+            None,
+            json!(["charge", 3]),
+        ),
+        (
+            3,
+            policy(ActivityRetryPolicy::unlimited().backoff_intervals([MINUTE])),
+            None,
+            json!(["charge", 180]),
+        ),
+        (
+            3,
+            policy(ActivityRetryPolicy::new(4).backoff_intervals([])),
+            None,
+            json!(["charge", 0]),
+        ),
+    ] {
+        assert_eq!(retried(failures, options, race).await.unwrap(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_activity_that_only_fails_ends_the_test() {
+    let error = retried(usize::MAX, ActivityOptions::new(), None)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(&error, Error::Testing(TestingError::ActivityKeepsFailing { activity, failures: 100, message })
+            if activity == "charge" && message.contains("try later")),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn a_race_that_the_server_refuses_fails_the_test() {
+    type Member = fn() -> ParallelOperation;
+    let timer: Member = || ParallelOperation::timer(HOUR);
+    let signal: Member = || ParallelOperation::signal("approve");
+    let charge: Member = || ParallelOperation::activity("charge", json!([]));
+    let child: Member = || {
+        ParallelOperation::child_workflow("invoice", ChildWorkflowOptions::new("test"), json!([]))
+    };
+    let children: Member = || {
+        ParallelOperation::group(vec![ParallelOperation::child_workflow(
+            "invoice",
+            ChildWorkflowOptions::new("test"),
+            json!([]),
+        )])
+    };
+    let charges: Member =
+        || ParallelOperation::group(vec![ParallelOperation::activity("charge", json!([]))]);
+    for (members, refused) in [
+        (
+            [signal, timer],
+            Some("the signal \"approve\" and a timer of 3600 s"),
+        ),
+        (
+            [charge, charge],
+            Some("the activity \"charge\" and the activity \"charge\""),
+        ),
+        (
+            [timer, charges],
+            Some("a timer of 3600 s and a group with the activity \"charge\""),
+        ),
+        ([timer, charge], None),
+        ([child, signal], None),
+        ([children, timer], None),
+    ] {
+        let mut env = env(move |ctx| async move {
+            ctx.select(members.map(|member| member()).into()).await?;
+            Ok(Value::Null)
+        });
+        env.mock_child_workflow("invoice", |_| async { Ok(json!("sent")) });
+        match (run(&mut env).await, refused) {
+            (Ok(_), None) => {}
+            (Err(Error::Testing(TestingError::UnsupportedRace(names))), Some(expected)) => {
+                assert_eq!(names, expected);
+            }
+            (other, _) => panic!("{refused:?}: {other:?}"),
+        }
+    }
 }

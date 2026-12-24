@@ -443,7 +443,7 @@ fn golden_map() -> AvroValue {
 fn worker_call() -> ActivityCall {
     let ctx = WorkflowContext {
         state: Arc::new(Mutex::new(
-            WorkflowState::new(Vec::new(), "orders".into(), DEFAULT_CODEC.into(), None).unwrap(),
+            WorkflowState::new(Vec::new(), "orders".into(), DEFAULT_CODEC.into()).unwrap(),
         )),
         cancellation_scope_id: "root".into(),
     };
@@ -479,7 +479,6 @@ async fn managed_worker_reports_the_fault_on_the_fenced_failure_route() {
             3,
             Some("run-selected-timeout"),
             decision,
-            false,
             None,
         )
         .await

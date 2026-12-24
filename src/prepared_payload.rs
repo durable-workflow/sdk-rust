@@ -240,7 +240,6 @@ impl Client {
             },
             input: self.encode_client_payload(&input, Boundary::WorkflowInput)?,
         };
-        self.require_signal_with_start().await?;
         self.prepare_command_references(&mut command, &path).await?;
         Ok(command)
     }
@@ -288,7 +287,6 @@ impl Client {
         if let Operation::SignalWithStart { signal_input, .. } = &command.operation {
             self.verify_prepared_input(signal_input, Boundary::SignalInput)
                 .await?;
-            self.require_signal_with_start().await?;
         }
         let receipt = self
             .send_payload_command(
@@ -304,6 +302,14 @@ impl Client {
             })?;
         self.assert_protected_response_namespace(receipt.get("namespace"))?;
         if matches!(command.operation, Operation::Update { .. }) {
+            self.assert_protected_answer_for(
+                &receipt,
+                &[
+                    ("workflow_id", Some(&command.workflow_id)),
+                    ("run_id", command.run_id.as_deref()),
+                    ("update_name", Some(&command.name)),
+                ],
+            )?;
             self.assert_protected_result_receipt(
                 &receipt,
                 receipt.get("update_status").and_then(Value::as_str) == Some("completed"),

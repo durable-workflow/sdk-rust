@@ -18,10 +18,6 @@ impl Registration {
         namespace: &str,
         queue: &str,
     ) -> Result<Option<Self>> {
-        let descriptor = &receipt["server_capabilities"][CAPABILITY];
-        if descriptor["supported"] != true || descriptor["version"] != 1 {
-            return Ok(None);
-        }
         let token = receipt["registration_token"].as_str().filter(|token| {
             token.len() == 32
                 && token

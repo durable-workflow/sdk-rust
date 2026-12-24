@@ -1,85 +1,16 @@
-//! A selection that is decided when it begins (.github#942).
+//! A selection that is decided when it begins (.github#942), and what becomes
+//! of the conditions of a member that loses.
 //!
 //! If a member already has its result, it wins at once, the first one in the
-//! list, and the selection starts nothing: a condition that holds, or a signal
-//! that has arrived. Opened, its wait would miss the signal, because the
-//! Server only wakes a run for a later one.
+//! list, and the selection starts nothing else: a signal that has arrived, a
+//! condition that is true or has no time to wait, or a group of such
+//! conditions. The workflow awaits this member alone. In history it's a step of
+//! its own, without the selection, and replay finds the winner by it.
 //!
-//! The worker records the winner as a side effect that only this module writes
-//! and reads. Without it, replay couldn't tell such a selection from the next
-//! one, and a predicate that reads a later signal could name another winner.
-//!
-//! Releases up to 6.11.1 opened every member in any case. A selection that was
-//! recorded that way replays as it was recorded.
+//! The end of a selection ends the waits of its losing conditions. Awaiting
+//! such a handle waits for the condition anew.
 
 use super::*;
-
-/// The key that marks the recorded side effect. Its value is the member's index.
-const WINNER: &str = "durable_workflow.selection_winner";
-/// The ID of the signal that won.
-const SIGNAL: &str = "signal_id";
-
-/// What the recorded side effect says about a selection.
-struct Record {
-    index: usize,
-    signal: Option<String>,
-}
-
-impl Record {
-    fn read(value: &AvroValue) -> Option<Self> {
-        let AvroValue::Map(entries) = value else {
-            return None;
-        };
-        let Some(AvroValue::Long(index)) = entries.get(WINNER) else {
-            return None;
-        };
-        Some(Self {
-            index: usize::try_from(*index).ok()?,
-            signal: match entries.get(SIGNAL) {
-                Some(AvroValue::String(id)) => Some(id.clone()),
-                _ => None,
-            },
-        })
-    }
-
-    fn value(&self) -> AvroValue {
-        let index = i64::try_from(self.index).unwrap_or(i64::MAX);
-        let mut entries = BTreeMap::from([(WINNER.to_owned(), AvroValue::Long(index))]);
-        if let Some(id) = &self.signal {
-            entries.insert(SIGNAL.to_owned(), AvroValue::String(id.clone()));
-        }
-        AvroValue::Map(entries)
-    }
-
-    fn at_cursor(state: &WorkflowState) -> Option<(u64, Self)> {
-        match state.recorded_commands.get(state.command_cursor)? {
-            RecordedCommand::SideEffect { sequence, value } => {
-                Self::read(value).map(|record| (*sequence, record))
-            }
-            _ => None,
-        }
-    }
-}
-
-/// Whether a recorded side effect belongs to a selection, not to the workflow.
-pub(super) fn is_record(value: &AvroValue) -> bool {
-    Record::read(value).is_some()
-}
-
-/// The sequence of the next step, if it records a decided selection.
-pub(super) fn recorded_sequence(state: &WorkflowState) -> Option<u64> {
-    Record::at_cursor(state).map(|(sequence, _)| sequence)
-}
-
-/// How a new selection begins.
-pub(super) enum Start {
-    /// No member is decided, so all of them start.
-    Open,
-    /// A signal of the selection has arrived, and the Server delivers it in the
-    /// next workflow task. Until then nothing starts.
-    Wait,
-    Decided(Box<SelectionResult>),
-}
 
 /// A member of a decided selection.
 enum Member {
@@ -171,7 +102,7 @@ fn again(error: &Error) -> Option<Error> {
     }
 }
 
-fn cancelled(handle: &DurableOperationHandle) -> Error {
+pub(super) fn cancelled(handle: &DurableOperationHandle) -> Error {
     Error::DurableOperationCancelled(DurableOperationCancelled {
         selection_group_id: handle.selection_group_id.clone(),
         member_key: handle.key.clone(),
@@ -181,13 +112,25 @@ fn cancelled(handle: &DurableOperationHandle) -> Error {
     })
 }
 
-/// Whether the leaf is a condition that holds. An invalid or failing one is
+/// Whether the leaf is a condition that is decided. An invalid or failing one is
 /// reported by its own wait.
-fn holds(leaf: &ParallelDescriptor) -> bool {
+fn is_decided(ctx: &WorkflowContext, leaf: &ParallelDescriptor) -> bool {
     match &leaf.operation {
         ParallelOperation::Condition { options, predicate } => {
-            let _clock = replay_clock::Guard::unavailable();
-            options.validate().is_ok() && predicate().unwrap_or(false)
+            options.validate().is_ok_and(|options| {
+                options.timeout_seconds == Some(0)
+                    || applied_messages::evaluate(ctx, predicate.as_ref(), true).unwrap_or(false)
+            })
+        }
+        _ => false,
+    }
+}
+
+/// Whether the next recorded step is this lone condition.
+fn is_recorded(leaf: &ParallelDescriptor, key: Option<&str>, identity: &str) -> bool {
+    match &leaf.operation {
+        ParallelOperation::Condition { options, .. } => {
+            key == Some(options.condition_key.as_str()) && identity == options.predicate_identity
         }
         _ => false,
     }
@@ -216,140 +159,127 @@ fn authored(
     }
 }
 
+/// The recorded step that a lone member's delivery of a cancellation covers.
+fn uncovered(command: &RecordedCommand) -> &RecordedCommand {
+    match command {
+        RecordedCommand::CancellationBoundary {
+            original: Some(original),
+            ..
+        } => original,
+        command => command,
+    }
+}
+
 impl SelectCall {
-    /// The result of a selection that history records as decided when it began.
-    pub(super) fn recorded_decision(
+    /// The winner that history shows for a selection that was decided when it
+    /// began, or `None` if its members started.
+    pub(super) fn recorded_member(
         &self,
-        descriptors: &mut Vec<ParallelDescriptor>,
+        descriptors: &[ParallelDescriptor],
         members: &[SelectionMemberPlan],
-    ) -> Result<Option<SelectionResult>> {
-        let mut state = self
+    ) -> Result<Option<usize>> {
+        let state = self
             .ctx
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let Some((sequence, record)) = Record::at_cursor(&state) else {
+        let Some(next) = state.recorded_commands.get(state.command_cursor) else {
             return Ok(None);
         };
-        let changed = || {
-            invalid_recorded_history(
-                "selection_member_shape_mismatch",
-                sequence,
-                "winner member matching current workflow code",
-                &format!("member {}", record.index),
-                "recorded selection winner differs from the authored member identity",
-            )
+        let named = |wanted: &str| {
+            members.iter().position(|member| {
+                matches!(&leaves(descriptors, member)[0].operation,
+                    ParallelOperation::Signal(name) if member.kind == "signal" && name == wanted)
+            })
         };
-        let member = members.get(record.index).ok_or_else(changed)?;
-        let leaves = leaves(descriptors, member);
-        let signal = match (&leaves[0].operation, &record.signal) {
-            (ParallelOperation::Signal(name), Some(id)) if member.kind == "signal" => {
-                let signal = state.untaken_signal(name, id)?.ok_or_else(changed)?;
-                state.take_early_signal(name, &signal.arguments)?;
-                Some(signal)
+        let (key, identity, size) = match uncovered(next) {
+            RecordedCommand::SideEffect { value, .. } => {
+                let name =
+                    applied_messages::taken_id(value).and_then(|id| state.received_signal_name(id));
+                return Ok(name.and_then(named));
             }
-            (_, None)
-                if leaves
-                    .iter()
-                    .all(|leaf| matches!(leaf.operation, ParallelOperation::Condition { .. })) =>
-            {
-                None
+            RecordedCommand::SignalWait {
+                signal_name,
+                parallel_group_path: None,
+                ..
+            } => return Ok(named(signal_name)),
+            RecordedCommand::ConditionWait {
+                condition_key,
+                predicate_identity,
+                parallel_group_path,
+                ..
+            } => {
+                let size = match parallel_group_path.as_deref().and_then(<[_]>::first) {
+                    None => None,
+                    Some(group) if group.parallel_group_mode.is_none() => {
+                        Some(group.parallel_group_size)
+                    }
+                    Some(_) => return Ok(None),
+                };
+                (condition_key.clone(), predicate_identity.clone(), size)
             }
-            _ => return Err(changed()),
+            _ => return Ok(None),
         };
-        state.command_cursor += 1;
         drop(state);
-        self.decided(record.index, signal, descriptors, members)
-            .map(Some)
+        let mut recorded = members.iter().filter(|member| {
+            let group = (member.kind == "group").then_some(member.size);
+            size == group && is_recorded(&leaves(descriptors, member)[0], key.as_deref(), &identity)
+        });
+        let first = recorded.next();
+        // Two conditions can look alike. The one that won was true.
+        let decided = first.into_iter().chain(recorded).find(|member| {
+            leaves(descriptors, member)
+                .iter()
+                .all(|leaf| is_decided(&self.ctx, leaf))
+        });
+        Ok(decided.or(first).map(|member| member.index))
     }
 
     /// Look at a new selection's members before any of them starts.
-    pub(super) fn start(
+    pub(super) fn newly_decided_member(
         &self,
-        descriptors: &mut Vec<ParallelDescriptor>,
+        descriptors: &[ParallelDescriptor],
         members: &[SelectionMemberPlan],
-    ) -> Result<Start> {
-        let mut arriving = false;
-        for (index, member) in members.iter().enumerate() {
+    ) -> Result<Option<usize>> {
+        // A query sees the run as its last task left it.
+        if replay_clock::observation_mode(&self.ctx) == Some(true) {
+            return Ok(None);
+        }
+        for member in members {
             let leaves = leaves(descriptors, member);
-            let signal = match &leaves[0].operation {
+            let decided = match &leaves[0].operation {
                 ParallelOperation::Signal(name) if member.kind == "signal" => {
                     let state = self
                         .ctx
                         .state
                         .lock()
                         .map_err(|_| Error::WorkflowStatePoisoned)?;
-                    let signal = state.early_signal(name)?;
-                    arriving |= signal.is_none() && state.awaits_signal_delivery(name);
-                    if signal.is_none() {
-                        continue;
-                    }
-                    signal
+                    state.early_signal(name)?.is_some() || state.has_waiting_signal(name)
                 }
-                _ if leaves.iter().all(holds) => None,
-                _ => continue,
+                _ => leaves.iter().all(|leaf| is_decided(&self.ctx, leaf)),
             };
-            let mut state = self
-                .ctx
-                .state
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?;
-            // A query sees the run as its last task left it.
-            if replay_clock::observation_mode(&self.ctx) == Some(true) {
-                return Ok(Start::Wait);
+            if decided {
+                return Ok(Some(member.index));
             }
-            state.reject_unrecorded_probe_side_effect()?;
-            let record = Record {
-                index,
-                signal: signal.as_ref().map(|signal| signal.id.clone()),
-            };
-            let result = encode_typed_envelope(&record.value(), &state.payload_codec)?;
-            state
-                .commands
-                .push(json!({"type": "record_side_effect", "result": result}));
-            if let (Some(signal), ParallelOperation::Signal(name)) = (&signal, &leaves[0].operation)
-            {
-                state.take_early_signal(name, &signal.arguments)?;
-            }
-            drop(state);
-            return self
-                .decided(index, signal, descriptors, members)
-                .map(|result| Start::Decided(Box::new(result)));
         }
-        Ok(if arriving { Start::Wait } else { Start::Open })
+        Ok(None)
     }
 
-    fn decided(
+    /// The handles of a selection whose member `index` won when it began.
+    pub(super) fn unstarted_handles(
         &self,
-        index: usize,
-        signal: Option<early_signal::EarlySignal>,
-        descriptors: &mut Vec<ParallelDescriptor>,
+        descriptors: Vec<ParallelDescriptor>,
         members: &[SelectionMemberPlan],
-    ) -> Result<SelectionResult> {
+    ) -> Vec<DurableOperationHandle> {
         let group_id = format!(
             "select-calls:{}:{}",
             members[0].base_sequence,
             descriptors.len()
         );
-        let conditions = descriptors
-            .iter()
-            .filter(|leaf| matches!(leaf.operation, ParallelOperation::Condition { .. }))
-            .count() as u64;
-        parallel_conditions::take_occurrences(&self.ctx, conditions)?;
-        let value = match signal {
-            Some(signal) => ParallelAvroResult::Signal(signal.arguments.values),
-            None => parallel_results_for_shape(
-                &members[index].shape,
-                &mut std::iter::repeat_with(|| {
-                    ParallelAvroResult::Condition(ConditionWaitResult::Satisfied)
-                }),
-            ),
-        }
-        .into_json_result()?;
-        let mut operations = std::mem::take(descriptors)
+        let mut operations = descriptors
             .into_iter()
             .map(|descriptor| descriptor.operation);
-        let handles = members
+        members
             .iter()
             .map(|member| {
                 let operation = authored(&member.shape, &mut operations);
@@ -363,24 +293,147 @@ impl SelectCall {
                     size: member.size,
                     selection_group_id: group_id.clone(),
                     shape: member.shape.clone(),
-                    unstarted: Some(UnstartedMember::new(if member.index == index {
-                        Member::Succeeded(value.clone())
-                    } else {
-                        Member::Unstarted(Box::new(operation))
-                    })),
+                    unstarted: Some(UnstartedMember::new(Member::Unstarted(Box::new(operation)))),
+                    lost: None,
                 }
             })
-            .collect::<Vec<_>>();
-        let winner = handles[index].clone();
-        Ok(SelectionResult {
-            key: winner.key.clone(),
+            .collect()
+    }
+
+    /// Delete this in the first release after the one for Server 3.77.0: the
+    /// result of a selection whose winner SDK 6.16.0 recorded as a side effect.
+    pub(super) fn earlier_decision(
+        &self,
+        descriptors: &[ParallelDescriptor],
+        members: &[SelectionMemberPlan],
+    ) -> Result<Option<(usize, UnstartedMember)>> {
+        let mut state = self
+            .ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let Some(RecordedCommand::SideEffect { sequence, value }) =
+            state.recorded_commands.get(state.command_cursor)
+        else {
+            return Ok(None);
+        };
+        let Some((index, signal)) = earlier_histories::recorded_winner(value) else {
+            return Ok(None);
+        };
+        let sequence = *sequence;
+        let changed = || {
+            invalid_recorded_history(
+                "selection_member_shape_mismatch",
+                sequence,
+                "winner member matching current workflow code",
+                &format!("member {index}"),
+                "recorded selection winner differs from the authored member identity",
+            )
+        };
+        let member = members.get(index).ok_or_else(changed)?;
+        let leaves = leaves(descriptors, member);
+        let value = match (&leaves[0].operation, &signal) {
+            (ParallelOperation::Signal(name), Some(id)) if member.kind == "signal" => {
+                let signal = state.untaken_signal(name, id)?.ok_or_else(changed)?;
+                state.take_early_signal(name, &signal.arguments)?;
+                ParallelAvroResult::Signal(signal.arguments.values)
+            }
+            (_, None)
+                if leaves
+                    .iter()
+                    .all(|leaf| matches!(leaf.operation, ParallelOperation::Condition { .. })) =>
+            {
+                parallel_results_for_shape(
+                    &member.shape,
+                    &mut std::iter::repeat_with(|| {
+                        ParallelAvroResult::Condition(ConditionWaitResult::Satisfied)
+                    }),
+                )
+            }
+            _ => return Err(changed()),
+        };
+        state.command_cursor += 1;
+        state.condition_calls += descriptors
+            .iter()
+            .filter(|leaf| matches!(leaf.operation, ParallelOperation::Condition { .. }))
+            .count() as u64;
+        Ok(Some((
             index,
-            kind: winner.kind.clone(),
-            identity: winner.identity.clone(),
-            value: Some(value),
-            failure: None,
-            winner,
-            handles,
+            UnstartedMember::new(Member::Succeeded(value.into_json_result()?)),
+        )))
+    }
+}
+
+/// The conditions of a member that lost its selection, by their sequence.
+#[derive(Clone)]
+pub(super) struct LostConditions {
+    lost: Arc<Mutex<Lost>>,
+    count: usize,
+}
+
+struct Lost {
+    waits: BTreeMap<u64, (ConditionWaitCall, Option<ConditionWaitResult>)>,
+    cancelled: bool,
+}
+
+impl LostConditions {
+    pub(super) fn new(waits: Vec<(u64, ConditionWaitCall)>) -> Option<Self> {
+        if waits.is_empty() {
+            return None;
+        }
+        let count = waits.len();
+        let waits = waits
+            .into_iter()
+            .map(|(sequence, call)| (sequence, (call, None)))
+            .collect();
+        Some(Self {
+            lost: Arc::new(Mutex::new(Lost {
+                waits,
+                cancelled: false,
+            })),
+            count,
         })
+    }
+
+    /// The number of conditions.
+    pub(super) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(super) fn cancel(&self) -> Result<()> {
+        self.lost
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .cancelled = true;
+        Ok(())
+    }
+
+    /// Wait for the conditions anew. `None` once they are cancelled.
+    pub(super) fn poll(
+        &self,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<Option<BTreeMap<u64, ConditionWaitResult>>>> {
+        let mut lost = self.lost.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        if lost.cancelled {
+            return Poll::Ready(Ok(None));
+        }
+        let mut waiting = false;
+        for (call, result) in lost.waits.values_mut() {
+            if result.is_none() {
+                match Pin::new(call).poll(cx) {
+                    Poll::Ready(outcome) => *result = Some(outcome?),
+                    Poll::Pending => waiting = true,
+                }
+            }
+        }
+        if waiting {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(Some(
+            lost.waits
+                .iter()
+                .filter_map(|(sequence, (_, result))| Some((*sequence, (*result)?)))
+                .collect(),
+        )))
     }
 }

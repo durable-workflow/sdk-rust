@@ -14,7 +14,7 @@ use std::{
     time::Duration,
 };
 
-async fn check_typed_failures(local: bool, cooperative: bool) {
+async fn check_typed_failures(local: bool) {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1"),
@@ -33,8 +33,7 @@ async fn check_typed_failures(local: bool, cooperative: bool) {
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-worker"))
         .poll_timeout(Duration::from_millis(10))
-        .local_activities(local)
-        .cooperative_cancellation(cooperative);
+        .local_activities(local);
     worker.register_activity("typed.failure", {
         let calls = calls.clone();
         move |_, arguments| {
@@ -122,7 +121,7 @@ async fn check_typed_failures(local: bool, cooperative: bool) {
             {"type":"PaymentDeclined", "message":"card declined", "non_retryable":false, "attempt":3},
             {"type":"PaymentDeclined", "message":"card declined", "non_retryable":true, "attempt":1},
         ]),
-        "local={local}, cooperative={cooperative}"
+        "local={local}"
     );
     assert_eq!(
         calls
@@ -131,23 +130,17 @@ async fn check_typed_failures(local: bool, cooperative: bool) {
             .collect::<Vec<_>>(),
         [1, 3, 1]
     );
-    println!("typed failure retry policy passed: local={local}, cooperative={cooperative}");
+    println!("typed failure retry policy passed: local={local}");
 }
 
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn remote_activity_types_and_non_retryable_markers_control_retries() {
-    check_typed_failures(false, false).await;
-}
-
-#[tokio::test]
-#[ignore = "requires isolated published Server"]
-async fn cooperative_activity_types_and_non_retryable_markers_control_retries() {
-    check_typed_failures(false, true).await;
+    check_typed_failures(false).await;
 }
 
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn local_activity_types_and_non_retryable_markers_control_retries() {
-    check_typed_failures(true, false).await;
+    check_typed_failures(true).await;
 }

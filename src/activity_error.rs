@@ -1,3 +1,5 @@
+#[cfg(feature = "payload-protection")]
+use crate::payload_protection::ProtectionError;
 use crate::{ActivityFailureCause, AvroValue, Error, Result, Value, DEFAULT_CODEC};
 use std::error::Error as StdError;
 
@@ -91,6 +93,11 @@ impl ActivityError {
         match error {
             Error::ActivityNotRegistered(_) => {
                 Self::new("ActivityNotRegistered", error.to_string()).non_retryable(true)
+            }
+            // Another attempt would meet the same refusal.
+            #[cfg(feature = "payload-protection")]
+            Error::PayloadProtection(ProtectionError::BoundaryUnsupported) => {
+                Self::new(fallback_type, error.to_string()).non_retryable(true)
             }
             Error::Codec(_)
             | Error::HandlerType { .. }
@@ -226,6 +233,12 @@ impl<'error> ActivityFailureReport<'error> {
         }
         Ok(failure)
     }
+}
+
+/// Whether the report of `error` has details of the application.
+#[cfg(feature = "payload-protection")]
+pub(crate) fn has_details(error: &Error) -> bool {
+    classified_failure(error, "").is_some_and(|report| report.details.is_some())
 }
 
 fn classified_failure<'error>(

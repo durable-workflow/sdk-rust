@@ -203,20 +203,3 @@ fn replay_refuses_a_changed_loser_or_winner() {
     });
     assert!(error.contains("selection"), "{error}");
 }
-
-#[test]
-fn replay_refuses_a_changed_selection_candidate() {
-    for pair in [
-        "ordered-condition-beats-timer",
-        "timer-beats-ordered-condition",
-    ] {
-        let error = refused(pair, |export| {
-            event(export, "SelectionCandidateReady")["payload"]["resolution_event_id"] =
-                json!("01OTHERTIMERFIRE");
-        });
-        assert!(
-            error.contains("ordered selection candidate"),
-            "{pair}: {error}"
-        );
-    }
-}

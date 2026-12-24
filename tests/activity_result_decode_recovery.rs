@@ -12,6 +12,8 @@
 //! `payload_type_mismatch` and the integer history sequence of the recorded
 //! result, and the run must stay waiting. A compatible replacement then
 //! processes the redelivered task and completes the original run.
+mod server_fields;
+
 use durable_workflow::{json, Client, Value, Worker, WorkflowContext};
 use sha2::{Digest, Sha256};
 use std::{
@@ -96,7 +98,11 @@ impl Native {
     fn route(&mut self, path: &str, request: Value) -> (u16, Value) {
         self.requests.push((path.to_string(), request.clone()));
         if path.ends_with("/cluster/info") {
-            return (200, json!({}));
+            return (200, json!({"version": "3.77.0"}));
+        }
+        if path == "/api/worker/register" {
+            let worker = &request["worker_id"];
+            return (200, json!({"worker_id": worker, "registered": true}));
         }
         if path == "/api/worker/workflow-tasks/poll" {
             let worker = request["worker_id"]
@@ -129,9 +135,10 @@ impl Native {
             );
         }
         if path == "/api/worker/activity-tasks/poll" {
-            let Some(task) = self.activity_task.take() else {
+            let Some(mut task) = self.activity_task.take() else {
                 return (200, json!({"task": null}));
             };
+            task["lease_owner"] = request["worker_id"].clone();
             self.append(
                 "ActivityStarted",
                 json!({"sequence": 1, "activity_type": ACTIVITY,
@@ -187,7 +194,6 @@ impl Native {
                             "payload_codec": "avro",
                             "arguments": command["arguments"],
                             "attempt_number": 1,
-                            "lease_owner": "activity-owner",
                         }));
                     }
                     "start_timer" => {
@@ -213,7 +219,7 @@ impl Native {
             }
             return (200, json!({"recorded": true}));
         }
-        panic!("unexpected request: {path}");
+        server_fields::unanswered(path)
     }
 }
 
@@ -243,6 +249,7 @@ impl Server {
         let url = format!("http://{}", listener.local_addr().unwrap());
         let state = native.clone();
         let task = tokio::spawn(async move {
+            let tasks = server_fields::Tasks::default();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
@@ -282,7 +289,8 @@ impl Server {
                 let request: Value =
                     serde_json::from_slice(&bytes[header_end..header_end + length])
                         .unwrap_or(Value::Null);
-                let (status, body) = state.lock().unwrap().route(&path, request);
+                let answer = state.lock().unwrap().route(&path, request.clone());
+                let (status, body) = tasks.complete(&path, &request, answer);
                 let body = body.to_string();
                 let reason = if status == 200 { "OK" } else { "Conflict" };
                 let response = format!(

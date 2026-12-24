@@ -31,9 +31,7 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
         .namespace("default")
         .build()
         .map_err(|error| error.to_string())?;
-    let mut worker = Worker::new(client, task_queue)
-        .worker_id("regression-corpus-worker")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(client, task_queue).worker_id("regression-corpus-worker");
     worker.register_replayed_workflow(WORKFLOW_TYPE, String::new, |ctx, _, stage| async move {
         let mut saga = ctx.saga();
         let reservation = ctx.activity("orders.reserve_inventory", json!([])).await?;

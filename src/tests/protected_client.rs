@@ -682,7 +682,11 @@ fn typed_protected_signal_binding_reports_a_fixed_fenced_fault() {
         json!({"signal_id":"receipt", "signal_name":"adjust", "arguments":signal}),
     );
     received.raw.insert("sequence".into(), json!(4));
-    let mut task = workflow_task(WORKFLOW, vec![received], DEFAULT_CODEC);
+    let applied = history_event(
+        "SignalApplied",
+        json!({"signal_id":"receipt", "signal_name":"adjust"}),
+    );
+    let mut task = workflow_task(WORKFLOW, vec![received, applied], DEFAULT_CODEC);
     task.arguments = Some(protected(
         &AvroValue::Array(vec![]),
         Boundary::WorkflowInput,
@@ -718,7 +722,7 @@ fn typed_protected_signal_binding_reports_a_fixed_fenced_fault() {
 }
 
 #[test]
-fn protected_signal_replay_checks_the_recorded_event_before_the_claim_projection() {
+fn an_unreadable_protected_signal_names_its_recorded_event() {
     const WORKFLOW: &str = "protected-condition-signal";
     let server = MockWorkerServer::start();
     let make_worker = |protection| {
@@ -765,12 +769,15 @@ fn protected_signal_replay_checks_the_recorded_event_before_the_claim_projection
         }),
     );
     received.raw.insert("sequence".into(), json!(5));
-    let mut task = workflow_task(WORKFLOW, vec![received], DEFAULT_CODEC);
+    let applied = history_event(
+        "SignalApplied",
+        json!({"signal_id":"adjustment", "signal_name":"adjust"}),
+    );
+    let mut task = workflow_task(WORKFLOW, vec![received, applied], DEFAULT_CODEC);
     task.arguments = Some(protected(
         &AvroValue::Array(vec![]),
         Boundary::WorkflowInput,
     ));
-    task.signal_arguments = Some(protected_signal);
 
     let incompatible = make_worker(protection(true));
     let Err(Error::SignalReplayFault { sequence, .. }) =
@@ -786,11 +793,11 @@ fn protected_signal_replay_checks_the_recorded_event_before_the_claim_projection
 
     let compatible = make_worker(rotated);
     let commands = compatible.execute_workflow_task(task).unwrap();
-    assert_eq!(commands[0]["type"], "complete_workflow");
+    assert_eq!(commands.last().unwrap()["type"], "complete_workflow");
 }
 
 #[test]
-fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() {
+fn protected_update_decode_errors_differ_before_and_after_the_answer() {
     const WORKFLOW: &str = "protected-update-replay";
     const UPDATE_ID: &str = "update";
     let server = MockWorkerServer::start();
@@ -811,9 +818,9 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
         )
         .unwrap()
     };
-    let accepted = |arguments| {
+    let applied = |arguments| {
         let mut event = history_event(
-            "UpdateAccepted",
+            "UpdateApplied",
             json!({"update_id":UPDATE_ID, "update_name":"approve", "arguments":arguments}),
         );
         event.raw.insert("sequence".into(), json!(7));
@@ -837,12 +844,12 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
     };
 
     let bad_input = unknown_key(&arguments, Boundary::UpdateInput);
-    let mut claimed = make_task(vec![accepted(bad_input.clone())]);
-    claimed.workflow_update_id = Some(UPDATE_ID.into());
-    let mut commands = worker.execute_workflow_task(claimed).unwrap();
+    let mut commands = worker
+        .execute_workflow_task(make_task(vec![applied(bad_input.clone())]))
+        .unwrap();
     assert_eq!(
-        commands,
-        [update_replay::argument_decode_failure(UPDATE_ID)]
+        commands[0],
+        update_replay::argument_decode_failure(UPDATE_ID)
     );
     worker.client.seal_workflow_commands(&mut commands).unwrap();
     assert_eq!(commands[0]["message"], "Protected update failed.");
@@ -856,7 +863,7 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
     assert_eq!(
         worker
             .execute_workflow_task(make_task(vec![
-                accepted(good_input.clone()),
+                applied(good_input.clone()),
                 completed(good_result.clone()),
             ]))
             .unwrap()[0]["type"],
@@ -875,7 +882,7 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
     for (inputs, expected) in [(good_input.clone(), 1), (bad_input.clone(), 0)] {
         let commands = worker
             .execute_workflow_task(make_task(vec![
-                accepted(inputs),
+                applied(inputs),
                 terminal_protected_failure(),
             ]))
             .unwrap();
@@ -886,10 +893,10 @@ fn protected_update_decode_errors_follow_the_claimed_and_committed_boundaries() 
     }
 
     for (events, expected_sequence) in [
-        (vec![accepted(bad_input), completed(good_result)], 7),
+        (vec![applied(bad_input), completed(good_result)], 7),
         (
             vec![
-                accepted(good_input),
+                applied(good_input),
                 completed(unknown_key(&AvroValue::Null, Boundary::UpdateResult)),
             ],
             8,
@@ -980,52 +987,4 @@ async fn protected_signal_validation_authenticates_its_offer_without_entering_th
             "protected_signal_validation_failed"
         );
     }
-}
-
-#[tokio::test]
-async fn protected_signal_registration_requires_the_multiplexed_validation_capability() {
-    fn discovery(path: &str, _: &str, _: usize) -> Option<(&'static str, String)> {
-        if path != "/api/cluster/info" {
-            return None;
-        }
-        let mut info = super::update_validation::capable_info();
-        info["worker_protocol"]["server_capabilities"]["protected_signal_validation_v1"] =
-            json!(true);
-        Some(("200 OK", info.to_string()))
-    }
-
-    for supported in [false, true] {
-        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-            request_override: supported.then_some(discovery),
-            ..Default::default()
-        });
-        let mut worker =
-            Worker::new(client(&server, NAMESPACE, true), "queue").worker_id("validator");
-        worker.register_workflow_avro_value("protected", |_, args| async move { Ok(args) });
-        worker
-            .declare_workflow_signals("protected", &["wake"])
-            .unwrap();
-        let registered = worker.register().await;
-        if supported {
-            assert!(registered.unwrap().registered);
-            assert!(worker.update_validation_poll_slot().unwrap().is_some());
-            let body = server.request_body("/api/worker/register");
-            assert_eq!(
-                body["workflow_command_contracts"]["protected"]["signal_contracts"],
-                json!(argument_vector_contracts(&["wake".into()]))
-            );
-            let capabilities = body["capabilities"].as_array().unwrap();
-            assert!(capabilities.contains(&json!("protected_signal_validation_v1")));
-            assert!(capabilities.contains(&json!(UPDATE_VALIDATION_TASKS_CAPABILITY)));
-        } else {
-            assert!(
-                matches!(registered, Err(Error::UpdateValidationUnavailable(message)) if message.contains("protected pre-accept signal validation"))
-            );
-            assert!(server.request_bodies("/api/worker/register").is_empty());
-        }
-    }
-    assert!(
-        crate::worker_session::validate_resource_capability("protected_signal_validation_v1")
-            .is_err()
-    );
 }

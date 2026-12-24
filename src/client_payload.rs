@@ -114,6 +114,49 @@ impl Client {
         Ok(())
     }
 
+    /// How far a workflow has read its message streams holds no message, so it
+    /// may leave the worker: a name and a position, and nothing else.
+    pub(super) fn assert_protected_stream_positions(
+        &self,
+        cursors: &[Value],
+        waits: &[Value],
+    ) -> Result<()> {
+        let position = |entry: &Value, field: &str| {
+            entry.as_object().is_some_and(|fields| fields.len() == 2)
+                && entry["stream_name"].is_string()
+                && entry[field]
+                    .as_u64()
+                    .is_some_and(|at| i64::try_from(at).is_ok())
+        };
+        if cursors
+            .iter()
+            .all(|entry| position(entry, "through_position"))
+            && waits.iter().all(|entry| position(entry, "after_position"))
+        {
+            return Ok(());
+        }
+        self.refuse_unsupported_protected_boundary()
+    }
+
+    /// Whether an answer names what was asked for, as far as it names anything.
+    /// Its envelope is bound only to the namespace and to the kind of value.
+    pub(super) fn assert_protected_answer_for(
+        &self,
+        _answer: &Value,
+        _asked: &[(&str, Option<&str>)],
+    ) -> Result<()> {
+        #[cfg(feature = "payload-protection")]
+        if self.protection_enabled()
+            && _asked.iter().any(|(field, asked)| {
+                let named = _answer.get(field).filter(|named| !named.is_null());
+                named.is_some_and(|named| asked.is_some_and(|asked| named != asked))
+            })
+        {
+            return Err(ProtectionError::AuthenticationFailed.into());
+        }
+        Ok(())
+    }
+
     pub(super) fn assert_protected_result_receipt(
         &self,
         _receipt: &Value,
@@ -140,7 +183,16 @@ impl Client {
     pub(super) fn decode_workflow_description(
         &self,
         description: &mut crate::WorkflowDescription,
+        workflow_id: &str,
+        run_id: Option<&str>,
     ) -> Result<()> {
+        self.assert_protected_answer_for(
+            &serde_json::json!({
+                "workflow_id": description.workflow_id,
+                "run_id": description.run_id,
+            }),
+            &[("workflow_id", Some(workflow_id)), ("run_id", run_id)],
+        )?;
         #[cfg(feature = "payload-protection")]
         if self.protection_enabled() {
             return self.decode_protected_workflow_description(description);

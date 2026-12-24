@@ -7,7 +7,8 @@
 use serde_json::Value;
 
 use crate::{
-    reportable_error_message, ActivityAttemptLimit, ActivityRetryInfo, ActivityTask, Error, Worker,
+    activity_error::ActivityFailureReport, activity_retry::wait_after, reportable_error_message,
+    ActivityRetryInfo, ActivityTask, Error, Worker,
 };
 
 /// Print `message` if no `tracing` subscriber can show it.
@@ -23,8 +24,7 @@ pub(crate) struct ActivityLabel {
     pub(crate) attempt: u64,
     pub(crate) task_id: String,
     pub(crate) workflow_id: Option<String>,
-    /// The attempts that the activity has, if this one is the last.
-    pub(crate) last_of: Option<u64>,
+    pub(crate) policy: Option<Value>,
 }
 
 impl ActivityLabel {
@@ -34,26 +34,40 @@ impl ActivityLabel {
             attempt: task.attempt_number,
             task_id: task.task_id.clone(),
             workflow_id: task.workflow_id.clone(),
-            last_of: None,
+            policy: None,
         }
     }
 
     pub(crate) fn with_retries(mut self, retries: &ActivityRetryInfo) -> Self {
-        if let ActivityAttemptLimit::Bounded(limit) = retries.attempt_limit() {
-            self.last_of = (self.attempt >= limit).then_some(limit);
-        }
+        self.policy = retries.policy().cloned();
         self
     }
 
-    fn what_happens_now(&self) -> String {
-        match self.last_of {
-            Some(1) => "it doesn't run again, because it has no retry policy with more than one \
-                        attempt"
-                .into(),
-            Some(limit) => {
-                format!("it doesn't run again, because its retry policy allows {limit} attempts")
+    fn what_happens_now(&self, error: &Error) -> String {
+        let report =
+            ActivityFailureReport::from_error(error, "RustActivityFailure", false).metadata;
+        if report.non_retryable {
+            return "it doesn't run again, because the error isn't retryable".into();
+        }
+        let Some(policy) = self.policy.as_ref().filter(|policy| policy.is_object()) else {
+            return "it runs again if its retry policy allows it".into();
+        };
+        let excluded = policy["non_retryable_error_types"].as_array();
+        if excluded.is_some_and(|types| types.iter().any(|kind| *kind == report.exception_type)) {
+            return format!(
+                "it doesn't run again, because its retry policy excludes {}",
+                report.exception_type
+            );
+        }
+        match policy["max_attempts"].as_u64() {
+            Some(limit) if self.attempt >= limit => {
+                format!("it doesn't run again, because its retry policy ends at attempt {limit}")
             }
-            None => "it runs again if its retry policy allows it".into(),
+            _ => format!(
+                "attempt {} follows in {} s",
+                self.attempt + 1,
+                wait_after(policy, self.attempt)
+            ),
         }
     }
 }
@@ -84,8 +98,8 @@ impl Worker {
     }
 
     pub(crate) fn log_failed_activity(&self, activity: &ActivityLabel, error: &Error) {
+        let what_happens_now = activity.what_happens_now(error);
         let error = reportable_error_message(error, self.client.protection_enabled());
-        let what_happens_now = activity.what_happens_now();
         tracing::warn!(
             target: "durable_workflow::worker",
             worker_id = %self.worker_id,
@@ -148,6 +162,7 @@ pub(crate) fn http_hint(status: reqwest::StatusCode, body: &str) -> &'static str
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ActivityError;
     use serde_json::json;
 
     #[test]
@@ -175,29 +190,45 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_activity_says_whether_it_runs_again() {
-        let after = |attempt, policy| {
+    fn a_failed_activity_says_when_it_runs_again() {
+        let after = |attempt, policy, error: ActivityError| {
             ActivityLabel {
                 activity_type: "charge".into(),
                 attempt,
                 task_id: "t".into(),
                 workflow_id: None,
-                last_of: None,
+                policy: None,
             }
             .with_retries(&ActivityRetryInfo::new(attempt, policy))
-            .what_happens_now()
+            .what_happens_now(&error.into())
         };
-        assert!(after(1, Some(json!({"max_attempts": 1}))).starts_with("it doesn't run again"));
-        assert!(after(3, Some(json!({"max_attempts": 3}))).ends_with("allows 3 attempts"));
-        for policy in [
-            None,
-            Some(json!({"max_attempts": 3})),
-            Some(json!({"max_attempts": null})),
+        let failed = || ActivityError::new("CardDeclined", "no funds");
+        let waits = |limit| Some(json!({"max_attempts": limit, "backoff_seconds": [1, 5]}));
+        for (attempt, policy, error, expected) in [
+            (1, waits(json!(3)), failed(), "attempt 2 follows in 1 s"),
+            (9, waits(json!(null)), failed(), "attempt 10 follows in 5 s"),
+            (3, waits(json!(3)), failed(), "ends at attempt 3"),
+            (
+                1,
+                waits(json!(3)),
+                failed().non_retryable(true),
+                "the error isn't retryable",
+            ),
+            (
+                1,
+                Some(json!({"non_retryable_error_types": ["CardDeclined"]})),
+                failed(),
+                "excludes CardDeclined",
+            ),
+            (
+                1,
+                None,
+                failed(),
+                "it runs again if its retry policy allows it",
+            ),
         ] {
-            assert_eq!(
-                after(2, policy),
-                "it runs again if its retry policy allows it"
-            );
+            let text = after(attempt, policy, error);
+            assert!(text.ends_with(expected), "{text}");
         }
     }
 }

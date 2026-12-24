@@ -22,8 +22,6 @@ pub(super) const CAPABILITY: &str = "sdk_behavior_flags_reader";
 pub(super) const ACTIVATED: &str = "SdkBehaviorFlagsActivated";
 /// The release receipt's and refusal's reason.
 pub(super) const UNSUPPORTED_REASON: &str = "unsupported_sdk_behavior_flag";
-/// Registration fails with this reason when an offer is not acknowledged.
-pub(super) const REGISTRATION_MISMATCH: &str = "sdk_behavior_flags_reader_registration_mismatch";
 
 /// The flags this SDK implements. Production has none yet. The `rust.*`
 /// namespace is reserved for future Rust flags; `php.*` and `python.*` belong
@@ -66,12 +64,6 @@ pub(super) fn is_known(id: &str) -> bool {
 /// expected in discovery and in the registration acknowledgement.
 pub(super) fn descriptor() -> Value {
     serde_json::json!({"supported": true, "minimum_protocol_version": WORKER_PROTOCOL})
-}
-
-/// Whether `capabilities` (discovery or acknowledgement) holds the reader.
-pub(super) fn advertised(capabilities: &Value) -> bool {
-    capabilities[CAPABILITY]["supported"] == true
-        && capabilities[CAPABILITY]["minimum_protocol_version"] == WORKER_PROTOCOL
 }
 
 /// One flag activated by a recorded event.
@@ -218,9 +210,7 @@ pub(super) fn first_unknown<'a>(
 
 /// Check a live claim before any workflow code runs.
 ///
-/// `reader` is whether this registration acknowledged the reader. A
-/// non-reader never receives an activation; if it does, the history is
-/// invalid. The effective set recomputed from history for the claim's turn
+/// The effective set recomputed from history for the claim's turn
 /// must equal the claim's `effective_sdk_behavior_flags`. An unknown
 /// effective flag returns [`Error::UnsupportedSdkBehaviorFlag`] for the
 /// claim's turn, which the worker reports to release the claim.
@@ -229,17 +219,7 @@ pub(super) fn check_claim(
     turns: &[WorkflowTaskTurn],
     current: &WorkflowTaskTurn,
     claimed: &[String],
-    reader: bool,
 ) -> Result<Vec<Activation>> {
-    if !reader {
-        if contains_activation(events) || !claimed.is_empty() {
-            return Err(fault(
-                None,
-                "SDK behavior flag history reached a worker that did not negotiate the reader",
-            ));
-        }
-        return Ok(Vec::new());
-    }
     let parsed = activations(events, turns)?;
     let claimed_set: BTreeSet<String> = claimed.iter().cloned().collect();
     if claimed_set.len() != claimed.len() || effective_at(&parsed, current) != claimed_set {
@@ -264,16 +244,9 @@ pub(super) fn check_claim(
 pub(super) fn check_snapshot(
     events: &[HistoryEvent],
     turns: &[WorkflowTaskTurn],
-    reader: bool,
 ) -> Result<Vec<Activation>> {
     if !contains_activation(events) {
         return Ok(Vec::new());
-    }
-    if !reader {
-        return Err(fault(
-            None,
-            "SDK behavior flag history reached a worker that did not negotiate the reader",
-        ));
     }
     let parsed = activations(events, turns)?;
     if let Some(unknown) = turns.last().and_then(|last| first_unknown(&parsed, last)) {

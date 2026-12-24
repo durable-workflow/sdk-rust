@@ -310,7 +310,7 @@ async fn server_session_auto_creation_and_cold_replay_are_read_only() {
 
 #[tokio::test]
 #[ignore = "requires isolated Server"]
-async fn server_session_shutdown_closes_explicit_and_auto_created_handles() {
+async fn server_session_of_a_stopping_worker_goes_to_the_next_one() {
     let client = client();
     let queue = identity();
     let first = worker(&client, &queue, "first");
@@ -325,17 +325,17 @@ async fn server_session_shutdown_closes_explicit_and_auto_created_handles() {
     );
     let replacement = worker(&client, &queue, "replacement");
     replacement.register().await.unwrap();
-    refusal(
-        replacement
-            .worker_session(options(&queue))
-            .unwrap()
-            .create()
-            .await
-            .unwrap_err(),
-        "session_closed",
-    );
+    let successor = replacement.worker_session(options(&queue)).unwrap();
+    assert_eq!(successor.create().await.unwrap()["outcome"], "reacquired");
+    // A session that the code closes stays closed.
+    successor.close("done").await.unwrap();
+    let third = worker(&client, &queue, "third");
+    third.register().await.unwrap();
+    let late = third.worker_session(options(&queue)).unwrap();
+    refusal(late.create().await.unwrap_err(), "session_closed");
     stop(&replacement).await;
-    println!("graceful holder shutdown and terminal close passed: {queue}");
+    stop(&third).await;
+    println!("graceful holder shutdown, takeover and terminal close passed: {queue}");
 }
 
 struct Process(std::process::Child);

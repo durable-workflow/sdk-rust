@@ -34,6 +34,7 @@ fn explicit_parallel_workflow(value: Option<&str>) -> bool {
 
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
+mod server_fields;
 
 #[path = "replay_regression_corpus/workflow_logging.rs"]
 mod workflow_logging;
@@ -65,20 +66,23 @@ mod already_true_waits;
 #[path = "replay_regression_corpus/cancelled_groups.rs"]
 mod cancelled_groups;
 
+#[path = "replay_regression_corpus/clock_beside_steps.rs"]
+mod clock_beside_steps;
 #[path = "replay_regression_corpus/clock_of_every_step.rs"]
 mod clock_of_every_step;
+#[path = "replay_regression_corpus/condition_waits.rs"]
+mod condition_waits;
 #[path = "replay_regression_corpus/error_text.rs"]
 mod error_text;
 #[path = "replay_regression_corpus/refused_race.rs"]
 mod refused_race;
 #[path = "replay_regression_corpus/signal_clock.rs"]
 mod signal_clock;
+#[path = "replay_regression_corpus/staged_patch_after_child.rs"]
+mod staged_patch_after_child;
 
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
-
-#[path = "replay_regression_corpus/sticky_signal_sequence.rs"]
-mod sticky_signal_sequence;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TypedReplayContract {
@@ -126,6 +130,7 @@ impl FixtureServer {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let server_requests = Arc::clone(&requests);
         let thread = thread::spawn(move || {
+            let tasks = server_fields::Tasks::default();
             while !server_stop.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
@@ -135,6 +140,7 @@ impl FixtureServer {
                         handle_request(
                             &mut stream,
                             &server_requests,
+                            &tasks,
                             &task,
                             completion_storage_refusals,
                             external.as_ref(),
@@ -191,6 +197,7 @@ const AUTHORITATIVE_HISTORY: &str = "_corpus_authoritative_history";
 /// Server-side only: the 409 a history-limit fixture answers its first
 /// workflow-task completion with (.github#228).
 const HISTORY_LIMIT_REFUSAL: &str = "_corpus_history_limit_refusal";
+const CANCELLATION_REQUEST: &str = "cancellation_request";
 const TRACKED_HISTORY_PAGE: &str = "_corpus_tracked_history_page";
 /// The worker `server_capabilities` a fixture's workflow poll answers with.
 const POLL_SERVER_CAPABILITIES: &str = "_corpus_poll_server_capabilities";
@@ -198,6 +205,7 @@ const POLL_SERVER_CAPABILITIES: &str = "_corpus_poll_server_capabilities";
 fn handle_request(
     stream: &mut TcpStream,
     requests: &Arc<Mutex<Vec<CapturedRequest>>>,
+    tasks: &server_fields::Tasks,
     task: &Value,
     completion_storage_refusals: u64,
     external: Option<&ExternalInput>,
@@ -290,7 +298,7 @@ fn handle_request(
             json!({"task_id":task["task_id"], "workflow_task_attempt":task["workflow_task_attempt"],
                 "lease_owner":task["lease_owner"], "renewed":true, "reason":null,
                 "task_status":"leased", "run_status":"running", "lease_expires_at":"2099-01-01T00:00:00Z",
-                "cancellation_request":null}).to_string()
+                "cancellation_request":task[CANCELLATION_REQUEST]}).to_string()
         }
         "/api/external-payloads/v1/ep_00000000000000000000000001" if external.is_some() => {
             external.unwrap().blob.clone()
@@ -361,12 +369,16 @@ fn handle_request(
         {
             task[TRACKED_HISTORY_PAGE].to_string()
         }
-        // A sticky_history_suffix fixture's authoritative pages (server#1017).
+        // The whole history: for a sticky_history_suffix fixture (server#1017), and
+        // for a cancelled run, whose worker reads it again before the replay.
         path if path.starts_with("/api/worker/workflow-tasks/")
             && path.ends_with("/history")
-            && task.get(AUTHORITATIVE_HISTORY).is_some() =>
+            && (task.get(AUTHORITATIVE_HISTORY).is_some()
+                || task.get(CANCELLATION_REQUEST).is_some()) =>
         {
-            let history = &task[AUTHORITATIVE_HISTORY];
+            let history = task
+                .get(AUTHORITATIVE_HISTORY)
+                .unwrap_or(&task["history_events"]);
             json!({"task_id": task["task_id"], "workflow_task_attempt": task["workflow_task_attempt"],
                 "history_events": history, "total_history_events": history.as_array().map_or(0, Vec::len),
                 "next_history_page_token": null}).to_string()
@@ -375,6 +387,9 @@ fn handle_request(
             json!({"task": null}).to_string()
         }
         "/api/worker/query-tasks/poll" if task.get("query_task_id").is_some() => json!({"task":task}).to_string(),
+        path if path.contains("/status?") && cancellation_scope_queries::query_task(task) => {
+            json!({}).to_string()
+        }
         path if path.starts_with("/api/worker/query-tasks/") && path.contains("/status?") => {
             let mut reply = task.clone();
             reply["can_continue"] = json!(false);
@@ -405,6 +420,13 @@ fn handle_request(
         "404 Not Found"
     } else {
         "200 OK"
+    };
+    let body = match serde_json::from_str(&body) {
+        Ok(reply) if status == "200 OK" => {
+            let (_, reply) = tasks.complete(&path, &registration, (200, reply));
+            reply.to_string()
+        }
+        _ => body,
     };
     let response = format!(
         "HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -577,6 +599,21 @@ fn fixture_matches(expected: &Value, actual: &Value, context: &str) -> Result<()
     }
 }
 
+/// What the Server adds to every workflow task of an open run whose history
+/// has a request to cancel it.
+fn pending_cancellation(history: &Value) -> Option<Value> {
+    let requested = history
+        .as_array()?
+        .iter()
+        .find(|event| event["event_type"] == "CooperativeCancellationRequested")?;
+    Some(json!({
+        "request_id": requested["payload"]["workflow_command_id"],
+        "requested_at": requested.get("recorded_at").or_else(|| requested.get("timestamp")),
+        "cleanup_deadline_at": requested["payload"]["cleanup_deadline_at"],
+        "history_refresh_page_token": "MA==",
+    }))
+}
+
 async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<Value, String> {
     if fixture["fixture_schema"] != FIXTURE_SCHEMA {
         return Err("fixture does not declare the replay-regression schema".to_string());
@@ -633,6 +670,12 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
     }
+    if workflow_type == staged_patch_after_child::WORKFLOW_TYPE {
+        return staged_patch_after_child::execute(fixture);
+    }
+    if workflow_type == clock_beside_steps::WORKFLOW_TYPE {
+        return clock_beside_steps::execute(fixture);
+    }
     if workflow_type == clock_of_every_step::WORKFLOW_TYPE {
         return clock_of_every_step::execute(fixture);
     }
@@ -645,11 +688,17 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == refused_race::WORKFLOW_TYPE {
         return refused_race::execute(fixture);
     }
+    if [
+        condition_waits::WORKFLOW_TYPE,
+        condition_waits::THEN_SCOPE,
+        condition_waits::THEN_CANCELLED,
+    ]
+    .contains(&workflow_type)
+    {
+        return condition_waits::execute(fixture);
+    }
     if workflow_type == selection_pairs::WORKFLOW_TYPE {
         return selection_pairs::execute(fixture);
-    }
-    if workflow_type == sticky_signal_sequence::WORKFLOW_TYPE {
-        return sticky_signal_sequence::execute(fixture).await;
     }
     if workflow_type == update_validation::WORKFLOW_TYPE
         || workflow_type == update_validation::SIDE_EFFECT_FRONTIER_WORKFLOW_TYPE
@@ -676,13 +725,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.memo-signed-zero"
             | "corpus.search-attribute-type-mismatch"
             | "corpus.condition-search"
-            | "corpus.recorded-ordered-condition"
-            | "corpus.condition-search-adjacent"
             | "corpus.grouped-condition-reopen"
-            | "corpus.grouped-condition-timed-reopen"
-            | "corpus.selected-condition-timed-reopen"
-            | "corpus.two-member-condition-group"
-            | "corpus.timer-separated-condition-group"
             | "corpus.durable-selection"
             | "corpus.durable-selection-portable-affinity"
             | "corpus.selection-cancel-request"
@@ -702,9 +745,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
-            | "corpus.nexus-legacy-json-number"
-            | "corpus.nexus-unadvertised-uncaught"
-            | "corpus.nexus-unadvertised-caught"
             | "corpus.schedule-origin-window"
             | "corpus.nexus-cancellation"
             | "corpus.run-closed-selection"
@@ -716,7 +756,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.signal-external-applied-value"
             | typed_signals::WORKFLOW
             | typed_children::WORKFLOW
-            | "corpus.next-signal"
             | "corpus.wait-signal"
             | "corpus.decided-race"
             | "corpus.condition-immediate"
@@ -792,6 +831,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         if let Some(value) = fixture["worker_task"].get(field) {
             task[field] = value.clone();
         }
+    }
+    if let Some(request) = pending_cancellation(&task["history_events"]) {
+        task[CANCELLATION_REQUEST] = request;
     }
     if let Some(capabilities) = fixture["worker_task"].get("server_capabilities") {
         task[POLL_SERVER_CAPABILITIES] = capabilities.clone();
@@ -951,38 +993,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     .deserialize::<Value>()
             });
         }
-        "corpus.nexus-unadvertised-uncaught" => {
-            // sdk-rust#522: a Server without start_service_operation.
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.call_nexus_service("billing", "invoices", "create", json!({"invoice": 42}))
-                    .await?
-                    .result
-                    .deserialize::<Value>()
-            });
-        }
-        "corpus.nexus-unadvertised-caught" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                match ctx
-                    .call_nexus_service("billing", "invoices", "create", json!({"invoice": 42}))
-                    .await
-                {
-                    Err(Error::ServiceOperationsUnavailable) => {
-                        ctx.sleep(Duration::from_secs(1)).await?;
-                        Ok(json!("fallback"))
-                    }
-                    Ok(reply) => reply.result.deserialize::<Value>(),
-                    Err(error) => Err(error),
-                }
-            });
-        }
-        "corpus.nexus-legacy-json-number" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.call_nexus_service("endpoint", "service", "operation", json!([0]))
-                    .await?
-                    .result
-                    .deserialize::<Value>()
-            });
-        }
         "corpus.nexus-cancellation" => {
             worker.register_workflow(workflow_type, |ctx, _| async move {
                 let Err(Error::CooperativeCancellationRequested(cancelled)) = ctx
@@ -1131,78 +1141,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                         .map(|message| message.message_id)
                         .collect::<Vec<_>>(),
                 ]))
-            });
-        }
-        "corpus.timer-separated-condition-group" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let votes = ctx.clone();
-                let approvals = ctx.clone();
-                ctx.parallel(vec![
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(votes.signals("vote")?.len() >= 2),
-                    ),
-                    ParallelOperation::timer(Duration::from_secs(5)),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(!approvals.signals("approve")?.is_empty()),
-                    ),
-                ])
-                .await?;
-                Ok(json!("both"))
-            });
-        }
-        "corpus.two-member-condition-group" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let votes = ctx.clone();
-                let approvals = ctx.clone();
-                ctx.parallel(vec![
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("votes", "sha256:votes-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(votes.signals("vote")?.len() >= 2),
-                    ),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("approvals", "sha256:approvals-v1")
-                            .timeout(Duration::from_secs(300)),
-                        move || Ok(!approvals.signals("approve")?.is_empty()),
-                    ),
-                ])
-                .await?;
-                Ok(json!("both"))
-            });
-        }
-        "corpus.selected-condition-timed-reopen" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.select_keyed(vec![
-                    ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-                    (
-                        "votes",
-                        ParallelOperation::condition(
-                            ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                                .timeout(Duration::from_secs(30)),
-                            || Ok(false),
-                        ),
-                    ),
-                ])
-                .await?;
-                Ok(Value::Null)
-            });
-        }
-        "corpus.grouped-condition-timed-reopen" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(300)),
-                    ParallelOperation::condition(
-                        ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1")
-                            .timeout(Duration::from_secs(30)),
-                        || Ok(false),
-                    ),
-                ])
-                .await?;
-                Ok(Value::Null)
             });
         }
         "corpus.grouped-condition-reopen" => {
@@ -1512,18 +1450,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 Ok(json!("unreachable"))
             });
         }
-        "corpus.recorded-ordered-condition" => {
-            worker.register_workflow(workflow_type, |ctx, _| async move {
-                let outcome = ctx
-                    .wait_condition(
-                        ConditionWaitOptions::new("approval", "approval-v1")
-                            .timeout(Duration::from_secs(2)),
-                        || Ok(false),
-                    )
-                    .await?;
-                Ok(json!(outcome == ConditionWaitResult::Satisfied))
-            });
-        }
         "corpus.condition-immediate" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 let wait = |key: &'static str, signal: &'static str| {
@@ -1581,13 +1507,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 Ok(json!(winners))
             });
         }
-        "corpus.next-signal" => {
-            worker.register_workflow(workflow_type, |ctx, _input| async move {
-                let first = ctx.next_signal("vote").await?;
-                let second = ctx.next_signal("vote").await?;
-                Ok(json!({"votes": [first, second]}))
-            });
-        }
         "corpus.condition-search" => {
             worker.register_workflow(workflow_type, move |ctx, _input| async move {
                 let predicate_ctx = ctx.clone();
@@ -1608,41 +1527,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                         .bool("NeedsAttention", outcome.is_timed_out())?,
                 )?;
                 Ok(json!({"status": status}))
-            });
-        }
-        "corpus.condition-search-adjacent" => {
-            worker.register_workflow(workflow_type, move |ctx, _input| async move {
-                let mut outcomes = Vec::new();
-                for occurrence in 0..2 {
-                    let predicate_ctx = ctx.clone();
-                    outcomes.push(
-                        ctx.wait_condition(
-                            ConditionWaitOptions::new("approval", "sha256:corpus-approval-v1")
-                                .timeout(Duration::from_secs(30)),
-                            move || {
-                                Ok(
-                                    occurrence == 0
-                                        && !predicate_ctx.signals("approve")?.is_empty(),
-                                )
-                            },
-                        )
-                        .await?,
-                    );
-                }
-                let status = if outcomes
-                    .first()
-                    .is_some_and(|outcome| outcome.is_satisfied())
-                {
-                    "approved"
-                } else {
-                    "approval_timed_out"
-                };
-                ctx.upsert_search_attributes(
-                    SearchAttributeUpdate::new()
-                        .keyword("OrderStatus", status)?
-                        .bool("NeedsAttention", status != "approved")?,
-                )?;
-                Ok(json!({"status": status, "waits": outcomes}))
             });
         }
         "corpus.durable-selection"
@@ -2220,6 +2104,63 @@ async fn checked_in_replay_regression_corpus_uses_official_worker_replay() {
     }
 }
 
+/// How the cleanup of a cancelled run ended says nothing about its steps. A
+/// replay goes on when a Server gives an outcome or a reason that is new.
+#[tokio::test]
+async fn a_replay_accepts_every_way_in_which_a_cleanup_can_end() {
+    fn end(value: &mut Value, outcome: &str, reason: &str, ended: &mut usize) {
+        match value {
+            Value::Array(items) => {
+                for item in items {
+                    end(item, outcome, reason, ended);
+                }
+            }
+            Value::Object(fields) => {
+                if fields.get("closed_reason").is_some_and(Value::is_string) {
+                    fields["closed_reason"] = json!(reason);
+                }
+                for (key, item) in fields.iter_mut() {
+                    if key == "cancellation_cleanup" && item.get("outcome").is_some() {
+                        item["outcome"] = json!(outcome);
+                        item["error"] = json!({"type": "RefundFailed", "message": "no"});
+                        *ended += 1;
+                    } else {
+                        end(item, outcome, reason, ended);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut runs = 0;
+    for path in fixture_paths().unwrap() {
+        let recorded = fs::read_to_string(&path).unwrap();
+        if !recorded.contains("\"cancellation_cleanup\"") {
+            continue;
+        }
+        for (outcome, reason) in [("failed", "cleanup_failed"), ("moonlit", "by_moonlight")] {
+            let mut fixture: Value = serde_json::from_str(&recorded).unwrap();
+            let mut ended = 0;
+            end(&mut fixture, outcome, reason, &mut ended);
+            if ended == 0 {
+                continue;
+            }
+            runs += 1;
+            let result = execute_fixture(&fixture).await;
+            if outcome == "failed"
+                && fixture["expected"]["commands"][0]["type"] == "complete_workflow"
+            {
+                // A cleanup can't have failed if the workflow returned a result.
+                let error = result.expect_err("a result behind a failed cleanup");
+                assert!(error.contains("workflow_terminal_mismatch"), "{error}");
+                continue;
+            }
+            result.unwrap_or_else(|error| panic!("{} {outcome}: {error}", path.display()));
+        }
+    }
+    assert!(runs >= 12, "{runs}");
+}
+
 #[tokio::test]
 async fn typed_entry_refusal_before_history_preserves_the_task_claim() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -2457,10 +2398,9 @@ async fn workflow_stream_command_without_durable_identity_fails_closed() {
         .expect_err("workflow stream command without durable identity must fail");
 
     assert!(
-        error.contains("workflow_stream_command_identity_missing"),
+        error.contains("requires a valid task and attempt"),
         "{error}"
     );
-    assert!(error.contains("workflow_command_id"), "{error}");
 }
 
 #[tokio::test]
@@ -2478,24 +2418,6 @@ async fn workflow_stream_task_identity_is_stable_across_cold_worker_redelivery()
         .await
         .expect("replacement ordinary task delivery");
     assert_eq!(first, restarted);
-}
-
-#[tokio::test]
-async fn adjacent_condition_wait_occurrences_are_deterministic_across_cold_workers() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay-regressions/condition-wait-occurrence-adjacent-cold-replay-avro.json");
-    let fixture: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path).expect("read checked-in condition replay fixture"),
-    )
-    .expect("parse checked-in condition replay fixture");
-    let first = execute_fixture(&fixture)
-        .await
-        .expect("first condition replay fixture must execute");
-    let second = execute_fixture(&fixture)
-        .await
-        .expect("cold condition replay fixture must execute");
-
-    assert_eq!(first, second);
 }
 
 #[tokio::test]

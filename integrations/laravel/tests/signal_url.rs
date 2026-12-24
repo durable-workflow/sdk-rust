@@ -1,7 +1,6 @@
 //! Signed signal URLs in a Laravel for Rust application, with the fake or a loopback stub
 //! standing in for the Server.
 
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use durable_workflow_laravel::{DurableWorkflow, DurableWorkflowServiceProvider};
@@ -10,8 +9,6 @@ use laravel::axum::http::Method;
 use laravel::config::Env;
 use laravel::testing::MakesHttpRequests;
 use laravel::time::{Moment, ToSpan};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
-use tokio::net::TcpListener;
 
 fn app() -> Application {
     app_with(&[])
@@ -156,64 +153,4 @@ async fn an_expired_signal_url_is_refused() {
     app.get(&url).await.assert_status(403);
     app.post(&url).await.assert_status(403);
     workflows.assert_signal_not_sent("expense-7", "decide");
-}
-
-/// A loopback Server whose cluster information lacks `command_request_keys`. It records the
-/// request line of everything the SDK client sends.
-async fn server_without_request_keys() -> (String, Arc<Mutex<Vec<String>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let requests = Arc::new(Mutex::new(Vec::new()));
-    let observed = Arc::clone(&requests);
-    tokio::spawn(async move {
-        while let Ok((mut stream, _)) = listener.accept().await {
-            let mut raw = Vec::new();
-            loop {
-                let mut buffer = [0; 4096];
-                let count = stream.read(&mut buffer).await.unwrap_or(0);
-                raw.extend_from_slice(&buffer[..count]);
-                if count == 0 || raw.windows(4).any(|window| window == b"\r\n\r\n") {
-                    break;
-                }
-            }
-            let head = String::from_utf8_lossy(&raw);
-            observed
-                .lock()
-                .unwrap()
-                .push(head.lines().next().unwrap_or_default().to_owned());
-            let reply = r#"{"version":"3.8.0","capabilities":{"command_request_keys":false}}"#;
-            let response = format!(
-                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
-                reply.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
-        }
-    });
-    (url, requests)
-}
-
-#[laravel::test]
-async fn delivery_is_refused_when_the_server_does_not_deduplicate_request_ids() {
-    let (url, requests) = server_without_request_keys().await;
-    let app = app_with(&[
-        ("DURABLE_WORKFLOW_RUNTIME_URL", url.as_str()),
-        ("DURABLE_WORKFLOW_TOKEN", "stub-token"),
-    ]);
-    let signal_url = mint(&app, 1.hours()).await;
-
-    app.post(&signal_url)
-        .await
-        .assert_status(501)
-        .assert_see("deduplicates signal request IDs");
-
-    let requests = requests.lock().unwrap().clone();
-    assert!(
-        requests.iter().all(|line| !line.contains("/signal")),
-        "a signal was sent: {requests:?}"
-    );
-    assert!(
-        requests.iter().any(|line| line.contains("/cluster/info")),
-        "{requests:?}"
-    );
 }

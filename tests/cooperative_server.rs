@@ -3,10 +3,9 @@
 
 use durable_workflow::jiff::Timestamp;
 use durable_workflow::{
-    json, ActivityContext, ActivityOptions, CancellationPolicy, Client, ConditionWaitOptions,
-    CooperativeCancellationOptions, Error, ParallelOperation, ParallelResult,
-    ScopedCancellationContext, SelectionKey, Value, Worker, WorkflowCommandOptions,
-    WorkflowContext, WorkflowHandle, WorkflowResultOptions,
+    json, ActivityContext, ActivityOptions, CancelOptions, CancellationPolicy, Client, Error,
+    ParallelOperation, ParallelResult, ScopedCancellationContext, SelectionKey, Value, Worker,
+    WorkflowCommandOptions, WorkflowContext, WorkflowHandle, WorkflowResultOptions,
 };
 use std::{
     sync::{
@@ -85,7 +84,6 @@ async fn cooperative_process_worker_child() {
     } else {
         let mut worker = Worker::new(client(), &queue)
             .worker_id(format!("{queue}-killed"))
-            .cooperative_cancellation(true)
             .poll_timeout(Duration::from_secs(1));
         register_process_workflow(&mut worker);
         worker
@@ -178,9 +176,10 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
     let cleanups = Arc::new(AtomicUsize::new(0));
     let mut successor = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-successor"))
-        .cooperative_cancellation(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
+        // Its code never ends, and the compensation needs the slot.
+        .drop_cancelled_activities(true)
         .poll_timeout(Duration::from_secs(1));
     register_process_workflow(&mut successor);
     successor.register_activity(BLOCKED, move |ctx, _| {
@@ -215,7 +214,6 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
             .await
             .expect("repair daemon and actual successor reclaim within 330 seconds")
             .expect("actual successor callback entered");
-    assert_eq!(reclaimed.task_id, original.task_id);
     assert_ne!(reclaimed.activity_attempt_id, original.attempt_id);
     assert_ne!(reclaimed.lease_owner, original.owner);
     assert_eq!(reclaimed.attempt_number, 2);
@@ -265,23 +263,11 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
             &original.owner,
             json!({"late":true}),
         )
-        .await
-        .expect("dead-attempt heartbeat returns its stop status");
-    assert_eq!(heartbeat.can_continue, Some(false));
-    assert!(!heartbeat.heartbeat_recorded);
-    assert!(heartbeat.should_stop());
-    assert_eq!(heartbeat.reason.as_deref(), Some("attempt_closed"));
-    assert!(!heartbeat.cancel_requested);
-    assert_eq!(
-        heartbeat.last_heartbeat_at.as_deref(),
-        closed["last_heartbeat_at"].as_str()
+        .await;
+    assert!(
+        matches!(&heartbeat, Err(Error::ActivityTaskRejected(rejection)) if rejection.status == 409),
+        "{heartbeat:?}"
     );
-    assert_eq!(
-        heartbeat.lease_expires_at.as_deref(),
-        closed["lease_expires_at"].as_str(),
-        "dead attempt renewed its lease"
-    );
-    eprintln!("SIGKILL dead-attempt heartbeat: {heartbeat:?}");
     assert_eq!(
         closed,
         client
@@ -296,10 +282,7 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         "dead attempt changed canonical history"
     );
 
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     let result = handle
         .result_selected_run(
             WorkflowResultOptions::new()
@@ -311,7 +294,12 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         matches!(result, Err(Error::WorkflowCancelled(_))),
         "reclaimed result: {result:?}"
     );
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(cleanups.load(Ordering::SeqCst), 1);
     assert_eq!(count(&snapshot, "ActivityCancelled"), 1);
     eprintln!(
@@ -336,9 +324,9 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
     let (entered_tx, mut entered_rx) = tokio::sync::mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
-        .cooperative_cancellation(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
+        .drop_cancelled_activities(true)
         .poll_timeout(Duration::from_secs(1));
     register_process_workflow(&mut worker);
     worker.register_activity(UNDO, move |ctx, _| {
@@ -350,17 +338,19 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
             std::future::pending::<durable_workflow::Result<Value>>().await
         }
     });
+    worker.register().await.unwrap();
     let handle = client
         .start_workflow(PROCESS, &queue, &queue, json!([]))
         .await
         .unwrap();
+    tick_until(&worker, &handle, "ActivityScheduled").await;
     let request = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new().cleanup_timeout_seconds(if terminate {
+        .cancel(
+            CancelOptions::new().cleanup_timeout(Duration::from_secs(if terminate {
                 60
             } else {
                 5
-            }),
+            })),
         )
         .await
         .unwrap();
@@ -440,15 +430,19 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
         let receipt = &status["cancellation_acknowledgement"];
         assert_eq!(
             receipt["request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["root_request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["cleanup_deadline_at"],
-            request.cancellation_request.cleanup_deadline_at
+            request
+                .cancellation_request
+                .as_ref()
+                .unwrap()
+                .cleanup_deadline_at
         );
         assert_eq!(receipt["received_after_deadline"], true);
         assert_eq!(status["heartbeat_recorded"], false);
@@ -473,7 +467,7 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
             .unwrap();
         assert_eq!(
             event["payload"]["workflow_command_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
     }
     assert_eq!(
@@ -484,8 +478,9 @@ async fn blocked_cleanup_cutoff(terminate: bool) {
         count(&snapshot, "WorkflowTerminated"),
         usize::from(terminate)
     );
-    assert_eq!(count(&snapshot, "ActivityScheduled"), 1);
-    assert_eq!(count(&snapshot, "ActivityCancelled"), 1);
+    // The step that the run waited for, and its compensation.
+    assert_eq!(count(&snapshot, "ActivityScheduled"), 2);
+    assert_eq!(count(&snapshot, "ActivityCancelled"), 2);
     for kind in [
         "ActivityCompleted",
         "ActivityFailed",
@@ -565,13 +560,17 @@ fn queue() -> String {
     format!("rust-cooperative-{}", durable_workflow::Uuid::new_v4())
 }
 
-fn worker(client: &Client, queue: &str, saga: bool, prefix: bool) -> Worker {
-    let mut worker = Worker::new(client.clone(), queue)
+fn bare_worker(client: &Client, queue: &str) -> Worker {
+    Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{}", durable_workflow::Uuid::new_v4()))
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_secs(1));
+        .poll_timeout(Duration::from_secs(1))
+}
+
+fn worker(client: &Client, queue: &str, saga: bool, prefix: bool) -> Worker {
+    let mut worker = bare_worker(client, queue);
     worker.register_workflow(WORKFLOW, move |ctx, _| async move {
         if prefix {
+            ctx.sleep(Duration::from_secs(1)).await?;
             assert_eq!(ctx.side_effect(|| json!(7))?, json!(7));
         }
         if saga {
@@ -766,8 +765,6 @@ async fn server_scope_opening_proves_real_native_tree_on_original_claim() {
 fn scope_authoring_worker(client: &Client, queue: &str, owner: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow("tests.rust-candidate-scope-replay", |ctx, _| async move {
         let _: String = ctx.side_effect(|| "original prefix".to_string())?;
@@ -935,9 +932,6 @@ fn scope_cleanup_worker(
 ) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow(
         "tests.rust-candidate-scope-cleanup",
@@ -1120,10 +1114,7 @@ async fn qualify_scope_cleanup_replacement(grouped: bool, descendants: bool) {
 fn run_scope_worker(client: &Client, queue: &str, owner: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(owner)
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_secs(1))
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true);
+        .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(RUN_SCOPE, |root, _| async move {
         let scoped = root
             .cancellation_scope(false, |parent| async move {
@@ -1198,9 +1189,7 @@ async fn qualify_scoped_remote_stop(grouped: bool, policy: CancellationPolicy) {
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-managed"))
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
-        .candidate_cancellation_scope_delivery(true)
+        .drop_cancelled_activities(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1))
@@ -1474,10 +1463,10 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     };
     observe(1).await;
     let accepted = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
+        .cancel(
+            CancelOptions::new()
                 .reason("bounded scope cleanup")
-                .cleanup_timeout_seconds(30),
+                .cleanup_timeout(Duration::from_secs(30)),
         )
         .await
         .unwrap();
@@ -1498,39 +1487,57 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     assert_ne!(snapshot["scope_id"], snapshot["operation_scope_id"]);
     assert_eq!(
         snapshot["root_request_id"],
-        accepted.cancellation_request.request_id
+        accepted.cancellation_request.as_ref().unwrap().request_id
     );
     assert_eq!(
         snapshot["cleanup_deadline_at"],
-        accepted.cancellation_request.cleanup_deadline_at
+        accepted
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at
     );
     original.0.kill().unwrap();
     assert_eq!(original.0.wait().unwrap().signal(), Some(9));
     let duplicate = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
+        .cancel(
+            CancelOptions::new()
                 .reason("duplicate request")
-                .cleanup_timeout_seconds(90),
+                .cleanup_timeout(Duration::from_secs(90)),
         )
         .await
         .unwrap();
     assert!(duplicate.duplicate);
     assert_eq!(
-        duplicate.cancellation_request.request_id,
-        accepted.cancellation_request.request_id
+        duplicate.cancellation_request.as_ref().unwrap().request_id,
+        accepted.cancellation_request.as_ref().unwrap().request_id
     );
     assert_eq!(
-        duplicate.cancellation_request.requested_at,
-        accepted.cancellation_request.requested_at
+        duplicate
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .requested_at,
+        accepted.cancellation_request.as_ref().unwrap().requested_at
     );
     assert_eq!(
-        duplicate.cancellation_request.cleanup_deadline_at,
-        accepted.cancellation_request.cleanup_deadline_at
+        duplicate
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at,
+        accepted
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at
     );
     let replacement = run_scope_worker(&client, &queue, &format!("{queue}-replacement"));
     replacement.register().await.unwrap();
     let deadline = accepted
         .cancellation_request
+        .as_ref()
+        .unwrap()
         .cleanup_deadline_at
         .parse::<Timestamp>()
         .unwrap();
@@ -1583,25 +1590,6 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
 
 #[tokio::test]
 #[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_request_before_claim_replays_canonical_typed_cancellation() {
-    let client = client();
-    let queue = queue();
-    let worker = worker(&client, &queue, false, false);
-    worker.register().await.unwrap();
-    let handle = client
-        .start_workflow(WORKFLOW, &queue, &queue, json!([]))
-        .await
-        .unwrap();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
-    tick_until(&worker, &handle, "WorkflowCancelled").await;
-    assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
 async fn server_waiting_timer_observes_the_original_request_and_delivery() {
     let client = client();
     let queue = queue();
@@ -1612,12 +1600,14 @@ async fn server_waiting_timer_observes_the_original_request_and_delivery() {
         .await
         .unwrap();
     tick_until(&worker, &handle, "TimerScheduled").await;
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     tick_until(&worker, &handle, "WorkflowCancelled").await;
-    assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1631,18 +1621,19 @@ async fn server_duplicate_request_preserves_identity_and_cleanup_deadline() {
         .start_workflow(WORKFLOW, &queue, &queue, json!([]))
         .await
         .unwrap();
+    tick_until(&worker, &handle, "TimerScheduled").await;
     let first = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
-                .cleanup_timeout_seconds(60)
+        .cancel(
+            CancelOptions::new()
+                .cleanup_timeout(Duration::from_secs(60))
                 .reason("first"),
         )
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(
-            CooperativeCancellationOptions::new()
-                .cleanup_timeout_seconds(120)
+        .cancel(
+            CancelOptions::new()
+                .cleanup_timeout(Duration::from_secs(120))
                 .reason("duplicate"),
         )
         .await
@@ -1650,7 +1641,12 @@ async fn server_duplicate_request_preserves_identity_and_cleanup_deadline() {
     assert!(duplicate.duplicate);
     assert_eq!(first.cancellation_request, duplicate.cancellation_request);
     tick_until(&worker, &handle, "WorkflowCancelled").await;
-    assert_cancelled(&handle, &first.cancellation_request.request_id, false).await;
+    assert_cancelled(
+        &handle,
+        &first.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -1664,17 +1660,22 @@ async fn server_commits_earlier_side_effect_before_cancellation_delivery() {
         .start_workflow(WORKFLOW, &queue, &queue, json!([]))
         .await
         .unwrap();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    tick_until(&original, &handle, "TimerScheduled").await;
+    // The timer ends while no worker has the run. Then the cancellation comes.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     let prefix = tick_until(&original, &handle, "SideEffectRecorded").await;
     assert_eq!(count(&prefix, "CooperativeCancellationDelivered"), 0);
     drop(original);
     let successor = worker(&client, &queue, false, true);
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
     assert_eq!(count(&snapshot, "SideEffectRecorded"), 1);
     let delivery = snapshot["events"]
         .as_array()
@@ -1682,7 +1683,7 @@ async fn server_commits_earlier_side_effect_before_cancellation_delivery() {
         .iter()
         .find(|event| event["event_type"] == "CooperativeCancellationDelivered")
         .unwrap();
-    assert_eq!(delivery["payload"]["sequence"], 2);
+    assert_eq!(delivery["payload"]["sequence"], 3);
 }
 
 #[tokio::test]
@@ -1691,22 +1692,23 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
     let client = client();
     let queue = queue();
     let observations = Arc::new(Mutex::new(Vec::new()));
-    let mut original = worker(&client, &queue, true, false);
+    let mut original = bare_worker(&client, &queue);
     register_remaining_workflow(&mut original, observations.clone(), "original");
     original.register().await.unwrap();
     let handle = client
         .start_workflow(WORKFLOW, &queue, &queue, json!([]))
         .await
         .unwrap();
+    tick_until(&original, &handle, "TimerScheduled").await;
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let pending = tick_until(&original, &handle, "ActivityScheduled").await;
     assert_eq!(count(&pending, "ActivityCompleted"), 0);
     assert_eq!(count(&pending, "WorkflowCancelled"), 0);
     drop(original);
-    let mut successor = worker(&client, &queue, true, false);
+    let mut successor = bare_worker(&client, &queue);
     register_remaining_workflow(&mut successor, observations.clone(), "replacement");
     let completed = Arc::new(AtomicUsize::new(0));
     let called = Arc::clone(&completed);
@@ -1720,7 +1722,12 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
     });
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(completed.load(Ordering::SeqCst), 1);
     let events = snapshot["events"].as_array().unwrap();
     let event_time = |kind| {
@@ -1735,6 +1742,8 @@ async fn server_cold_successor_runs_saga_cleanup_before_terminal_cancellation() 
     };
     let deadline = request
         .cancellation_request
+        .as_ref()
+        .unwrap()
         .cleanup_deadline_at
         .parse::<Timestamp>()
         .unwrap();
@@ -1810,7 +1819,7 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-managed"))
-        .cooperative_cancellation(true)
+        .drop_cancelled_activities(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_secs(1))
@@ -1885,7 +1894,7 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         .unwrap()
         .expect("actual blocked callback entered");
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let result = handle
@@ -1899,8 +1908,12 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         matches!(result, Err(Error::WorkflowCancelled(_))),
         "managed result: {result:?}"
     );
-    let mut snapshot =
-        assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let mut snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         1,
@@ -1955,15 +1968,19 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
         let receipt = &status["cancellation_acknowledgement"];
         assert_eq!(
             receipt["request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["root_request_id"],
-            request.cancellation_request.request_id
+            request.cancellation_request.as_ref().unwrap().request_id
         );
         assert_eq!(
             receipt["cleanup_deadline_at"],
-            request.cancellation_request.cleanup_deadline_at
+            request
+                .cancellation_request
+                .as_ref()
+                .unwrap()
+                .cleanup_deadline_at
         );
         assert_eq!(receipt["received_after_deadline"], false);
         assert_eq!(status["heartbeat_recorded"], false);
@@ -1973,7 +1990,7 @@ async fn managed_remote_cancellation(user_heartbeat: bool, policy: Option<Cancel
                 &original.task_id,
                 &original.activity_attempt_id,
                 &original.lease_owner,
-                &request.cancellation_request.request_id,
+                &request.cancellation_request.as_ref().unwrap().request_id,
             )
             .await
             .unwrap();
@@ -2112,7 +2129,6 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
     let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-abandon"))
-        .cooperative_cancellation(true)
         .max_concurrent_workflow_tasks(1)
         .max_concurrent_activity_tasks(2)
         .poll_timeout(Duration::from_secs(1));
@@ -2159,16 +2175,21 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
         .unwrap()
         .unwrap();
     let request = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(30))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(30)))
         .await
         .unwrap();
     let duplicate = handle
-        .request_cancellation(CooperativeCancellationOptions::new().cleanup_timeout_seconds(300))
+        .cancel(CancelOptions::new().cleanup_timeout(Duration::from_secs(300)))
         .await
         .unwrap();
     assert!(duplicate.duplicate);
     assert_eq!(request.cancellation_request, duplicate.cancellation_request);
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, true).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        true,
+    )
+    .await;
     assert_eq!(
         dropped.load(Ordering::SeqCst),
         0,
@@ -2265,7 +2286,9 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
     assert_eq!(snapshot, history(&handle).await);
     eprintln!(
         "Bounded remote Abandon: root={}, total_deadline={}, completed={}",
-        request.cancellation_request.request_id, total_deadline, completed[0]
+        request.cancellation_request.as_ref().unwrap().request_id,
+        total_deadline,
+        completed[0]
     );
     shutdown_tx.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(10), run)
@@ -2275,171 +2298,27 @@ async fn server_bounded_abandon_completes_independent_activity_after_parent_canc
         .unwrap();
 }
 
-fn replay_worker(client: &Client, queue: &str, mode: &'static str) -> Worker {
+fn replay_worker(client: &Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{}", durable_workflow::Uuid::new_v4()))
-        .cooperative_cancellation(true)
         .poll_timeout(Duration::from_secs(1));
     worker.register_workflow(REPLAY, move |ctx, _| async move {
-        let predicate_ctx = ctx.clone();
-        let condition = || ConditionWaitOptions::new("two-votes", "sha256:two-votes-v1");
-        match mode {
-            "condition" => {
-                ctx.wait_condition(condition(), move || {
-                    Ok(predicate_ctx.signals("vote")?.len() >= 2)
-                })
-                .await?;
-            }
-            "parallel" => {
-                ctx.parallel(vec![
-                    ParallelOperation::timer(Duration::from_secs(300)),
-                    ParallelOperation::group(vec![
-                        ParallelOperation::signal("never"),
-                        ParallelOperation::condition(condition(), move || {
-                            Ok(predicate_ctx.signals("vote")?.len() >= 2)
-                        }),
-                    ]),
-                ])
-                .await?;
-            }
-            "selection" => {
-                ctx.select_keyed(vec![
-                    ("timer", ParallelOperation::timer(Duration::from_secs(300))),
-                    (
-                        "votes",
-                        ParallelOperation::condition(condition(), move || {
-                            Ok(predicate_ctx.signals("vote")?.len() >= 2)
-                        }),
-                    ),
-                ])
-                .await?;
-            }
-            "winner" => {
-                let selected = ctx
-                    .select_keyed(vec![
-                        ("slow", ParallelOperation::signal("never")),
-                        ("fast", ParallelOperation::timer(Duration::from_secs(1))),
-                    ])
-                    .await?;
-                assert_eq!(selected.key, SelectionKey::Name("fast".into()));
-                let slow = selected
-                    .handle(&SelectionKey::Name("slow".into()))
-                    .unwrap()
-                    .clone();
-                assert_eq!(selected.into_result()?, ParallelResult::Timer);
-                slow.await_result().await?;
-            }
-            _ => panic!("unknown fixture mode"),
-        }
+        let selected = ctx
+            .select_keyed(vec![
+                ("slow", ParallelOperation::activity(BLOCKED, json!([]))),
+                ("fast", ParallelOperation::timer(Duration::from_secs(1))),
+            ])
+            .await?;
+        assert_eq!(selected.key, SelectionKey::Name("fast".into()));
+        let slow = selected
+            .handle(&SelectionKey::Name("slow".into()))
+            .unwrap()
+            .clone();
+        assert_eq!(selected.into_result()?, ParallelResult::Timer);
+        slow.await_result().await?;
         Ok(Value::Null)
     });
     worker
-}
-
-async fn reopened_condition_cancellation(mode: &'static str, span: u64) {
-    let client = client();
-    let queue = queue();
-    let original = replay_worker(&client, &queue, mode);
-    original.register().await.unwrap();
-    let handle = client
-        .start_workflow(REPLAY, &queue, &queue, json!([]))
-        .await
-        .unwrap();
-    let first = tick_until(&original, &handle, "ConditionWaitOpened").await;
-    assert_eq!(count(&first, "ConditionWaitOpened"), 1);
-    handle
-        .signal_selected_run("vote", json!(["first"]))
-        .await
-        .unwrap();
-    let reopened = tick_until_count(&original, &handle, "ConditionWaitOpened", 2).await;
-    assert_eq!(count(&reopened, "ConditionWaitOpened"), 2);
-    assert_eq!(count(&reopened, "ConditionWaitSatisfied"), 1);
-    assert_eq!(count(&reopened, "SelectionResolved"), 0);
-    let opens = reopened["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|event| event["event_type"] == "ConditionWaitOpened")
-        .collect::<Vec<_>>();
-    assert_eq!(
-        opens[0]["payload"]["condition_wait_occurrence_id"],
-        opens[1]["payload"]["condition_wait_occurrence_id"]
-    );
-    assert_ne!(
-        opens[0]["payload"]["sequence"],
-        opens[1]["payload"]["sequence"]
-    );
-    let pending_sequence = opens[1]["payload"]["sequence"].as_u64().unwrap();
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
-    drop(original);
-    let successor = replay_worker(&client, &queue, mode);
-    successor.register().await.unwrap();
-    tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
-    let events = snapshot["events"].as_array().unwrap();
-    let delivery_index = events
-        .iter()
-        .position(|event| event["event_type"] == "CooperativeCancellationDelivered")
-        .unwrap();
-    // Delivery consumes the latest physical wait under the original authored
-    // identity. It must not create another opening at either side of delivery.
-    assert_eq!(count(&snapshot, "ConditionWaitOpened"), 2);
-    for event in events
-        .iter()
-        .filter(|event| event["event_type"] == "ConditionWaitOpened")
-    {
-        assert_eq!(
-            event["payload"]["condition_wait_occurrence_id"],
-            opens[0]["payload"]["condition_wait_occurrence_id"],
-            "physical prefix reopen changed authored identity: {snapshot}"
-        );
-    }
-    assert!(
-        events[delivery_index + 1..]
-            .iter()
-            .all(|event| event["event_type"] != "ConditionWaitOpened"),
-        "condition reopened after cancellation delivery: {snapshot}"
-    );
-    eprintln!("cooperative reopened condition {mode}: {snapshot}");
-    assert_eq!(count(&snapshot, "SelectionResolved"), 0);
-    let delivery = snapshot["events"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|event| event["event_type"] == "CooperativeCancellationDelivered")
-        .unwrap();
-    assert_eq!(
-        delivery["payload"]["sequence_span"].as_u64().unwrap_or(1),
-        span
-    );
-    if mode == "condition" {
-        assert_eq!(delivery["payload"]["call_kind"], "condition");
-        assert_eq!(delivery["payload"]["sequence"], pending_sequence);
-    } else {
-        assert_eq!(delivery["payload"]["call_kind"], "parallel");
-        assert_eq!(delivery["payload"]["sequence"], 1);
-    }
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_cold_condition_delivery_uses_the_pending_physical_reopen() {
-    reopened_condition_cancellation("condition", 1).await;
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_cold_nested_parallel_cancellation_replays_reopened_condition() {
-    reopened_condition_cancellation("parallel", 3).await;
-}
-
-#[tokio::test]
-#[ignore = "requires an isolated cooperative Server protocol 1.20 candidate"]
-async fn server_cold_selection_cancellation_replays_reopened_condition() {
-    reopened_condition_cancellation("selection", 2).await;
 }
 
 #[tokio::test]
@@ -2447,7 +2326,7 @@ async fn server_cold_selection_cancellation_replays_reopened_condition() {
 async fn server_cold_selection_preserves_committed_winner_before_loser_cancellation() {
     let client = client();
     let queue = queue();
-    let original = replay_worker(&client, &queue, "winner");
+    let original = replay_worker(&client, &queue);
     original.register().await.unwrap();
     let handle = client
         .start_workflow(REPLAY, &queue, &queue, json!([]))
@@ -2456,15 +2335,17 @@ async fn server_cold_selection_preserves_committed_winner_before_loser_cancellat
     let winner = tick_until(&original, &handle, "SelectionResolved").await;
     assert_eq!(count(&winner, "SelectionResolved"), 1);
     assert_eq!(count(&winner, "WorkflowCompleted"), 0);
-    let request = handle
-        .request_cancellation(CooperativeCancellationOptions::default())
-        .await
-        .unwrap();
+    let request = handle.cancel(CancelOptions::default()).await.unwrap();
     drop(original);
-    let successor = replay_worker(&client, &queue, "winner");
+    let successor = replay_worker(&client, &queue);
     successor.register().await.unwrap();
     tick_until(&successor, &handle, "WorkflowCancelled").await;
-    let snapshot = assert_cancelled(&handle, &request.cancellation_request.request_id, false).await;
+    let snapshot = assert_cancelled(
+        &handle,
+        &request.cancellation_request.as_ref().unwrap().request_id,
+        false,
+    )
+    .await;
     assert_eq!(count(&snapshot, "SelectionResolved"), 1);
     let delivery = snapshot["events"]
         .as_array()

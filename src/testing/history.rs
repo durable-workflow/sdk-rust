@@ -191,7 +191,6 @@ impl WorkflowHistory {
             self.events(),
             &observation,
             &declared,
-            true,
         )?;
         self.task
             .history_events
@@ -411,6 +410,10 @@ impl WorkflowHistory {
 
     pub fn workflow_type(&self) -> &str {
         &self.task.workflow_type
+    }
+    #[cfg(test)]
+    pub(crate) fn into_task(self) -> WorkflowTask {
+        self.task
     }
     pub fn events(&self) -> &[HistoryEvent] {
         &self.task.history_events

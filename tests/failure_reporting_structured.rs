@@ -1,4 +1,5 @@
 mod failure_reporting_support;
+mod server_fields;
 use durable_workflow::{encode_avro_value, json, AvroValue, Client, Error, FailureReportError};
 use failure_reporting_support::{Server, MIB};
 

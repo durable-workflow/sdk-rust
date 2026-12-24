@@ -29,10 +29,7 @@ RELEASE_TOOLING_INSTALLER = ROOT / "scripts" / "ci" / "install-release-tooling.s
 SOURCE_PACKAGE = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))["package"]
 PACKAGE_VERSION = SOURCE_PACKAGE["version"]
 PRODUCT_TRAIN = PACKAGE_VERSION
-SERVER_VERSIONS = "2.0.0"
-QUALIFIED_SERVER_VERSION = SOURCE_PACKAGE["metadata"]["durable-workflow"]["qualified-server-version"]
 WORKER_PROTOCOL_VERSION = "1.20"
-SERVER_WORKER_PROTOCOLS = ">=1.19,<2.0"
 RELEASE_COMMIT = "0123456789abcdef0123456789abcdef01234567"
 TOOLING_COMMIT = "fedcba9876543210fedcba9876543210fedcba98"
 CHECKSUM = "a" * 64
@@ -415,7 +412,7 @@ class PublishRustSdkContractTest(unittest.TestCase):
                         "file_list_sha256": file_list, "vcs_info": {"git": {"sha1": RELEASE_COMMIT}, "path_in_vcs": ""},
                         "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)"},
             "crate": {"sha256": digest, "lock_checksum": digest, "source_commit": RELEASE_COMMIT,
-                      "registry_published": False, "baselines": {"pass": True}},
+                      "registry_published": False},
             "cells": {name: {"outcome": "pass", "cluster_info": {"version": "3.0.5"}} for name in ("lifecycle", "deadline")},
             "cleanup": {"pass": True, "errors": [], "local_leftovers": [], "leftover_containers": [], "leftover_networks": []},
             "finished_at": ACCEPTANCE["finished_at"],
@@ -873,19 +870,13 @@ class PublishRustSdkContractTest(unittest.TestCase):
         self.assertEqual(before, lockfile.read_bytes())
         self.assertEqual("published_source_archive_mismatch", json.loads(self.evidence.read_text())["reason"])
 
-    def test_manifest_declares_component_and_qualified_baseline(self) -> None:
+    def test_manifest_declares_its_component(self) -> None:
         package = tomllib.loads(MANIFEST.read_text(encoding="utf-8"))["package"]
         metadata = package["metadata"]["durable-workflow"]
         self.assertEqual(PACKAGE_VERSION, package["version"])
         self.assertEqual(PRODUCT_TRAIN, metadata["product-train"])
         self.assertEqual("protocol-manifests", metadata["compatibility-authority"])
-        self.assertEqual(SERVER_VERSIONS, metadata["supported-server-versions"])
-        self.assertEqual({"2": SERVER_VERSIONS, "3": "3.0.2"}, metadata["supported-server-release-baselines"])
-        self.assertEqual(QUALIFIED_SERVER_VERSION, metadata["qualified-server-version"])
         self.assertEqual(WORKER_PROTOCOL_VERSION, metadata["worker-protocol-version"])
-        self.assertEqual(
-            SERVER_WORKER_PROTOCOLS, metadata["server-worker-protocol-versions"]
-        )
         self.assertTrue(metadata["durable-condition-waits"])
         self.assertEqual("open_condition_wait", metadata["condition-wait-command"])
         self.assertEqual(
@@ -941,16 +932,9 @@ class PublishRustSdkContractTest(unittest.TestCase):
         self.assertEqual(PACKAGE_VERSION, evidence["package_version"])
         self.assertEqual(PRODUCT_TRAIN, evidence["product_train"])
         self.assertEqual("protocol-manifests", evidence["compatibility_authority"])
-        self.assertEqual(SERVER_VERSIONS, evidence["supported_server_versions"])
-        self.assertEqual({"2": SERVER_VERSIONS, "3": "3.0.2"}, evidence["supported_server_release_baselines"])
-        self.assertEqual(QUALIFIED_SERVER_VERSION, evidence["qualified_server_version"])
         self.assertEqual(
             WORKER_PROTOCOL_VERSION,
             evidence["protocol_compatibility"]["worker_protocol"],
-        )
-        self.assertEqual(
-            SERVER_WORKER_PROTOCOLS,
-            evidence["protocol_compatibility"]["server_worker_protocol_versions"],
         )
         protocol = evidence["protocol_compatibility"]
         self.assertTrue(protocol["durable_condition_waits"])
@@ -1079,15 +1063,6 @@ class PublishRustSdkContractTest(unittest.TestCase):
         self.assertNotEqual(0, result.returncode)
         self.assertIn("refuses unsupported pre-2.0", result.stderr)
 
-    def test_release_path_rejects_a_divergent_server_version(self) -> None:
-        manifest = self._manifest_with(
-            f'supported-server-versions = "{SERVER_VERSIONS}"',
-            'supported-server-versions = ">=0.2,<0.3"',
-        )
-        result = self._publish(manifest)
-        self.assertNotEqual(0, result.returncode)
-        self.assertIn("supported Server contract", result.stderr)
-
     def test_release_path_rejects_missing_condition_capability(self) -> None:
         manifest = self._manifest_with(
             "durable-condition-waits = true",
@@ -1095,39 +1070,6 @@ class PublishRustSdkContractTest(unittest.TestCase):
         )
         result = self._publish(manifest)
         self.assertNotEqual(0, result.returncode)
-
-    def test_release_path_rejects_invalid_server_baselines(self) -> None:
-        declaration = 'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2" }'
-        for replacement in (
-            '',
-            'supported-server-release-baselines = {}',
-            'supported-server-release-baselines = ["3.0.2"]',
-            'supported-server-release-baselines = { "02" = "2.0.0", "3" = "3.0.2" }',
-            'supported-server-release-baselines = { "2" = "2.1.0", "3" = "3.0.2" }',
-            'supported-server-release-baselines = { "3" = "3.0.2" }',
-            'supported-server-release-baselines = { "2" = "2.0.0", "3" = 3 }',
-            'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2-rc.1" }',
-            'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.00.2" }',
-            'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.2", "4" = "3.0.2" }',
-            # Native 3.0.0 and 3.0.1 omit terminal failure detail from describe (server#967).
-            'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.0" }',
-            'supported-server-release-baselines = { "2" = "2.0.0", "3" = "3.0.1" }',
-        ):
-            with self.subTest(replacement=replacement):
-                result = self._publish(self._manifest_with(declaration, replacement))
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("Server release baselines", result.stderr)
-
-    def test_release_path_rejects_an_invalid_qualified_server_identity(self) -> None:
-        for version in ("3.0.0", "2.5", "2.5.0-rc.0", "2.5.0-preview.1"):
-            with self.subTest(version=version):
-                manifest = self._manifest_with(
-                    f'qualified-server-version = "{QUALIFIED_SERVER_VERSION}"',
-                    f'qualified-server-version = "{version}"',
-                )
-                result = self._publish(manifest)
-                self.assertNotEqual(0, result.returncode)
-                self.assertIn("supported Server contract", result.stderr)
 
     def test_release_path_rejects_package_without_current_release_notes(self) -> None:
         source = self._source_checkout()

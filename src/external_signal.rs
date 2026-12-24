@@ -8,9 +8,9 @@
 //! signal again.
 
 use super::{
-    command_mismatch, decode_wire_avro_value, encode_typed_envelope, invalid_recorded_history,
-    normalize_avro_arguments, AvroValue, Error, HistoryEvent, RecordedCommand, ReplayFailure,
-    Result, Value, WorkflowContext,
+    cancelled_scope::UncoveredStep, command_mismatch, decode_wire_avro_value,
+    encode_typed_envelope, invalid_recorded_history, normalize_avro_arguments, AvroValue, Error,
+    HistoryEvent, RecordedCommand, ReplayFailure, Result, Value, WorkflowContext,
 };
 use serde::Serialize;
 use std::{
@@ -20,7 +20,6 @@ use std::{
 };
 
 pub(super) const COMMAND: &str = "signal_external_workflow";
-pub(super) const CAPABILITY: &str = "signal_external_workflow";
 pub(super) const REQUESTED: &str = "ExternalSignalRequested";
 pub(super) const DELIVERED: &str = "ExternalSignalDelivered";
 pub(super) const FAILED: &str = "ExternalSignalFailed";
@@ -115,24 +114,6 @@ pub(super) struct RecordedRequest {
     target_run_id: Option<String>,
     signal_name: String,
     arguments: Option<AvroValue>,
-}
-
-/// Whether the connected Server advertises the `signal_external_workflow`
-/// workflow-task command in its worker `server_capabilities`.
-pub(super) fn runtime_supports(capabilities: Option<&Value>) -> bool {
-    let Some(capabilities) = capabilities.and_then(Value::as_object) else {
-        return false;
-    };
-    let flag = match capabilities.get(CAPABILITY) {
-        Some(Value::Bool(supported)) => *supported,
-        Some(Value::Object(capability)) => capability.get("supported") == Some(&Value::Bool(true)),
-        _ => false,
-    };
-    let command_advertised = capabilities
-        .get("supported_workflow_task_commands")
-        .and_then(Value::as_array)
-        .is_some_and(|commands| commands.iter().any(|command| command == COMMAND));
-    flag && command_advertised
 }
 
 pub(super) fn is_event(event: &HistoryEvent) -> bool {
@@ -387,9 +368,7 @@ impl WorkflowContext {
     /// A delivery that fails (missing target, closed target, rejected
     /// signal) resolves to `Ok` with that [`ExternalSignalOutcome`] and its
     /// reason, so workflow code decides what to do. Errors are reserved for
-    /// invalid input ([`Error::InvalidExternalSignal`]), a Server that does
-    /// not advertise the command ([`Error::SignalExternalWorkflowUnavailable`],
-    /// returned before anything is submitted), and replay mismatches. A
+    /// invalid input ([`Error::InvalidExternalSignal`]) and replay mismatches. A
     /// different target, name or arguments at a recorded sequence is a
     /// nondeterministic replay.
     ///
@@ -534,6 +513,7 @@ impl Future for ExternalSignalCall {
             }
             state.command_cursor += 1;
             if let Some(outcome) = outcome {
+                state.consume_call_outcome(sequence, &[DELIVERED, FAILED]);
                 return Poll::Ready(Ok(outcome));
             }
             // The outcome is recorded in the request's own transaction, so a
@@ -547,8 +527,8 @@ impl Future for ExternalSignalCall {
         if let Err(error) = validate(&self.workflow_id, &self.signal_name, self.run_id.as_deref()) {
             return Poll::Ready(Err(error));
         }
-        if !state.signal_external_workflow_supported {
-            return Poll::Ready(Err(Error::SignalExternalWorkflowUnavailable));
+        if state.end_at_uncovered_step(UncoveredStep::ExternalSignal) {
+            return Poll::Pending;
         }
         let arguments = match encode_typed_envelope(&args, &state.payload_codec) {
             Ok(arguments) => arguments,

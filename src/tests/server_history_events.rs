@@ -49,6 +49,10 @@ const PASSED_OVER: &[(&str, &str)] = &[
         "ServiceOperationScheduled",
         "only in runs imported from the PHP package",
     ),
+    (
+        "SelectionCandidateReady",
+        "the Server's own; SelectionResolved names the winner",
+    ),
     // Only in a schedule's own history.
     ("ScheduleCreated", "a schedule's history"),
     ("SchedulePaused", "a schedule's history"),

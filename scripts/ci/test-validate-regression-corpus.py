@@ -1363,6 +1363,59 @@ class ReplaySemanticIdentityTest(unittest.TestCase):
                 "HEAD",
             )
 
+    def test_replay_code_that_retires_a_case_still_needs_a_new_one(self) -> None:
+        kept = self._replacement(None)
+        kept["id"] = "a-case-that-stays"
+        del kept["supersedes"]
+        self._write_replacement(kept)
+        self._git("add", ".")
+        self._git(
+            "-c",
+            "user.name=Replay Corpus Test",
+            "-c",
+            "user.email=replay-corpus@example.invalid",
+            "commit",
+            "--quiet",
+            "-m",
+            "two cases",
+        )
+
+        self.fixture.unlink()
+        self.assertEqual(1, self._validate_head()["counts"]["replay"]["current"])
+
+        self.source.write_text(
+            self.source.read_text(encoding="utf-8").replace(
+                "!history.is_empty()", "history.len() > 1"
+            ),
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(
+            VALIDATOR.CorpusError,
+            "replay implementation changed but its corpus did not grow",
+        ):
+            self._validate_head()
+
+        added = json.loads(json.dumps(kept))
+        added["id"] = "a-new-case"
+        added["history"][1]["payload"]["change_id"] = "another-change"
+        new_case = self.fixture.parent / "new-case.json"
+        new_case.write_text(json.dumps(added), encoding="utf-8")
+
+        def consumer(checkout: Path, category: str) -> VALIDATOR.ConsumerResult:
+            source = (checkout / "src/lib.rs").read_text(encoding="utf-8")
+            new = (checkout / new_case.relative_to(self.root)).exists()
+            return VALIDATOR.ConsumerResult(
+                1 if new and "history.len() > 1" not in source else 0, category
+            )
+
+        result = VALIDATOR.validate(
+            self.root,
+            Path("regression-corpus-policy.json"),
+            "HEAD",
+            consumer_runner=consumer,
+        )
+        self.assertEqual({"replay": 1}, result["negative_controls"])
+
     def _replacement(self, revision: object | None, protocol: str = "1.2") -> dict:
         replacement = json.loads(json.dumps(REPLAY_FIXTURE))
         replacement["id"] = "rust-side-effect-version-cold-replay-revised"

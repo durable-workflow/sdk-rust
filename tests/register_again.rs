@@ -1,5 +1,7 @@
 //! A running worker survives its Server: it registers again when the Server no
 //! longer knows it, and tries again when a connection breaks.
+mod server_fields;
+
 use durable_workflow::{json, Client, Error, Value, Worker};
 use std::{
     collections::HashMap,
@@ -44,7 +46,7 @@ impl Drop for Server {
     }
 }
 
-async fn read_request(stream: &mut TcpStream) -> Option<String> {
+async fn read_request(stream: &mut TcpStream) -> Option<(String, Value)> {
     let mut bytes = Vec::new();
     let mut buffer = [0; 4096];
     loop {
@@ -62,7 +64,8 @@ async fn read_request(stream: &mut TcpStream) -> Option<String> {
             .find_map(|line| line.strip_prefix("content-length:"))
             .map_or(0, |value| value.trim().parse::<usize>().unwrap());
         if bytes.len() >= end + 4 + length {
-            return Some(headers.split_whitespace().nth(1).unwrap().to_owned());
+            let body = serde_json::from_slice(&bytes[end + 4..]).unwrap_or_default();
+            return Some((headers.split_whitespace().nth(1).unwrap().to_owned(), body));
         }
     }
 }
@@ -82,6 +85,9 @@ fn answer(state: &mut State, path: &str) -> (u16, Value) {
             json!({"registered": true, "worker_id": "forgotten", "namespace": "default",
                 "task_queue": "orders", "protocol_version": "1.20", "server_capabilities": {}}),
         );
+    }
+    if path.ends_with("/admit") || path.ends_with("/renew-lease") {
+        return server_fields::unanswered(path);
     }
     if path.contains("/workflow-tasks/") && !path.ends_with("/poll") {
         // As Servers since 3.76.0 answer.
@@ -154,11 +160,12 @@ impl Server {
         }));
         let shared = state.clone();
         let task = tokio::spawn(async move {
+            let tasks = Arc::new(server_fields::Tasks::default());
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
-                let shared = shared.clone();
+                let (shared, tasks) = (shared.clone(), tasks.clone());
                 tokio::spawn(async move {
-                    let Some(path) = read_request(&mut stream).await else {
+                    let Some((path, request)) = read_request(&mut stream).await else {
                         return;
                     };
                     if path.ends_with("/poll") {
@@ -182,7 +189,8 @@ impl Server {
                         let _ = stream.set_zero_linger();
                         return;
                     }
-                    let (status, body) = answer(&mut shared.lock().unwrap(), &path);
+                    let reply = answer(&mut shared.lock().unwrap(), &path);
+                    let (status, body) = tasks.complete(&path, &request, reply);
                     let body = body.to_string();
                     let response = format!(
                         "HTTP/1.1 {status} Answer\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",

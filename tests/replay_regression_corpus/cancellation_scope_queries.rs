@@ -82,9 +82,8 @@ async fn query(fixture: &Value, history: Value) -> Result<Value, String> {
         )
         .build()
         .map_err(|error| error.to_string())?;
-    let mut worker = Worker::new(client, "regression-corpus-queue")
-        .worker_id("regression-corpus-worker")
-        .cooperative_cancellation(true);
+    let mut worker =
+        Worker::new(client, "regression-corpus-queue").worker_id("regression-corpus-worker");
     worker.register_replayed_workflow(
         WORKFLOW_TYPE,
         Progress::default,
@@ -129,6 +128,9 @@ pub(super) async fn outcomes(
         .iter()
         .filter_map(|request| {
             let outcome = request.path.strip_prefix(&prefix)?;
+            if outcome.starts_with("status?") {
+                return None;
+            }
             let body = serde_json::from_str::<Value>(&request.body).unwrap_or(Value::Null);
             Some(match outcome {
                 "complete" => json!({"outcome": outcome, "result": body["result"]}),

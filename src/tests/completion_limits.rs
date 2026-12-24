@@ -386,7 +386,6 @@ async fn completion_limits_keep_authoritative_413_and_settle_without_retrying_th
             2,
             Some("run"),
             Ok(WorkflowTaskDecision::without_message_streams(commands)),
-            false,
             None,
         )
         .await

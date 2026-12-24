@@ -2,14 +2,14 @@
 use durable_workflow::{
     json,
     testing::{HistoryExportRevision, WorkflowEnvironment, WorkflowHistory},
-    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, ChildWorkflowFailureKind,
-    ChildWorkflowOptions, Client, Error, ParallelOperation, UpdateRejection, Worker,
-    WorkflowCommandOptions, WorkflowResultOptions,
+    ActivityFailureKind, ActivityOptions, ActivityRetryPolicy, CancelOptions,
+    ChildWorkflowFailureKind, ChildWorkflowOptions, Client, Error, ParallelOperation,
+    UpdateRejection, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
 
 #[tokio::test]
-#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+#[ignore = "needs a Server with DW_WORKFLOW_TURN_ENROLLMENT and DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING set to true"]
 async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
@@ -82,11 +82,9 @@ async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
             .send()
             .await
             .unwrap();
-        assert!(
-            response.status().is_success(),
-            "operator request for {change_id} returned {}",
-            response.status()
-        );
+        let status = response.status();
+        let answer = response.text().await.unwrap();
+        assert!(status.is_success(), "{change_id}: {status} {answer}");
     }
 
     let handle = client
@@ -182,7 +180,7 @@ async fn native_worker_records_frozen_patches_and_replays_them_after_a_timer() {
 }
 
 #[tokio::test]
-#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+#[ignore = "needs a Server with DW_WORKFLOW_TURN_ENROLLMENT and DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING set to true"]
 async fn native_cooperative_scope_keeps_the_staged_marker_in_the_same_turn() {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
@@ -198,8 +196,6 @@ async fn native_cooperative_scope_keeps_the_staged_marker_in_the_same_turn() {
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(&queue)
         .poll_timeout(Duration::from_millis(10))
-        .cooperative_cancellation(true)
-        .candidate_cancellation_scope_authoring(true)
         .supported_patch_ids(&["pricing"])
         .unwrap();
     worker.register_workflow("staged-scope", |ctx, _| async move {
@@ -268,22 +264,20 @@ async fn activate_pricing_patch(endpoint: &str, token: &str, queue: &str) {
             .send()
             .await
             .unwrap();
-        assert!(
-            response.status().is_success(),
-            "patch setup returned {}",
-            response.status()
-        );
+        let status = response.status();
+        let answer = response.text().await.unwrap();
+        assert!(status.is_success(), "patch setup: {status} {answer}");
     }
 }
 
 #[tokio::test]
-#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+#[ignore = "needs a Server with DW_WORKFLOW_TURN_ENROLLMENT and DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING set to true"]
 async fn native_timer_group_consumes_the_producers_applying_input() {
     verify_native_parallel_timer_application(false).await;
 }
 
 #[tokio::test]
-#[ignore = "requires isolated Native Server with workflow turn enrollment enabled"]
+#[ignore = "needs a Server with DW_WORKFLOW_TURN_ENROLLMENT and DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING set to true"]
 async fn native_timer_selection_consumes_the_producers_applying_input() {
     verify_native_parallel_timer_application(true).await;
 }
@@ -608,7 +602,7 @@ async fn native_worker_replays_a_child_cancellation_coalesced_with_an_activity_g
         client
             .cancel_workflow(
                 child["child_workflow_instance_id"].as_str().unwrap(),
-                WorkflowCommandOptions::default(),
+                CancelOptions::default(),
             )
             .await
             .unwrap();
@@ -889,4 +883,104 @@ async fn published_server_history_export_replays_offline_and_detects_changed_act
         matches!(changed.replay(&history),Err(Error::NonDeterministicReplay(f)) if f.sequence==Some(3) && f.expected.as_deref()==Some("activity:first") && f.actual.as_deref()==Some("activity:changed"))
     );
     println!("published Server export:128KiB original input replayed unchanged; changed activity diverged at sequence3");
+}
+
+/// An active staged patch takes effect whatever step the workflow waited for,
+/// and also when the Server doesn't record which turn applied a group's result.
+#[tokio::test]
+#[ignore = "needs a Server with DW_WORKFLOW_TURN_ENROLLMENT set to true"]
+async fn a_staged_patch_takes_effect_after_every_kind_of_step() {
+    use durable_workflow::{ParallelFailurePolicy, ParallelOperation as Op};
+    let endpoint = std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap();
+    let token = std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap();
+    let client = Client::builder(&endpoint)
+        .token(Some(token.clone()))
+        .build()
+        .unwrap();
+    let queue = format!("rust-staged-steps-{}", durable_workflow::Uuid::new_v4());
+    let mut worker = Worker::new(client.clone(), &queue)
+        .poll_timeout(Duration::from_millis(500))
+        .supported_patch_ids(&["pricing"])
+        .unwrap()
+        .parallel_group_policies([ParallelFailurePolicy::Settle]);
+    worker.register_activity("echo", |_, input| async move { Ok(input) });
+    worker.register_activity("fails", |_, _| async {
+        Err::<durable_workflow::Value, _>(
+            durable_workflow::ActivityError::new("Declined", "no")
+                .non_retryable(true)
+                .into(),
+        )
+    });
+    worker.register_workflow("child", |_, _| async { Ok(json!(1)) });
+    let children = queue.clone();
+    worker.register_workflow("steps", move |ctx, input| {
+        let queue = children.clone();
+        async move {
+            let echo = || Op::activity("echo", json!([1]));
+            let fails = || Op::activity("fails", json!([1]));
+            let options = || ChildWorkflowOptions::new(&queue);
+            let child = || Op::child_workflow("child", options(), json!([]));
+            let late = || Op::timer(Duration::from_secs(600));
+            match input[0].as_str().unwrap() {
+                "activity" => drop(ctx.activity("echo", json!([1])).await?),
+                "child" => drop(
+                    ctx.start_child_workflow("child", options(), json!([]))
+                        .await?,
+                ),
+                "signal" => drop(
+                    ctx.signal_external_workflow("nobody", "stop", json!([]))
+                        .await,
+                ),
+                "nexus" => drop(ctx.call_nexus_service("nowhere", "a", "b", json!([])).await),
+                "group" => drop(ctx.parallel(vec![echo(), echo()]).await?),
+                "failed group" => assert!(ctx.parallel(vec![echo(), fails()]).await.is_err()),
+                "settled group" => drop(ctx.parallel_settled(vec![echo(), fails()]).await?),
+                "group of children" => drop(ctx.parallel(vec![child(), child()]).await?),
+                "mixed group" => drop(ctx.parallel(vec![echo(), child()]).await?),
+                "race won by an activity" => drop(ctx.select(vec![echo(), late()]).await?),
+                "race won by a child" => drop(ctx.select(vec![child(), late()]).await?),
+                "two groups" => {
+                    let first = ctx.parallel(vec![echo(), echo()]);
+                    let second = ctx.parallel(vec![echo(), Op::activity("echo", json!([2]))]);
+                    tokio::try_join!(biased; first, second)?;
+                }
+                other => panic!("{other}"),
+            }
+            let live = ctx.patched("pricing")?;
+            ctx.sleep(Duration::from_secs(1)).await?;
+            Ok(json!([live, ctx.patched("pricing")?]))
+        }
+    });
+    worker.register().await.unwrap();
+    activate_pricing_patch(&endpoint, &token, &queue).await;
+    let running = tokio::spawn(async move {
+        worker
+            .run_until(tokio::time::sleep(Duration::from_secs(30)))
+            .await
+    });
+    let mut runs = Vec::new();
+    for step in [
+        "activity",
+        "child",
+        "signal",
+        "nexus",
+        "group",
+        "failed group",
+        "settled group",
+        "group of children",
+        "mixed group",
+        "race won by an activity",
+        "race won by a child",
+        "two groups",
+    ] {
+        let id = format!("{}-{queue}", step.replace(' ', "-"));
+        let run = client.start_workflow("steps", &queue, &id, json!([step]));
+        runs.push((step, run.await.unwrap()));
+    }
+    for (step, run) in runs {
+        let options = WorkflowResultOptions::default().timeout(Duration::from_secs(25));
+        let result = run.result(options).await;
+        assert_eq!(result.expect(step), json!([true, true]), "{step}");
+    }
+    running.await.unwrap().unwrap();
 }

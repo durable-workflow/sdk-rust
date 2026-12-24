@@ -11,9 +11,15 @@ fn affinity() -> Value {
     value["namespace"] = json!("default");
     value["status"] = json!("active");
     value["lease_owner"] = json!("session-worker");
-    value["lease_expires_at"] = json!("2099-01-01T00:00:00Z");
-    value["ttl_expires_at"] = json!("2099-01-02T00:00:00Z");
+    value["lease_expires_at"] = json!("2099-01-01T00:00:00.000000Z");
+    value["ttl_expires_at"] = json!("2099-01-02T00:00:00.000000Z");
     value
+}
+
+/// A session that ends soon, at the same time in every answer.
+fn expiring_affinity() -> Value {
+    static SESSION: OnceLock<Value> = OnceLock::new();
+    SESSION.get_or_init(near_expiry_affinity).clone()
 }
 
 fn near_expiry_affinity() -> Value {
@@ -21,7 +27,7 @@ fn near_expiry_affinity() -> Value {
         .duration_since(UNIX_EPOCH)
         .unwrap();
     let mut value = affinity();
-    value["lease_expires_at"] = json!(crate::wire_time::format_utc_auto_si(
+    value["lease_expires_at"] = json!(crate::wire_time::format_micros(
         jiff::Timestamp::new(deadline.as_secs() as i64, deadline.subsec_nanos() as i32).unwrap()
     ));
     value
@@ -53,7 +59,15 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             "heartbeat_recorded"
         };
         if request.get("reason").is_some() {
-            session["status"] = json!("closed");
+            // The sessions of a stopping worker stay open for the next one.
+            session["status"] = json!(if request["reason"] == "worker_shutdown" {
+                "orphaned"
+            } else {
+                "closed"
+            });
+            if path.starts_with("/lease-over/") {
+                session["status"] = json!("expired");
+            }
             outcome = "closed";
         }
         if path.starts_with("/wrong-holder/") {
@@ -90,7 +104,7 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             if (path.starts_with("/task/") || path.starts_with("/heartbeat-renew/") || path.starts_with("/expire/")) && number == 1 {
                 json!({"task":{"task_id":"session-task","activity_attempt_id":"session-attempt",
                 "activity_type":"render","payload_codec":"avro","attempt_number":1,
-                    "lease_owner":"session-worker","worker_session":if path.starts_with("/task/") {affinity()} else {near_expiry_affinity()}}})
+                    "lease_owner":"session-worker","worker_session":if path.starts_with("/task/") {affinity()} else if path.starts_with("/expire/") {expiring_affinity()} else {near_expiry_affinity()}}})
             } else {
                 json!({"task":null})
             }
@@ -101,6 +115,14 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
         return Some(("200 OK", json!({"task_id":"session-task","activity_attempt_id":"session-attempt",
             "lease_owner":"session-worker","heartbeat_recorded":true,"can_continue":true,"cancel_requested":false,
             "worker_session":affinity()}).to_string()));
+    }
+    if path.ends_with("/worker/activity-tasks/session-task/renew-lease") {
+        let session = if path.starts_with("/expire/") {
+            expiring_affinity()
+        } else {
+            affinity()
+        };
+        return Some(("200 OK", json!({"worker_session":session}).to_string()));
     }
     if path.ends_with("/worker/activity-tasks/session-task/fail") {
         return Some(("200 OK", json!({"failed":true}).to_string()));
@@ -132,24 +154,6 @@ fn setup(case: &str) -> (MockWorkerServer, Worker) {
         .capabilities(["gpu:l4"])
         .poll_timeout(Duration::from_millis(10));
     (server, worker)
-}
-
-#[tokio::test]
-async fn worker_session_registration_refuses_unacknowledged_profiles_before_polling() {
-    for case in ["bad-ack", "wrong-namespace"] {
-        let (server, worker) = setup(case);
-        assert!(worker.register().await.is_err());
-        assert!(worker.worker_session(options()).is_err());
-        assert!(worker.run_once().await.is_err());
-        assert_eq!(
-            server.request_count(&format!("/{case}/api/worker/activity-tasks/poll")),
-            0
-        );
-        assert_eq!(
-            server.request_count(&format!("/{case}/api/worker/registrations/session-worker")),
-            1
-        );
-    }
 }
 
 #[tokio::test]
@@ -287,6 +291,18 @@ async fn worker_session_task_affinity_reaches_activity_without_extra_create() {
 }
 
 #[tokio::test]
+async fn worker_session_whose_lease_ran_out_lets_the_worker_stop() {
+    let (server, worker) = setup("lease-over");
+    worker.register().await.unwrap();
+    let session = worker.worker_session(options()).unwrap();
+    session.create().await.unwrap();
+    worker.run_until(async {}).await.unwrap();
+    assert!(!session.active());
+    let left = "/lease-over/api/worker/registrations/session-worker/deregister";
+    assert_eq!(server.request_count(left), 1);
+}
+
+#[tokio::test]
 async fn worker_session_shutdown_closes_owned_sessions_before_deregistration() {
     let (server, worker) = setup("shutdown");
     worker.register().await.unwrap();
@@ -303,7 +319,11 @@ async fn worker_session_shutdown_closes_owned_sessions_before_deregistration() {
         .unwrap();
     let deregister = requests
         .iter()
-        .position(|request| request.path.ends_with("/registrations/session-worker"))
+        .position(|request| {
+            request
+                .path
+                .ends_with("/registrations/session-worker/deregister")
+        })
         .unwrap();
     assert!(close < deregister);
 }

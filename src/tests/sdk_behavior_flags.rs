@@ -154,12 +154,11 @@ fn activation_validation_refuses_every_malformed_boundary() {
 #[test]
 fn the_effective_set_must_match_the_claim() {
     let _known = register_known_for_test(KNOWN);
-    Replay::from_claim(&claim(&[KNOWN], &[KNOWN]), &BTreeSet::new(), true).unwrap();
+    Replay::from_claim(&claim(&[KNOWN], &[KNOWN]), &BTreeSet::new()).unwrap();
     for claimed in [&[][..], &[KNOWN, KNOWN][..], &[KNOWN, "rust.other"][..]] {
         assert!(history_fault(Replay::from_claim(
             &claim(&[KNOWN], claimed),
-            &BTreeSet::new(),
-            true
+            &BTreeSet::new()
         ))
         .contains("do not match"));
     }
@@ -172,43 +171,20 @@ fn the_effective_set_must_match_the_claim() {
     emitter.pending_input = None;
     emitter.staged_patch_state.as_mut().unwrap().turn_sequence = 1;
     emitter.effective_sdk_behavior_flags = vec![KNOWN.into()];
-    assert!(
-        history_fault(Replay::from_claim(&emitter, &BTreeSet::new(), true))
-            .contains("do not match")
-    );
-}
-
-#[test]
-fn a_worker_that_is_not_a_reader_refuses_flag_history() {
-    let _known = register_known_for_test(KNOWN);
-    assert!(history_fault(Replay::from_claim(
-        &claim(&[KNOWN], &[KNOWN]),
-        &BTreeSet::new(),
-        false
-    ))
-    .contains("did not negotiate"));
-    // A claim that names an effective flag is just as invalid for it.
-    let mut unflagged = claim(&[KNOWN], &[KNOWN]);
-    unflagged.events[3] = event(4, "SideEffectRecorded", json!({"sequence":2}));
-    assert!(
-        history_fault(Replay::from_claim(&unflagged, &BTreeSet::new(), false))
-            .contains("did not negotiate")
-    );
-    unflagged.effective_sdk_behavior_flags.clear();
-    Replay::from_claim(&unflagged, &BTreeSet::new(), false).unwrap();
+    assert!(history_fault(Replay::from_claim(&emitter, &BTreeSet::new())).contains("do not match"));
 }
 
 #[test]
 fn an_unknown_effective_flag_stops_the_claim_before_replay() {
     assert!(matches!(
-        Replay::from_claim(&claim(&[UNKNOWN], &[UNKNOWN]), &BTreeSet::new(), true),
+        Replay::from_claim(&claim(&[UNKNOWN], &[UNKNOWN]), &BTreeSet::new()),
         Err(Error::UnsupportedSdkBehaviorFlag { flag_id, turn_sequence: 2 }) if flag_id == UNKNOWN
     ));
     // Even a malformed staged state comes after the flag check.
     let mut stale = claim(&[UNKNOWN], &[UNKNOWN]);
     stale.staged_patch_state.as_mut().unwrap().turn_sequence = 1;
     assert!(matches!(
-        Replay::from_claim(&stale, &BTreeSet::new(), true),
+        Replay::from_claim(&stale, &BTreeSet::new()),
         Err(Error::UnsupportedSdkBehaviorFlag { .. })
     ));
 }
@@ -234,7 +210,7 @@ fn a_known_flag_applies_only_after_its_activation() {
     let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let mut worker = flag_probe_worker(Arc::clone(&calls));
     let claim = claim(&[KNOWN], &[KNOWN]);
-    let replay = Replay::from_claim(&claim, &BTreeSet::new(), true).unwrap();
+    let replay = Replay::from_claim(&claim, &BTreeSet::new()).unwrap();
     worker.tracked_replay = Some(Arc::new(replay));
     // The activation occupies no command position: the timer replays at
     // sequence 1 and the turn-2 code sees the flag.
@@ -252,7 +228,7 @@ fn a_known_flag_applies_only_after_its_activation() {
     // An unregistered flag in the same history never reaches workflow code.
     drop(_known);
     assert!(matches!(
-        Replay::from_claim(&claim, &BTreeSet::new(), true),
+        Replay::from_claim(&claim, &BTreeSet::new()),
         Err(Error::UnsupportedSdkBehaviorFlag { .. })
     ));
 }
@@ -283,7 +259,7 @@ fn an_emitter_only_prefix_replays_and_a_successor_is_refused() {
         json!([{"turn_sequence":1,"history_start_sequence":2,"history_end_sequence":4}]),
         4,
     );
-    let replay = Replay::from_observation(&events[..4], &prefix, &BTreeSet::new(), true).unwrap();
+    let replay = Replay::from_observation(&events[..4], &prefix, &BTreeSet::new()).unwrap();
     assert!(!replay.has_behavior_flag(UNKNOWN));
 
     let successor = observation(
@@ -292,18 +268,11 @@ fn an_emitter_only_prefix_replays_and_a_successor_is_refused() {
         5,
     );
     assert!(matches!(
-        Replay::from_observation(&events, &successor, &BTreeSet::new(), true),
+        Replay::from_observation(&events, &successor, &BTreeSet::new()),
         Err(Error::UnsupportedSdkBehaviorFlag { flag_id, turn_sequence: 2 }) if flag_id == UNKNOWN
     ));
-    assert!(history_fault(Replay::from_observation(
-        &events,
-        &successor,
-        &BTreeSet::new(),
-        false
-    ))
-    .contains("did not negotiate"));
     let _known = register_known_for_test(UNKNOWN);
-    let known = Replay::from_observation(&events, &successor, &BTreeSet::new(), true).unwrap();
+    let known = Replay::from_observation(&events, &successor, &BTreeSet::new()).unwrap();
     assert!(!known.has_behavior_flag(UNKNOWN), "turn 1 is current");
 }
 

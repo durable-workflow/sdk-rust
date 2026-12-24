@@ -121,10 +121,11 @@ impl Server {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let url = format!("http://{}", listener.local_addr().unwrap());
         let task = tokio::spawn(async move {
+            let tasks = crate::tests::server_fields::Tasks::default();
             loop {
                 let (mut stream, _) = listener.accept().await.unwrap();
                 let mut bytes = Vec::new();
-                while !bytes.windows(4).any(|b| b == b"\r\n\r\n") {
+                while !crate::tests::mock_request_is_complete(&bytes) {
                     let mut buffer = [0; 4096];
                     let n = stream.read(&mut buffer).await.unwrap();
                     if n == 0 {
@@ -134,8 +135,22 @@ impl Server {
                 }
                 let text = String::from_utf8_lossy(&bytes);
                 let path = text.split_whitespace().nth(1).unwrap();
-                if let Some((status, body)) = handler(path) {
-                    let body = body.to_string();
+                let request = text.split_once("\r\n\r\n").map_or("", |(_, body)| body);
+                let answer = match path {
+                    "/api/worker/register" => {
+                        let request: Value = serde_json::from_str(request).unwrap();
+                        Some((
+                            200,
+                            json!({"worker_id":request["worker_id"],"registered":true}),
+                        ))
+                    }
+                    "/api/cluster/info" => Some((200, json!({"version":"3.77.0"}))),
+                    _ => handler(path),
+                };
+                if let Some((status, body)) = answer {
+                    let status = status.to_string();
+                    let (_, body) =
+                        tasks.complete(path, "default", request, &status, &body.to_string());
                     let response=format!("HTTP/1.1 {status} fixture\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",body.len());
                     stream.write_all(response.as_bytes()).await.unwrap();
                     stream.shutdown().await.unwrap();
@@ -283,12 +298,13 @@ async fn successful_and_failed_claims_emit_separate_task_outcomes() {
         let args =
             serde_json::to_value(crate::encode_payload(&json!([]), "avro").unwrap()).unwrap();
         let server=Server::start(move |path|Some((200,if path.ends_with("workflow-tasks/poll") {
-            json!({"task":{"task_id":"workflow-task-secret","workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[]}})
+            json!({"task":{"task_id":"workflow-task-secret","run_id":"run-secret","lease_owner":"owner","workflow_task_attempt":1,"workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[]}})
         }else if path.ends_with("activity-tasks/poll") {
             json!({"task":{"task_id":"activity-task-secret","activity_type":"sample","activity_attempt_id":"attempt-secret","payload_codec":"avro","arguments":args}})
         }else{json!({"recorded":true})}))).await;
         let recorder = Arc::new(Recorder::default());
-        let mut worker = Worker::new(server.client(recorder.clone()), "bounded-queue");
+        let mut worker =
+            Worker::new(server.client(recorder.clone()), "bounded-queue").worker_id("owner");
         worker.register_workflow("sample", move |_, _| async move {
             if fail {
                 Err(Error::WorkerLoop("synthetic-secret".into()))
@@ -423,24 +439,8 @@ async fn prometheus_adapter_exports_actual_request_counter_and_histogram() {
 }
 
 #[test]
-fn ready_age_requires_an_advertised_bounded_integer_and_preserves_real_zero() {
-    for (wire, expected) in [
-        (json!({"task":{"ready_age_ms":100}}), None),
-        (
-            json!({"server_capabilities":{"claimed_task_ready_age":false},"task":{"ready_age_ms":100}}),
-            None,
-        ),
-        (
-            json!({"server_capabilities":{"claimed_task_ready_age":"true"},"task":{"ready_age_ms":100}}),
-            None,
-        ),
-        (
-            json!({"server_capabilities":{"claimed_task_ready_age":true},"task":null}),
-            None,
-        ),
-    ] {
-        assert_eq!(ready_age_from_poll(&wire), expected);
-    }
+fn ready_age_is_a_bounded_integer_and_keeps_a_real_zero() {
+    assert_eq!(ready_age_from_poll(&json!({"task":null})), None);
     for (value, expected) in [
         (json!(0), Some(0.0)),
         (json!(1250), Some(1.25)),
@@ -453,7 +453,7 @@ fn ready_age_requires_an_advertised_bounded_integer_and_preserves_real_zero() {
         (Value::Null, None),
         (json!({}), None),
     ] {
-        let wire = json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"ready_age_ms":value}});
+        let wire = json!({"task":{"ready_age_ms":value}});
         assert_eq!(ready_age_from_poll(&wire), expected, "{value}");
     }
 }
@@ -462,13 +462,14 @@ fn ready_age_requires_an_advertised_bounded_integer_and_preserves_real_zero() {
 async fn actual_claim_ready_age_uses_the_worker_override_and_only_two_labels() {
     let args = serde_json::to_value(crate::encode_payload(&json!([]), "avro").unwrap()).unwrap();
     let server = Server::start(move |path| Some((200, if path.ends_with("workflow-tasks/poll") {
-        json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"task_id":"workflow-secret","workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[],"ready_age_ms":1250}})
+        json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"task_id":"workflow-secret","run_id":"run-secret","lease_owner":"owner","workflow_task_attempt":1,"workflow_type":"sample","payload_codec":"avro","arguments":args,"history_events":[],"ready_age_ms":1250}})
     } else if path.ends_with("activity-tasks/poll") {
         json!({"server_capabilities":{"claimed_task_ready_age":true},"task":{"task_id":"activity-secret","activity_type":"sample","activity_attempt_id":"attempt-secret","payload_codec":"avro","arguments":args,"ready_age_ms":0}})
     } else { json!({"recorded":true}) }))).await;
     let inherited = Arc::new(Recorder::default());
     let recorder = Arc::new(Recorder::default());
     let mut worker = Worker::new(server.client(inherited.clone()), "bounded-queue")
+        .worker_id("owner")
         .metrics_recorder(recorder.clone());
     worker.register_workflow("sample", |_, _| async { Ok(json!("ok")) });
     worker.register_activity("sample", |_, _| async { Ok(json!("ok")) });

@@ -162,8 +162,6 @@ jobs:
         run: |
           python scripts/acceptance/installed-native/test_run.py
           python -m unittest discover -s scripts/acceptance/installed-native -p test_cell_lifetime.py
-      - name: Check that the lifecycle job runs the newest published crate
-        run: python -B -m unittest discover -s scripts/acceptance/worker-lifecycle -p 'test_*.py'
       - name: Check committed Cargo locks for known advisories
         run: python scripts/ci/check-dependency-advisories.py
 
@@ -676,11 +674,11 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 20
     env:
-      # durable-workflow/.github#228: published native Server 3.76.0 with a
+      # durable-workflow/.github#228: published native Server 3.77.1 with a
       # lowered history-transaction budget, so a fan-out within the completion
       # size limit is refused with 409 history_transaction_limit_exceeded.
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
-      DURABLE_WORKFLOW_EXPECT_SERVER_VERSION: 3.76.0
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
+      DURABLE_WORKFLOW_EXPECT_SERVER_VERSION: 3.77.1
       DURABLE_WORKFLOW_HISTORY_TRANSACTION_BYTES: '65536'
       DURABLE_WORKFLOW_AUTH_TOKEN: history-limit-test-token
       DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
@@ -737,12 +735,11 @@ jobs:
           set -euo pipefail
           cargo test --locked --test next_signal_server -- --ignored --nocapture --test-threads=1 2>&1 | tee next-signal-results.log
           grep -F 'PASS: next_signal' next-signal-results.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Replay conditions satisfied without a command across a worker replacement
+      - name: Wait for conditions and read messages across worker replacements
         if: ${{ inputs.local_sdk_version == '' }}
         run: |
           set -euo pipefail
-          cargo test --locked --test condition_replay_server -- --ignored --nocapture --test-threads=1 2>&1 | tee condition-replay-results.log
-          grep -F 'PASS: two conditions' condition-replay-results.log >> "$GITHUB_STEP_SUMMARY"
+          cargo test --locked --test condition_waits_server -- --ignored --nocapture --test-threads=1 2>&1 | tee condition-waits-results.log
       - name: Repeat signals and updates under the same request ID
         if: ${{ inputs.local_sdk_version == '' }}
         run: cargo test --locked --test command_keys_server -- --ignored --nocapture --test-threads=1
@@ -754,7 +751,7 @@ jobs:
           path: |
             history-limit-results.log
             next-signal-results.log
-            condition-replay-results.log
+            condition-waits-results.log
           retention-days: 30
           if-no-files-found: warn
       - name: Emit failure diagnostics
@@ -771,11 +768,11 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-activity-identity-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 20
+    timeout-minutes: 45
     env:
-      # Published native Server 3.76.0. Retried remote, cooperative, local and
+      # Published native Server 3.77.1. Retried remote, cooperative, local and
       # session activities keep their logical identity and cold-replay (#496).
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
       DURABLE_WORKFLOW_AUTH_TOKEN: identity-test-token
       DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
       DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8080
@@ -812,8 +809,36 @@ jobs:
         run: |
           set -euo pipefail
           cargo test --locked --test activity_identity_server -- --ignored --nocapture --test-threads=1 2>&1 | tee activity-identity-results.log
-          test "$(grep -c 'published activity identity passed: mode=' activity-identity-results.log)" = 4
+          grep -o 'published activity identity passed: mode=[A-Za-z]*' activity-identity-results.log | cut -d= -f2 | sort | diff <(printf '%s\n' Local Remote Session) -
           grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
+      - name: Cancel runs at every kind of step, clean up and cold-replay
+        run: cargo test --locked --features payload-protection --test cancellation_server -- --ignored --nocapture --test-threads=1
+      - name: Run each step once while the Server is away, and in a closed session
+        run: cargo test --locked --test lease_server -- --ignored --nocapture --test-threads=1
+      - name: Retry a failed activity without a policy
+        run: cargo test --locked --test retry_by_default_server -- --ignored --nocapture --test-threads=1
+      - name: Keep what payload protection doesn't cover inside the worker
+        run: cargo test --locked --features payload-protection --test payload_protection_server -- --ignored --nocapture --test-threads=1
+      - name: Apply staged patches after every kind of step
+        env:
+          DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8081
+        run: |
+          set -euo pipefail
+          for grouped in false true; do
+            docker run --detach --init --name "sdk-rust-turns-$grouped" \
+              --cpus 1 --memory 512m --pids-limit 256 \
+              --publish 127.0.0.1:8081:8080 \
+              --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
+              --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
+              --env DW_WORKFLOW_TURN_ENROLLMENT=true \
+              --env DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING="$grouped" \
+              "$SERVER_IMAGE"
+            curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
+            filter=()
+            if [ "$grouped" = false ]; then filter=(a_staged_patch_takes_effect_after_every_kind_of_step); fi
+            cargo test --locked --test workflow_testing_server -- --ignored --nocapture --test-threads=1 "${filter[@]}"
+            docker rm --force "sdk-rust-turns-$grouped"
+          done
       - name: Show the runtime log on failure
         if: ${{ failure() }}
         run: docker logs --tail 100 sdk-rust-identity-runtime
@@ -839,7 +864,7 @@ jobs:
         working-directory: integrations/laravel
     env:
       # The published native Server image that history-limit-server also uses.
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:4a7932369462bc6dadf3c3abc1775adda274ad9586e6b401c8ffbffaea41c7a3
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
       DURABLE_WORKFLOW_TOKEN: laravel-integration-token
       DURABLE_WORKFLOW_RUNTIME_URL: http://127.0.0.1:8080
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
@@ -929,6 +954,25 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
           persist-credentials: false
+      # The README starts the image tag "3" and pulls it. That tag can still name the Server before the one that this
+      # SDK is pinned to, so a mirror on this runner answers the pull with the pinned one. quickstart.yml uses the published tag.
+      - name: Offer the pinned Server under the name in the README
+        run: |
+          set -euo pipefail
+          digest=$(sed -nE 's/^SERVER = \("[0-9.]+", "(sha256:[0-9a-f]{64})"\)$/\1/p' scripts/acceptance/cross-release-replay/qualify.py)
+          docker run -d --restart always --name mirror -p 127.0.0.1:5000:5000 registry:2@sha256:a3d8aaa63ed8681a604f1dea0aa03f100d5895b6a58ace528858a7b332415373
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
+          docker buildx imagetools create --tag 127.0.0.1:5000/durableworkflow/server:3 "ghcr.io/durable-workflow/server@$digest"
+          test ! -e /etc/docker/daemon.json || sudo cp /etc/docker/daemon.json "$RUNNER_TEMP/daemon.json"
+          test -e "$RUNNER_TEMP/daemon.json" || echo '{}' > "$RUNNER_TEMP/daemon.json"
+          jq '. + {"registry-mirrors": ["http://127.0.0.1:5000"]}' "$RUNNER_TEMP/daemon.json" | sudo tee /etc/docker/daemon.json > /dev/null
+          sudo systemctl restart docker
+          curl -fsS --retry 10 --retry-all-errors --retry-delay 1 http://127.0.0.1:5000/v2/ > /dev/null
+          offered=$(docker buildx imagetools inspect 127.0.0.1:5000/durableworkflow/server:3 --format 'd {{.Manifest.Digest}}')
+          test "$offered" = "d $digest"
+          published=$(docker buildx imagetools inspect ghcr.io/durable-workflow/server:3 --format 'd {{.Manifest.Digest}}')
+          if [ "$published" = "$offered" ]; then echo "Server:3 is $digest here, as published."
+          else echo "Server:3 is $digest here. The published tag is ${published#d }."; fi
       # quickstart.yml follows the same text with the published crate.
       - name: Follow the README's first workflow literally, with this commit's SDK
         run: python3 scripts/ci/quickstart.py --checkout

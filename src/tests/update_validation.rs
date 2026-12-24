@@ -302,7 +302,8 @@ async fn worker_advertises_validators_and_answers_multiplexed_validation_tasks()
     let approved = server.request_body("/api/worker/update-validation-tasks/val-approve/approve");
     assert_eq!(
         approved,
-        json!({"lease_owner": WORKER, "update_validation_attempt": 1})
+        json!({"lease_owner": WORKER, "update_validation_attempt": 1,
+            "registration_token": server_fields::REGISTRATION_TOKEN})
     );
 
     // Neither validation completed a workflow task, so nothing reached the
@@ -429,29 +430,6 @@ async fn validation_completion_authentication_warning_omits_the_response_body() 
 }
 
 #[tokio::test]
-async fn registration_refuses_servers_without_synchronous_validation() {
-    let server = MockWorkerServer::start();
-    let worker = with_limit_validator(order_worker(Client::new(server.base_url()).unwrap()));
-    let error = worker.register().await.unwrap_err();
-    assert!(
-        matches!(&error, Error::UpdateValidationUnavailable(message) if message.contains("does not advertise synchronous pre-accept update validation")),
-        "{error}"
-    );
-    assert_eq!(server.request_count("/api/worker/register"), 0);
-    assert_eq!(server.request_count("/api/cluster/info"), 1);
-
-    // A worker that never confirmed registration does not poll unvalidated.
-    let error = worker.run_once().await.unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("update_validation_registration_unconfirmed"),
-        "{error}"
-    );
-    assert_eq!(server.request_count("/api/worker/workflow-tasks/poll"), 0);
-}
-
-#[tokio::test]
 async fn registration_refuses_a_validator_without_an_update_handler() {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
         request_override: Some(validating_server),
@@ -547,27 +525,6 @@ async fn client_reports_validator_rejection_distinctly_from_failed_updates() {
         body: json!({"outcome": "update_failed", "reason": "update_failed"}).to_string(),
     };
     assert!(!failed.is_update_validator_rejected() && !failed.is_update_validation_failed());
-}
-
-#[test]
-fn server_capability_check_requires_the_multiplexed_poll_shape() {
-    use crate::update_validation::server_supports_update_validation_tasks as supports;
-    assert!(supports(&capable_info()));
-    assert!(!supports(&json!({})));
-    for pointer in [
-        "/worker_protocol/server_capabilities/update_validation_tasks",
-        "/worker_protocol/server_capabilities/synchronous_update_validation/supported",
-        "/worker_protocol/server_capabilities/synchronous_update_validation/task_poll/strategy",
-        "/worker_protocol/server_capabilities/synchronous_update_validation/task_poll/endpoint",
-    ] {
-        let mut info = capable_info();
-        *info.pointer_mut(pointer).unwrap() = json!("other");
-        assert!(!supports(&info), "{pointer}");
-    }
-    let mut info = capable_info();
-    info["worker_protocol"]["server_capabilities"]["synchronous_update_validation"]["task_poll"]
-        ["task_kinds"] = json!(["workflow"]);
-    assert!(!supports(&info));
 }
 
 #[tokio::test]

@@ -67,7 +67,7 @@ class StableDocsTests(unittest.TestCase):
                         "vcs_info": {"git": {"sha1": COMMIT}, "path_in_vcs": ""},
                         "crate_sha256": self.approval["crate_sha256"], "crate_sha256_after_cells": self.approval["crate_sha256"],
                         "files": self.approval["files"], "file_list_sha256": self.approval["file_list_sha256"], "cargo_version": "cargo 1.89.0 (fixture)"},
-            "crate": {"sha256": self.approval["crate_sha256"], "lock_checksum": self.approval["crate_sha256"], "source_commit": COMMIT, "registry_published": False, "baselines": {"pass": True}},
+            "crate": {"sha256": self.approval["crate_sha256"], "lock_checksum": self.approval["crate_sha256"], "source_commit": COMMIT, "registry_published": False},
             "cells": {name: {"outcome": "pass", "cluster_info": {"version": acceptance["expected_server_version"]}} for name in acceptance["cells"]},
         }
         self.metadata = {

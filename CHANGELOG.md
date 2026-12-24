@@ -1,10 +1,163 @@
 # Changelog
 
-## [Unreleased]
+## [6.17.0] - 2026-12-24
+
+**Some programs no longer compile with this release, above all those that cancel workflows.**
+`cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take other options and return
+another answer.
+`cargo update` installs 6.17.0 also where `Cargo.toml` says `6.16`. The table below names everything
+that is gone or has changed.
+
+**This release needs Durable Workflow Server 3.77.1.** Stop all workers, update the Server, then
+start the workers with this release. A worker doesn't start with an older Server and says which
+version it found:
+
+```text
+This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://localhost:8080 is 3.76.0.
+```
+
+The message names 3.77.0, but that version was never published. Install 3.77.1.
+
+**If you use `durable-workflow-laravel`, update it to 0.10.0 with this release.** 0.9.0 doesn't compile
+with it.
+
+**To stay on 6.16.0 for now,** keep Server 3.76.0 and pin the SDK in `Cargo.toml`. With
+`durable-workflow-laravel` 0.9.0, add the same line:
+
+```toml
+durable-workflow = "=6.16.0"
+```
+
+**These public names are gone or have another type:**
+
+| Gone | Use instead |
+| --- | --- |
+| `Error::WorkflowVersionUsageUnavailable`, `WorkflowMemoUpdatesUnavailable`, `SignalExternalWorkflowUnavailable`, `ChildWorkflowExplicitIdUnavailable`, `ServiceOperationsUnavailable`, `UpdateOutcomeReadsUnavailable`, `SignalWithStartUnavailable`, `ContinueAsNewTargetUnsupported`, `WorkflowStreamDirectivesUnavailable` | Nothing: Server 3.77.1 has all of these features. A worker reports an older Server with `Error::UnsupportedServer` when it starts |
+| `WorkerProtocolVersion` and `ClientBuilder::worker_protocol_version` | Nothing: a worker always speaks the current protocol |
+| `Worker::require_query_task_authority` | Nothing: a worker always checks that a query is still wanted |
+| `WorkflowEnvironment::service_operations_supported` and `cancellation_scopes_supported` | Nothing: both are always on |
+| The fields `workflow_signal_id`, `signal_name`, `signal_arguments`, `workflow_update_id` and `update_name` of `WorkflowTask` | The events `SignalReceived`, `SignalApplied` and `UpdateApplied` in `WorkflowTask::history_events` |
+| `Worker::cooperative_cancellation`, `Worker::nexus_cooperative_cancellation`, `Error::CooperativeCancellationUnavailable` and `TestingError::CooperativeCancellationRequired` | Nothing: every worker lets a cancelled workflow clean up. Remove the calls |
+| `Client::request_workflow_cancellation` and `request_workflow_run_cancellation`, `WorkflowHandle::request_cancellation`, `request_selected_run_cancellation` and `cancel_selected_run` | `Client::cancel_workflow` and `cancel_workflow_run`, `WorkflowHandle::cancel`. A refusal is now `Error::WorkflowCommandRejected` with `status` and `reason`, not `Error::Http`. The same goes for `cancel` of the Laravel integration, which passes the error on |
+| `WorkflowCommandOptions` as the argument of `Client::cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` | `CancelOptions`. It has no `request_id`: to cancel again changes nothing |
+| `WorkflowCommandResult` as the answer of these three | `WorkflowCancellationRequest`, with `workflow_id`, `run_id`, `duplicate` and `cancellation_request` |
+| `WorkflowCancellationRequest::cancellation_request` as a `CancellationRequest` | An `Option` of it. `None` means that the run is closed without a cleanup |
+| `CooperativeCancellationOptions` and its `cleanup_timeout_seconds` | `CancelOptions` and its `cleanup_timeout`, a `Duration` |
+| `ParentClosePolicy::RequestCancel` | `ParentClosePolicy::RequestCancellation`: the child gets time to clean up |
+| `ActivityOptionsErrorKind::EmptyRetryPolicy` | Nothing: an empty policy means `ActivityRetryPolicy::unlimited()` |
+| The constants `WORKFLOW_VERSION_USAGE_CAPABILITY`, `CONDITION_WAIT_OCCURRENCE_IDENTITY_CAPABILITY` and `CONDITION_WAIT_OCCURRENCE_IDENTITY_MINIMUM_WORKER_PROTOCOL_VERSION` | Nothing: the worker asks for the Server's version |
+
+**Runs that 6.16.0 worked on go on with this release**, with the same decisions and the same
+time. A run whose last task was done by 6.15.0 or earlier can differ. Let such runs end first, or
+upgrade to 6.16.0 before.
+
+**A signal that a run skipped under 6.16.0 stays skipped after the upgrade.** The workflow has read a
+later signal of the same name, but never the one before it. If it needs one more, it waits.
+
+- **Which signals:** one that Server 3.76.0 gave to a wait that was already over, because the wait's
+  scope was cancelled or its race was lost. This was seen in runs that got several signals of one
+  name before their first task.
+- **How to recognize it:** in the run's history, the signal's `SignalApplied` has the `sequence` of
+  such a wait. It comes after that wait's `CancellationScopeDelivered` or its race's
+  `SelectionResolved`. Not every such signal was skipped: check whether the workflow has read it.
+- **What to do:** if the wait's scope was cancelled and the run still waits for the signal, send it
+  again with a new request ID. With the old request ID, nothing happens. For a signal that went to a
+  wait of a lost race, sending it again hasn't been tested. Check in the history whether the workflow
+  has read it then.
+
+**A run that 6.16.0 left waiting for a signal that is already there needs one more signal.**
+
+- **Who is affected:** workflows that race two signals with `ctx.select` and then call `wait_signal`
+  more than once for the signal that lost, if two signals of that name arrived after the race.
+- **How to recognize it:** the run stays open at the second `wait_signal`. In its history, a
+  `SignalApplied` with the `sequence` of the wait that lost comes after `SelectionResolved`.
+- **What to do:** after the upgrade, send one more signal of that name with a new request ID. The run
+  then reads the earlier one and goes on. `dw workflow:repair` doesn't help.
+
+### Added
+
+- `ActivityRetryPolicy::unlimited()`: no limit on the attempts, with your own waits or error types.
+  Waits no longer need a number of attempts. Server 3.77.1 also retries an activity without a
+  policy, after 1 second, then twice as long each time up to 100 seconds. For a step that must not
+  run twice, use `ActivityRetryPolicy::new(1)`.
+- The worker's log says when a failed activity runs again: "attempt 3 follows in 2 s". If it
+  doesn't, the log says why.
+- `Client::archive_workflow`, `archive_workflow_run` and `WorkflowHandle::archive` keep a closed
+  run when the retention time of its namespace ends.
+- `Worker::drop_cancelled_activities(true)`: the worker stops the code of a cancelled activity
+  within about a second, by dropping its future. By default the code runs on until it sees the
+  cancellation at its next heartbeat, or ends.
+- `Client::list_workers`, `describe_worker`, `list_task_queues` and `describe_task_queue` show
+  which workers are registered and how many tasks wait
+  ([#635](https://github.com/durable-workflow/sdk-rust/issues/635)).
 
 ### Changed
 
-- `ctx.replay_now()` follows one rule: it is the start of the run, then the time of the last
+- **Conditions:** a wait for a condition is one step in history, however many signals arrive
+  before it is met. When it is met, the workflow goes on in the same task. A condition that is
+  already true is recorded too.
+- **Signals and updates:** `ctx.signals`, `ctx.updates` and the typed forms return what arrived
+  before the workflow's next recorded step, in the run itself and in every replay. Before, a
+  replay could see a signal earlier than the run had.
+- **Updates:** a task first answers the open updates in their order, then the workflow goes on in
+  the same task. An update whose handler cancels a scope is answered before the cleanup runs.
+- **A cancelled workflow cleans up, without a setting.** Its open step returns an error for which
+  `Error::is_cancellation()` is true, and the workflow can release what it holds. Before, that took
+  `Worker::cooperative_cancellation(true)`. The
+  [cancellation guide](https://docs.rs/durable-workflow/latest/durable_workflow/guide/cancellation/index.html)
+  shows it.
+  - A running activity goes on, and its next `ctx.heartbeat` returns
+    `Error::ActivityExecutionAbandoned`. A worker with `cooperative_cancellation(true)` dropped the
+    activity's future instead. Set `Worker::drop_cancelled_activities(true)` to keep that.
+  - With the policy `TryCancel`, the default, the workflow doesn't wait for the activity. With
+    `WaitCancellationCompleted` it waits until the activity has ended.
+  - It also works with `Worker::local_activities(true)` and with payload protection. Neither could
+    be combined with it before.
+    With payload protection, the reason that workflow code gives when it cancels a scope isn't
+    sent, so the workflow sees none. The worker's log says so once.
+- **A cleanup that fails is named.** If a cancelled workflow returns another error than its
+  cancellation, the run is still cancelled, with the reason `cleanup_failed`.
+  `Error::WorkflowCancelled` then says which error it was, for example "the cleanup failed:
+  RefundFailed: no account". For a clean end, return the cancellation unchanged. If you wrap it
+  in an error of your own, it counts as a failed cleanup.
+- **Worker sessions:** when a worker stops, the next worker takes over its sessions. A session that
+  your code closes stays closed.
+- **An activity can close its own session.** It then reports its end as usual. Before, its result
+  was dropped, and the run stood still.
+- **A worker whose tasks the Server gave to others goes on.** That happens when the Server hears
+  nothing from it for a while, for example because the computer slept. The worker lets its running
+  activities finish and report, then registers again. Before, it ended with
+  `worker_registration_superseded`.
+- **Each worker process needs its own worker ID.** If another process registers the same one, the
+  first worker stops as on SIGTERM: its running activities get the usual time to finish and
+  report. Its error now names the ID: "another process has registered the worker ID "orders-1", so
+  this worker stops". Before, the error was the Server's `lease_credential_mismatch`. Without `Worker::worker_id`, every worker gets an ID of its own.
+- **A local activity no longer runs twice because the Server was away for a few seconds.** The
+  worker sends the end of a workflow task again until its lease is over, 60 seconds by default,
+  and no longer only 5 times. A lease that it can't renew for a moment no longer stops the local
+  activity that runs. `max_retries(0)` still turns the repeats off.
+- **`cancel` gives the workflow time to clean up, `terminate` ends it at once.** Before, `cancel`
+  ended it at once too.
+  - `Client::cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take
+    `CancelOptions`, with a reason and the time for the cleanup. They return when the request is
+    recorded, not when the run has ended.
+  - `WorkflowHandle::cancel` cancels the run that the handle names. If the workflow has gone on
+    in a later run, the Server refuses with `selected_run_not_current`. Before, it cancelled the
+    current run. For that, use `Client::cancel_workflow`.
+  - `cancellation_request` in their answer is an `Option` now. It is `None` if no worker had
+    picked up the run yet. Then there was nothing to clean up, and the run is closed.
+  - A run with more than 10,000 history events closes at once here too, without a cleanup. Let long
+    workflows continue as new before that.
+  - If the time for the cleanup is over, the run is cancelled too. `closed_reason` says
+    `cleanup_timed_out`.
+  - **What to do:** where a run has to stop at once, call `terminate_workflow` instead of
+    `cancel_workflow`.
+- `Worker::run_once` registers the worker if it isn't registered yet.
+- `ActivityContext::heartbeat` no longer fails while the Server can't be reached. It returns
+  `heartbeat_recorded: false`, and the activity goes on.
+- **Cancellation** ends every open wait, also a race or a group with conditions, signals or child
+  workflows ([server#2049](https://github.com/durable-workflow/server/issues/2049)).
+- **`ctx.replay_now()`** follows one rule: it is the start of the run, then the time of the last
   recorded step that the workflow has waited for. The table in the
   [versioning guide](https://docs.rs/durable-workflow/latest/durable_workflow/guide/versioning/index.html)
   shows the time after each kind of step.
@@ -13,12 +166,109 @@
   - After a condition it shows when the condition was met.
   - It never goes back.
   - `CancellationContext::remaining()` counts from the same time.
-- Runs that 6.16.0 worked on go on with this release. A run whose last task was done by 6.15.0
-  or earlier can read another time when it is replayed. Let such runs end first, or upgrade to
-  6.16.0 before.
+- **`WorkflowEnvironment` retries activities like the Server:** without a policy again and again,
+  and the waits move the test's clock. If an activity fails 100 times in a row and nothing else
+  can end the wait, the test fails with `TestingError::ActivityKeepsFailing`. A test that expects
+  a failure needs `.non_retryable(true)` on its error, or a policy with a number.
+- `WorkflowEnvironment` refuses a race of two steps that the Server refuses, such as a signal and a
+  timer, with `TestingError::UnsupportedRace`. Before, such a test passed and the real run stood
+  still. Wait for the signal with a condition instead.
+- The client no longer asks the Server for its features before a call. Signal-with-start,
+  requests to cancel a workflow, version usage and an update's outcome each save a request.
+- A Server built from source has version `0.0.0` and passes the worker's check.
 
 ### Fixed
 
+- A changed option of a recorded step no longer stops the run
+  ([#713](https://github.com/durable-workflow/sdk-rust/issues/713)). The type and the order of the
+  steps have to match the history. For a step that is already recorded, its recorded options
+  apply, also when it is cancelled later. The change applies to steps that begin afterwards.
+  - **Who is affected:** whoever changed one of these options and restarted the worker while runs
+    were open. It doesn't matter whether the step was still open or already done.
+  - **How to recognize it:** the runs stay open, and the worker's log asks you to repair them. It
+    names one of these errors:
+
+    | Changed option | Error in the log |
+    | --- | --- |
+    | Task queue of an activity | `activity_task_queue_mismatch` |
+    | Cancellation policy of an activity | `activity_cancellation_policy_changed` |
+    | Worker session of an activity | `activity_worker_session_mismatch` |
+    | Parent close policy or cancellation policy of a child workflow | `child_workflow_policy_changed` |
+    | Duration of a timer | `timer_delay_mismatch` |
+    | Time limit of a condition or of `next_signal` | `condition_wait_timeout_mismatch` |
+    | Failure policy of a group, unless it waits for all members | `parallel_group_policy_changed` |
+    | Shield of a cancellation scope | `cancellation_scope_opening_changed` |
+
+    In a cancelled scope, the error can be `cancellation_scope_call_mismatch` instead.
+  - **What to do:** update as above. Runs that stand still go on by themselves. They need no
+    `dw workflow:repair`.
+  - Another workflow ID of a child, or another key or predicate identity of a condition, still
+    stops the run: that is another child or another condition. Put such a change behind
+    `ctx.patched`.
+- A cancelled run could stand still instead of cleaning up:
+  - when the cancellation arrived while a worker had the task in which a condition became true.
+    The condition now counts as passed, also as the winner of a race, and the next step gets the
+    cancellation. The same goes for a local activity: what it did stays in the history. One that
+    stops because of the cancellation records nothing.
+  - when a race or a group was open in a shielded scope. It now goes on, and the first step
+    outside of the scope gets the cancellation.
+  - when its cleanup opened a cancellation scope. The task failed with "cancellation scope
+    execution is unavailable" on every retry, until the time for the cleanup was over.
+- In a cancellation shield, `cancel` on a scope that was opened in that shield had no effect, and
+  the wait in the scope went on until it ended by itself
+  ([#658](https://github.com/durable-workflow/sdk-rust/issues/658)). A shield now holds back only
+  a cancellation that comes from outside it: of the run, or of a scope around the shield. Scopes
+  that a run opened in a shield before the upgrade stay as they are.
+- A run that was cancelled between two steps in a scope could stand still with
+  `cooperative_cancellation_call_mismatch`, for example after a shield in that scope. Its cleanup
+  didn't run.
+- **Staged patches: a run stood still after most kinds of step.** This only affects workers with
+  `Worker::supported_patch_ids` on a Server with `DW_WORKFLOW_TURN_ENROLLMENT=true`.
+  - **After which steps:** a child workflow, a signal to another workflow, a Nexus call, a race,
+    or a group. With `DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING=true` as well, a single group of
+    activities worked, but two at the same time didn't.
+  - **How to recognize it:** the worker's log says `workflow_turn_mismatch` and "the run waits until
+    you repair it". For two groups at the same time it can say instead that the Server refused the
+    task with HTTP 422, "The commands field is required".
+  - **What to do:** update. These runs then go on by themselves and need no `dw workflow:repair`.
+    `DW_WORKFLOW_TURN_ENROLLMENT` alone is enough now.
+  - A run that took the old branch by mistake stays on it.
+- **Message streams: a run could stand still, or not get a message.**
+  - **Who is affected:** workflows that call `receive` or `receive_one`, in two cases. A message
+    arrived while the workflow waited for something else, such as a condition: the workflow never
+    read it. Or two messages arrived right after each other: the next replay failed.
+  - **How to recognize it:** the run stays open although its message has arrived.
+  - **What to do:** update. After two quick messages, the runs go on by themselves. A run that waits
+    for a message from before goes on when one more message arrives on the same stream, and then
+    reads both in order. `dw workflow:repair` doesn't help there.
+- **`wait_signal` in a cancellation scope: a run stood still if the signal was already there.**
+  - **Who is affected:** workflows that call `wait_signal` on a scope's context for a signal that
+    arrived earlier, for example during a timer.
+  - **How to recognize it:** the run stays open after the next step. Its history has a
+    `SideEffectRecorded` where the workflow took the signal.
+  - **What to do:** update. These runs go on by themselves.
+- **A cancelled run stood still if its cleanup waited for a signal.**
+  - **Who is affected:** workers with `Worker::cooperative_cancellation(true)`, for workflows that
+    are cancelled while they wait in `next_signal`, and whose cleanup calls `next_signal` or
+    `wait_signal`.
+  - **How to recognize it:** the last step in the history is `CooperativeCancellationDelivered`, and
+    the signals that arrive afterwards change nothing.
+  - **What to do:** update. These runs go on by themselves, and the cleanup gets the first signal.
+- **Long runs replay faster.** A replay decodes the arguments of each signal and update once. It took
+  0.4 s of CPU time for a run that waited 2,000 times in a condition with `ctx.signals` or
+  `ctx.updates`, and 0.2 s with `next_signal`.
+- With payload protection on, a run stood still at a local activity, a signal to another workflow,
+  a Nexus call, a write to a workflow stream or a read from a message stream, and its task was tried
+  again without end. The run now ends at that step, with an error that names it. Compensation for
+  earlier steps doesn't run. A run that read a message stream before protection was turned on goes
+  on with that stream.
+- With payload protection on, `ctx.heartbeat` with details returned an error, and an activity that
+  passed it on with `?` failed in every attempt. The heartbeat is now sent without the details, the
+  worker's log says so once, and the activity goes on. A later attempt gets no details.
+- With payload protection on, an activity's error is reported without its details, as before. The
+  worker's log now says so once.
+- With payload protection on, a client refuses the answer to a query or an update, or the result of
+  a workflow, that names another workflow, run, query or update than the one it asked for.
 - `WorkflowHistory::from_export` takes the start of the run from the export, so a workflow that
   reads the clock before its first step sees the same time as in the run itself. It could be a
   millisecond off.
@@ -29,9 +279,22 @@
     or reads one with `WorkflowHistory::from_portable_export`. It happens with the files of every
     Server from 3.0 to 3.76.0, if they hold an empty map (`{}`), for example in an argument or in
     a memo.
-  - **Why:** those Servers compute the checksum as if an empty map were `[]`. Server 3.77.0 computes
+  - **Why:** those Servers compute the checksum as if an empty map were `[]`. Server 3.77.1 computes
     it over the file as it is. The SDK accepts both. A changed file still fails.
   - **What to do:** update the SDK and use the same file again. It needs no new export.
+
+### Known problems
+
+- Reading a message stream is slow while many messages wait
+  ([#718](https://github.com/durable-workflow/sdk-rust/issues/718)). It was the same in 6.16.0.
+  - **Who is affected:** a workflow that calls `receive` or `receive_one` on a stream that already
+    has many messages.
+  - **How to recognize it:** each waiting message takes a workflow task of its own, also with a
+    larger batch. With 1,000 waiting messages, that took 6 minutes, and 4 minutes with a sticky
+    cache. In 6.16.0, it took 7 and 5 minutes. All messages arrive, once each and in order.
+  - **What to do:** let fewer messages wait. Or send them as a signal that the worker declares with
+    `Worker::declare_workflow_signals`: then one task reads all that wait. A signal that isn't
+    declared is as slow as a stream.
 
 ## [6.16.0] - 2026-12-23
 
@@ -2900,7 +3163,7 @@ list is sent and behavior is unchanged.
   cancellable scopes remain a disabled source preview. Portable local activities,
   worker sessions and sticky execution remain unsupported by this Rust profile.
 - This major release adds public cancellation fields and enum variants. Follow
-  the [v3 migration guide](https://github.com/durable-workflow/sdk-rust/blob/main/docs/migrating-to-v3.md)
+  the [v3 migration guide](https://github.com/durable-workflow/sdk-rust/blob/6.16.0/docs/migrating-to-v3.md)
   when updating struct literals and exhaustive matches. The wire protocol remains
   compatible with older same-major workers on a supporting Server.
 

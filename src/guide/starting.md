@@ -54,9 +54,8 @@ with the cause `Timeout`. Clean up under
 [`cancellation_shield`](crate::WorkflowContext::cancellation_shield), then return the
 error. The run ends as timed out.
 
-This needs a running worker with
-[`cooperative_cancellation(true)`](crate::Worker::cooperative_cancellation) on the
-task queue. Otherwise nothing starts, and the call returns
+This needs a running worker with workflows on the task queue. Otherwise nothing starts, and
+the call returns
 `Error::TimeoutCleanupNotSupported`.
 
 ## Schedules

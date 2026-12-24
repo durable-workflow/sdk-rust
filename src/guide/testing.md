@@ -27,6 +27,10 @@ and the delays between retries take no time, and
 finishes at once, unless you say that it
 [never finishes](crate::testing::WorkflowEnvironment::activity_never_finishes).
 
+A failed activity is tried again as on a Server: as its policy says, or without a limit. If an
+activity without a limit fails 100 times in a row and nothing else can end the wait, the test
+fails and names the error.
+
 ### Signals and cancellation
 
 Say before the run what arrives, and when:
@@ -39,8 +43,7 @@ use std::time::Duration;
 # #[tokio::main]
 # async fn main() -> durable_workflow::Result<()> {
 
-let worker = Worker::new(Client::new("http://localhost:8080")?, "orders")
-    .cooperative_cancellation(true); // As in your application.
+let worker = Worker::new(Client::new("http://localhost:8080")?, "orders");
 let mut env = WorkflowEnvironment::from_worker(worker);
 env.register_workflow("approval", |ctx, _| async move {
     let signals = ctx.clone();
@@ -69,7 +72,8 @@ assert!(env.run_workflow("approval", ()).await.unwrap_err().is_cancellation());
 # }
 ```
 
-Signals and cancellations are for the next run only. If nothing ends a wait, the test fails
+A race of two steps that the Server doesn't support, such as a signal and a timer, fails the
+test and names the two. Signals and cancellations are for the next run only. If nothing ends a wait, the test fails
 and says what the workflow waits for.
 
 ### Child workflows

@@ -305,10 +305,6 @@ fn approve_link(workflows: &DurableWorkflow, workflow: &WorkflowInstance) -> lar
 - `GET` shows a confirmation page and sends nothing, so mail scanners that open links don't send
   the signal. The page's button sends a `POST`, which sends the signal to exactly that run.
 - Every `POST` of one link sends the same request ID, and the Server records the signal once.
-  Signal URLs therefore need a Server that deduplicates request IDs
-  (`capabilities.command_request_keys`, native Server 3.9.0 and later). Against any other
-  Server, `POST` is refused with `501 Not Implemented` and sends nothing.
-  `workflows.signal_urls_supported()` reports which case applies.
 - A link that was already used keeps answering `202 Accepted`, even after the run closes,
   because the Server returns the stored receipt for its request ID. An unused link answers
   `410 Gone` once the run has finished or continued as new.

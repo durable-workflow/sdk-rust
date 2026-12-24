@@ -1,4 +1,4 @@
-use crate::{wait_for_worker_stop, Client, ManagedPollOutcome, Result, Worker};
+use crate::{register_again, wait_for_worker_stop, Client, ManagedPollOutcome, Result, Worker};
 use futures_util::{stream::FuturesUnordered, StreamExt};
 use std::sync::{
     atomic::{AtomicBool, AtomicUsize, Ordering},
@@ -135,6 +135,7 @@ enum TaskFamily {
 
 impl Worker {
     pub(super) async fn poll_workflow_once(&self) -> Result<ManagedPollOutcome> {
+        let seen = self.registrations.current();
         let Some(slot) = self.workflow_capacity.reserve(self.run_stop.as_ref()).await else {
             return Ok(ManagedPollOutcome::Stop);
         };
@@ -144,7 +145,7 @@ impl Worker {
             Ok(validation) => validation,
             Err(error) => {
                 let result = Err(error);
-                self.stop_on_terminal_poll(&result);
+                self.stop_on_terminal_poll(&result, seen);
                 return result;
             }
         };
@@ -167,26 +168,30 @@ impl Worker {
                 }
             };
         }
-        self.stop_on_terminal_poll(&result);
+        self.stop_on_terminal_poll(&result, seen);
         result
     }
 
     pub(super) async fn poll_activity_once(&self) -> Result<ManagedPollOutcome> {
+        let seen = self.registrations.current();
         let Some(slot) = self.activity_capacity.reserve(self.run_stop.as_ref()).await else {
             return Ok(ManagedPollOutcome::Stop);
         };
         let mut worker = self.clone();
         worker.client.worker_task_slot = Some(slot.marker.clone());
         let result = worker.poll_activity_once_reserved().await;
-        self.stop_on_terminal_poll(&result);
+        self.stop_on_terminal_poll(&result, seen);
         result
     }
 
-    fn stop_on_terminal_poll(&self, result: &Result<ManagedPollOutcome>) {
+    fn stop_on_terminal_poll(&self, result: &Result<ManagedPollOutcome>, seen: u64) {
         let terminal = match result {
             Ok(ManagedPollOutcome::Stop) => true,
             // A transient the running worker outlives is not terminal.
-            Err(error) => !self.outlives(error),
+            Err(error) => {
+                !self.outlives(error)
+                    && !(register_again::id_taken(error) && self.registrations.can_be_stale(seen))
+            }
             Ok(_) => false,
         };
         if terminal {

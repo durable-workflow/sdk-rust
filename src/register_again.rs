@@ -4,6 +4,11 @@
 //! That happens when the Server starts with an empty database, or deletes a
 //! registration without heartbeats, for example of a computer that slept for a
 //! day. No other process holds the worker ID then. Running activities go on.
+//!
+//! It also registers again when the Server gave its tasks to other workers,
+//! because it heard nothing from it for too long. Then it finishes what it runs
+//! first: a new registration puts its workflow tasks back in the queue at once,
+//! and their local activities would run a second time.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Duration;
@@ -28,14 +33,34 @@ pub(crate) fn unknown(error: &Error) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|body| body["reason"] == "worker_not_registered")
 }
 
+/// Whether the worker ended because the Server had given up on its registration.
+pub(crate) fn superseded(error: &Error) -> bool {
+    has_reason(error, "worker_registration_superseded")
+}
+
+/// Whether another process has registered the worker's ID. This worker must not
+/// register again, or the two take the ID from each other for good.
+pub(crate) fn id_taken(error: &Error) -> bool {
+    has_reason(error, "lease_credential_mismatch")
+}
+
+fn has_reason(error: &Error, reason: &str) -> bool {
+    match error {
+        Error::WorkerShutdown { primary, .. } => has_reason(primary, reason),
+        Error::Http { body, .. } => {
+            serde_json::from_str::<Value>(body).is_ok_and(|body| body["reason"] == reason)
+        }
+        _ => false,
+    }
+}
+
 /// Whether the Server has no record of the activity whose outcome it got, as
 /// after it lost its database.
 pub(crate) fn activity_unknown(error: &Error) -> bool {
     matches!(error, Error::ActivityTaskRejected(rejection) if rejection.reason == "task_not_found")
 }
 
-/// Servers before 3.76.0 answer a query poll like this at once, and also if
-/// they don't know the worker. The other polls or a heartbeat find out what is
+/// A query poll can be answered like this at once. The other polls or a heartbeat find out what is
 /// the case, so the worker only waits before its next query poll.
 pub(crate) async fn wait_after_stale_query_poll(stop: Option<&AtomicBool>) {
     let pause = tokio::time::sleep(Duration::from_secs(1));
@@ -61,6 +86,7 @@ pub(crate) struct Registrations {
     count: AtomicU64,
     renewing: AtomicBool,
     refused: AtomicBool,
+    taken: AtomicBool,
     again: tokio::sync::Mutex<Again>,
 }
 
@@ -68,6 +94,16 @@ pub(crate) struct Registrations {
 struct Again {
     last: Option<Instant>,
     attempt: u32,
+}
+
+impl Again {
+    fn next_wait(&mut self) -> Duration {
+        self.attempt = match self.last {
+            Some(last) if last.elapsed() < MEMORY => self.attempt.saturating_add(1),
+            _ => 0,
+        };
+        wait_before(self.attempt)
+    }
 }
 
 impl Registrations {
@@ -81,6 +117,31 @@ impl Registrations {
         self.renewing.load(Ordering::SeqCst)
     }
 
+    /// A new run of the worker finds out anew whether its ID is free.
+    pub(crate) fn begin(&self) {
+        self.taken.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether a refusal can be about the registration before this worker
+    /// registered again, and not about another process.
+    pub(crate) fn can_be_stale(&self, seen: u64) -> bool {
+        self.renewing() || self.current() != seen
+    }
+
+    /// Like `can_be_stale`, after a registration on its way has ended.
+    pub(crate) async fn is_stale(&self, seen: u64) -> bool {
+        drop(self.again.lock().await);
+        self.current() != seen
+    }
+
+    pub(crate) fn id_taken(&self) -> bool {
+        self.taken.load(Ordering::SeqCst)
+    }
+
+    pub(crate) async fn until_id_taken(&self) {
+        wait_for_worker_stop(&self.taken).await;
+    }
+
     /// The Server refused to register the worker again.
     pub(crate) fn refused(&self) -> bool {
         self.refused.load(Ordering::SeqCst)
@@ -88,6 +149,49 @@ impl Registrations {
 }
 
 impl Worker {
+    /// Ends a worker whose ID another process has registered. The poll lanes and
+    /// the heartbeat can all find out; the log says it once.
+    pub(crate) fn id_taken_error(&self) -> Error {
+        let message = format!(
+            "another process has registered the worker ID {:?}, so this worker stops: give each \
+             worker process a Worker::worker_id of its own, or set none",
+            self.worker_id
+        );
+        if !self.registrations.taken.swap(true, Ordering::SeqCst) {
+            tracing::error!(
+                target: "durable_workflow::worker",
+                worker_id = %self.worker_id,
+                task_queue = %self.task_queue,
+                "{message}"
+            );
+            console::without_subscriber(|| message.clone());
+        }
+        Error::WorkerLoop(message)
+    }
+
+    /// Waits before the next registration, longer each time.
+    pub(crate) async fn wait_after_supersession(&self) {
+        let mut again = self.registrations.again.lock().await;
+        let delay = again.next_wait();
+        again.last = Some(Instant::now() + delay);
+        drop(again);
+        tracing::warn!(
+            target: "durable_workflow::worker",
+            worker_id = %self.worker_id,
+            task_queue = %self.task_queue,
+            wait_seconds = delay.as_secs(),
+            "the Server gave this worker's tasks to others, because it heard nothing from it for \
+             too long; the worker registers again"
+        );
+        console::without_subscriber(|| {
+            format!(
+                "the Server gave the tasks of worker {} to others; it registers again",
+                self.worker_id
+            )
+        });
+        tokio::time::sleep(delay).await;
+    }
+
     /// Registers this worker again after a request that the Server refused
     /// under registration `seen`. Returns `false` if the worker stops first,
     /// and an error if the Server refuses the registration for good.
@@ -99,11 +203,7 @@ impl Worker {
         if stop.load(Ordering::SeqCst) || self.registrations.refused() {
             return Ok(false);
         }
-        again.attempt = match again.last {
-            Some(last) if last.elapsed() < MEMORY => again.attempt.saturating_add(1),
-            _ => 0,
-        };
-        let delay = wait_before(again.attempt);
+        let delay = again.next_wait();
         tracing::warn!(
             target: "durable_workflow::worker",
             worker_id = %self.worker_id,
@@ -153,9 +253,9 @@ impl Worker {
         if let Some(refused) = &self.client.refused_token {
             refused.accept_registration();
         }
-        self.registrations.renewing.store(false, Ordering::SeqCst);
         again.last = Some(Instant::now());
         self.registrations.count.fetch_add(1, Ordering::SeqCst);
+        self.registrations.renewing.store(false, Ordering::SeqCst);
         Ok(true)
     }
 }
@@ -171,16 +271,25 @@ mod tests {
     }
 
     #[test]
-    fn only_an_unknown_worker_registers_again() {
+    fn each_lost_registration_has_its_own_way_on() {
         for (reason, expected) in [
-            ("worker_not_registered", true),
-            ("stale_worker_registration", false),
-            ("worker_registration_superseded", false),
-            ("unsupported_protocol_version", false),
+            ("worker_not_registered", [true, false, false]),
+            ("worker_registration_superseded", [false, true, false]),
+            ("lease_credential_mismatch", [false, false, true]),
+            ("stale_worker_registration", [false, false, false]),
+            ("unsupported_protocol_version", [false, false, false]),
         ] {
             let body = serde_json::json!({ "reason": reason }).to_string();
             let status = reqwest::StatusCode::CONFLICT;
-            assert_eq!(unknown(&Error::Http { status, body }), expected, "{reason}");
+            let error = Error::Http { status, body };
+            let found = [unknown(&error), superseded(&error), id_taken(&error)];
+            assert_eq!(found, expected, "{reason}");
+            let ended = Error::WorkerShutdown {
+                primary: Box::new(error),
+                deregistration: Box::new(Error::Timeout),
+            };
+            let found = [superseded(&ended), id_taken(&ended)];
+            assert_eq!(found, expected[1..], "{reason}");
         }
     }
 }

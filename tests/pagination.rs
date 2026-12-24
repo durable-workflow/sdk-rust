@@ -1,6 +1,6 @@
 use durable_workflow::{
-    json, testing::HistoryExportRevision, Client, Error, Value, WorkflowHistoryOptions,
-    WorkflowListOptions,
+    json, testing::HistoryExportRevision, Client, Error, Value, WorkerListOptions,
+    WorkflowHistoryOptions, WorkflowListOptions,
 };
 use std::sync::{Arc, Mutex};
 use tokio::{
@@ -631,4 +631,82 @@ async fn stream_adapter_is_lazy_and_propagates_a_middle_page_failure() {
     assert!(matches!(stream.try_next().await,Err(Error::Http {status,..}) if status.as_u16()==403));
     assert!(stream.try_next().await.unwrap().is_none());
     assert_eq!(server.count(), 2);
+}
+
+#[tokio::test]
+async fn workers_and_task_queues_are_read_with_their_filters_and_unknown_fields() {
+    let server = Server::start(|_, request| match request.path.as_str() {
+        "/api/workers?task_queue=a%2Fb&status=stale&page_size=1&next_page_token=t" => (
+            200,
+            json!({"workers": [{"worker_id": "w 1", "namespace": "orders", "task_queue": "a/b",
+                "runtime": "rust", "sdk_version": "6.15.0", "build_id": null, "status": "stale",
+                "supported_workflow_types": ["order"], "supported_activity_types": [],
+                "last_heartbeat_at": null, "registered_at": "2026-12-23T08:00:00.000000Z",
+                "task_slots": {"workflow_available": 3}}],
+                "stale_after_seconds": 60, "next_page_token": "more"}),
+        ),
+        "/api/workers/w%201" => (
+            200,
+            json!({"worker_id": "w 1", "task_queue": "a/b", "runtime": "php", "status": "active"}),
+        ),
+        "/api/task-queues?next_page_token=t" => (
+            200,
+            json!({"namespace": "orders", "task_queues": [{"name": "a/b",
+                "stats": {"workflow_tasks": {"ready_count": 2}}}], "next_page_token": null}),
+        ),
+        "/api/task-queues/a%2Fb" => (
+            200,
+            json!({"name": "a/b", "stats": {}, "pollers": [{"worker_id": "w 1"}],
+                "current_leases": []}),
+        ),
+        _ => (
+            404,
+            json!({"reason": "worker_not_found", "message": request.path}),
+        ),
+    })
+    .await;
+    let client = Client::builder(&server.url)
+        .namespace("orders")
+        .build()
+        .unwrap();
+    let page = client
+        .list_workers(
+            WorkerListOptions::new()
+                .task_queue("a/b")
+                .status("stale")
+                .page_size(1)
+                .next_page_token("t"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(page.next_page_token.as_deref(), Some("more"));
+    assert_eq!(page.raw["stale_after_seconds"], 60);
+    let worker = &page.workers[0];
+    assert_eq!(
+        (worker.worker_id.as_str(), worker.status.as_str()),
+        ("w 1", "stale")
+    );
+    assert_eq!(worker.supported_workflow_types, ["order"]);
+    assert_eq!(worker.raw["task_slots"]["workflow_available"], 3);
+    let worker = client.describe_worker("w 1").await.unwrap();
+    assert_eq!(worker.runtime, "php");
+    assert!(worker.supported_activity_types.is_empty());
+    let queues = client.list_task_queues(Some("t")).await.unwrap();
+    assert_eq!(
+        queues.task_queues[0].stats["workflow_tasks"]["ready_count"],
+        2
+    );
+    assert!(queues.task_queues[0].pollers.is_empty());
+    let queue = client.describe_task_queue("a/b").await.unwrap();
+    assert_eq!(queue.pollers[0]["worker_id"], "w 1");
+    assert!(matches!(
+        client.describe_worker("gone").await,
+        Err(Error::Http { status, .. }) if status.as_u16() == 404
+    ));
+    assert!(server
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|request| request.control_plane && request.namespace == "orders"));
 }

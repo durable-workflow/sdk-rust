@@ -3,8 +3,9 @@
 
 use super::*;
 use crate::cancellation_scope_history::{
-    boundary_scope_states, CommittedCancellationScopeHistory, ScopeBoundary,
+    boundary_scope_states, CommittedCancellationScopeHistory, ScopeBoundary, ScopeRequest,
 };
+use crate::cooperative_cancellation::{ended_in_a_task, is_local_activity, race_won_by_condition};
 use crate::wire_time::Timestamp;
 
 /// A cancellation scope's cancellation, raised at the scope call the workflow
@@ -70,25 +71,7 @@ fn scalar(kind: CancellationCallKind) -> bool {
     )
 }
 
-/// Refuse a scope boundary whose kind the Server's `delivery_call_kinds`
-/// does not list (Server #1808). Without the field, every kind but a
-/// selection handle is listed.
-fn assert_delivery_kind(state: &WorkflowState, kind: CancellationCallKind) -> Result<()> {
-    let Some(capability) = state.cancellation_scopes.as_ref() else {
-        return Ok(());
-    };
-    let name = serde_json::to_value(kind)?;
-    if name
-        .as_str()
-        .is_some_and(|name| capability.delivers_at(name))
-    {
-        Ok(())
-    } else {
-        Err(Error::CancellationScopeExecutionUnavailable)
-    }
-}
-
-fn scope_operation_terminal(kind: &str) -> bool {
+pub(super) fn scope_operation_terminal(kind: &str) -> bool {
     matches!(
         kind,
         "ActivityCompleted"
@@ -108,78 +91,44 @@ fn scope_operation_terminal(kind: &str) -> bool {
 }
 
 fn validate_scoped_group_definition(
-    state: &WorkflowState,
     descriptor: &ParallelDescriptor,
     recorded: &RecordedCommand,
 ) -> Result<()> {
     let sequence = recorded.sequence();
     let path = match (&descriptor.operation, recorded) {
         (
-            ParallelOperation::Activity {
-                activity_type,
-                options,
-                ..
-            },
+            ParallelOperation::Activity { activity_type, .. },
             RecordedCommand::Activity {
                 activity_type: original_type,
-                cancellation_policy,
-                options: original_options,
+                execution_mode: original_mode,
                 parallel_group_path,
                 ..
             },
         ) => {
-            let options = options.validate().map_err(Error::InvalidActivityOptions)?;
             if original_type
                 .as_ref()
                 .is_some_and(|original| original != activity_type)
-                || cancellation_policy
-                    != options
-                        .cancellation_policy
-                        .unwrap_or(CancellationPolicy::TryCancel)
-                        .as_str()
             {
                 return Err(invalid(
                     sequence,
-                    "scoped activity changed its original type or cancellation policy",
+                    "scoped activity changed its original type",
                 ));
             }
-            if let Some(original) = original_options {
-                let queue = RecordedSnapshotValue::Known(Some(
-                    options
-                        .task_queue
-                        .clone()
-                        .unwrap_or_else(|| state.task_queue.clone()),
+            if !original_mode.matches_current(&RecordedSnapshotValue::Known(None)) {
+                return Err(invalid(
+                    sequence,
+                    "scoped activity changed its original execution mode",
                 ));
-                if !original.task_queue.matches_current(&queue)
-                    || !original
-                        .execution_mode
-                        .matches_current(&RecordedSnapshotValue::Known(None))
-                {
-                    return Err(invalid(
-                        sequence,
-                        "scoped activity changed its original queue or execution mode",
-                    ));
-                }
             }
             parallel_group_path
         }
         (
-            ParallelOperation::Timer(delay),
+            ParallelOperation::Timer(_),
             RecordedCommand::Timer {
-                delay_seconds,
                 parallel_group_path,
                 ..
             },
-        ) => {
-            if delay
-                .as_secs()
-                .checked_add(u64::from(delay.subsec_nanos() > 0))
-                != Some(*delay_seconds)
-            {
-                return Err(invalid(sequence, "scoped timer changed its original delay"));
-            }
-            parallel_group_path
-        }
+        ) => parallel_group_path,
         (
             ParallelOperation::ChildWorkflow {
                 workflow_type,
@@ -188,7 +137,7 @@ fn validate_scoped_group_definition(
             },
             RecordedCommand::ChildWorkflow {
                 workflow_type: original_type,
-                policies,
+                requested_child_id,
                 parallel_group_path,
                 ..
             },
@@ -202,7 +151,7 @@ fn validate_scoped_group_definition(
                     "scoped child changed its original workflow type",
                 ));
             }
-            ensure_child_policies_match(sequence, policies, options)?;
+            ensure_child_id_matches(sequence, requested_child_id, options)?;
             parallel_group_path
         }
         (
@@ -210,7 +159,6 @@ fn validate_scoped_group_definition(
             RecordedCommand::ConditionWait {
                 condition_key,
                 predicate_identity,
-                timeout_seconds,
                 parallel_group_path,
                 ..
             },
@@ -220,11 +168,10 @@ fn validate_scoped_group_definition(
                 .map_err(Error::InvalidConditionWaitOptions)?;
             if condition_key.as_deref() != Some(options.condition_key.as_str())
                 || predicate_identity != &options.predicate_identity
-                || timeout_seconds != &options.timeout_seconds
             {
                 return Err(invalid(
                     sequence,
-                    "scoped condition changed its original key, predicate identity or timeout",
+                    "scoped condition changed its original key or predicate identity",
                 ));
             }
             // Delivery interrupts the original occurrence without evaluating the predicate.
@@ -257,6 +204,15 @@ fn validate_scoped_group_definition(
 }
 
 impl ScopeReplay {
+    /// Delete this in the first release after the one for Server 3.77.0: where
+    /// the requests stand once these positions are left out of the history.
+    pub fn leave_out(&mut self, positions: &[usize]) {
+        for request in self.canonical.pending_requests.values_mut() {
+            let index = request.history_index;
+            request.history_index -= positions.iter().filter(|left| **left < index).count();
+        }
+    }
+
     /// Whether the delivery recorded at `sequence` cancels the scope whose code
     /// runs, as its own scope or as one around it.
     pub fn cancels_active_scope_at(&self, sequence: u64) -> bool {
@@ -306,12 +262,7 @@ impl ScopeReplay {
                             .is_some_and(|sequence| boundary.interrupts(sequence))
                     })
                     .all(|event| match event.event_type.as_str() {
-                        "ActivityScheduled" => {
-                            event.payload["local_activity"] != true
-                                && event.payload["execution_mode"] != "local"
-                                && event.payload["activity"]["local_activity"] != true
-                                && event.payload["activity"]["execution_mode"] != "local"
-                        }
+                        "ActivityScheduled" => !is_local_activity(event),
                         _ => true,
                     })
             } else if boundary.call_kind == CancellationCallKind::SelectionHandle {
@@ -335,10 +286,7 @@ impl ScopeReplay {
                     && durable_event_sequence(event)
                         .and_then(|sequence| tree.memberships.get(&sequence))
                         .is_some_and(|scope| states.contains_key(scope))
-                    && (event.payload["local_activity"] == true
-                        || event.payload["execution_mode"] == "local"
-                        || event.payload["activity"]["local_activity"] == true
-                        || event.payload["activity"]["execution_mode"] == "local")
+                    && is_local_activity(event)
                 {
                     return Err(Error::CancellationScopeExecutionUnavailable);
                 }
@@ -403,29 +351,6 @@ impl ScopeReplay {
         })
     }
 
-    /// Whether a committed scope delivery froze this signal wait (Server
-    /// #1808). A signal applied to it afterwards is the one the fence kept as
-    /// the wait's outcome; the wait itself returned the scope's cancellation.
-    pub(super) fn keeps_signal_wait(&self, wait_id: &str) -> bool {
-        self.canonical.deliveries.values().any(|delivery| {
-            let Some(prepared) = self.canonical.preparations.get(delivery.context.scope_id())
-            else {
-                return false;
-            };
-            let payload = &prepared.event.payload;
-            std::iter::once(payload)
-                .chain(
-                    payload["descendant_members"]
-                        .as_array()
-                        .into_iter()
-                        .flatten(),
-                )
-                .filter_map(|projection| projection["wait_members"].as_array())
-                .flatten()
-                .any(|member| member["kind"] == "signal" && member["wait_id"] == wait_id)
-        })
-    }
-
     pub(super) fn consumed_delivery_for_scope(&self, scope: &str) -> Option<&ScopeBoundary> {
         self.canonical.deliveries.values().find(|delivery| {
             self.consumed.contains(&delivery.boundary.sequence)
@@ -433,8 +358,17 @@ impl ScopeReplay {
         })
     }
 
-    pub fn bind_commands(&self, commands: &mut Vec<RecordedCommand>) -> Result<()> {
-        for (&sequence, delivered) in &self.canonical.deliveries {
+    pub fn requested_by_update(&self, sequence: u64) -> bool {
+        self.update_requests.contains(&sequence)
+    }
+
+    pub fn bind_commands(
+        &self,
+        commands: &mut Vec<RecordedCommand>,
+        sequences: std::ops::Range<u64>,
+    ) -> Result<()> {
+        for (&sequence, delivered) in self.canonical.deliveries.range(sequences) {
+            let requested = |sequence| self.requested_by_update(sequence);
             let index = commands.partition_point(|command| command.sequence() < sequence);
             if delivered.boundary.call_kind == CancellationCallKind::Parallel {
                 let end = commands.partition_point(|command| {
@@ -444,12 +378,8 @@ impl ScopeReplay {
                 let original: Vec<_> = commands.drain(index..end).collect();
                 // A group the cancellation reached before it was scheduled
                 // has no members, but it keeps its sequences.
-                let before = index
-                    .checked_sub(1)
-                    .map_or(0, |index| commands[index].sequence());
                 let unscheduled = original.is_empty()
-                    && (before.saturating_add(1)..sequence)
-                        .all(|skipped| self.update_requests.contains(&skipped));
+                    && RecordedCommand::follows(commands, index, sequence, requested);
                 if (!unscheduled && original.len() as u64 != delivered.boundary.sequence_span)
                     || original
                         .iter()
@@ -477,10 +407,7 @@ impl ScopeReplay {
             {
                 Some(Box::new(commands.remove(index)))
             } else {
-                let prior = index
-                    .checked_sub(1)
-                    .map_or(0, |index| commands[index].sequence());
-                if prior.checked_add(1) != Some(sequence) {
+                if !RecordedCommand::follows(commands, index, sequence, requested) {
                     return Err(invalid(
                         sequence,
                         "scope delivery skips an earlier authored call",
@@ -516,7 +443,7 @@ impl WorkflowState {
             let delivered = delivered.clone();
             if !replay.boundary_states[delivered.context.scope_id()]
                 .contains_key(&replay.active_scope)
-                || self.cancellation_shield_depth > 0
+                || self.shield_holds(&delivered.context)
                 || delivered.boundary.call_kind != CancellationCallKind::Parallel
             {
                 return Err(invalid(
@@ -553,19 +480,16 @@ impl WorkflowState {
                     matches!(descriptor.operation, ParallelOperation::Condition { .. })
                 })
                 .count() as u64;
-            self.condition_wait_occurrence_counter = self
-                .condition_wait_occurrence_counter
-                .checked_add(conditions)
-                .ok_or_else(|| {
-                    invalid(sequence, "scoped condition occurrence counter overflowed")
-                })?;
+            self.condition_calls =
+                self.condition_calls
+                    .checked_add(conditions)
+                    .ok_or_else(|| {
+                        invalid(sequence, "scoped condition occurrence counter overflowed")
+                    })?;
             self.recorded_commands.splice(index..=index, original);
             return self
                 .replay_scope_cancellation_at(index, CancellationCallKind::Parallel)
                 .map(|()| false);
-        }
-        if self.cancellation_shield_depth > 0 {
-            return Ok(false);
         }
         if replay.intent.is_some() {
             return Ok(true);
@@ -577,27 +501,22 @@ impl WorkflowState {
         else {
             return Ok(false);
         };
+        let span = descriptors.len() as u64;
         if replay.contexts.contains_key(request.context.scope_id())
+            || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
+            || earlier_histories::went_on(self, sequence, span)
         {
             return Ok(false);
         }
-        assert_delivery_kind(self, CancellationCallKind::Parallel)?;
-        let span = descriptors.len() as u64;
         let resolved = |sequence| {
-            self.history_events
-                .iter()
-                .take(request.history_index)
-                .any(|event| {
-                    durable_event_sequence(event) == Some(sequence)
-                        && scope_operation_terminal(&event.event_type)
-                })
+            self.ended_before(sequence, &request) || self.passed_since(sequence, &request)
         };
         if (sequence..sequence + span).all(resolved)
             || descriptors[0]
                 .group_path
                 .first()
-                .is_some_and(|group| self.group_ended_before(group, request.history_index))
+                .is_some_and(|group| self.group_ended_before(group, &request))
         {
             return Ok(false);
         }
@@ -643,33 +562,68 @@ impl WorkflowState {
         Ok(true)
     }
 
-    /// Whether the workflow left this group before history's entry `index`,
+    fn ended_before(&self, sequence: u64, request: &ScopeRequest) -> bool {
+        self.history_events
+            .iter()
+            .take(request.history_index)
+            .any(|event| {
+                durable_event_sequence(event) == Some(sequence)
+                    && scope_operation_terminal(&event.event_type)
+            })
+    }
+
+    /// Whether the task that the worker had when the request came went on past
+    /// this step. A delivery that is already prepared keeps its place.
+    fn passed_since(&self, sequence: u64, request: &ScopeRequest) -> bool {
+        !self.scope_is_prepared(request)
+            && self.history_events.iter().any(|event| {
+                durable_event_sequence(event) == Some(sequence) && ended_in_a_task(event)
+            })
+    }
+
+    fn scope_is_prepared(&self, request: &ScopeRequest) -> bool {
+        self.scope_delivery.as_ref().is_some_and(|replay| {
+            replay
+                .canonical
+                .preparations
+                .contains_key(request.context.scope_id())
+        })
+    }
+
+    /// Whether the workflow left this group before the scope was cancelled,
     /// although some members were still open: a selection had its winner, or a
     /// failed member had ended an ordinary group. A later cancellation is then
     /// delivered at the call the workflow waits for now.
-    fn group_ended_before(&self, group: &ParallelGroupMetadata, index: usize) -> bool {
+    fn group_ended_before(&self, group: &ParallelGroupMetadata, request: &ScopeRequest) -> bool {
         let base = group.parallel_group_base_sequence;
         let selection = group.parallel_group_id.starts_with("select-calls:");
         let size = group.parallel_group_size as u64;
         let settles = !selection && self.recorded_parallel_policies.settles_within(base, size);
-        self.history_events.iter().take(index).any(|event| {
-            if selection {
-                return event.event_type == "SelectionResolved"
-                    && event.payload["selection_group_base_sequence"].as_u64() == Some(base);
-            }
-            !settles
-                && matches!(
-                    event.event_type.as_str(),
-                    "ActivityFailed"
-                        | "ActivityCancelled"
-                        | "ActivityTimedOut"
-                        | "ChildRunFailed"
-                        | "ChildRunCancelled"
-                        | "ChildRunTerminated"
-                )
-                && durable_event_sequence(event)
-                    .is_some_and(|sequence| sequence >= base && sequence - base < size)
-        })
+        let prepared = self.scope_is_prepared(request);
+        self.history_events
+            .iter()
+            .enumerate()
+            .any(|(index, event)| {
+                let earlier = index < request.history_index;
+                if selection {
+                    return event.event_type == "SelectionResolved"
+                        && (earlier || !prepared && race_won_by_condition(event))
+                        && event.payload["selection_group_base_sequence"].as_u64() == Some(base);
+                }
+                earlier
+                    && !settles
+                    && matches!(
+                        event.event_type.as_str(),
+                        "ActivityFailed"
+                            | "ActivityCancelled"
+                            | "ActivityTimedOut"
+                            | "ChildRunFailed"
+                            | "ChildRunCancelled"
+                            | "ChildRunTerminated"
+                    )
+                    && durable_event_sequence(event)
+                        .is_some_and(|sequence| sequence >= base && sequence - base < size)
+            })
     }
 
     /// Leave the selection at `base` behind. A winner that was recorded while
@@ -708,21 +662,22 @@ impl WorkflowState {
                     "scoped group changed its original member address",
                 ));
             }
-            validate_scoped_group_definition(self, descriptor, recorded)?;
+            validate_scoped_group_definition(descriptor, recorded)?;
         }
         Ok(())
     }
 
     pub(super) fn scope_cleanup_timer_proof(&self, scope: &str) -> Result<Option<Value>> {
-        if self.cancellation_shield_depth == 0 {
-            return Ok(None);
-        }
         let Some(replay) = &self.scope_delivery else {
             return Ok(None);
         };
-        let Some(_) = replay.contexts.get(scope) else {
+        if !replay
+            .contexts
+            .get(scope)
+            .is_some_and(|(context, _)| self.shield_holds(context))
+        {
             return Ok(None);
-        };
+        }
         let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
             Error::InvalidCooperativeCancellation(
                 "scoped cleanup lacks its consumed original delivery".into(),
@@ -757,9 +712,6 @@ impl WorkflowState {
         let Some(replay) = &self.scope_delivery else {
             return Ok(false);
         };
-        if self.cancellation_shield_depth > 0 {
-            return Ok(false);
-        }
         if replay.intent.is_some() {
             self.matched_recorded_pending = true;
             return Ok(true);
@@ -770,7 +722,9 @@ impl WorkflowState {
         else {
             return Ok(false);
         };
-        if replay.contexts.contains_key(request.context.scope_id()) {
+        if replay.contexts.contains_key(request.context.scope_id())
+            || self.shield_holds(&request.context)
+        {
             return Ok(false);
         }
         let sequence = self.recorded_commands.get(index).map_or_else(
@@ -797,42 +751,18 @@ impl WorkflowState {
             }
             return Ok(prepared_here);
         }
-        if self
-            .history_events
-            .iter()
-            .take(request.history_index)
-            .any(|event| {
-                durable_event_sequence(event) == Some(sequence)
-                    && matches!(
-                        event.event_type.as_str(),
-                        "ActivityCompleted"
-                            | "ActivityFailed"
-                            | "ActivityCancelled"
-                            | "ActivityTimedOut"
-                            | "TimerFired"
-                            | "TimerCancelled"
-                            | "ConditionWaitSatisfied"
-                            | "ConditionWaitTimedOut"
-                            | "SignalApplied"
-                            | "ChildRunCompleted"
-                            | "ChildRunFailed"
-                            | "ChildRunCancelled"
-                            | "ChildRunTerminated"
-                    )
-            })
-        {
-            return Ok(false);
-        }
-        if path
-            .first()
-            .is_some_and(|group| self.group_ended_before(group, request.history_index))
+        if self.ended_before(sequence, request)
+            || self.passed_since(sequence, request)
+            || earlier_histories::went_on(self, sequence, 1)
+            || path
+                .first()
+                .is_some_and(|group| self.group_ended_before(group, request))
         {
             return Ok(false);
         }
         if !scalar(kind) || !path.is_empty() {
             return Err(Error::CancellationScopeExecutionUnavailable);
         }
-        assert_delivery_kind(self, kind)?;
         let boundary = CancellationDelivery {
             request_id: request.context.request_id().into(),
             sequence,
@@ -903,19 +833,21 @@ impl WorkflowState {
                     .map(|()| false);
             }
         }
-        if self.cancellation_shield_depth > 0 {
-            return Ok(false);
-        }
         // The member's scope was delivered at another call: an open member
         // was fenced with it.
-        if replay.contexts.contains_key(&scope) {
+        let intended = replay.intent.is_some();
+        let replay = self.scope_delivery.as_ref().unwrap();
+        if let Some((context, _)) = replay.contexts.get(&scope) {
+            if self.shield_holds(context) {
+                return Ok(false);
+            }
             let range = handle.base_sequence..handle.base_sequence + handle.size as u64;
             let fenced = self.history_events.iter().any(|event| {
                 event.payload.get("cancellation_scope").is_some()
                     && durable_event_sequence(event)
                         .is_some_and(|sequence| range.contains(&sequence))
             });
-            match recorded_selection_member_outcome(self, handle) {
+            match recorded_selection_member_outcome(self, handle, &BTreeMap::new()) {
                 Ok(Some(_)) => return Ok(false),
                 Err(error) if workflow_task_integrity_error(&error) => return Err(error),
                 Err(_) if !fenced => return Ok(false),
@@ -937,7 +869,7 @@ impl WorkflowState {
                 },
             )));
         }
-        if replay.intent.is_some() {
+        if intended {
             self.matched_recorded_pending = true;
             return Ok(true);
         }
@@ -949,7 +881,10 @@ impl WorkflowState {
             return Ok(false);
         };
         if replay.contexts.contains_key(request.context.scope_id())
+            || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
+            || self.cancellation_shield_depth > 0
+                && earlier_histories::went_on(self, handle.base_sequence, handle.size as u64)
         {
             return Ok(false);
         }
@@ -966,7 +901,6 @@ impl WorkflowState {
             return Ok(false);
         }
         validate_selection_delivery_handle(self, handle)?;
-        assert_delivery_kind(self, CancellationCallKind::SelectionHandle)?;
         let sequence = self.recorded_commands.get(cursor).map_or_else(
             || self.next_scope_cancellation_sequence(),
             |command| Ok(command.sequence()),
@@ -1012,7 +946,10 @@ impl WorkflowState {
         Ok(replay
             .canonical
             .pending_request_for_scope(scope, &replay.tree)?
-            .is_some_and(|request| !replay.contexts.contains_key(request.context.scope_id())))
+            .is_some_and(|request| {
+                !replay.contexts.contains_key(request.context.scope_id())
+                    && !self.shield_holds(&request.context)
+            }))
     }
 
     /// Whether replay has reached the step where workflow code requested
@@ -1045,9 +982,6 @@ impl WorkflowState {
         sequence: u64,
         kind: CancellationCallKind,
     ) -> Result<bool> {
-        if self.cancellation_shield_depth > 0 {
-            return Ok(false);
-        }
         if let Some(replay) = &mut self.scope_delivery {
             replay.active_scope = scope.to_owned();
             if replay.intent.is_some() {
@@ -1060,6 +994,7 @@ impl WorkflowState {
                 .cloned()
             {
                 if !replay.contexts.contains_key(request.context.scope_id())
+                    && !self.shield_holds(&request.context)
                     && self.scope_request_authored(request.context.request_id())
                     && !self
                         .history_events
@@ -1073,7 +1008,6 @@ impl WorkflowState {
                     if !scalar(kind) {
                         return Err(Error::CancellationScopeExecutionUnavailable);
                     }
-                    assert_delivery_kind(self, kind)?;
                     let boundary = CancellationDelivery {
                         request_id: request.context.request_id().into(),
                         sequence,
@@ -1122,9 +1056,7 @@ impl WorkflowState {
     }
 
     fn next_scope_cancellation_sequence(&self) -> Result<u64> {
-        self.max_recorded_sequence()
-            .checked_add(self.commands.len() as u64)
-            .and_then(|sequence| sequence.checked_add(1))
+        self.next_sequence()
             .filter(|sequence| *sequence < i64::MAX as u64)
             .ok_or_else(|| invalid(0, "scope cancellation authored sequence overflowed"))
     }
@@ -1266,7 +1198,7 @@ impl WorkflowState {
             || delivered.boundary.call_kind != kind
             || !replay.boundary_states[delivered.context.scope_id()]
                 .contains_key(&replay.active_scope)
-            || self.cancellation_shield_depth > 0
+            || self.shield_holds(&delivered.context)
         {
             return Err(invalid(
                 sequence,
@@ -1367,12 +1299,7 @@ impl WorkflowContext {
         };
         // The scope's cancellation was delivered at another call: awaiting
         // any other open call in the scope returns it too.
-        if state.cancellation_shield_depth == 0
-            && state
-                .scope_delivery
-                .as_ref()
-                .is_some_and(|replay| replay.contexts.contains_key(&self.cancellation_scope_id))
-        {
+        if self.scope_is_over(&state) {
             drop(state);
             return Poll::Ready(self.throw_if_cancellation_requested().and_then(|()| {
                 Err(Error::InvalidCooperativeCancellation(
@@ -1445,63 +1372,4 @@ fn scoped_group_end(
             .skip(index)
             .take_while(|command| owned(command))
             .count()
-}
-
-#[cfg(test)]
-mod reopen_order_tests {
-    use super::*;
-
-    // #193 review: the next authored sequence follows the highest recorded
-    // sequence even when grouped reopens are consumed out of sequence order.
-    #[test]
-    fn next_sequence_follows_the_highest_recorded_sequence() {
-        let mut state = WorkflowState::new(
-            crate::one_sided_grouped_reopen_history(Vec::new()),
-            "rust-workers".to_string(),
-            crate::DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect("one-sided grouped reopen history");
-        let consumed = state
-            .recorded_commands
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(consumed, vec![1, 3, 2]);
-        state.command_cursor = state.recorded_commands.len();
-        assert_eq!(
-            state
-                .next_scope_cancellation_sequence()
-                .expect("next sequence"),
-            4
-        );
-    }
-
-    // #194: with a one-sided reopen consumed as a1, a2, b1, a pending scope
-    // cancellation selects the originals a1 and b1 by sequence and moves past
-    // all three of the group's commands.
-    #[test]
-    fn scoped_group_selection_follows_sequence_not_position() {
-        let state = WorkflowState::new(
-            crate::one_sided_grouped_reopen_history(Vec::new()),
-            "rust-workers".to_string(),
-            crate::DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect("one-sided grouped reopen history");
-        let originals = scoped_group_originals(&state.recorded_commands, 1, 2)
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(originals, vec![1, 2]);
-        assert_eq!(
-            scoped_group_end(&state.recorded_commands, 0, 1, 2, "parallel-calls:1:2"),
-            3
-        );
-        // A command of another group ends the scoped group's commands.
-        assert_eq!(
-            scoped_group_end(&state.recorded_commands, 0, 1, 2, "parallel-calls:9:2"),
-            1
-        );
-    }
 }

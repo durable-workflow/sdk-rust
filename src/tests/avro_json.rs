@@ -224,7 +224,7 @@ async fn every_route_stays_binary_when_switched_off_or_not_opted_in() {
             assert_eq!(server.request_body(path)[slot]["codec"], "avro", "{path}");
         }
     }
-    assert_eq!(not_opted_in.request_count(DISCOVERY), 2);
+    assert_eq!(not_opted_in.request_count(DISCOVERY), 1);
 }
 
 #[tokio::test]
@@ -479,7 +479,6 @@ const WORKER_COMPLETE: &str = "/api/worker/workflow-tasks/wt-9/complete";
 const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
 const ACTIVITY_COMPLETE: &str = "/api/worker/activity-tasks/at-9/complete";
 const ADMIT: &str = "/api/worker/activity-tasks/at-9/admit";
-const RENEW: &str = "/api/worker/activity-tasks/at-9/renew-lease";
 
 fn timestamp(after: Duration) -> String {
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap() + after;
@@ -533,8 +532,6 @@ fn worker_server(path: &str, body: &str, _: usize) -> Option<(&'static str, Stri
         ADMIT => json!({"task_id": "at-9", "activity_attempt_id": "aa-9",
             "lease_owner": "avro-worker", "outcome": "admitted", "attempt_number": 1,
             "lease_expires_at": timestamp(Duration::from_secs(10)), "deadlines": {}}),
-        RENEW => json!({"lease_renewed": true, "can_continue": true,
-            "lease_expires_at": timestamp(Duration::from_secs(10))}),
         ACTIVITY_COMPLETE => json!({"recorded": true}),
         _ => return None,
     };

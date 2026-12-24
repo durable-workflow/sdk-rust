@@ -2,7 +2,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::early_signal::{applied, encode_fixture, event, received, resumed_by, step};
+use super::early_signal::{applied, encode_fixture, event, received, step};
 use super::*;
 
 fn poll<F: Future + Unpin>(future: &mut F) -> Poll<F::Output> {
@@ -24,21 +24,15 @@ fn select(ctx: &WorkflowContext, operations: Vec<ParallelOperation>) -> Selectio
     }
 }
 
-/// The types of the commands, and the wait number of each condition.
 fn commands(ctx: &WorkflowContext) -> Vec<String> {
-    ctx.take_commands()
-        .unwrap()
-        .iter()
-        .map(|command| {
-            let kind = command["type"].as_str().unwrap();
-            match command["condition_wait_occurrence_id"].as_str() {
-                Some(id) => format!("{kind} {id}"),
-                None => kind.to_owned(),
-            }
-        })
-        .collect()
+    let commands = ctx.take_commands().unwrap();
+    let kind = |command: &Value| command["type"].as_str().unwrap().to_owned();
+    commands.iter().map(kind).collect()
 }
 
+const HELD: [&str; 2] = ["open_condition_wait", "resolve_condition_wait"];
+
+/// The winner of a decided selection as SDK 6.16.0 recorded it.
 fn decided(position: u64, sequence: u64, winner: i64, signal: Option<&str>) -> HistoryEvent {
     let mut record = BTreeMap::from([(
         "durable_workflow.selection_winner".to_owned(),
@@ -75,7 +69,10 @@ fn the_first_decided_member_wins_and_nothing_starts() {
         result.value,
         Some(ParallelResult::Condition(ConditionWaitResult::Satisfied))
     );
-    assert_eq!(commands(&ctx), ["record_side_effect", "record_side_effect"]);
+    assert_eq!(
+        commands(&ctx),
+        [&["record_side_effect"][..], &HELD].concat()
+    );
 }
 
 #[test]
@@ -92,31 +89,30 @@ fn a_group_is_decided_when_all_its_conditions_hold() {
     assert_eq!(
         commands(&ctx),
         [
-            "record_side_effect",
-            "start_child_workflow",
-            "open_condition_wait rust:condition-wait:2",
-            "open_condition_wait rust:condition-wait:3",
+            &HELD[..],
+            &HELD,
+            &["start_child_workflow"],
+            &HELD,
+            &["open_condition_wait"],
         ]
+        .concat()
     );
 }
 
 #[test]
-fn a_selection_waits_for_the_delivery_of_its_signal() {
+fn a_signal_that_the_server_has_not_applied_is_waited_for_alone() {
     let ctx = workflow_context(vec![received(1, "a")]);
-    let race = || vec![child(), ParallelOperation::signal("go")];
-    assert!(poll(&mut ctx.select(race())).is_pending());
-    assert!(ctx.state.lock().unwrap().matched_recorded_pending);
-    assert!(commands(&ctx).is_empty());
-
-    // The task that delivers the signal.
-    let ctx = workflow_context(vec![received(1, "a")]);
-    resumed_by(&ctx, "a", 1);
-    assert_eq!(select(&ctx, race()).index, 1);
-    assert_eq!(commands(&ctx), ["record_side_effect"]);
+    let mut race = ctx.select(vec![child(), ParallelOperation::signal("go")]);
+    assert!(poll(&mut race).is_pending());
+    let commands = ctx.take_commands().unwrap();
+    assert_eq!(
+        commands,
+        [json!({"type": "open_signal_wait", "signal_name": "go"})]
+    );
 }
 
 #[test]
-fn replay_returns_the_recorded_winner() {
+fn replay_returns_the_winner_that_sdk_6_16_0_recorded() {
     // Both hold on replay, but the first one didn't when the selection began.
     let ctx = workflow_context(vec![decided(1, 1, 1, None), step(2, 2, "t2")]);
     let race = || vec![condition("late", true), condition("early", true)];
@@ -170,7 +166,7 @@ fn a_member_that_never_started_starts_when_it_is_awaited() {
             }),
         ],
     );
-    assert_eq!(commands(&ctx), ["record_side_effect"]);
+    assert_eq!(commands(&ctx), HELD);
 
     // Cancelled before it started, the timer never starts.
     assert!(matches!(
@@ -200,5 +196,5 @@ fn a_member_that_never_started_starts_when_it_is_awaited() {
             ));
         }
     }
-    assert!(commands(&ctx).is_empty());
+    assert_eq!(commands(&ctx), HELD);
 }

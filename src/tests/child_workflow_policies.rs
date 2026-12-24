@@ -4,13 +4,11 @@ fn policy_worker(
     parent: ParentClosePolicy,
     operation: CancellationPolicy,
     mode: &'static str,
-    enabled: bool,
 ) -> Worker {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
         "queue",
-    )
-    .cooperative_cancellation(enabled);
+    );
     worker.register_workflow("child-policy", move |ctx, _input| async move {
         let options = ChildWorkflowOptions::new("queue")
             .parent_close_policy(parent)
@@ -88,7 +86,6 @@ fn assert_policy_failure(error: Error, reason: &str) {
 fn child_policies_encode_all_choices_and_replay_the_same_snapshot() {
     for parent in [
         ParentClosePolicy::Abandon,
-        ParentClosePolicy::RequestCancel,
         ParentClosePolicy::RequestCancellation,
         ParentClosePolicy::Terminate,
     ] {
@@ -97,7 +94,7 @@ fn child_policies_encode_all_choices_and_replay_the_same_snapshot() {
             CancellationPolicy::TryCancel,
             CancellationPolicy::WaitCancellationCompleted,
         ] {
-            let worker = policy_worker(parent, operation, "sequential", true);
+            let worker = policy_worker(parent, operation, "sequential");
             let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
             assert_eq!(commands[0]["parent_close_policy"], parent.as_str());
             if operation == CancellationPolicy::Abandon {
@@ -128,13 +125,12 @@ fn child_policies_encode_all_choices_and_replay_the_same_snapshot() {
 }
 
 #[test]
-fn child_policies_are_checked_in_ordinary_parallel_selection_and_cancellation_replay() {
+fn a_recorded_child_keeps_its_policies_in_groups_races_and_cancellations() {
     for mode in ["sequential", "parallel", "selection"] {
         let original = policy_worker(
             ParentClosePolicy::RequestCancellation,
             CancellationPolicy::WaitCancellationCompleted,
             mode,
-            true,
         );
         let commands = original.execute_workflow_task(policy_task(vec![])).unwrap();
         let scheduled = scheduled_policy_history(&commands[0]);
@@ -162,12 +158,12 @@ fn child_policies_are_checked_in_ordinary_parallel_selection_and_cancellation_re
                     CancellationPolicy::TryCancel,
                 ),
             ] {
-                let changed = policy_worker(parent, operation, mode, true);
-                assert_policy_failure(
+                let changed = policy_worker(parent, operation, mode);
+                assert_eq!(
                     changed
                         .execute_workflow_task(policy_task(events.clone()))
-                        .unwrap_err(),
-                    "child_workflow_policy_changed",
+                        .unwrap(),
+                    unchanged
                 );
             }
         }
@@ -175,12 +171,11 @@ fn child_policies_are_checked_in_ordinary_parallel_selection_and_cancellation_re
 }
 
 #[test]
-fn child_policies_preserve_historical_defaults_and_refuse_later_changes() {
+fn child_policies_preserve_historical_defaults_after_later_changes() {
     let worker = policy_worker(
         ParentClosePolicy::Abandon,
         CancellationPolicy::Abandon,
         "sequential",
-        false,
     );
     let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
     assert!(commands[0].get("cancellation_policy").is_none());
@@ -198,14 +193,11 @@ fn child_policies_preserve_historical_defaults_and_refuse_later_changes() {
         ParentClosePolicy::RequestCancellation,
         CancellationPolicy::WaitCancellationCompleted,
         "sequential",
-        true,
     );
-    assert_policy_failure(
-        changed
-            .execute_workflow_task(policy_task(events))
-            .unwrap_err(),
-        "child_workflow_policy_changed",
-    );
+    assert!(changed
+        .execute_workflow_task(policy_task(events))
+        .unwrap()
+        .is_empty());
 }
 
 #[test]
@@ -214,7 +206,6 @@ fn child_policies_reject_invalid_and_conflicting_history() {
         ParentClosePolicy::RequestCancellation,
         CancellationPolicy::WaitCancellationCompleted,
         "sequential",
-        true,
     );
     let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
     let scheduled = scheduled_policy_history(&commands[0]);
@@ -261,36 +252,29 @@ fn child_policies_reject_invalid_and_conflicting_history() {
     }
 }
 
+/// Servers up to 3.76.0 recorded `request_cancel`, which is gone. Such a parent
+/// goes on with code that says `RequestCancellation`.
 #[test]
-fn child_policies_require_worker_opt_in_but_legacy_choices_remain_available() {
-    for (parent, operation) in [
-        (
-            ParentClosePolicy::RequestCancellation,
-            CancellationPolicy::Abandon,
-        ),
-        (ParentClosePolicy::Abandon, CancellationPolicy::TryCancel),
-        (
-            ParentClosePolicy::Abandon,
-            CancellationPolicy::WaitCancellationCompleted,
-        ),
-    ] {
-        let worker = policy_worker(parent, operation, "sequential", false);
-        let Error::CooperativeCancellationUnavailable(message) = worker
-            .execute_workflow_task(policy_task(vec![]))
-            .unwrap_err()
-        else {
-            panic!("expected capability diagnostic");
-        };
-        assert!(message.contains("child_cancellation_policy_not_supported"));
-        assert!(message.contains(&worker.worker_id));
-        assert!(message.contains("1.20"));
+fn a_recorded_request_cancel_replays_with_request_cancellation() {
+    let worker = policy_worker(
+        ParentClosePolicy::RequestCancellation,
+        CancellationPolicy::TryCancel,
+        "sequential",
+    );
+    let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
+    let mut events = scheduled_policy_history(&commands[0]);
+    events.push(policy_event(
+        "ChildRunStarted",
+        json!({"sequence": 1, "child_workflow_type": "child"}),
+    ));
+    events.push(policy_event(
+        "ChildRunCompleted",
+        json!({"sequence": 1, "result": fixture_envelope(json!("child-result"))}),
+    ));
+    for event in &mut events {
+        event.payload["parent_close_policy"] = json!("request_cancel");
     }
-    for parent in [
-        ParentClosePolicy::Abandon,
-        ParentClosePolicy::RequestCancel,
-        ParentClosePolicy::Terminate,
-    ] {
-        let worker = policy_worker(parent, CancellationPolicy::Abandon, "sequential", false);
-        assert!(worker.execute_workflow_task(policy_task(vec![])).is_ok());
-    }
+    let commands = worker.execute_workflow_task(policy_task(events)).unwrap();
+    assert_eq!(commands.len(), 1);
+    assert_eq!(commands[0]["type"], "complete_workflow");
 }

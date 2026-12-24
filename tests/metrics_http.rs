@@ -115,7 +115,14 @@ async fn installed_transport_retry_emits_one_counter_and_histogram_observation()
 
 #[tokio::test]
 async fn installed_backpressure_keeps_http_error_and_worker_outcome_distinct() {
-    let server=Server::start(|_|Some((429,json!({"poll_status":"long_poll_capacity_exhausted","retryable":true,"retry_after_seconds":0})))).await;
+    let server = Server::start(|path| {
+        Some(match path {
+            "/api/cluster/info" => (200, json!({"version":"3.77.0"})),
+            "/api/worker/register" => (200, json!({"worker_id":"bounded-worker","registered":true})),
+            _ => (429, json!({"poll_status":"long_poll_capacity_exhausted","retryable":true,"retry_after_seconds":0})),
+        })
+    })
+    .await;
     let recorder = Arc::new(PrometheusMetrics::new().unwrap());
     let worker = Worker::new(server.client(recorder.clone()), "bounded-queue").retry_policy(
         WorkerRetryPolicy::new()
@@ -143,7 +150,7 @@ async fn installed_backpressure_keeps_http_error_and_worker_outcome_distinct() {
         values(&text, "durable_workflow_client_requests_total")
             .iter()
             .sum::<f64>(),
-        2.0
+        3.0
     );
 }
 

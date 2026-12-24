@@ -10,12 +10,7 @@ pub(super) struct Authority {
     timing: Value,
     bound: wire_time::Timestamp,
     until: Mutex<tokio::time::Instant>,
-    observed: bool,
     observing: AtomicBool,
-}
-
-fn wall_now() -> std::result::Result<wire_time::Timestamp, Lost> {
-    wire_time::now().ok_or(Lost)
 }
 
 fn timestamp(value: &Value, canonical: bool) -> std::result::Result<wire_time::Timestamp, Lost> {
@@ -28,24 +23,7 @@ fn timestamp(value: &Value, canonical: bool) -> std::result::Result<wire_time::T
 }
 
 impl Authority {
-    pub(super) fn capture(
-        task: &Value,
-        worker: &Worker,
-    ) -> std::result::Result<Option<Self>, Lost> {
-        let observed = worker.client.worker_protocol_version == WorkerProtocolVersion::V120
-            && worker.query_authority_confirmed.load(Ordering::SeqCst);
-        if worker.require_query_task_authority && !observed {
-            return Err(Lost);
-        }
-        if !observed
-            && ["lease_expires_at", "query_admitted_at", "query_deadline_at"]
-                .iter()
-                .all(|key| task.get(key).is_none())
-        {
-            // Old Servers disclose no original budget. This compatibility path
-            // cannot establish live authority and never calls the 1.20 status API.
-            return Ok(None);
-        }
+    pub(super) fn capture(task: &Value, worker: &Worker) -> std::result::Result<Self, Lost> {
         let namespace = task
             .get("namespace")
             .and_then(Value::as_str)
@@ -57,34 +35,23 @@ impl Authority {
             || task["query_task_attempt"]
                 .as_u64()
                 .is_none_or(|attempt| attempt == 0)
-            || (observed
-                && ["workflow_id", "run_id"]
-                    .iter()
-                    .any(|key| task[key].as_str().is_none_or(str::is_empty)))
+            || (["workflow_id", "run_id"]
+                .iter()
+                .any(|key| task[key].as_str().is_none_or(str::is_empty)))
         {
             return Err(Lost);
         }
-        let lease = timestamp(&task["lease_expires_at"], observed)?;
-        let mut bound = lease;
-        let mut timing = json!({"lease_expires_at":task["lease_expires_at"]});
-        if observed
-            || task.get("query_admitted_at").is_some()
-            || task.get("query_deadline_at").is_some()
-        {
-            let admitted = timestamp(&task["query_admitted_at"], true)?;
-            let deadline = timestamp(&task["query_deadline_at"], true)?;
-            if deadline < admitted || (observed && lease > deadline) {
-                return Err(Lost);
-            }
-            timing["query_admitted_at"] = task["query_admitted_at"].clone();
-            timing["query_deadline_at"] = task["query_deadline_at"].clone();
-            bound = bound.min(deadline);
+        let lease = timestamp(&task["lease_expires_at"], true)?;
+        let admitted = timestamp(&task["query_admitted_at"], true)?;
+        let deadline = timestamp(&task["query_deadline_at"], true)?;
+        if deadline < admitted || lease > deadline {
+            return Err(Lost);
         }
-        let reference = if observed {
-            timestamp(&task["server_time"], true)?
-        } else {
-            wall_now()?
-        };
+        let timing = json!({"lease_expires_at":task["lease_expires_at"],
+            "query_admitted_at":task["query_admitted_at"],
+            "query_deadline_at":task["query_deadline_at"]});
+        let bound = lease;
+        let reference = timestamp(&task["server_time"], true)?;
         let remaining = wire_time::until(bound, reference).ok_or(Lost)?;
         let until = tokio::time::Instant::now()
             .checked_add(remaining)
@@ -97,11 +64,10 @@ impl Authority {
             timing,
             bound,
             until: Mutex::new(until),
-            observed,
             observing: AtomicBool::new(false),
         };
         authority.remaining()?;
-        Ok(Some(authority))
+        Ok(authority)
     }
 
     fn expires(&self) -> tokio::time::Instant {
@@ -121,9 +87,6 @@ impl Authority {
 
     pub(super) async fn confirm(&self, client: &Client) -> std::result::Result<(), Lost> {
         let remaining = self.remaining()?;
-        if !self.observed {
-            return Ok(());
-        }
         struct Observation<'a>(&'a AtomicBool);
         impl Drop for Observation<'_> {
             fn drop(&mut self) {
@@ -205,7 +168,7 @@ impl Authority {
                 biased;
                 _ = &mut stopped => return Err(Lost),
                 _ = tokio::time::sleep_until(authority.expires()) => return Err(Lost),
-                _ = observation.tick(), if authority.observed && !authority.observing.load(Ordering::SeqCst) => authority.confirm(&worker.client).await?,
+                _ = observation.tick(), if !authority.observing.load(Ordering::SeqCst) => authority.confirm(&worker.client).await?,
                 result = &mut operation => {
                     authority.remaining()?;
                     return Ok(result);
@@ -236,6 +199,10 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+    fn wall_now() -> Result<jiff::Timestamp> {
+        Ok(jiff::Timestamp::now())
+    }
+
     fn task(budget: Duration) -> Value {
         let now = wall_now().unwrap();
         let deadline = now
@@ -253,24 +220,20 @@ mod tests {
             "lease_expires_at":stamp(deadline),"server_time":stamp(now)})
     }
 
-    fn worker(url: &str, observed: bool) -> Worker {
+    fn worker(url: &str) -> Worker {
         let client = Client::builder(url)
             .namespace("namespace-1")
             .build()
             .unwrap();
-        let worker = Worker::new(client, "queue-1").worker_id("worker-1");
-        worker
-            .query_authority_confirmed
-            .store(observed, Ordering::SeqCst);
-        worker
+        Worker::new(client, "queue-1").worker_id("worker-1")
     }
 
     #[test]
     fn validates_original_claim_and_canonical_immutable_timing() {
         assert!(timestamp(&json!("+10000-01-01T00:00:00.000000Z"), true).is_err());
-        let worker = worker("http://127.0.0.1:1", true);
+        let worker = worker("http://127.0.0.1:1");
         let original = task(Duration::from_secs(5));
-        assert!(Authority::capture(&original, &worker).unwrap().is_some());
+        assert!(Authority::capture(&original, &worker).is_ok());
         for (field, value) in [
             ("namespace", json!("foreign")),
             ("task_queue", json!("foreign")),
@@ -287,15 +250,6 @@ mod tests {
             assert!(Authority::capture(&invalid, &worker).is_err(), "{field}");
         }
         assert!(Authority::capture(&task(Duration::ZERO), &worker).is_err());
-    }
-
-    #[test]
-    fn legacy_without_timing_stays_explicitly_weaker_and_strong_mode_refuses_it() {
-        let mut worker = worker("http://127.0.0.1:1", false);
-        let legacy = json!({"query_task_id":"old"});
-        assert!(Authority::capture(&legacy, &worker).unwrap().is_none());
-        worker.require_query_task_authority = true;
-        assert!(Authority::capture(&legacy, &worker).is_err());
     }
 
     struct Server {
@@ -378,7 +332,7 @@ mod tests {
             Some(("lease_owner", json!("replacement"))),
         ] {
             let server = server(task(Duration::from_secs(5)), change, Duration::ZERO).await;
-            let mut worker = worker(&server.url, true);
+            let mut worker = worker(&server.url);
             worker.register_workflow("workflow", |_, _| async { Ok(Value::Null) });
             worker.register_query("workflow", "value", |_, _| {
                 panic!("refused query callback");
@@ -400,7 +354,7 @@ mod tests {
     #[tokio::test]
     async fn timely_handler_completes_once_without_mutating_direct_client_receipts() {
         let server = server(task(Duration::from_secs(5)), None, Duration::ZERO).await;
-        let mut worker = worker(&server.url, true);
+        let mut worker = worker(&server.url);
         worker.register_workflow("workflow", |_, _| async { Ok(Value::Null) });
         worker.register_query("workflow", "value", |_, _| async {
             Ok(json!([7, null, "雪"]))
@@ -439,7 +393,7 @@ mod tests {
     #[tokio::test]
     async fn yielding_handler_is_dropped_at_original_expiry_without_failure_ack() {
         let server = server(task(Duration::from_millis(200)), None, Duration::ZERO).await;
-        let mut worker = worker(&server.url, true);
+        let mut worker = worker(&server.url);
         worker.register_workflow("workflow", |_, _| async { Ok(Value::Null) });
         let dropped = Arc::new(AtomicBool::new(false));
         struct Dropped(Arc<AtomicBool>);
@@ -473,7 +427,7 @@ mod tests {
     #[tokio::test]
     async fn synchronous_callback_result_is_fenced_after_expiry() {
         let server = server(task(Duration::from_millis(200)), None, Duration::ZERO).await;
-        let mut worker = worker(&server.url, true);
+        let mut worker = worker(&server.url);
         worker.register_workflow("workflow", |_, _| async { Ok(Value::Null) });
         worker.register_query("workflow", "value", |_, _| {
             std::thread::sleep(Duration::from_millis(250));
@@ -495,45 +449,10 @@ mod tests {
     async fn status_round_trip_shortens_budget_and_never_extends_original_ceiling() {
         let task = task(Duration::from_secs(5));
         let server = server(task.clone(), None, Duration::from_millis(80)).await;
-        let worker = worker(&server.url, true);
-        let authority = Authority::capture(&task, &worker).unwrap().unwrap();
+        let worker = worker(&server.url);
+        let authority = Authority::capture(&task, &worker).unwrap();
         let original = authority.expires();
         authority.confirm(&worker.client).await.unwrap();
         assert!(authority.expires() <= original - Duration::from_millis(60));
-    }
-
-    #[tokio::test]
-    async fn required_authority_refuses_discovery_before_registration_post() {
-        let server = server(Value::Null, None, Duration::ZERO).await;
-        let worker = worker(&server.url, false).require_query_task_authority(true);
-        assert!(worker.register().await.is_err());
-        assert_eq!(*server.paths.lock().unwrap(), vec!["/api/cluster/info"]);
-        let mut worker = worker;
-        worker.client.worker_protocol_version = WorkerProtocolVersion::V119;
-        assert!(worker.register().await.is_err());
-        assert_eq!(server.paths.lock().unwrap().len(), 1);
-    }
-
-    #[tokio::test]
-    async fn explicit_119_uses_original_local_bounds_without_status_requests() {
-        let server = server(task(Duration::from_secs(5)), None, Duration::ZERO).await;
-        let mut worker = worker(&server.url, true);
-        worker.client.worker_protocol_version = WorkerProtocolVersion::V119;
-        worker.register_workflow("workflow", |_, _| async { Ok(Value::Null) });
-        worker.register_query("workflow", "value", |_, _| async { Ok(json!(7)) });
-        assert!(matches!(
-            worker.poll_query_once().await.unwrap(),
-            ManagedPollOutcome::Handled
-        ));
-        let paths = server.paths.lock().unwrap();
-        assert!(!paths.iter().any(|path| path.contains("/status?")));
-        assert_eq!(
-            paths
-                .iter()
-                .filter(|path| path.as_str() == "/api/worker/query-tasks/query-1/complete")
-                .count(),
-            1
-        );
-        assert!(!paths.iter().any(|path| path.ends_with("/fail")));
     }
 }

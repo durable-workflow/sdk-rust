@@ -1,5 +1,6 @@
 use super::*;
 use crate::interceptors::CoreProgress;
+use crate::local_activity::WorkflowTurn;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
@@ -17,44 +18,6 @@ fn scope_child_completion_pending(error: &Error) -> bool {
     matches!(error, Error::Http { status, body }
         if *status == reqwest::StatusCode::CONFLICT
             && body.contains("cancellation_scope_child_completion_not_established"))
-}
-
-pub(super) fn assert_cancellation_scope_replay_supported(
-    events: &[HistoryEvent],
-    allow_authoring: bool,
-    allow_delivery: bool,
-) -> Result<()> {
-    if allow_delivery && !allow_authoring {
-        return Err(Error::CancellationScopeExecutionUnavailable);
-    }
-    for event in events {
-        let scope_marker = matches!(
-            event.event_type.as_str(),
-            "CancellationScopeRequested"
-                | "ScopeCancellationRequested"
-                | "CancellationScopeDeliveryPrepared"
-                | "CancellationScopeDelivered"
-                | "CancellationScopeRequestConflicted"
-        );
-        let scoped_membership = std::iter::once(&event.payload)
-            .chain(
-                ["activity", "timer", "child_workflow"]
-                    .iter()
-                    .filter_map(|name| event.payload.get(name)),
-            )
-            .any(|payload| {
-                payload
-                    .get("cancellation_scope_id")
-                    .is_some_and(|scope| scope.as_str() != Some("root"))
-            });
-        if (scope_marker && !allow_delivery)
-            || (!allow_authoring
-                && (event.event_type == "CancellationScopeOpened" || scoped_membership))
-        {
-            return Err(Error::CancellationScopeExecutionUnavailable);
-        }
-    }
-    Ok(())
 }
 
 /// A delivery acknowledgment bound to one workflow task and durable run.
@@ -98,7 +61,8 @@ pub struct WorkflowTaskHeartbeat {
 #[derive(Clone, Debug)]
 pub struct CooperativeWorkflowTask {
     task: WorkflowTask,
-    ordered_condition_claim: condition_input_order::Claim,
+    times: replay_clock::TaskTimes,
+    lease: Option<workflow_lease::WorkflowLease>,
     cancellation_request: Option<CancellationRequest>,
     sticky_snapshot: Option<sticky_worker::StickySnapshot>,
     verified_payloads: runtime_payloads::VerifiedPayloads,
@@ -106,7 +70,7 @@ pub struct CooperativeWorkflowTask {
 }
 
 #[derive(Clone, Debug)]
-struct CooperativeTrackedClaim {
+pub(super) struct CooperativeTrackedClaim {
     snapshot: tracked_history::ClaimSnapshot,
     history: tracked_history::TrackedWorkflowTaskHistory,
 }
@@ -116,14 +80,14 @@ struct CooperativeTrackedClaim {
 /// before the opening or delivery. Without it, the turn would complete
 /// without the opening, and a prefix that wakes nothing (a side effect, a
 /// marker, a memo) would leave the run waiting.
-struct ScopePrefix<'a> {
+pub(super) struct ScopePrefix<'a> {
     start: u64,
     boundary: u64,
     commands: &'a [Value],
 }
 
 impl<'a> ScopePrefix<'a> {
-    fn before_boundary(decision: &'a WorkflowTaskDecision) -> Option<Self> {
+    pub(super) fn before_boundary(decision: &'a WorkflowTaskDecision) -> Option<Self> {
         let boundary = decision
             .cancellation_scope_opening
             .as_ref()
@@ -135,17 +99,21 @@ impl<'a> ScopePrefix<'a> {
                     .map(|delivery| delivery.boundary.sequence)
             })?;
         let commands = &decision.commands;
+        // The step of a delivery can be in history already. An answer to an
+        // update adds no step before it, so there is nothing to checkpoint.
+        if decision.cancellation_scope_opening.is_none() && commands.iter().all(answers_update) {
+            return None;
+        }
         if commands.is_empty()
             || commands.len() > 100
-            || decision.condition_resolution_confirmation.is_some()
             || !decision.message_stream_cursors.is_empty()
             || !decision.message_stream_waits.is_empty()
-            || !commands.iter().all(scope_prefix_command)
+            || !scope_prefix(commands)
         {
             return None;
         }
         let start = boundary
-            .checked_sub(commands.len() as u64)
+            .checked_sub(steps(commands))
             .filter(|start| *start > 0)?;
         Some(Self {
             start,
@@ -155,7 +123,7 @@ impl<'a> ScopePrefix<'a> {
     }
 
     /// Checkpoint the prefix, then read the claim's history with it.
-    async fn checkpoint(
+    pub(super) async fn checkpoint(
         &self,
         client: &Client,
         task: &mut WorkflowTask,
@@ -164,31 +132,18 @@ impl<'a> ScopePrefix<'a> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
         let checkpoint_id = format!("rust-scope-prefix-{}", self.start);
+        let mut commands = self.commands.to_vec();
+        client.seal_workflow_commands(&mut commands)?;
         let body = json!({
             "checkpoint_id":checkpoint_id, "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
-            "commands":self.commands,
+            "commands":commands, "checkpoint_local_activities":true,
         });
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
         );
-        let receipt = tokio::time::timeout(CONTROL_BUDGET, async {
-            let send = || {
-                client.request_json::<Value, _>(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker("1.20"),
-                    Some(&body),
-                )
-            };
-            match send().await {
-                Err(error) if worker_operation_is_retryable(&error) => send().await,
-                result => result,
-            }
-        })
-        .await
-        .map_err(|_| Error::Timeout)??;
+        let receipt = client.checkpoint_turn(&path, "1.20", &body).await?;
         if receipt["checkpointed"] != true
             || receipt["duplicate"].as_bool().is_none()
             || receipt.get("reason") != Some(&Value::Null)
@@ -238,24 +193,32 @@ impl<'a> ScopePrefix<'a> {
     }
 }
 
-/// Commands the checkpoint route commits under a retained claim: not a
-/// terminal command, a wait, a local report, a selection cancellation, a
-/// scope request, a child start turn or an external signal, which belong to
-/// the task's completion.
-fn scope_prefix_command(command: &Value) -> bool {
-    let kind = command["type"].as_str().unwrap_or_default();
-    !matches!(
-        kind,
-        "" | "record_local_activity"
-            | "open_condition_wait"
-            | "open_signal_wait"
-            | "complete_workflow"
-            | "fail_workflow"
-            | "continue_as_new"
-            | "cancel_selection_operation"
-            | "signal_external_workflow"
-            | cancellation_scope_capability::REQUEST_COMMAND
-    ) && !(kind == "start_child_workflow" && command["await"] == "started")
+/// Whether the checkpoint route commits these commands under a retained claim:
+/// no terminal command, selection cancellation, scope request, child start
+/// turn or external signal, which belong to the task's completion. A wait does
+/// too, unless the workflow has already gone on after one.
+fn scope_prefix(commands: &[Value]) -> bool {
+    let resolves = commands
+        .iter()
+        .any(|command| command["type"] == "resolve_condition_wait");
+    commands.iter().all(|command| {
+        let kind = command["type"].as_str().unwrap_or_default();
+        !(matches!(
+            kind,
+            "" | "complete_workflow"
+                | "fail_workflow"
+                | "continue_as_new"
+                | "cancel_selection_operation"
+                | "signal_external_workflow"
+                | cancellation_scope::REQUEST_COMMAND
+        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
+            || kind == "start_child_workflow" && command["await"] == "started")
+    })
+}
+
+fn answers_update(command: &Value) -> bool {
+    let kind = command["type"].as_str();
+    matches!(kind, Some("complete_update" | "fail_update"))
 }
 
 struct StagedScopePrefix<'a> {
@@ -283,7 +246,6 @@ impl<'a> StagedScopePrefix<'a> {
         let frozen = tracked.history.staged_patch_state.as_ref()?;
         if commands.is_empty()
             || commands.len() > 100
-            || decision.condition_resolution_confirmation.is_some()
             || !decision.message_stream_cursors.is_empty()
             || !decision.message_stream_waits.is_empty()
             || commands.iter().any(|command| {
@@ -345,19 +307,10 @@ impl<'a> StagedScopePrefix<'a> {
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
         );
+        let receipt = client
+            .checkpoint_turn(&path, tracked_history::WORKER_PROTOCOL, &body)
+            .await?;
         tokio::time::timeout(CONTROL_BUDGET, async {
-            let send = || {
-                client.request_json::<Value, _>(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL),
-                    Some(&body),
-                )
-            };
-            let receipt = match send().await {
-                Err(error) if worker_operation_is_retryable(&error) => send().await?,
-                result => result?,
-            };
             if receipt["checkpointed"] != true
                 || receipt["duplicate"].as_bool().is_none()
                 || receipt.get("reason") != Some(&Value::Null)
@@ -410,7 +363,6 @@ impl CooperativeTrackedClaim {
         &mut self,
         refreshed: tracked_history::TrackedWorkflowTaskHistory,
         declared: &BTreeSet<String>,
-        flag_reader: bool,
     ) -> Result<workflow_turn_replay::Replay> {
         if refreshed.events.len() < self.history.events.len()
             || refreshed
@@ -444,7 +396,7 @@ impl CooperativeTrackedClaim {
                 "retained checkpoint changed the verified workflow history",
             ));
         }
-        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared, flag_reader)?;
+        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared)?;
         self.history = refreshed;
         Ok(replay)
     }
@@ -528,32 +480,51 @@ pub struct CooperativeWorkflowTaskPoll {
     pub server_capabilities: Option<Value>,
 }
 
-/// Optional reason and runtime-owned cleanup limit for a cooperative request.
-#[derive(Clone, Debug, Default, Serialize)]
+/// The reason of a cancellation, and the time for the cleanup.
+#[derive(Clone, Debug, Default)]
 #[non_exhaustive]
-pub struct CooperativeCancellationOptions {
-    #[serde(skip_serializing_if = "Option::is_none")]
+pub struct CancelOptions {
     pub reason: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub cleanup_timeout_seconds: Option<u64>,
+    pub cleanup_timeout: Option<Duration>,
 }
 
-impl CooperativeCancellationOptions {
-    /// No reason, and the Server's default cleanup limit.
+impl CancelOptions {
+    /// No reason, and 10 minutes for the cleanup.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// The reason recorded with the request.
+    /// The reason recorded with the cancellation, at most 1000 characters.
     pub fn reason(mut self, reason: impl Into<String>) -> Self {
         self.reason = Some(reason.into());
         self
     }
 
-    /// How long, in seconds, the cancelled work may run its cleanup.
-    pub fn cleanup_timeout_seconds(mut self, seconds: u64) -> Self {
-        self.cleanup_timeout_seconds = Some(seconds);
+    /// How long the workflow may clean up: whole seconds, from 1 second to 1 hour.
+    pub fn cleanup_timeout(mut self, timeout: Duration) -> Self {
+        self.cleanup_timeout = Some(timeout);
         self
+    }
+
+    fn body(&self) -> Result<Value> {
+        let mut body = json!({});
+        if let Some(reason) = &self.reason {
+            if reason.chars().count() > 1000 {
+                return Err(invalid(
+                    "a cancellation's reason has at most 1000 characters",
+                ));
+            }
+            body["reason"] = json!(reason);
+        }
+        if let Some(timeout) = self.cleanup_timeout {
+            if timeout.subsec_nanos() > 0 || !(1..=3600).contains(&timeout.as_secs()) {
+                return Err(invalid(
+                    "the time for the cleanup is in whole seconds, from 1 second to 1 hour",
+                ));
+            }
+            body["cleanup_timeout_seconds"] = json!(timeout.as_secs());
+        }
+        Ok(body)
     }
 }
 
@@ -568,14 +539,20 @@ pub struct CancellationRequest {
     pub context: Option<CancellationContext>,
 }
 
-/// Acknowledgment of a request targeting the current durable run.
+/// The Server's answer to [`Client::cancel_workflow`].
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct WorkflowCancellationRequest {
     pub workflow_id: String,
     pub run_id: String,
+    /// Whether the run had been cancelled before. The first request and its
+    /// time limit stay.
     pub duplicate: bool,
-    pub cancellation_request: CancellationRequest,
+    /// The request, with the time at which the cleanup has to be over. `None` if
+    /// there was nothing to clean up, because no worker has picked up the run
+    /// yet. It is closed then. A run with more than 10,000 history events closes
+    /// at once here too, without a cleanup.
+    pub cancellation_request: Option<CancellationRequest>,
 }
 
 /// Cancellation delivered at its committed authored call, with original identity.
@@ -809,37 +786,42 @@ pub struct CancellationHistory {
     pub request_index: usize,
     pub delivery_index: Option<usize>,
     resolved_before_request: BTreeSet<u64>,
-    latest_condition_sequences_before_request: BTreeMap<u64, u64>,
     failed_before_request: BTreeSet<u64>,
     selected_before_request: BTreeSet<(u64, u64)>,
+    /// What the workflow passed in a task that it had when the request came.
+    passed_since_request: BTreeSet<u64>,
+    selected_since_request: BTreeSet<(u64, u64)>,
 }
 
 impl CancellationHistory {
     pub(super) fn bind_commands(
         &self,
-        mut commands: Vec<RecordedCommand>,
-    ) -> Result<Vec<RecordedCommand>> {
+        commands: &mut Vec<RecordedCommand>,
+        requested_by_update: impl Fn(u64) -> bool,
+    ) -> Result<()> {
         let Some(delivery) = &self.delivery else {
-            return Ok(commands);
+            return Ok(());
         };
         if delivery.call_kind == CancellationCallKind::Parallel {
             let index = commands.partition_point(|command| command.sequence() < delivery.sequence);
             let end = commands.partition_point(|command| {
                 command.sequence() < delivery.sequence + delivery.sequence_span
             });
-            if commands.get(index).map(RecordedCommand::sequence) != Some(delivery.sequence) {
-                let previous = index
-                    .checked_sub(1)
-                    .map_or(0, |index| commands[index].sequence());
-                if previous.checked_add(1) != Some(delivery.sequence) {
-                    return Err(invalid_recorded_history(
-                        "cooperative_cancellation_call_mismatch",
-                        delivery.sequence,
-                        "next authored parallel group",
-                        "missing earlier call",
-                        "parallel cancellation marker skips an unrecorded authored command",
-                    ));
-                }
+            if commands.get(index).map(RecordedCommand::sequence) != Some(delivery.sequence)
+                && !RecordedCommand::follows(
+                    commands,
+                    index,
+                    delivery.sequence,
+                    requested_by_update,
+                )
+            {
+                return Err(invalid_recorded_history(
+                    "cooperative_cancellation_call_mismatch",
+                    delivery.sequence,
+                    "next authored parallel group",
+                    "missing earlier call",
+                    "parallel cancellation marker skips an unrecorded authored command",
+                ));
             }
             let original = commands.drain(index..end).collect();
             commands.insert(
@@ -850,45 +832,7 @@ impl CancellationHistory {
                     original,
                 },
             );
-            // Physical condition reopens retain the group's authored identity
-            // but can lie beyond its original sequence span. Bind unresolved
-            // reopens as well, so replay consumes the latest wait at delivery.
-            for command in &mut commands[index + 1..] {
-                let RecordedCommand::ConditionWait {
-                    sequence,
-                    parallel_group_path: Some(path),
-                    ..
-                } = command
-                else {
-                    continue;
-                };
-                if self.resolved_before_request.contains(sequence)
-                    || !path.first().is_some_and(|group| {
-                        group.parallel_group_base_sequence == delivery.sequence
-                            && group.parallel_group_size as u64 == delivery.sequence_span
-                    })
-                {
-                    continue;
-                }
-                *command = RecordedCommand::CancellationBoundary {
-                    sequence: *sequence,
-                    call_kind: CancellationCallKind::Condition,
-                    original: Some(Box::new(command.clone())),
-                };
-            }
-            return Ok(commands);
-        }
-        if !matches!(
-            delivery.call_kind,
-            CancellationCallKind::Activity
-                | CancellationCallKind::Timer
-                | CancellationCallKind::Condition
-                | CancellationCallKind::Signal
-                | CancellationCallKind::Child
-                | CancellationCallKind::SelectionHandle
-                | CancellationCallKind::ServiceOperation
-        ) {
-            return Ok(commands);
+            return Ok(());
         }
         let index = commands.partition_point(|command| command.sequence() < delivery.sequence);
         let original = if commands
@@ -897,10 +841,7 @@ impl CancellationHistory {
         {
             Some(Box::new(commands.remove(index)))
         } else {
-            let previous = index
-                .checked_sub(1)
-                .map_or(0, |index| commands[index].sequence());
-            if previous.checked_add(1) != Some(delivery.sequence) {
+            if !RecordedCommand::follows(commands, index, delivery.sequence, requested_by_update) {
                 return Err(invalid_recorded_history(
                     "cooperative_cancellation_call_mismatch",
                     delivery.sequence,
@@ -919,7 +860,7 @@ impl CancellationHistory {
                 original,
             },
         );
-        Ok(commands)
+        Ok(())
     }
 
     /// Read canonical markers without replacing original request identity.
@@ -970,9 +911,10 @@ impl CancellationHistory {
             request_index: events.len(),
             delivery_index: None,
             resolved_before_request: BTreeSet::new(),
-            latest_condition_sequences_before_request: BTreeMap::new(),
             failed_before_request: BTreeSet::new(),
             selected_before_request: BTreeSet::new(),
+            passed_since_request: BTreeSet::new(),
+            selected_since_request: BTreeSet::new(),
         };
         let mut saw_request = false;
         for (index, event) in events.iter().enumerate() {
@@ -1101,6 +1043,7 @@ impl CancellationHistory {
             return Ok(state);
         }
         let mut condition_occurrences = BTreeMap::new();
+        let mut last_openings = BTreeMap::new();
         for event in &events[..state.request_index] {
             if matches!(
                 event.event_type.as_str(),
@@ -1128,8 +1071,8 @@ impl CancellationHistory {
             else {
                 continue;
             };
-            // Groups deliver at their original authored span. Scalar condition
-            // delivery already names the pending physical sequence directly.
+            // Delete this in the first release after the one for Server 3.77.0:
+            // a group's condition that opened again is one member.
             if event.event_type == "ConditionWaitOpened"
                 && (event.payload["parallel_group_id"].is_string()
                     || event.payload["parallel_group_path"]
@@ -1138,9 +1081,7 @@ impl CancellationHistory {
             {
                 if let Some(occurrence) = event.payload["condition_wait_occurrence_id"].as_str() {
                     let authored = *condition_occurrences.entry(occurrence).or_insert(sequence);
-                    state
-                        .latest_condition_sequences_before_request
-                        .insert(authored, sequence);
+                    last_openings.insert(authored, sequence);
                 }
             }
             if matches!(
@@ -1178,6 +1119,27 @@ impl CancellationHistory {
                 }
             }
         }
+        for event in &events[state.request_index..] {
+            if ended_in_a_task(event) {
+                state
+                    .passed_since_request
+                    .extend(event.payload["sequence"].as_u64());
+            } else if race_won_by_condition(event) {
+                state.selected_since_request.extend(
+                    event.payload["selection_group_base_sequence"]
+                        .as_u64()
+                        .zip(event.payload["selection_group_size"].as_u64()),
+                );
+            }
+        }
+        for (member, last) in last_openings {
+            if state.passed_since_request.contains(&last) {
+                state.passed_since_request.insert(member);
+            }
+            if !state.resolved_before_request.contains(&last) {
+                state.resolved_before_request.remove(&member);
+            }
+        }
         if let Some(delivery) = &state.delivery {
             let (base, span) = delivery.range();
             if !state.range_eligible(base, span) {
@@ -1193,13 +1155,8 @@ impl CancellationHistory {
         (1..=1000).contains(&span)
             && sequence > 0
             && sequence <= MAX_SEQUENCE - span
-            && !(sequence..sequence + span).all(|sequence| {
-                let latest = self
-                    .latest_condition_sequences_before_request
-                    .get(&sequence)
-                    .unwrap_or(&sequence);
-                self.resolved_before_request.contains(latest)
-            })
+            && !(sequence..sequence + span)
+                .all(|sequence| self.resolved_before_request.contains(&sequence))
             && !(sequence..sequence + span)
                 .any(|sequence| self.failed_before_request.contains(&sequence))
             && !self.selected_before_request.contains(&(sequence, span))
@@ -1207,17 +1164,45 @@ impl CancellationHistory {
 
     /// Whether an unresolved authored call may deliver the pending request.
     pub fn eligible(&self, sequence: u64, span: u64) -> bool {
-        self.request.is_some() && self.delivery.is_none() && self.range_eligible(sequence, span)
+        self.request.is_some()
+            && self.delivery.is_none()
+            && self.range_eligible(sequence, span)
+            && !self.selected_since_request.contains(&(sequence, span))
+            && !(sequence..sequence + span).all(|sequence| {
+                self.resolved_before_request.contains(&sequence)
+                    || self.passed_since_request.contains(&sequence)
+            })
     }
+}
+
+/// Whether a step ended inside a workflow task: a condition that became true, or
+/// a local activity. The workflow had passed it when the task's commands were
+/// recorded, so a cancellation recorded before it belongs to the next call.
+pub(super) fn ended_in_a_task(event: &HistoryEvent) -> bool {
+    let outcome = matches!(
+        event.event_type.as_str(),
+        "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut"
+    );
+    event.event_type == "ConditionWaitSatisfied" || outcome && is_local_activity(event)
+}
+
+pub(super) fn is_local_activity(event: &HistoryEvent) -> bool {
+    [&event.payload, &event.payload["activity"]]
+        .iter()
+        .any(|activity| activity["local_activity"] == true || activity["execution_mode"] == "local")
+}
+
+/// The same for a race, which a condition won.
+pub(super) fn race_won_by_condition(event: &HistoryEvent) -> bool {
+    event.event_type == "SelectionResolved"
+        && event.payload["resolution_event_type"] == "ConditionWaitSatisfied"
 }
 
 impl WorkflowState {
     fn next_cancellation_sequence(&self) -> Result<u64> {
         self.recorded_commands.get(self.command_cursor).map_or_else(
             || {
-                self.max_recorded_sequence()
-                    .checked_add(self.commands.len() as u64)
-                    .and_then(|sequence| sequence.checked_add(1))
+                self.next_sequence()
                     .filter(|sequence| *sequence < MAX_SEQUENCE)
                     .ok_or_else(|| invalid("authored cancellation sequence overflowed"))
             },
@@ -1232,13 +1217,21 @@ impl WorkflowState {
         if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
             return Ok(false);
         }
-        self.assert_root_cancellation_membership()?;
+        if !self.outside_every_scope() {
+            return Ok(false);
+        }
         if self.cancellation_delivery_intent.is_some() {
             self.matched_recorded_pending = true;
             return Ok(true);
         }
         let (base, span) = delivery.range();
         if !self.cancellation_history.eligible(base, span) {
+            return Ok(false);
+        }
+        // An awaited handle belongs to a race that the workflow has passed.
+        if delivery.call_kind != CancellationCallKind::SelectionHandle
+            && earlier_histories::went_on(self, base, span)
+        {
             return Ok(false);
         }
         let payload = json!({
@@ -1254,15 +1247,18 @@ impl WorkflowState {
         Ok(true)
     }
 
-    fn assert_root_cancellation_membership(&self) -> Result<()> {
-        if self
-            .scope_delivery
+    pub(super) fn outside_every_scope(&self) -> bool {
+        self.scope_delivery
             .as_ref()
-            .is_some_and(|replay| replay.active_scope != "root")
-        {
-            return Err(Error::CancellationScopeExecutionUnavailable);
+            .is_none_or(|replay| replay.active_scope == "root")
+    }
+
+    fn assert_root_cancellation_membership(&self) -> Result<()> {
+        if self.outside_every_scope() {
+            Ok(())
+        } else {
+            Err(Error::CancellationScopeExecutionUnavailable)
         }
-        Ok(())
     }
 
     /// Whether a call already chose where this task delivers a cancellation.
@@ -1290,11 +1286,7 @@ impl WorkflowState {
         // carries the run's cancellation into each unshielded scope as a
         // scope request (or records the scope's competing root), and the
         // run's own reaches the next call outside every scope.
-        if self
-            .scope_delivery
-            .as_ref()
-            .is_some_and(|replay| replay.active_scope != "root")
-        {
+        if !self.outside_every_scope() {
             return Ok(false);
         }
         // Group leaves validate their recorded calls before the enclosing
@@ -1600,7 +1592,10 @@ impl WorkflowContext {
         )
     }
 
-    /// Shield explicit cleanup from repeated cancellation checks.
+    /// Hold back every cancellation that comes from outside the shield: of the
+    /// run, or of a scope around it. The first step after the shield gets it.
+    /// A scope opened in the shield can still be cancelled by itself, with
+    /// [`CancellationScope::cancel`].
     ///
     /// Keep the returned guard alive across cleanup awaits. Scopes can nest.
     /// The Server retains and enforces the original immutable cleanup deadline.
@@ -1617,29 +1612,6 @@ impl WorkflowContext {
             state: Arc::clone(&self.state),
         })
     }
-}
-
-pub(super) fn supports_protocol(version: &str) -> bool {
-    let Some((major, minor)) = version.split_once('.') else {
-        return false;
-    };
-    major == "1"
-        && !minor.is_empty()
-        && minor.bytes().all(|byte| byte.is_ascii_digit())
-        && minor.parse::<u64>().is_ok_and(|minor| minor >= 20)
-}
-
-fn require_discovery(info: &Value) -> Result<()> {
-    let protocol = &info["worker_protocol"];
-    if protocol["server_capabilities"]["cooperative_cancellation"].as_bool() != Some(true)
-        || !protocol["version"].as_str().is_some_and(supports_protocol)
-    {
-        return Err(Error::CooperativeCancellationUnavailable(
-            "runtime discovery must explicitly advertise support and compatible protocol 1.20"
-                .to_string(),
-        ));
-    }
-    Ok(())
 }
 
 fn acknowledgment(
@@ -1661,9 +1633,10 @@ fn acknowledgment(
         duplicate: value["duplicate"]
             .as_bool()
             .ok_or_else(|| invalid("duplicate must be a boolean"))?,
-        cancellation_request: CancellationRequest::from_observation(
-            &value["cancellation_request"],
-        )?,
+        cancellation_request: match (&value["outcome"], &value["cancellation_request"]) {
+            (Value::String(outcome), Value::Null) if outcome == "cancelled" => None,
+            (_, request) => Some(CancellationRequest::from_observation(request)?),
+        },
     })
 }
 
@@ -1838,10 +1811,12 @@ impl Client {
         )
         .await
         .map_err(|_| Error::Timeout)??;
+        let lease = workflow_lease::WorkflowLease::read(&value);
+        let mut leased = self.clone();
+        leased.workflow_lease.clone_from(&lease);
         let hydration =
-            workflow_hydration::HydrationClaim::from_poll(&value, worker_id, &self.namespace)?
-                .map(workflow_hydration::HydrationClaim::cooperative);
-        let loading = workflow_hydration::HydrationClaim::protect(hydration, self, async {
+            workflow_hydration::HydrationClaim::from_poll(&value, worker_id, &self.namespace)?;
+        let loading = workflow_hydration::HydrationClaim::protect(hydration, &leased, async {
             let mut verified_payloads = runtime_payloads::VerifiedPayloads::new();
             self.resolve_runtime_payloads_with_cache(
                 &mut value,
@@ -1869,12 +1844,8 @@ impl Client {
                 };
                 let mut claim = CooperativeWorkflowTask {
                     task,
-                    ordered_condition_claim: condition_input_order::read_claim(&value["task"])
-                        .map_err(|_| {
-                            invalid(
-                                "cooperative poll returned an invalid condition admission snapshot",
-                            )
-                        })?,
+                    times: replay_clock::TaskTimes::read(&value["task"]),
+                    lease,
                     cancellation_request,
                     sticky_snapshot: None,
                     verified_payloads,
@@ -2050,6 +2021,9 @@ impl Client {
             let expires = text(&response, "lease_expires_at")?;
             if !wire_time::is_valid(expires) {
                 return Err(invalid("workflow heartbeat lease expiry must include a timezone"));
+            }
+            if let Some(lease) = &self.workflow_lease {
+                lease.renewed(expires);
             }
             let run_status = text(&response, "run_status")?;
             if !matches!(run_status, "pending" | "running" | "waiting") {
@@ -2267,80 +2241,76 @@ impl Client {
         }).await.map_err(|_| Error::Timeout)?
     }
 
-    /// Request bounded workflow-authored cleanup on a capable runtime.
+    /// Cancel the workflow's current run, and give it time to clean up.
     ///
-    /// This is separate from terminal cancellation. Discovery must advertise
-    /// cooperative support and compatible protocol 1.20. The Server also
-    /// refuses an active workflow claim that cannot deliver cooperation.
-    /// Repeated requests retain its original request identity and deadline.
-    pub async fn request_workflow_cancellation(
+    /// The step that the workflow waits for returns an error for which
+    /// [`Error::is_cancellation`] is true. The cleanup has 10 minutes, unless
+    /// [`CancelOptions::cleanup_timeout`] says
+    /// otherwise. When that time is over, the Server closes the run as cancelled.
+    /// Cancelling it again changes nothing.
+    ///
+    /// A run with more than 10,000 history events closes at once, without a
+    /// cleanup. The answer then has no
+    /// [`cancellation_request`](WorkflowCancellationRequest::cancellation_request).
+    /// Let long workflows continue as new before that.
+    ///
+    /// To end a run at once, use [`Client::terminate_workflow`].
+    ///
+    /// # Errors
+    ///
+    /// [`Error::WorkflowCommandRejected`] if the Server refuses, for example with
+    /// the reason `run_not_active` for a closed run.
+    pub async fn cancel_workflow(
         &self,
         workflow_id: &str,
-        options: CooperativeCancellationOptions,
+        options: CancelOptions,
     ) -> Result<WorkflowCancellationRequest> {
-        self.request_workflow_cancellation_target(workflow_id, None, options)
+        self.cancel_workflow_target(workflow_id, None, options)
             .await
     }
 
-    /// Request cleanup only if the selected run remains current.
-    pub async fn request_workflow_run_cancellation(
+    /// [`Client::cancel_workflow`], only if `run_id` is still the current run.
+    pub async fn cancel_workflow_run(
         &self,
         workflow_id: &str,
         run_id: &str,
-        options: CooperativeCancellationOptions,
+        options: CancelOptions,
     ) -> Result<WorkflowCancellationRequest> {
-        self.request_workflow_cancellation_target(workflow_id, Some(run_id), options)
+        self.cancel_workflow_target(workflow_id, Some(run_id), options)
             .await
     }
 
-    async fn request_workflow_cancellation_target(
+    async fn cancel_workflow_target(
         &self,
         workflow_id: &str,
         run_id: Option<&str>,
-        options: CooperativeCancellationOptions,
+        options: CancelOptions,
     ) -> Result<WorkflowCancellationRequest> {
         let mut path = format!("/workflows/{}", path_segment("workflow_id", workflow_id)?);
         if let Some(run_id) = run_id {
             path.push_str(&format!("/runs/{}", path_segment("run_id", run_id)?));
         }
-        path.push_str("/request-cancellation");
+        path.push_str("/cancel");
         if workflow_id.trim().is_empty() || run_id.is_some_and(|id| id.trim().is_empty()) {
             return Err(invalid(
                 "workflow and selected run identities must be non-empty",
             ));
         }
-        if options
-            .cleanup_timeout_seconds
-            .is_some_and(|seconds| !(1..=3600).contains(&seconds))
-            || options
-                .reason
-                .as_ref()
-                .is_some_and(|reason| reason.chars().count() > 1000)
-        {
-            return Err(invalid(
-                "cleanup timeout must be 1..3600 seconds and reason at most 1000 characters",
-            ));
-        }
+        let body = self.with_observability_context(options.body()?);
 
-        // Bound discovery, mutation and any storage retry by one total budget.
+        // Bound the mutation and any storage retry by one total budget.
         tokio::time::timeout(CONTROL_BUDGET, async {
-            let info: Value = self
-                .request_json(
-                    reqwest::Method::GET,
-                    "/cluster/info",
-                    RequestProtocol::ControlPlane,
-                    Option::<&Value>::None,
-                )
-                .await?;
-            require_discovery(&info)?;
             let response: Value = self
                 .request_json(
                     reqwest::Method::POST,
                     &path,
                     RequestProtocol::ControlPlane,
-                    Some(&options),
+                    Some(&body),
                 )
-                .await?;
+                .await
+                .map_err(|error| {
+                    command_error(WorkflowCommandKind::Cancel, error, workflow_id, run_id)
+                })?;
             acknowledgment(&response, workflow_id, run_id)
         })
         .await
@@ -2349,228 +2319,7 @@ impl Client {
 }
 
 impl Worker {
-    pub(super) async fn settle_cooperative_activity(
-        &self,
-        task: worker_session::SessionActivityTask,
-        task_metrics: &mut crate::metrics::WorkerObservation,
-    ) -> Result<ManagedPollOutcome> {
-        let session = self.track_session_task(task.worker_session.as_ref())?;
-        let lease_deadline = task.lease_deadline;
-        let metadata = task.invocation(session);
-        let label =
-            crate::console::ActivityLabel::of(&task.task).with_retries(&metadata.retry_info);
-        let task = task.task;
-        let guard = ActivityClaimGuard::new(&self.client, &task, &self.worker_id)?
-            .claimed_until(lease_deadline);
-        let _abandon_on_drop = AbandonActivityOnDrop(guard.clone());
-        if guard.observe().await.is_err() {
-            return Ok(ManagedPollOutcome::Handled);
-        }
-        let mut callback_started = false;
-        let result = {
-            let invocation = self.execute_cooperative_activity_task(
-                &task,
-                &guard,
-                &mut callback_started,
-                metadata,
-            );
-            // The activity goes on while a slow Server answers.
-            let claim_lost = async {
-                loop {
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    if guard.observe().await.is_err() {
-                        break;
-                    }
-                }
-            };
-            tokio::select! {
-                biased;
-                result = invocation => Some(result),
-                () = claim_lost => None,
-            }
-        };
-        // The invocation and its callback future are dropped before any receipt.
-        let Some(result) = result else {
-            if callback_started {
-                guard.acknowledge_stopped().await?;
-            }
-            return Ok(ManagedPollOutcome::Handled);
-        };
-        // Both genuine application failures and successful results need current
-        // authority before result upload or completion/failure publication.
-        if matches!(result, Err(Error::ActivityExecutionAbandoned(_)))
-            || guard.observe().await.is_err()
-        {
-            if callback_started {
-                guard.acknowledge_stopped().await?;
-            }
-            return Ok(ManagedPollOutcome::Handled);
-        }
-        let mut task_outcome = if result.is_ok() {
-            "completed"
-        } else {
-            "failed"
-        };
-        let settled = match result {
-            Ok(value) => {
-                let (settlement, too_large) = self
-                    .settle_activity_completion(
-                        &guard.task_id,
-                        &guard.attempt_id,
-                        &guard.owner,
-                        lease_deadline,
-                        &value,
-                        &task.payload_codec,
-                    )
-                    .await?;
-                if too_large {
-                    task_outcome = "failed";
-                }
-                settlement
-            }
-            Err(error) if worker_storage_admission_body(&error).is_some() => return Err(error),
-            Err(error) => {
-                self.log_failed_activity(&label, &error);
-                let failure = crate::activity_error::ActivityFailureReport::remote_wire(
-                    &error,
-                    "RustActivityFailure",
-                    self.client.protection_enabled(),
-                    self.client.failure_reports.causes.bounds(),
-                )?;
-                self.settle_activity_report(
-                    crate::ActivityReport::Failed,
-                    &guard.task_id,
-                    &guard.attempt_id,
-                    &guard.owner,
-                    lease_deadline,
-                    || {
-                        self.client.fail_activity_task_with_failure(
-                            &guard.task_id,
-                            &guard.attempt_id,
-                            &guard.owner,
-                            failure.clone(),
-                        )
-                    },
-                )
-                .await?
-            }
-        };
-        // The activity can end between two looks at its claim, without having
-        // noticed its cancellation. The Server then drops the outcome, and holds
-        // the run's cancellation until it knows that the activity has stopped.
-        if settled == crate::ActivitySettlement::Closed && guard.observe().await.is_err() {
-            if let Err(error) = guard.acknowledge_stopped().await {
-                tracing::warn!(
-                    target: "durable_workflow::worker",
-                    worker_id = %self.worker_id,
-                    task_id = %guard.task_id,
-                    %error,
-                    "the stop of a cancelled activity could not be acknowledged"
-                );
-            }
-        }
-        task_metrics.outcome(match settled {
-            crate::ActivitySettlement::Recorded => task_outcome,
-            crate::ActivitySettlement::Closed if task_outcome == "failed" => task_outcome,
-            _ => "expired",
-        });
-        Ok(ManagedPollOutcome::Handled)
-    }
-
-    async fn execute_cooperative_activity_task(
-        &self,
-        task: &ActivityTask,
-        guard: &ActivityClaimGuard,
-        callback_started: &mut bool,
-        invocation: worker_session::ActivityInvocation,
-    ) -> Result<AvroValue> {
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = self.telemetry.as_ref().filter(|_| {
-            !self
-                .client
-                .observability_context_supported
-                .load(Ordering::SeqCst)
-        }) {
-            return telemetry
-                .run(
-                    "durable.activity.task",
-                    self.activity_telemetry_fields(task),
-                    false,
-                    self.execute_cooperative_activity_task_inner(
-                        task,
-                        guard,
-                        callback_started,
-                        invocation,
-                    ),
-                )
-                .await;
-        }
-        self.execute_cooperative_activity_task_inner(task, guard, callback_started, invocation)
-            .await
-    }
-
-    async fn execute_cooperative_activity_task_inner(
-        &self,
-        task: &ActivityTask,
-        guard: &ActivityClaimGuard,
-        callback_started: &mut bool,
-        invocation: worker_session::ActivityInvocation,
-    ) -> Result<AvroValue> {
-        let worker_session::ActivityInvocation {
-            worker_session,
-            hydration_claim,
-            retry_info,
-            heartbeat_resume,
-        } = invocation;
-        validate_activity_task_payloads(task)?;
-        let handler = self
-            .activities
-            .get(&task.activity_type)
-            .ok_or_else(|| Error::ActivityNotRegistered(task.activity_type.clone()))?;
-        let args = decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
-        let context = ActivityContext {
-            client: self.client.clone(),
-            task_id: guard.task_id.clone(),
-            activity_attempt_id: guard.attempt_id.clone(),
-            lease_owner: guard.owner.clone(),
-            activity_type: task.activity_type.clone(),
-            attempt_number: task.attempt_number,
-            retry_info,
-            heartbeat_resume,
-            activity_execution_id: task.activity_execution_id.clone(),
-            workflow_id: task.workflow_id.clone(),
-            run_id: task.run_id.clone(),
-            task_queue: self.task_queue.clone(),
-            worker_id: self.worker_id.clone(),
-            claim_guard: Some(guard.clone()),
-            local_heartbeats: None,
-            worker_session,
-        };
-        if let Some(claim) = &hydration_claim {
-            claim.confirm(&self.client).await?;
-        }
-        guard.boundary()?;
-        *callback_started = true;
-        #[cfg(feature = "telemetry")]
-        if let Some(telemetry) = self.telemetry.as_ref().filter(|_| {
-            self.client
-                .observability_context_supported
-                .load(Ordering::SeqCst)
-        }) {
-            return telemetry
-                .run_observed(
-                    "durable.activity.task",
-                    self.activity_telemetry_fields(task),
-                    false,
-                    self.activity_observations(task),
-                    async { self.activity_callback(handler, context, args, false).await },
-                )
-                .await;
-        }
-        self.activity_callback(handler, context, args, false).await
-    }
-
-    pub(super) async fn poll_cooperative_workflow_once(&self) -> Result<ManagedPollOutcome> {
+    pub(super) async fn poll_workflow_once_reserved(&self) -> Result<ManagedPollOutcome> {
         let registration = self
             .staged_registration
             .lock()
@@ -2603,9 +2352,10 @@ impl Worker {
         if response.outcome.should_stop() {
             return Ok(ManagedPollOutcome::Stop);
         }
-        let memo_updates_supported =
-            runtime_supports_workflow_memo_updates(response.server_capabilities.as_ref());
-        self.observe_workflow_poll_capabilities(response.server_capabilities.as_ref());
+        let failure_details_limit = response
+            .server_capabilities
+            .as_ref()
+            .and_then(crate::local_activity::failure_details_limit);
         let Some(claim) = response.task else {
             return Ok(ManagedPollOutcome::Idle);
         };
@@ -2621,6 +2371,10 @@ impl Worker {
             // Anchor the immutable cleanup deadline once, before replay. Deferring
             // completion must not grant another cleanup budget on each retry.
             let mut completion_worker = self.clone();
+            completion_worker
+                .client
+                .workflow_lease
+                .clone_from(&claim.lease);
             if let (Some(request), Some(admission)) = (
                 claim.cancellation_request.as_ref(),
                 completion_worker.client.worker_storage_admission.as_mut(),
@@ -2642,28 +2396,31 @@ impl Worker {
                     workflow_turn_replay::Replay::from_claim(
                         &tracked.history,
                         &registration.declared,
-                        registration.flag_reader,
                     )
                 })
                 .transpose();
             // An uncertain observation, delivery or canonical refresh cannot become
             // an application failure or be published as a workflow-task decision.
-            let context = self.workflow_task_interceptor_context(&claim.task);
+            let workflow_failed = AtomicBool::new(false);
             let replay = match initial_replay {
                 Ok(initial) => {
                     completion_worker.tracked_replay = initial.map(Arc::new);
-                    self.intercept_workflow_task_tracked(
-                        context,
-                        completion_worker
-                            .replay_cooperative_workflow_claim(&claim, registration.as_ref()),
-                    )
-                    .await
+                    let replay = completion_worker.replay_workflow_claim(
+                        &claim,
+                        registration.as_ref(),
+                        failure_details_limit,
+                        &workflow_failed,
+                    );
+                    self.observe_workflow_task(&claim.task, replay).await
                 }
                 Err(error) => (Err(error), CoreProgress::NotStarted),
             };
             let decision = match replay {
                 (Ok(Some(decision)), _) => Ok(decision),
-                (Ok(None), _) => return Ok(ManagedPollOutcome::Handled),
+                (Ok(None), _) => {
+                    task_metrics.outcome("expired");
+                    return Ok(ManagedPollOutcome::Handled);
+                }
                 (
                     Err(Error::UnsupportedStagedWorkflowPatch {
                         change_id,
@@ -2738,7 +2495,10 @@ impl Worker {
                     Err(error @ Error::WorkflowTaskInterceptor(_)),
                     CoreProgress::Completed | CoreProgress::NotStarted,
                 ) => Err(error),
-                (Err(error), CoreProgress::Completed) if is_payload_replay_fault(&error) => {
+                (Err(error), CoreProgress::Completed)
+                    if workflow_failed.load(Ordering::SeqCst)
+                        || is_payload_replay_fault(&error) =>
+                {
                     Err(error)
                 }
                 (Err(error), _) => return Err(error),
@@ -2755,7 +2515,6 @@ impl Worker {
                     claim.task.workflow_task_attempt,
                     claim.task.run_id.as_deref(),
                     decision,
-                    memo_updates_supported,
                     claim.sticky_snapshot.clone(),
                 )
                 .await;
@@ -2768,13 +2527,18 @@ impl Worker {
         self.contain_workflow_task(claimed_task, claimed).await
     }
 
-    async fn replay_cooperative_workflow_claim(
+    /// Runs the workflow code of a claim, and commits what has to be in the
+    /// history before the workflow can go on. Sets `workflow_failed` if the error
+    /// comes from the workflow's turn and so fails the task.
+    pub(super) async fn replay_workflow_claim(
         &self,
         claim: &CooperativeWorkflowTask,
         registration: Option<&workflow_turn_replay::Registration>,
+        failure_details_limit: Option<usize>,
+        workflow_failed: &AtomicBool,
     ) -> Result<Option<WorkflowTaskDecision>> {
         let mut worker = self.clone();
-        worker.ordered_condition_claim = claim.ordered_condition_claim.clone();
+        worker.task_times = claim.times;
         let mut verified_payloads = claim.verified_payloads.clone();
         let (owner, run_id) = cancellation_claim(&claim.task)?;
         if owner != self.worker_id {
@@ -2784,8 +2548,8 @@ impl Worker {
         }
         let mut task = claim.task.clone();
         let mut tracked = claim.tracked.clone();
-        let observation = claim.cancellation_request.as_ref();
-        if let Some(observation) = observation {
+        let mut observation = claim.cancellation_request.clone();
+        if let Some(observation) = &observation {
             worker
                 .refresh_cooperative_history(
                     &mut task,
@@ -2805,17 +2569,28 @@ impl Worker {
         }
 
         for _ in 0..1000 {
-            let mut decision = match observation {
-                Some(observation) => worker.execute_workflow_task_decision_with_cancellation(
-                    task.clone(),
-                    Some(observation),
-                )?,
-                None => worker.execute_workflow_task_decision(task.clone())?,
+            let turn = worker
+                .execute_workflow_turn(task.clone(), observation.as_ref(), failure_details_limit)
+                .await
+                .inspect_err(|_| workflow_failed.store(true, Ordering::SeqCst))?;
+            let mut decision = match turn {
+                WorkflowTurn::Decided(decision) => decision,
+                WorkflowTurn::ClaimLost => return Ok(None),
+                WorkflowTurn::CancellationRequested(request) => {
+                    worker
+                        .refresh_cooperative_history(
+                            &mut task,
+                            &request,
+                            &mut tracked,
+                            registration,
+                            &mut verified_payloads,
+                        )
+                        .await?;
+                    observation = Some(request);
+                    continue;
+                }
             };
-            if decision.confirm_before_claim_boundary() {
-                return Ok(Some(decision));
-            }
-            if let (None, Some(tracked)) = (observation, tracked.as_mut()) {
+            if let (None, Some(tracked)) = (&observation, tracked.as_mut()) {
                 if let Some(prefix) = StagedScopePrefix::before_boundary(&decision, tracked) {
                     let history = prefix.checkpoint(&self.client, &task, tracked).await?;
                     worker.apply_cooperative_refresh(
@@ -2846,7 +2621,9 @@ impl Worker {
             }
             let snapshot = tracked.as_ref().map(|tracked| &tracked.snapshot);
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
-                if !decision.commands.is_empty() {
+                // An answer to an update brings no other task, so the delivery
+                // comes first. The next replay answers the update again.
+                if !decision.commands.iter().all(answers_update) {
                     decision.cancellation_scope_delivery = None;
                     return Ok(Some(decision));
                 }
@@ -2917,7 +2694,7 @@ impl Worker {
                 )?;
                 continue;
             }
-            let Some(observation) = observation else {
+            let Some(observation) = &observation else {
                 return Ok(Some(decision));
             };
             let Some(intent) = decision.cancellation_delivery.as_ref() else {
@@ -2927,13 +2704,6 @@ impl Worker {
                 // Commit earlier commands before delivering at the next durable call.
                 decision.cancellation_delivery = None;
                 return Ok(Some(decision));
-            }
-            if intent.call_kind == CancellationCallKind::ServiceOperation
-                && !self.nexus_registration_confirmed.load(Ordering::SeqCst)
-            {
-                return Err(Error::CooperativeCancellationUnavailable(
-                    "nexus_cooperative_cancellation_not_supported: new delivery requires confirmed Nexus registration".into(),
-                ));
             }
             let delivery_error = match self
                 .client
@@ -3024,11 +2794,8 @@ impl Worker {
                 let registration = registration.ok_or_else(|| {
                     invalid("tracked workflow claim requires acknowledged protocol 1.24")
                 })?;
-                self.tracked_replay = Some(Arc::new(tracked.advance(
-                    history,
-                    &registration.declared,
-                    registration.flag_reader,
-                )?));
+                self.tracked_replay =
+                    Some(Arc::new(tracked.advance(history, &registration.declared)?));
                 tracked.history.events.clone()
             }
             (None, None) => legacy(),
@@ -3042,355 +2809,6 @@ impl Worker {
         task.history_size_bytes = None;
         Ok(())
     }
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct ActivityClaimGuard {
-    client: Client,
-    task_id: String,
-    attempt_id: String,
-    owner: String,
-    active: Arc<AtomicBool>,
-    cancellation_receipt: Arc<Mutex<Option<Value>>>,
-    claim: Arc<Mutex<ConfirmedClaim>>,
-}
-
-/// What the Server last said about a claim.
-#[derive(Debug, Default)]
-struct ConfirmedClaim {
-    until: Option<tokio::time::Instant>,
-    unanswered_since: Option<tokio::time::Instant>,
-}
-
-struct AbandonActivityOnDrop(ActivityClaimGuard);
-
-impl Drop for AbandonActivityOnDrop {
-    fn drop(&mut self) {
-        self.0.abandon();
-    }
-}
-
-impl ActivityClaimGuard {
-    pub(super) fn new(client: &Client, task: &ActivityTask, worker_id: &str) -> Result<Self> {
-        let owner = task.lease_owner.as_deref().unwrap_or_default();
-        let attempt = task
-            .activity_attempt_id
-            .as_deref()
-            .or(task.attempt_id.as_deref())
-            .unwrap_or_default();
-        if task.task_id.trim().is_empty()
-            || attempt.trim().is_empty()
-            || owner.trim().is_empty()
-            || owner != worker_id
-            || matches!((&task.activity_attempt_id, &task.attempt_id), (Some(left), Some(right)) if left != right)
-        {
-            return Err(invalid(
-                "activity execution requires the worker's actual immutable claim",
-            ));
-        }
-        Ok(Self {
-            client: client.clone(),
-            task_id: task.task_id.clone(),
-            attempt_id: attempt.to_owned(),
-            owner: owner.to_owned(),
-            active: Arc::new(AtomicBool::new(true)),
-            cancellation_receipt: Arc::new(Mutex::new(None)),
-            claim: Arc::default(),
-        })
-    }
-
-    /// The end of the claim, as the Server gave it with the task.
-    pub(super) fn claimed_until(self, until: Option<tokio::time::Instant>) -> Self {
-        if let Ok(mut claim) = self.claim.lock() {
-            claim.until = until;
-        }
-        self
-    }
-
-    /// Whether the claim still holds although a request about it got no usable
-    /// answer. An outage says nothing about the claim, which holds until the
-    /// lease or deadline ends that the Server last confirmed.
-    fn outlasts(&self, error: &Error) -> bool {
-        let Ok(mut claim) = self.claim.lock() else {
-            return false;
-        };
-        let now = tokio::time::Instant::now();
-        if !self.active.load(Ordering::SeqCst)
-            || !self.client.outlasts(error)
-            || claim.until.is_none_or(|until| until <= now)
-        {
-            return false;
-        }
-        if claim.unanswered_since.is_none() {
-            claim.unanswered_since = Some(now);
-            tracing::warn!(
-                target: "durable_workflow::worker",
-                task_id = %self.task_id,
-                %error,
-                "the Server doesn't answer for a running activity, which goes on while its claim lasts"
-            );
-        }
-        true
-    }
-
-    fn confirmed(&self, remaining: Duration) {
-        if let Ok(mut claim) = self.claim.lock() {
-            let now = tokio::time::Instant::now();
-            claim.until = now.checked_add(remaining);
-            if let Some(since) = claim.unanswered_since.take() {
-                tracing::info!(
-                    target: "durable_workflow::worker",
-                    task_id = %self.task_id,
-                    unanswered_seconds = now.saturating_duration_since(since).as_secs(),
-                    "the Server answers for a running activity again"
-                );
-            }
-        }
-    }
-
-    fn abandon(&self) {
-        self.active.store(false, Ordering::SeqCst);
-    }
-
-    /// Caller has already dropped the callback future. Never restores authority.
-    async fn acknowledge_stopped(&self) -> Result<()> {
-        self.abandon();
-        let receipt = self
-            .cancellation_receipt
-            .lock()
-            .map_err(|_| invalid("activity cancellation receipt lock was poisoned"))?
-            .clone();
-        let Some(receipt) = receipt else {
-            return Ok(());
-        };
-        // The run waits for this confirmation until its cleanup time is over.
-        let cleanup = remaining(text(&receipt, "cleanup_deadline_at")?)?;
-        let until = tokio::time::Instant::now() + cleanup.unwrap_or_default();
-        let mut failures = 0;
-        while let Err(error) = self
-            .client
-            .acknowledge_activity_cancellation(
-                &self.task_id,
-                &self.attempt_id,
-                &self.owner,
-                text(&receipt, "request_id")?,
-            )
-            .await
-        {
-            failures += 1;
-            let delay = worker_outage_delay(failures);
-            let stopping = self
-                .client
-                .worker_storage_admission
-                .as_ref()
-                .is_some_and(|value| value.stop.load(Ordering::SeqCst));
-            if stopping
-                || !self.client.outlasts(&error)
-                || tokio::time::Instant::now() + delay >= until
-            {
-                return Err(error);
-            }
-            tokio::time::sleep(delay).await;
-        }
-        Ok(())
-    }
-
-    fn retain_cancellation_receipt(&self, value: &Value) -> Result<()> {
-        if value["can_continue"].as_bool() != Some(false)
-            || value["cancel_requested"].as_bool() != Some(true)
-        {
-            return Ok(());
-        }
-        let Some(receipt) = value
-            .get("cancellation_acknowledgement")
-            .filter(|receipt| receipt.is_object())
-        else {
-            return Ok(());
-        };
-        if !matches!(
-            receipt["callback_state"].as_str(),
-            Some("unknown" | "stopped")
-        ) || [
-            "request_id",
-            "root_request_id",
-            "cleanup_deadline_at",
-            "cancellation_history_event_id",
-        ]
-        .iter()
-        .any(|field| text(receipt, field).is_err())
-            || !wire_time::is_valid(text(receipt, "cleanup_deadline_at")?)
-        {
-            return Ok(());
-        }
-        let mut retained = self
-            .cancellation_receipt
-            .lock()
-            .map_err(|_| invalid("activity cancellation receipt lock was poisoned"))?;
-        if let Some(original) = retained.as_ref() {
-            if [
-                "request_id",
-                "root_request_id",
-                "cleanup_deadline_at",
-                "cancellation_history_event_id",
-            ]
-            .iter()
-            .any(|field| original[*field] != receipt[*field])
-            {
-                return Err(invalid(
-                    "activity cancellation observation changed its original identity or deadline",
-                ));
-            }
-        } else {
-            *retained = Some(receipt.clone());
-        }
-        Ok(())
-    }
-
-    fn boundary(&self) -> Result<()> {
-        if !self.active.load(Ordering::SeqCst) {
-            self.abandon();
-            return Err(Error::ActivityExecutionAbandoned(
-                "callback completed or was abandoned".into(),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) async fn observe(&self) -> Result<()> {
-        self.boundary()?;
-        let result = self
-            .client
-            .activity_task_status(&self.task_id, &self.attempt_id, &self.owner)
-            .await
-            .and_then(|value| {
-                self.retain_cancellation_receipt(&value)?;
-                if value["can_continue"].as_bool() != Some(true)
-                    || value["cancel_requested"].as_bool() != Some(false)
-                    || value.get("reason") != Some(&Value::Null)
-                    || value["task_status"].as_str() != Some("leased")
-                    || value["attempt_status"].as_str() != Some("running")
-                    || value["activity_status"].as_str() != Some("running")
-                {
-                    return Err(invalid("activity observation refused continuation"));
-                }
-                let mut bounds = vec![text(&value, "lease_expires_at")?];
-                if let Some(deadlines) = value.get("deadlines").filter(|v| !v.is_null()) {
-                    if !deadlines.is_object() {
-                        return Err(invalid("activity execution deadlines must be an object"));
-                    }
-                    for kind in ["heartbeat", "start_to_close", "schedule_to_close"] {
-                        if let Some(deadline) = deadlines.get(kind).filter(|v| !v.is_null()) {
-                            bounds.push(
-                                deadline
-                                    .as_str()
-                                    .ok_or_else(|| invalid("invalid activity deadline"))?,
-                            );
-                        }
-                    }
-                }
-                if let Some(session) = value.get("worker_session").filter(|v| !v.is_null()) {
-                    if session["status"].as_str() != Some("active")
-                        || session["lease_owner"].as_str() != Some(self.owner.as_str())
-                    {
-                        return Err(invalid(
-                            "activity no longer owns its required worker session",
-                        ));
-                    }
-                    bounds.push(text(session, "lease_expires_at")?);
-                    bounds.push(text(session, "ttl_expires_at")?);
-                }
-                let mut lasts = Duration::MAX;
-                for bound in bounds {
-                    lasts = lasts.min(remaining(bound)?.ok_or_else(|| {
-                        invalid("activity ownership or execution deadline elapsed")
-                    })?);
-                }
-                self.boundary()?;
-                self.confirmed(lasts);
-                Ok(())
-            });
-        result.or_else(|error| {
-            if self.outlasts(&error) {
-                return Ok(());
-            }
-            self.abandon();
-            Err(Error::ActivityExecutionAbandoned(error.to_string()))
-        })
-    }
-
-    pub(super) async fn heartbeat<T: Serialize>(
-        &self,
-        context: &ActivityContext,
-        details: T,
-    ) -> Result<ActivityHeartbeatResponse> {
-        if context.task_id != self.task_id
-            || context.activity_attempt_id != self.attempt_id
-            || context.lease_owner != self.owner
-            || context.worker_id != self.owner
-        {
-            self.abandon();
-            return Err(Error::ActivityExecutionAbandoned(
-                "activity context changed its original claim".into(),
-            ));
-        }
-        self.observe().await?;
-        let result = tokio::time::timeout(CONTROL_BUDGET, async {
-            let details = AvroValue::from_serialize(&details)?.into_json()?;
-            self.boundary()?;
-            let value: Value = self.client.request_json(
-                reqwest::Method::POST,
-                &format!("/worker/activity-tasks/{}/heartbeat", percent_encode_path_segment(&self.task_id)),
-                RequestProtocol::Worker("1.20"),
-                Some(&json!({"activity_attempt_id":self.attempt_id,"lease_owner":self.owner,"details":details})),
-            ).await?;
-            if value["task_id"].as_str() != Some(self.task_id.as_str())
-                || value["activity_attempt_id"].as_str() != Some(self.attempt_id.as_str())
-                || value["lease_owner"].as_str() != Some(self.owner.as_str())
-                || value["can_continue"].as_bool() != Some(true)
-                || value["cancel_requested"].as_bool() != Some(false)
-                || value["heartbeat_recorded"].as_bool() != Some(true)
-            {
-                return Err(invalid("activity heartbeat lost its original claim"));
-            }
-            if let Some(session) = context.worker_session() {
-                session.track(&value["worker_session"])?;
-            }
-            serde_json::from_value(value).map_err(Error::from)
-        }).await.map_err(|_| Error::Timeout).and_then(|result| result);
-        let response = result.or_else(|error| {
-            if self.outlasts(&error) {
-                return Ok(ActivityHeartbeatResponse {
-                    cancel_requested: false,
-                    heartbeat_recorded: false,
-                    can_continue: Some(true),
-                    reason: None,
-                    run_closed_reason: None,
-                    run_closed_at: None,
-                    lease_expires_at: None,
-                    last_heartbeat_at: None,
-                });
-            }
-            self.abandon();
-            Err(Error::ActivityExecutionAbandoned(error.to_string()))
-        })?;
-        self.observe().await?;
-        Ok(response)
-    }
-}
-
-/// The time until `bound`, or `None` when it is over.
-fn remaining(bound: &str) -> Result<Option<Duration>> {
-    let deadline = wire_time::parse_instant(bound)
-        .ok_or_else(|| invalid("activity deadline must include a timezone"))?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| invalid("activity observation clock precedes the epoch"))?;
-    let millis = i128::from(deadline.as_millisecond())
-        - i128::try_from(now.as_millis()).unwrap_or(i128::MAX);
-    Ok(u64::try_from(millis)
-        .ok()
-        .filter(|millis| *millis > 0)
-        .map(Duration::from_millis))
 }
 
 pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {
@@ -3414,57 +2832,12 @@ pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {
 }
 
 impl WorkflowHandle {
-    /// Request bounded cleanup for whichever run is current.
-    pub async fn request_cancellation(
-        &self,
-        options: CooperativeCancellationOptions,
-    ) -> Result<WorkflowCancellationRequest> {
+    /// Cancel this handle's run, or the current run if the handle names none. See
+    /// [`Client::cancel_workflow`].
+    pub async fn cancel(&self, options: CancelOptions) -> Result<WorkflowCancellationRequest> {
         self.client
-            .request_workflow_cancellation(&self.workflow_id, options)
+            .cancel_workflow_target(&self.workflow_id, self.run_id.as_deref(), options)
             .await
-    }
-
-    /// Request bounded cleanup only while this handle's selected run is current.
-    pub async fn request_selected_run_cancellation(
-        &self,
-        options: CooperativeCancellationOptions,
-    ) -> Result<WorkflowCancellationRequest> {
-        let run_id = self
-            .run_id
-            .as_deref()
-            .ok_or_else(|| invalid("selected run_id is required"))?;
-        self.client
-            .request_workflow_run_cancellation(&self.workflow_id, run_id, options)
-            .await
-    }
-}
-
-#[cfg(test)]
-mod reopen_order_tests {
-    use super::*;
-
-    // #193 review: the next authored sequence follows the highest recorded
-    // sequence even when grouped reopens are consumed out of sequence order.
-    #[test]
-    fn next_sequence_follows_the_highest_recorded_sequence() {
-        let mut state = WorkflowState::new(
-            crate::one_sided_grouped_reopen_history(Vec::new()),
-            "rust-workers".to_string(),
-            crate::DEFAULT_CODEC.to_string(),
-            None,
-        )
-        .expect("one-sided grouped reopen history");
-        let consumed = state
-            .recorded_commands
-            .iter()
-            .map(RecordedCommand::sequence)
-            .collect::<Vec<_>>();
-        assert_eq!(consumed, vec![1, 3, 2]);
-        state.command_cursor = state.recorded_commands.len();
-        assert_eq!(
-            state.next_cancellation_sequence().expect("next sequence"),
-            4
-        );
     }
 }
 
@@ -3475,7 +2848,6 @@ mod scope_prefix_tests {
     fn decision(commands: Vec<Value>, opening_sequence: u64) -> WorkflowTaskDecision {
         WorkflowTaskDecision {
             commands,
-            condition_resolution_confirmation: None,
             message_stream_cursors: Vec::new(),
             message_stream_waits: Vec::new(),
             cancellation_delivery: None,
@@ -3509,7 +2881,6 @@ mod scope_prefix_tests {
         for command in [
             json!({"type":"open_signal_wait","signal_name":"go"}),
             json!({"type":"open_condition_wait"}),
-            json!({"type":"record_local_activity"}),
             json!({"type":"request_scope_cancellation","scope_id":"s"}),
             json!({"type":"cancel_selection_operation"}),
             json!({"type":"signal_external_workflow"}),

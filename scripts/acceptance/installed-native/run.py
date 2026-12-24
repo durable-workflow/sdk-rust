@@ -309,12 +309,6 @@ def parse_args(argv=None):
     parser.add_argument('--expect-server-version', help='required /api/cluster/info version, e.g. 3.0.1')
     parser.add_argument('--expect-revision', help='required org.opencontainers.image.revision label')
     parser.add_argument('--expect-release-tag', help='required dev.durable-workflow.release.tag label')
-    parser.add_argument('--baselines', choices=['required', 'absent'], default='required',
-                        help='whether the published crate must carry the per-major Server baseline map')
-    parser.add_argument('--expected-baselines', type=json.loads, default={'2': '2.0.0', '3': '3.0.2'},
-                        help='JSON map the published crate must declare when --baselines required')
-    parser.add_argument('--baselines-control', type=cli_path,
-                        help='a Cargo.toml that must pass the required-map check (positive control)')
     parser.add_argument('--source-tag', help='git tag the crate must match (default: the crate version)')
     parser.add_argument('--rust-image', default='rust:1.89-bookworm')
     parser.add_argument('--python-image', default='python:3.12-bookworm')
@@ -693,8 +687,7 @@ def packaged_provenance(args, fixture, package, members):
     return {'mode': 'pre-publication', 'version': version, 'sha256': crate_sha256, 'lock_checksum': locked[0]['checksum'],
             'lock_source': locked[0]['source'], 'registry_published': False, 'source_commit': package['commit'],
             'installed_files': len(installed), 'verified_source_files': package['verified_source_files'],
-            'product_train': metadata.get('product-train'),
-            'baselines': check_baselines(metadata, args.baselines, args.expected_baselines)}
+            'product_train': metadata.get('product-train')}
 
 
 def approval_candidate(summary, summary_bytes):
@@ -716,19 +709,6 @@ def approval_candidate(summary, summary_bytes):
                                                        for c in summary['cells'].values()}),
                            'cells': sorted(summary['cells']), 'finished_at': summary['finished_at'],
                            'outcome': summary['outcome']}}
-
-
-def check_baselines(metadata, mode, expected):
-    present = 'supported-server-release-baselines' in metadata
-    baselines = metadata.get('supported-server-release-baselines')
-    scalar = metadata.get('supported-server-versions')
-    if mode == 'absent':
-        ok = not present
-    else:
-        ok = baselines == expected and scalar == expected.get('2')
-    return {'mode': mode, 'pass': ok, 'expected': expected if mode == 'required' else None,
-            'supported-server-release-baselines': baselines,
-            'supported-server-versions': scalar}
 
 
 def crate_provenance(args, fixture):
@@ -767,8 +747,7 @@ def crate_provenance(args, fixture):
         raise RuntimeError('packaged src/schema differ from tag %s: %s' % (tag, differing[:10]))
     return {'version': version, 'sha256': digests['registry'], 'registry_published_at': registry.get('created_at'),
             'yanked': registry.get('yanked'), 'source_tag': tag, 'source_commit': commit,
-            'verified_source_and_schema_files': len(tagged), 'product_train': metadata.get('product-train'),
-            'baselines': check_baselines(metadata, args.baselines, args.expected_baselines)}
+            'verified_source_and_schema_files': len(tagged), 'product_train': metadata.get('product-train')}
 
 
 class Cell:
@@ -1175,11 +1154,6 @@ def main():
                'harness_commit': harness_commit}
     approval = None
     try:
-        if args.baselines_control:
-            control = tomllib.loads(args.baselines_control.read_text())
-            summary['baselines_control'] = dict(check_baselines(
-                control['package'].get('metadata', {}).get('durable-workflow', {}), 'required', args.expected_baselines),
-                source=str(args.baselines_control))
         summary['server'] = server_identity(args)
         if args.package_from:
             fixture = args.work_dir / 'fixture'
@@ -1208,9 +1182,7 @@ def main():
             after = sha256(args.work_dir / 'package' / summary['package']['crate_file'])
             summary['package']['crate_sha256_after_cells'] = after
             package_intact = after == summary['package']['crate_sha256']
-        passed = (package_intact and summary['crate']['baselines']['pass']
-                  and summary.get('baselines_control', {'pass': True})['pass']
-                  and all(c['outcome'] == 'pass' for c in summary['cells'].values()))
+        passed = (package_intact and all(c['outcome'] == 'pass' for c in summary['cells'].values()))
         summary['outcome'] = 'pass' if passed else 'fail'
     except Exception as error:
         summary['error'] = '%s: %s' % (type(error).__name__, error)

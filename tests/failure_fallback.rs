@@ -1,4 +1,5 @@
 mod failure_reporting_support;
+mod server_fields;
 use durable_workflow::{json, Client};
 use failure_reporting_support::{Server, MIB};
 #[tokio::test]

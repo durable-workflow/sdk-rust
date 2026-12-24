@@ -40,7 +40,12 @@ pub(super) fn replay_recording(
         .ok_or("the fixture names no recorded task queue")?;
     let mut export = fixture["history_export"].clone();
     export["history_events"] = fixture["history"].clone();
-    let history = WorkflowHistory::from_export(export).map_err(|error| error.to_string())?;
+    let history = if export.get("workflow_task_turns").is_some() {
+        WorkflowHistory::from_tracked_export(export, &["pricing"])
+    } else {
+        WorkflowHistory::from_export(export)
+    };
+    let history = history.map_err(|error| error.to_string())?;
     let client = Client::new("http://127.0.0.1:9").expect("offline client");
     let replay = WorkflowEnvironment::from_worker(worker(client, queue))
         .replay(&history)

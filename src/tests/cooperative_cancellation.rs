@@ -679,14 +679,6 @@ fn cancellation_remaining_parallel_reads_no_time_recorded_with_the_answer() {
     history.push(event("ConditionWaitOpened", condition.clone()));
     history.push(remaining_event(
         "ConditionWaitSatisfied",
-        condition.clone(),
-        "2026-10-01T00:00:12Z",
-    ));
-    condition["sequence"] = json!(4);
-    condition["condition_wait_id"] = json!("condition-4");
-    history.push(event("ConditionWaitOpened", condition.clone()));
-    history.push(remaining_event(
-        "ConditionWaitSatisfied",
         condition,
         "2026-10-01T00:00:25Z",
     ));
@@ -978,6 +970,45 @@ fn canonical_delivery(sequence: u64, kind: &str) -> HistoryEvent {
 
 fn history(events: &[HistoryEvent]) -> Result<CancellationHistory> {
     CancellationHistory::from_events(events, "run", None)
+}
+
+/// The first call is a local activity, or the call after one whose outcome was
+/// recorded behind the request. It returns the cancellation and doesn't start.
+#[test]
+fn a_cancellation_delivered_at_a_local_activity_replays_with_its_cleanup() {
+    for passed in [0, 1] {
+        let mut worker = cancellation_worker();
+        worker.register_workflow("cancel", move |ctx, _| async move {
+            for _ in 0..passed {
+                ctx.local_activity("reserve", json!([])).await?;
+            }
+            let result = ctx.local_activity("charge", json!([])).await;
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("release", json!([])).await?;
+            result
+        });
+        let mut history = vec![canonical_request()];
+        if passed == 1 {
+            history.extend(completed_activity(1, "reserve", json!("done")));
+            for event in &mut history[1..] {
+                event.payload["execution_mode"] = json!("local");
+                event.payload["local_activity"] = json!(true);
+            }
+        }
+        history.push(canonical_delivery(passed + 1, "local_activity"));
+        let replay = |history: &[HistoryEvent]| {
+            worker
+                .execute_workflow_task(cancellation_task(history.to_vec()))
+                .unwrap()
+        };
+        let cleanup = replay(&history);
+        assert_eq!(cleanup.len(), 1, "{cleanup:?}");
+        assert_eq!(cleanup[0]["activity_type"], "release");
+        history.extend(completed_activity(passed + 2, "release", json!("done")));
+        let ended = replay(&history);
+        assert_eq!(ended.len(), 1, "{ended:?}");
+        assert_eq!(ended[0]["type"], "fail_workflow", "{ended:?}");
+    }
 }
 
 fn cancellation_worker() -> Worker {
@@ -1756,11 +1787,8 @@ fn cooperative_parallel_validates_recorded_timer_signal_and_condition_leaves() {
         ]));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         match call.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(Error::CooperativeCancellationRequested(_))) if changed == 0 => {
+            Poll::Ready(Err(Error::CooperativeCancellationRequested(_))) if changed < 2 => {
                 ctx.ensure_history_consumed().unwrap();
-            }
-            Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if changed == 1 => {
-                assert_eq!(failure.reason, "timer_delay_mismatch");
             }
             Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if changed == 2 => {
                 assert_eq!(failure.reason, "condition_wait_predicate_mismatch");
@@ -2104,10 +2132,6 @@ fn cooperative_replay_consumes_reopened_condition_once_at_its_physical_delivery(
             panic!("reopened condition must receive canonical cancellation")
         };
         assert_eq!(cancellation.delivery.sequence, 2);
-        assert_eq!(
-            ctx.state.lock().unwrap().condition_wait_occurrence_counter,
-            1
-        );
         ctx.ensure_history_consumed().unwrap();
         assert!(ctx.take_commands().unwrap().is_empty());
     }
@@ -2213,10 +2237,6 @@ fn cooperative_replay_keeps_adjacent_condition_occurrences_and_cleanup_scopes_se
         second.as_mut().poll(&mut cx),
         Poll::Ready(Err(Error::CooperativeCancellationRequested(_)))
     ));
-    assert_eq!(
-        ctx.state.lock().unwrap().condition_wait_occurrence_counter,
-        2
-    );
     ctx.ensure_history_consumed().unwrap();
 }
 
@@ -2316,7 +2336,7 @@ fn cooperative_replay_observed_request_and_task_flag_do_not_inject_without_deliv
 }
 
 #[test]
-fn cooperative_replay_recorded_timer_validates_authored_details_before_delivery() {
+fn cooperative_replay_delivers_at_a_recorded_timer_of_any_duration() {
     for delay in [5, 500] {
         let ctx = workflow_context(vec![
             scheduled_timer(1),
@@ -2326,15 +2346,10 @@ fn cooperative_replay_recorded_timer_validates_authored_details_before_delivery(
         let mut timer = Box::pin(ctx.sleep(Duration::from_secs(delay)));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         match timer.as_mut().poll(&mut cx) {
-            Poll::Ready(Err(Error::CooperativeCancellationRequested(cancellation)))
-                if delay == 5 =>
-            {
+            Poll::Ready(Err(Error::CooperativeCancellationRequested(cancellation))) => {
                 assert_eq!(cancellation.request.request_id, "original-request");
                 assert_eq!(cancellation.delivery.sequence, 1);
                 ctx.ensure_history_consumed().unwrap();
-            }
-            Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if delay == 500 => {
-                assert_eq!(failure.reason, "timer_delay_mismatch");
             }
             other => panic!("{delay}: {other:?}"),
         }
@@ -2654,47 +2669,25 @@ fn cooperative_history_rejects_delivery_over_an_earlier_resolved_call() {
 fn responses(path: &str, _body: &str, number: usize) -> Option<(&'static str, String)> {
     let case = path.split('/').nth(1).unwrap_or_default();
     if path.ends_with("/api/cluster/info") {
-        if case == "discovery-http" {
-            return Some(("403 Forbidden", r#"{"reason":"forbidden"}"#.into()));
-        }
-        if case == "budget" {
-            thread::sleep(Duration::from_millis(2500));
-        }
-        let mut discovery = json!({"worker_protocol": {
+        let discovery = json!({"worker_protocol": {
             "version": "1.20", "server_capabilities": {"cooperative_cancellation": true}
         }});
-        match case {
-            "unsupported" => {
-                discovery["worker_protocol"]["server_capabilities"]["cooperative_cancellation"] =
-                    json!(false)
-            }
-            "missing" => discovery = json!({}),
-            "string-flag" => {
-                discovery["worker_protocol"]["server_capabilities"]["cooperative_cancellation"] =
-                    json!("true")
-            }
-            "old" => discovery["worker_protocol"]["version"] = json!("1.19"),
-            "future-major" => discovery["worker_protocol"]["version"] = json!("2.20"),
-            "malformed-version" => discovery["worker_protocol"]["version"] = json!("1.+20"),
-            "new-minor" => discovery["worker_protocol"]["version"] = json!("1.21"),
-            _ => {}
-        }
         return Some(("200 OK", discovery.to_string()));
     }
-    if !path.ends_with("/request-cancellation") {
+    if !path.ends_with("/cancel") {
         return None;
     }
     if case == "refused" {
         return Some((
             "409 Conflict",
-            r#"{"reason":"active_claim_cancellation_not_supported"}"#.into(),
+            r#"{"reason":"run_not_active","message":"The workflow is already closed."}"#.into(),
         ));
     }
     if case == "budget" {
-        thread::sleep(Duration::from_secs(3));
+        thread::sleep(Duration::from_secs(6));
     }
     let mut response = json!({
-        "accepted": true, "duplicate": number > 1,
+        "accepted": true, "duplicate": number > 1, "outcome": "cancellation_requested",
         "workflow_id": "workflow", "run_id": "run",
         "cancellation_request": request_observation()
     });
@@ -3073,7 +3066,7 @@ fn remote_activity_responses(
     if path.ends_with("/worker/heartbeat") {
         return Some(("200 OK", json!({}).to_string()));
     }
-    if path.ends_with("/worker/registrations/actual-owner") {
+    if path.contains("/worker/registrations/actual-owner") {
         if case == "register-cleanup-refused" {
             return Some((
                 "503 Service Unavailable",
@@ -3097,10 +3090,10 @@ fn remote_activity_responses(
         }
         match case {
             "remote-missing-owner" => {
-                task.as_object_mut().unwrap().remove("lease_owner");
+                task["lease_owner"] = Value::Null;
             }
             "remote-missing-attempt" => {
-                task.as_object_mut().unwrap().remove("activity_attempt_id");
+                task["activity_attempt_id"] = Value::Null;
             }
             "remote-invented-owner" => task["lease_owner"] = json!("other-worker"),
             "remote-conflicting-attempt" => task["attempt_id"] = json!("other-attempt"),
@@ -3113,16 +3106,13 @@ fn remote_activity_responses(
     }
     if path.ends_with("/status") {
         let request: Value = serde_json::from_str(body).unwrap();
-        if case == "remote-refused" || (case == "remote-replaced" && number >= 2) {
+        if case == "remote-refused" {
             return Some((
                 "409 Conflict",
                 json!({"reason":"lease_owner_mismatch"}).to_string(),
             ));
         }
-        if case == "remote-offline"
-            || (case.starts_with("remote-outage-") && number >= 2)
-            || (case == "remote-stop-outage" && number == 2)
-        {
+        if case == "remote-offline" || (case == "remote-stop-outage" && number == 2) {
             return Some((
                 "503 Service Unavailable",
                 json!({"reason":"backend_unavailable"}).to_string(),
@@ -3145,36 +3135,12 @@ fn remote_activity_responses(
             "remote-wrong-owner" => reply["lease_owner"] = json!("other-worker"),
             "remote-malformed" => reply["can_continue"] = json!("true"),
             "remote-recorded-progress" => reply["heartbeat_recorded"] = json!(true),
-            "remote-closed-task" => reply["task_status"] = json!("completed"),
-            "remote-closed-attempt" => reply["attempt_status"] = json!("completed"),
-            "remote-closed-activity" => reply["activity_status"] = json!("completed"),
-            "remote-expired" => reply["lease_expires_at"] = json!("2000-01-01T00:00:00Z"),
-            "remote-no-timezone" => reply["lease_expires_at"] = json!("2099-01-01T00:00:00"),
-            "remote-deadline" => reply["deadlines"] = json!({"heartbeat":"2000-01-01T00:00:00Z"}),
-            "remote-bad-deadlines" => reply["deadlines"] = json!(false),
-            "remote-session-expired" => {
-                reply["worker_session"] = json!({"status":"active","lease_owner":"actual-owner","lease_expires_at":"2099-01-01T00:00:00Z","ttl_expires_at":"2000-01-01T00:00:00Z"})
-            }
-            "remote-session-replaced" => {
-                reply["worker_session"] = json!({"status":"active","lease_owner":"replacement","lease_expires_at":"2099-01-01T00:00:00Z","ttl_expires_at":"2099-01-01T00:00:00Z"})
-            }
-            "remote-cancelled" | "remote-late-result"
-                if case == "remote-cancelled" || number >= 2 =>
-            {
-                reply["can_continue"] = json!(false);
-                reply["cancel_requested"] = json!(true);
-                reply["reason"] = json!("activity_cancelled");
-            }
-            "remote-heartbeat-post-loss" if number >= 3 => reply["can_continue"] = json!(false),
             _ => {}
-        }
-        if case == "remote-outage-long" {
-            reply["lease_expires_at"] =
-                json!((jiff::Timestamp::now() + Duration::from_secs(3)).to_string());
         }
         if (case.starts_with("remote-stop-joined-") && number >= 2)
             || (case == "remote-stop-outage" && number >= 3)
-            || (case.starts_with("remote-missed-") && number >= 3)
+            || case.starts_with("remote-missed-")
+            || case == "remote-heartbeat-cancelled"
         {
             reply["can_continue"] = json!(false);
             reply["cancel_requested"] = json!(true);
@@ -3212,7 +3178,10 @@ fn remote_activity_responses(
         let mut reply = json!({"task_id":"activity/selected","activity_attempt_id":request["activity_attempt_id"],
             "lease_owner":request["lease_owner"],"request_id":request["request_id"],"acknowledged":true,
             "duplicate":number > 1,"history_event_id":"stop-history","reason":null,"heartbeat_recorded":false});
-        if case.starts_with("remote-stop-") || case.starts_with("remote-missed-") {
+        if case.starts_with("remote-stop-")
+            || case.starts_with("remote-missed-")
+            || case == "remote-heartbeat-cancelled"
+        {
             reply["task_id"] = json!("activity");
         }
         match case {
@@ -3230,8 +3199,15 @@ fn remote_activity_responses(
         return Some(("200 OK", reply.to_string()));
     }
     if path.ends_with("/activity/heartbeat") {
+        if case == "remote-outage" {
+            return Some((
+                "503 Service Unavailable",
+                json!({"reason":"backend_unavailable"}).to_string(),
+            ));
+        }
         let mut reply = json!({"task_id":"activity","activity_attempt_id":"attempt-original",
-            "lease_owner":"actual-owner","can_continue":true,"cancel_requested":false,"heartbeat_recorded":true});
+            "lease_owner":"actual-owner","can_continue":true,"cancel_requested":false,"heartbeat_recorded":true,
+            "last_heartbeat_at":"2098-12-31T23:59:00.000000Z","lease_expires_at":"2099-01-01T00:00:00.000000Z"});
         match case {
             "remote-heartbeat-wrong-attempt" => reply["activity_attempt_id"] = json!("replacement"),
             "remote-heartbeat-cancelled" => reply["cancel_requested"] = json!(true),
@@ -3268,18 +3244,15 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
     for case in ["register-valid", "register-newer"] {
         let server = remote_activity_server();
         let original = client(&server, case);
-        let worker = Worker::new(original.clone(), "queue")
-            .worker_id("actual-owner")
-            .cooperative_cancellation(true);
+        let worker = Worker::new(original.clone(), "queue").worker_id("actual-owner");
         let registration = worker.register().await.unwrap();
         assert!(registration.registered);
-        assert!(worker
-            .cooperative_registration_confirmed
-            .load(Ordering::SeqCst));
-        original
-            .poll_activity_task("actual-owner", "queue", Duration::ZERO)
+        assert!(worker.registered.load(Ordering::SeqCst));
+        // The task that it gets belongs to the first worker.
+        assert!(original
+            .poll_activity_task("another-worker", "queue", Duration::ZERO)
             .await
-            .unwrap();
+            .is_err());
         let requests = server.requests.lock().unwrap();
         assert_eq!(requests.len(), 2);
         assert_eq!(requests[0].worker_protocol.as_deref(), Some("1.20"));
@@ -3297,139 +3270,54 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
         let mut manifest = portable_worker_affinity_capability_manifest();
         manifest[CONTINUE_AS_NEW_TARGET_CAPABILITY] =
             json!({"supported": true, "minimum_protocol_version": "1.21"});
-        manifest["timeout_cleanup"] =
-            json!({"supported": true, "minimum_protocol_version": "1.20", "version": 1});
         assert_eq!(body["capability_manifest"], manifest);
     }
 }
 
 #[tokio::test]
-async fn cooperative_registration_refuses_incompatible_receipts_before_polling() {
-    for case in [
-        "register-old-protocol",
-        "register-wrong-major",
-        "register-malformed-protocol",
-        "register-missing-protocol",
-        "register-unsupported",
-        "register-string-support",
-        "register-missing-support",
-        "register-wrong-worker",
-        "register-wrong-namespace",
-        "register-wrong-queue",
-        "register-missing-capability",
-        "register-no-cooperative",
-        "register-declined",
-    ] {
-        let server = remote_activity_server();
-        let worker = coordinator_worker(&server, case);
-        assert!(
-            matches!(
-                worker.register().await,
-                Err(Error::CooperativeCancellationUnavailable(_))
-            ),
-            "{case}"
-        );
-        assert!(
-            matches!(
-                worker.run_once().await,
-                Err(Error::CooperativeCancellationUnavailable(_))
-            ),
-            "{case}"
-        );
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(
-            requests.len(),
-            if matches!(case, "register-wrong-worker" | "register-declined") {
-                1
-            } else {
-                2
-            },
-            "{case}"
-        );
-        assert!(requests[0].path.ends_with("/register"));
-        assert!(
-            !requests
-                .iter()
-                .any(|request| request.path.ends_with("/poll")),
-            "{case}"
-        );
-        if requests.len() > 1 {
-            assert_eq!(requests[1].method, "DELETE");
-            assert!(requests[1].path.ends_with("/registrations/actual-owner"));
-            assert_eq!(requests[1].worker_protocol.as_deref(), Some("1.20"));
-        }
-    }
-}
-
-#[tokio::test]
-async fn cooperative_registration_preserves_cleanup_failure_and_requires_registration() {
+async fn run_once_registers_a_worker_that_is_not_registered() {
     let server = remote_activity_server();
-    let worker = coordinator_worker(&server, "register-cleanup-refused");
-    assert!(matches!(
-        worker.run_once().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert!(server.requests.lock().unwrap().is_empty());
-    let error = worker.register().await.unwrap_err();
-    assert!(
-        matches!(error, Error::WorkerShutdown {primary, deregistration}
-        if matches!(*primary, Error::CooperativeCancellationUnavailable(_))
-        && matches!(*deregistration, Error::Http { status, .. } if status.as_u16() == 503))
-    );
-    assert!(!worker
-        .cooperative_registration_confirmed
-        .load(Ordering::SeqCst));
-}
-
-#[tokio::test]
-async fn cooperative_registration_refusal_invalidates_previous_confirmation_and_changed_identity() {
-    let server = remote_activity_server();
-    let worker = coordinator_worker(&server, "register-replaced");
-    worker.register().await.unwrap();
-    assert!(worker
-        .cooperative_registration_confirmed
-        .load(Ordering::SeqCst));
-    assert!(matches!(
-        worker.register().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert!(matches!(
-        worker.run_once().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
-
     let worker = coordinator_worker(&server, "register-valid");
     worker.register().await.unwrap();
     let changed = worker.worker_id("replacement");
-    assert!(matches!(
-        changed.run_once().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 3);
+    let _ = changed.run_once().await;
+    let requests = server.requests.lock().unwrap();
+    let registered: Vec<Value> = requests
+        .iter()
+        .filter(|request| request.path.ends_with("/worker/register"))
+        .map(|request| serde_json::from_str(&request.body).unwrap())
+        .collect();
+    assert_eq!(registered.len(), 2);
+    assert_eq!(registered[1]["worker_id"], "replacement");
 }
 
+/// The Server would start a run with cleanup time for a worker that names
+/// `timeout_cleanup`, although only a workflow can clean up.
 #[tokio::test]
-async fn cooperative_registration_default_and_disabled_workers_keep_ordinary_protocol() {
-    for explicit in [false, true] {
+async fn a_worker_with_activities_only_names_no_cleanup_of_workflows() {
+    for workflows in [false, true] {
         let server = remote_activity_server();
-        let worker =
+        let mut worker =
             Worker::new(client(&server, "register-valid"), "queue").worker_id("actual-owner");
-        let worker = if explicit {
-            worker
-                .cooperative_cancellation(true)
-                .cooperative_cancellation(false)
-        } else {
-            worker
-        };
+        worker.register_activity("work", |_, _| async { Ok(json!(null)) });
+        if workflows {
+            worker.register_workflow("order", |_, _| async { Ok(json!(null)) });
+        }
         worker.register().await.unwrap();
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests[0].worker_protocol.as_deref(), Some("1.20"));
-        let body: Value = serde_json::from_str(&requests[0].body).unwrap();
-        assert!(!body["capabilities"]
-            .as_array()
-            .unwrap()
-            .contains(&json!("cooperative_cancellation")));
+        let body: Value = serde_json::from_str(&server.requests.lock().unwrap()[0].body).unwrap();
+        let named = |name: &str| {
+            let listed = body["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(name));
+            (listed, body["capability_manifest"].get(name).is_some())
+        };
+        assert!(named("cooperative_cancellation").0);
+        assert_eq!(named("timeout_cleanup"), (workflows, workflows));
+        assert_eq!(
+            named("nexus_cooperative_cancellation"),
+            (workflows, workflows)
+        );
     }
 }
 
@@ -3441,9 +3329,7 @@ async fn cooperative_registration_requires_only_worker_credentials() {
         .namespace("caller-namespace")
         .build()
         .unwrap();
-    let worker = Worker::new(client, "queue")
-        .worker_id("actual-owner")
-        .cooperative_cancellation(true);
+    let worker = Worker::new(client, "queue").worker_id("actual-owner");
     worker.register().await.unwrap();
     let requests = server.requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
@@ -3675,7 +3561,7 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
     let case = unique_request_id("remote-stop-joined");
     let marker = std::env::temp_dir().join(&case);
     let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, &case);
+    let mut worker = coordinator_worker(&server, &case).drop_cancelled_activities(true);
     let saved = Arc::new(Mutex::new(None::<ActivityContext>));
     let capture = Arc::clone(&saved);
     let callback_marker = marker.clone();
@@ -3713,37 +3599,61 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
 }
 
 #[tokio::test]
-async fn cooperative_activity_outlasts_an_outage_while_its_claim_lasts() {
-    for (case, completions) in [("remote-outage-short", 1), ("remote-outage-long", 0)] {
-        let server = remote_activity_server();
-        let mut worker = coordinator_worker(&server, case);
-        worker.register_activity("work", move |ctx, _| async move {
+async fn a_heartbeat_during_an_outage_lets_the_activity_go_on() {
+    let server = remote_activity_server();
+    let mut worker = coordinator_worker(&server, "remote-outage");
+    worker.register_activity("work", |ctx, _| async move {
+        let heartbeat = ctx.heartbeat(json!({"step":1})).await?;
+        assert!(!heartbeat.should_stop() && !heartbeat.heartbeat_recorded);
+        Ok(json!("done"))
+    });
+    worker.poll_activity_once().await.unwrap();
+    let requests = server.requests.lock().unwrap();
+    assert!(requests.last().unwrap().path.ends_with("/complete"));
+}
+
+/// By default a cancelled activity runs on, and learns of it from its heartbeat.
+#[tokio::test]
+async fn a_cancelled_activity_cleans_up_before_its_stop_is_confirmed() {
+    let server = remote_activity_server();
+    let mut worker = coordinator_worker(&server, "remote-heartbeat-cancelled");
+    let cleaned = Arc::new(AtomicBool::new(false));
+    let done = Arc::clone(&cleaned);
+    worker.register_activity("work", move |ctx, _| {
+        let done = Arc::clone(&done);
+        async move {
+            let error = ctx.heartbeat(json!({"step":1})).await.unwrap_err();
+            assert!(matches!(error, Error::ActivityExecutionAbandoned(_)));
+            // Longer than a worker that drops cancelled activities would wait.
             tokio::time::sleep(Duration::from_millis(1500)).await;
-            let heartbeat = ctx.heartbeat(json!({"step":1})).await?;
-            assert!(!heartbeat.should_stop());
-            if completions == 0 {
-                std::future::pending::<()>().await;
-            }
-            Ok(json!("done"))
-        });
-        let started = Instant::now();
-        let outcome = worker.poll_activity_once().await.unwrap();
-        assert_eq!(outcome, ManagedPollOutcome::Handled, "{case}");
-        assert!(completions == 1 || started.elapsed() >= Duration::from_secs(3));
-        let requests = server.requests.lock().unwrap();
-        let count = |step: &str| {
-            let ends = |request: &&CapturedRequest| request.path.ends_with(step);
-            requests.iter().filter(ends).count()
-        };
-        assert_eq!(count("/complete"), completions, "{case}");
-        assert_eq!(count("/fail") + count("/acknowledge-cancellation"), 0);
-    }
+            done.store(true, Ordering::SeqCst);
+            Err(error)
+        }
+    });
+    worker.poll_activity_once().await.unwrap();
+    assert!(cleaned.load(Ordering::SeqCst));
+    let requests = server.requests.lock().unwrap();
+    let sent: Vec<_> = requests
+        .iter()
+        .map(|request| request.path.rsplit('/').next().unwrap())
+        .collect();
+    assert_eq!(
+        sent,
+        [
+            "poll",
+            "renew-lease",
+            "heartbeat",
+            "status",
+            "acknowledge-cancellation"
+        ]
+    );
 }
 
 #[tokio::test]
 async fn cooperative_activity_repeats_its_stop_receipt_during_an_outage() {
     let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, "remote-stop-outage");
+    let mut worker =
+        coordinator_worker(&server, "remote-stop-outage").drop_cancelled_activities(true);
     worker.register_activity("work", |_, _| async {
         std::future::pending::<()>().await;
         Ok(Value::Null)
@@ -3786,8 +3696,7 @@ async fn cooperative_activity_that_ends_without_noticing_its_cancellation_is_ack
             sent,
             [
                 "poll",
-                "status",
-                "status",
+                "renew-lease",
                 reported,
                 "status",
                 "acknowledge-cancellation"
@@ -3815,44 +3724,7 @@ async fn cooperative_activity_observation_has_one_five_second_budget() {
 }
 
 #[tokio::test]
-async fn cooperative_activity_refuses_execution_without_current_claim_deadlines_and_session() {
-    for case in [
-        "remote-refused",
-        "remote-offline",
-        "remote-cancelled",
-        "remote-wrong-task",
-        "remote-wrong-attempt",
-        "remote-wrong-owner",
-        "remote-malformed",
-        "remote-recorded-progress",
-        "remote-expired",
-        "remote-closed-task",
-        "remote-closed-attempt",
-        "remote-closed-activity",
-        "remote-no-timezone",
-        "remote-deadline",
-        "remote-bad-deadlines",
-        "remote-session-expired",
-        "remote-session-replaced",
-    ] {
-        let server = remote_activity_server();
-        let mut worker = coordinator_worker(&server, case);
-        let called = Arc::new(AtomicBool::new(false));
-        let invoked = Arc::clone(&called);
-        worker.register_activity("work", move |_, _| {
-            invoked.store(true, Ordering::SeqCst);
-            async { Ok(Value::Null) }
-        });
-        assert_eq!(
-            worker.poll_activity_once().await.unwrap(),
-            ManagedPollOutcome::Handled,
-            "{case}"
-        );
-        assert!(!called.load(Ordering::SeqCst), "{case}");
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 2, "{case}");
-        assert!(requests.last().unwrap().path.ends_with("/status"), "{case}");
-    }
+async fn cooperative_activity_refuses_execution_without_its_own_claim() {
     for case in [
         "remote-missing-owner",
         "remote-missing-attempt",
@@ -3860,12 +3732,13 @@ async fn cooperative_activity_refuses_execution_without_current_claim_deadlines_
         "remote-conflicting-attempt",
     ] {
         let server = remote_activity_server();
-        let worker = coordinator_worker(&server, case);
-        assert!(
-            matches!(
-                worker.poll_activity_once().await,
-                Err(Error::InvalidCooperativeCancellation(_))
-            ),
+        let mut worker = coordinator_worker(&server, case);
+        worker.register_activity("work", |_, _| async {
+            panic!("ran an activity that this worker doesn't hold")
+        });
+        assert_eq!(
+            worker.poll_activity_once().await.unwrap(),
+            ManagedPollOutcome::Handled,
             "{case}"
         );
         assert_eq!(server.requests.lock().unwrap().len(), 1, "{case}");
@@ -3911,7 +3784,7 @@ async fn cooperative_activity_fences_success_failure_heartbeat_and_late_context(
             .iter()
             .map(|r| r.path.rsplit('/').next().unwrap())
             .collect::<Vec<_>>();
-        let mut expected = vec!["poll", "status", "status", "heartbeat", "status", "status"];
+        let mut expected = vec!["poll", "renew-lease", "heartbeat"];
         if !fail {
             expected.push("info");
         }
@@ -3941,41 +3814,11 @@ async fn cooperative_activity_fences_success_failure_heartbeat_and_late_context(
 }
 
 #[tokio::test]
-async fn cooperative_activity_discards_results_and_failure_after_attempt_replacement() {
-    for (case, fail) in [
-        ("remote-replaced", false),
-        ("remote-replaced", true),
-        ("remote-late-result", false),
-    ] {
-        let server = remote_activity_server();
-        let mut worker = coordinator_worker(&server, case);
-        worker.register_activity("work", move |_, _| async move {
-            if fail {
-                Err(Error::WorkerLoop("application failure".into()))
-            } else {
-                Ok(json!("late"))
-            }
-        });
-        assert_eq!(
-            worker.poll_activity_once().await.unwrap(),
-            ManagedPollOutcome::Handled
-        );
-        let requests = server.requests.lock().unwrap();
-        assert_eq!(requests.len(), 3);
-        assert!(requests.last().unwrap().path.ends_with("/status"));
-        assert!(!requests.iter().any(|r| r.path.ends_with("/complete")
-            || r.path.ends_with("/fail")
-            || r.path.ends_with("/cluster/info")));
-    }
-}
-
-#[tokio::test]
 async fn cooperative_activity_heartbeat_abandons_changed_context_or_lost_authority() {
     for case in [
         "remote-context-changed",
         "remote-heartbeat-wrong-attempt",
         "remote-heartbeat-cancelled",
-        "remote-heartbeat-post-loss",
     ] {
         let server = remote_activity_server();
         let mut worker = coordinator_worker(&server, case);
@@ -4013,36 +3856,6 @@ async fn cooperative_activity_heartbeat_abandons_changed_context_or_lost_authori
 }
 
 #[tokio::test]
-async fn cooperative_activity_observer_drops_a_pending_callback_and_fences_its_context() {
-    let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, "remote-replaced");
-    let saved = Arc::new(Mutex::new(None::<ActivityContext>));
-    let capture = Arc::clone(&saved);
-    let dropped = Arc::new(AtomicBool::new(false));
-    let finished = Arc::clone(&dropped);
-    worker.register_activity("work", move |ctx, _| {
-        *capture.lock().unwrap() = Some(ctx);
-        PendingActivityCallback(Arc::clone(&finished))
-    });
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(3), worker.poll_activity_once())
-            .await
-            .unwrap()
-            .unwrap(),
-        ManagedPollOutcome::Handled
-    );
-    let context = saved.lock().unwrap().as_ref().unwrap().clone();
-    assert!(dropped.load(Ordering::SeqCst));
-    let before = server.requests.lock().unwrap().len();
-    assert!(matches!(
-        context.heartbeat(Value::Null).await,
-        Err(Error::ActivityExecutionAbandoned(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), before);
-    assert_eq!(before, 3);
-}
-
-#[tokio::test]
 async fn cooperative_activity_worker_shutdown_bounds_pending_callbacks_before_deregistration() {
     let server = remote_activity_server();
     let mut worker = coordinator_worker(&server, "remote-valid");
@@ -4076,8 +3889,8 @@ async fn cooperative_activity_worker_shutdown_bounds_pending_callbacks_before_de
     let deregistration = requests.last().unwrap();
     assert!(deregistration
         .path
-        .ends_with("/worker/registrations/actual-owner"));
-    assert_eq!(deregistration.method, "DELETE");
+        .ends_with("/worker/registrations/actual-owner/deregister"));
+    assert_eq!(deregistration.method, "POST");
     assert!(!requests
         .iter()
         .any(|r| r.path.ends_with("/complete") || r.path.ends_with("/fail")));
@@ -4206,7 +4019,7 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
     assert_eq!(
         requests
             .iter()
-            .filter(|request| request.path.ends_with("/registrations/actual-owner"))
+            .filter(|request| request.path.contains("/registrations/actual-owner"))
             .count(),
         1
     );
@@ -4215,7 +4028,7 @@ async fn cooperative_activity_concurrency_reuses_slots_and_stops_before_deregist
             .last()
             .unwrap()
             .path
-            .ends_with("/registrations/actual-owner"),
+            .ends_with("/registrations/actual-owner/deregister"),
         "all lanes must stop before deregistration"
     );
 }
@@ -4364,9 +4177,7 @@ pub(super) fn coordinator_server() -> MockWorkerServer {
 }
 
 pub(super) fn coordinator_worker(server: &MockWorkerServer, case: &str) -> Worker {
-    let mut worker = Worker::new(client(server, case), "queue")
-        .worker_id("actual-owner")
-        .cooperative_cancellation(true);
+    let mut worker = Worker::new(client(server, case), "queue").worker_id("actual-owner");
     worker.poll_timeout = Duration::ZERO;
     worker.retry_policy = WorkerRetryPolicy {
         max_retries: 1,
@@ -5431,20 +5242,17 @@ async fn cooperative_transport_preserves_claim_refusals_and_bounds_the_total_exc
 async fn cooperative_request_uses_control_role_namespace_and_preserves_server_identity() {
     let server = server();
     let client = client(&server, "valid");
-    let options = CooperativeCancellationOptions {
+    let options = CancelOptions {
         reason: Some("caller stopped".into()),
-        cleanup_timeout_seconds: Some(60),
+        cleanup_timeout: Some(Duration::from_secs(60)),
     };
-    let first = client
-        .request_workflow_cancellation("workflow", options)
-        .await
-        .unwrap();
+    let first = client.cancel_workflow("workflow", options).await.unwrap();
     let repeated = client
-        .request_workflow_cancellation(
+        .cancel_workflow(
             "workflow",
-            CooperativeCancellationOptions {
+            CancelOptions {
                 reason: Some("changed reason".into()),
-                cleanup_timeout_seconds: Some(120),
+                cleanup_timeout: Some(Duration::from_secs(120)),
             },
         )
         .await
@@ -5452,13 +5260,20 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
     assert!(!first.duplicate);
     assert!(repeated.duplicate);
     assert_eq!(first.cancellation_request, repeated.cancellation_request);
-    assert_eq!(first.cancellation_request.request_id, "original-request");
     assert_eq!(
-        first.cancellation_request.cleanup_deadline_at,
+        first.cancellation_request.as_ref().unwrap().request_id,
+        "original-request"
+    );
+    assert_eq!(
+        first
+            .cancellation_request
+            .as_ref()
+            .unwrap()
+            .cleanup_deadline_at,
         "2026-10-01T08:10:00Z"
     );
     let requests = server.requests.lock().unwrap();
-    assert_eq!(requests.len(), 4);
+    assert_eq!(requests.len(), 2);
     for request in requests.iter() {
         assert_eq!(
             request.authorization.as_deref(),
@@ -5468,10 +5283,9 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
         assert_eq!(request.control_protocol.as_deref(), Some("2"));
         assert_eq!(request.worker_protocol, None);
     }
-    assert_eq!(requests[0].method, "GET");
-    assert_eq!(requests[1].method, "POST");
+    assert_eq!(requests[0].method, "POST");
     assert_eq!(
-        serde_json::from_str::<Value>(&requests[1].body).unwrap(),
+        serde_json::from_str::<Value>(&requests[0].body).unwrap(),
         json!({
             "reason":"caller stopped", "cleanup_timeout_seconds":60
         })
@@ -5479,62 +5293,19 @@ async fn cooperative_request_uses_control_role_namespace_and_preserves_server_id
 }
 
 #[tokio::test]
-async fn cooperative_request_refuses_missing_unsupported_or_incompatible_discovery_before_mutation()
-{
-    for case in [
-        "unsupported",
-        "missing",
-        "string-flag",
-        "old",
-        "future-major",
-        "malformed-version",
-    ] {
-        let server = server();
-        let result = client(&server, case)
-            .request_workflow_cancellation("workflow", Default::default())
-            .await;
-        assert!(
-            matches!(result, Err(Error::CooperativeCancellationUnavailable(_))),
-            "{case}: {result:?}"
-        );
-        assert_eq!(server.requests.lock().unwrap().len(), 1, "{case}");
-    }
-}
-
-#[tokio::test]
-async fn cooperative_request_accepts_additive_minor_discovery_without_changing_worker_default() {
-    let server = server();
-    client(&server, "new-minor")
-        .request_workflow_cancellation("workflow", Default::default())
-        .await
-        .unwrap();
-    assert_eq!(WORKER_PROTOCOL_VERSION, "1.20");
-    let ordinary = Client::builder(server.base_url()).build().unwrap();
-    let mut worker = Worker::new(ordinary, "queue");
-    worker.register_workflow("example", |_ctx, _input| async { Ok(Value::Null) });
-    worker.register().await.unwrap();
-    let requests = server.requests.lock().unwrap();
-    let registration = requests
-        .iter()
-        .find(|request| request.path.ends_with("/worker/register"))
-        .unwrap();
-    assert_eq!(registration.worker_protocol.as_deref(), Some("1.20"));
-    let body: Value = serde_json::from_str(&registration.body).unwrap();
-    assert!(!body["capabilities"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("cooperative_cancellation")));
-}
-
-#[tokio::test]
 async fn cooperative_request_validates_selected_run_and_encodes_path_segments() {
     let server = server();
     let result = client(&server, "escaped")
-        .request_workflow_run_cancellation("workflow/with?path", "run/selected", Default::default())
+        .cancel_workflow_run("workflow/with?path", "run/selected", Default::default())
         .await
         .unwrap();
     assert_eq!(result.run_id, "run/selected");
-    assert_eq!(server.request_count("/escaped/api/workflows/workflow%2Fwith%3Fpath/runs/run%2Fselected/request-cancellation"), 1);
+    assert_eq!(
+        server.request_count(
+            "/escaped/api/workflows/workflow%2Fwith%3Fpath/runs/run%2Fselected/cancel"
+        ),
+        1
+    );
 }
 
 #[tokio::test]
@@ -5556,7 +5327,7 @@ async fn cooperative_request_rejects_malformed_or_mismatched_acknowledgments() {
     ] {
         let server = server();
         let result = client(&server, case)
-            .request_workflow_run_cancellation("workflow", "run", Default::default())
+            .cancel_workflow_run("workflow", "run", Default::default())
             .await;
         assert!(
             matches!(result, Err(Error::InvalidCooperativeCancellation(_))),
@@ -5570,35 +5341,35 @@ async fn cooperative_request_rejects_invalid_inputs_without_network_activity() {
     let server = server();
     let client = client(&server, "valid");
     for options in [
-        CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(0),
+        CancelOptions {
+            cleanup_timeout: Some(Duration::from_millis(1500)),
             ..Default::default()
         },
-        CooperativeCancellationOptions {
-            cleanup_timeout_seconds: Some(3601),
+        CancelOptions {
+            cleanup_timeout: Some(Duration::from_secs(0)),
             ..Default::default()
         },
-        CooperativeCancellationOptions {
+        CancelOptions {
+            cleanup_timeout: Some(Duration::from_secs(3601)),
+            ..Default::default()
+        },
+        CancelOptions {
             reason: Some("x".repeat(1001)),
             ..Default::default()
         },
     ] {
         assert!(matches!(
-            client
-                .request_workflow_cancellation("workflow", options)
-                .await,
+            client.cancel_workflow("workflow", options).await,
             Err(Error::InvalidCooperativeCancellation(_))
         ));
     }
     assert!(matches!(
-        client
-            .request_workflow_cancellation(" ", Default::default())
-            .await,
+        client.cancel_workflow(" ", Default::default()).await,
         Err(Error::InvalidCooperativeCancellation(_))
     ));
     assert!(matches!(
         client
-            .request_workflow_run_cancellation("workflow", " ", Default::default())
+            .cancel_workflow_run("workflow", " ", Default::default())
             .await,
         Err(Error::InvalidCooperativeCancellation(_))
     ));
@@ -5613,9 +5384,7 @@ async fn cooperative_request_does_not_substitute_worker_credentials() {
         .build()
         .unwrap();
     assert!(matches!(
-        client
-            .request_workflow_cancellation("workflow", Default::default())
-            .await,
+        client.cancel_workflow("workflow", Default::default()).await,
         Err(Error::MissingRoleCredentials {
             role: "control",
             ..
@@ -5625,22 +5394,21 @@ async fn cooperative_request_does_not_substitute_worker_credentials() {
 }
 
 #[tokio::test]
-async fn cooperative_request_preserves_discovery_and_active_claim_refusals() {
-    for (case, expected) in [
-        ("discovery-http", reqwest::StatusCode::FORBIDDEN),
-        ("refused", reqwest::StatusCode::CONFLICT),
-    ] {
-        let server = server();
-        let error = client(&server, case)
-            .request_workflow_cancellation("workflow", Default::default())
-            .await
-            .unwrap_err();
-        assert!(matches!(error, Error::Http {status, ..} if status==expected));
-        assert_eq!(
-            server.requests.lock().unwrap().len(),
-            if case == "discovery-http" { 1 } else { 2 }
-        );
-    }
+async fn cooperative_request_preserves_a_refusal() {
+    let server = server();
+    let error = client(&server, "refused")
+        .cancel_workflow("workflow", Default::default())
+        .await
+        .unwrap_err();
+    let Error::WorkflowCommandRejected(rejection) = error else {
+        panic!("{error:?}");
+    };
+    assert_eq!(rejection.command, WorkflowCommandKind::Cancel);
+    assert_eq!(
+        (rejection.status, rejection.reason.as_str()),
+        (409, "run_not_active")
+    );
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 #[tokio::test]
@@ -5652,41 +5420,28 @@ async fn cooperative_request_handles_keep_current_and_selected_run_routing_separ
         run_id: Some("run".into()),
         workflow_type: "example".into(),
     };
-    handle
-        .request_cancellation(Default::default())
-        .await
-        .unwrap();
-    handle
-        .request_selected_run_cancellation(Default::default())
-        .await
-        .unwrap();
-    assert_eq!(
-        server.request_count("/valid/api/workflows/workflow/request-cancellation"),
-        1
-    );
-    assert_eq!(
-        server.request_count("/valid/api/workflows/workflow/runs/run/request-cancellation"),
-        1
-    );
-    let missing = WorkflowHandle {
+    handle.cancel(Default::default()).await.unwrap();
+    let current = WorkflowHandle {
         run_id: None,
         ..handle
     };
-    assert!(matches!(
-        missing
-            .request_selected_run_cancellation(Default::default())
-            .await,
-        Err(Error::InvalidCooperativeCancellation(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 4);
+    current.cancel(Default::default()).await.unwrap();
+    assert_eq!(
+        server.request_count("/valid/api/workflows/workflow/cancel"),
+        1
+    );
+    assert_eq!(
+        server.request_count("/valid/api/workflows/workflow/runs/run/cancel"),
+        1
+    );
 }
 
 #[tokio::test]
-async fn cooperative_request_bounds_discovery_and_mutation_with_one_total_budget() {
+async fn cooperative_request_ends_after_its_budget() {
     let server = server();
     let started = Instant::now();
     let result = client(&server, "budget")
-        .request_workflow_cancellation("workflow", Default::default())
+        .cancel_workflow("workflow", Default::default())
         .await;
     assert!(matches!(result, Err(Error::Timeout)), "{result:?}");
     assert!(started.elapsed() >= Duration::from_secs(4));
@@ -5695,7 +5450,7 @@ async fn cooperative_request_bounds_discovery_and_mutation_with_one_total_budget
         "total budget exceeded: {:?}",
         started.elapsed()
     );
-    assert_eq!(server.requests.lock().unwrap().len(), 2);
+    assert_eq!(server.requests.lock().unwrap().len(), 1);
 }
 
 /// Core's `CancellationContextCauseTest` snapshot (workflow#863).
@@ -6002,20 +5757,16 @@ fn timeout_cleanup_history(snapshot: &Value) -> Vec<HistoryEvent> {
     ]
 }
 
-fn timeout_cleanup_worker(cooperative: bool) -> Worker {
-    cancellation_worker().cooperative_cancellation(cooperative)
+fn timeout_cleanup_worker() -> Worker {
+    cancellation_worker()
 }
 
-fn timeout_cleanup_commands<F, Fut>(
-    cooperative: bool,
-    history: Vec<HistoryEvent>,
-    workflow: F,
-) -> Vec<Value>
+fn timeout_cleanup_commands<F, Fut>(history: Vec<HistoryEvent>, workflow: F) -> Vec<Value>
 where
     F: Fn(WorkflowContext, Value) -> Fut + Send + Sync + 'static,
     Fut: Future<Output = Result<Value>> + Send + 'static,
 {
-    let mut worker = timeout_cleanup_worker(cooperative);
+    let mut worker = timeout_cleanup_worker();
     worker.register_workflow("cancel", workflow);
     worker.execute_workflow_task(context_task(history)).unwrap()
 }
@@ -6048,7 +5799,7 @@ async fn sleep_through(ctx: WorkflowContext) -> Result<Value> {
 #[test]
 fn timeout_cleanup_uncaught_interruption_is_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(true, timeout_cleanup_history(&snapshot), |ctx, _| {
+    let commands = timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| {
         sleep_through(ctx)
     });
     assert_marked(&commands);
@@ -6057,10 +5808,8 @@ fn timeout_cleanup_uncaught_interruption_is_marked() {
 #[test]
 fn timeout_cleanup_rethrown_interruption_is_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             match ctx.sleep(Duration::from_secs(10)).await {
                 Err(Error::CooperativeCancellationRequested(interrupted)) => {
                     assert!(interrupted.request.cause().is_timeout());
@@ -6068,8 +5817,7 @@ fn timeout_cleanup_rethrown_interruption_is_marked() {
                 }
                 other => panic!("expected the timeout interruption, got {other:?}"),
             }
-        },
-    );
+        });
     assert_marked(&commands);
 }
 
@@ -6078,7 +5826,7 @@ fn timeout_cleanup_interruption_returned_after_successful_compensation_is_marked
     let snapshot = root_timeout_snapshot(Some("timeout"));
     let mut history = timeout_cleanup_history(&snapshot);
     history.extend(completed_activity(2, "undo", Value::Null));
-    let commands = timeout_cleanup_commands(true, history, |ctx, _| async move {
+    let commands = timeout_cleanup_commands(history, |ctx, _| async move {
         let mut saga = ctx.saga();
         saga.add_compensation("undo", json!([]))?;
         saga.finish(ctx.sleep(Duration::from_secs(10)).await)
@@ -6103,7 +5851,7 @@ fn timeout_cleanup_compensation_failure_is_not_marked() {
                 "exception_type":"UndoFailed","exception":{"class":"UndoFailed","message":"undo failed"}}),
         ),
     ]);
-    let commands = timeout_cleanup_commands(true, history, |ctx, _| async move {
+    let commands = timeout_cleanup_commands(history, |ctx, _| async move {
         let mut saga = ctx.saga();
         saga.add_compensation("undo", json!([]))?;
         saga.finish(ctx.sleep(Duration::from_secs(10)).await)
@@ -6113,24 +5861,19 @@ fn timeout_cleanup_compensation_failure_is_not_marked() {
     assert_unmarked(&commands);
     assert_eq!(commands[0]["exception_type"], "SagaCompensationFailed");
     // An application error raised while compensating is not marked either.
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let _ = ctx.sleep(Duration::from_secs(10)).await;
             Err(Error::Codec("compensation failed".into()))
-        },
-    );
+        });
     assert_unmarked(&commands);
 }
 
 #[test]
 fn timeout_cleanup_wrapped_interruption_is_not_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let interrupted = ctx.sleep(Duration::from_secs(10)).await.unwrap_err();
             Err(Error::ParallelFailed(ParallelFailure {
                 group_id: "group".into(),
@@ -6139,8 +5882,7 @@ fn timeout_cleanup_wrapped_interruption_is_not_marked() {
                 completed: Vec::new(),
                 cause: Box::new(interrupted),
             }))
-        },
-    );
+        });
     assert_unmarked(&commands);
 }
 
@@ -6148,10 +5890,8 @@ fn timeout_cleanup_wrapped_interruption_is_not_marked() {
 fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
     // A copy with other identity is not the delivered request.
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let Err(Error::CooperativeCancellationRequested(mut interrupted)) =
                 ctx.sleep(Duration::from_secs(10)).await
             else {
@@ -6160,12 +5900,11 @@ fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
             interrupted.request.request_id = "request-2".into();
             interrupted.delivery.request_id = "request-2".into();
             Err(Error::CooperativeCancellationRequested(interrupted))
-        },
-    );
+        });
     assert_unmarked(&commands);
     // Without a delivered request, a built timeout error is never marked.
     let context = CancellationContext::from_value(&snapshot).unwrap();
-    let commands = timeout_cleanup_commands(true, Vec::new(), move |_ctx, _| {
+    let commands = timeout_cleanup_commands(Vec::new(), move |_ctx, _| {
         let context = context.clone();
         async move {
             Err(Error::CooperativeCancellationRequested(Box::new(
@@ -6192,33 +5931,77 @@ fn timeout_cleanup_application_constructed_interruption_is_not_marked() {
     assert_unmarked(&commands);
 }
 
-#[test]
-fn timeout_cleanup_ordinary_explicit_and_descendant_cancellations_are_not_marked() {
-    let descendant = with_cause(context_snapshot(), json!("timeout"));
-    for snapshot in [
+/// The histories of a run that was cancelled by a client or by its parent.
+fn cancelled_histories() -> Vec<Vec<HistoryEvent>> {
+    [
         root_timeout_snapshot(None),
         root_timeout_snapshot(Some("cancellation")),
-        descendant,
-    ] {
-        let commands =
-            timeout_cleanup_commands(true, timeout_cleanup_history(&snapshot), |ctx, _| {
-                sleep_through(ctx)
-            });
-        assert_unmarked(&commands);
+        with_cause(context_snapshot(), json!("timeout")),
+    ]
+    .iter()
+    .map(timeout_cleanup_history)
+    .collect()
+}
+
+/// Server #2195: without the marker, a clean cancellation would look like a
+/// failed cleanup.
+#[test]
+fn a_cancellation_that_ends_the_workflow_is_marked() {
+    let marker = json!({"interruption": "cancellation"});
+    for history in cancelled_histories() {
+        let commands = timeout_cleanup_commands(history.clone(), |ctx, _| sleep_through(ctx));
+        assert_eq!(sole_failure(&commands)["failure"], marker);
         assert_eq!(
             commands[0]["exception_type"],
             "WorkflowCancellationRequested"
         );
+        let mut compensated = history;
+        compensated.extend(completed_activity(2, "undo", Value::Null));
+        let commands = timeout_cleanup_commands(compensated, |ctx, _| async move {
+            let mut saga = ctx.saga();
+            saga.add_compensation("undo", json!([]))?;
+            let ended = ctx.sleep(Duration::from_secs(10)).await;
+            saga.finish(ended).await?;
+            Ok(Value::Null)
+        });
+        assert_eq!(sole_failure(&commands)["failure"], marker);
     }
+}
+
+#[test]
+fn a_failed_cleanup_of_a_cancelled_run_is_not_marked() {
+    for history in cancelled_histories() {
+        let commands = timeout_cleanup_commands(history.clone(), |ctx, _| async move {
+            let _ = ctx.sleep(Duration::from_secs(10)).await;
+            Err(Error::Codec("the refund failed".into()))
+        });
+        assert_unmarked(&commands);
+        let commands = timeout_cleanup_commands(history, |ctx, _| async move {
+            let cancelled = ctx.sleep(Duration::from_secs(10)).await.unwrap_err();
+            Err(Error::ParallelFailed(ParallelFailure {
+                group_id: "group".into(),
+                member_path: vec![0],
+                group_path: Vec::new(),
+                completed: Vec::new(),
+                cause: Box::new(cancelled),
+            }))
+        });
+        assert_unmarked(&commands);
+    }
+    // Nothing asked this run to stop, so its error is an ordinary one.
+    let commands = timeout_cleanup_commands(Vec::new(), |_, _| async {
+        Err(Error::WorkflowCancellationRequested(
+            WorkflowCancellationRequested,
+        ))
+    });
+    assert_unmarked(&commands);
 }
 
 #[test]
 fn timeout_cleanup_returning_from_cleanup_completes() {
     let snapshot = root_timeout_snapshot(Some("timeout"));
-    let commands = timeout_cleanup_commands(
-        true,
-        timeout_cleanup_history(&snapshot),
-        |ctx, _| async move {
+    let commands =
+        timeout_cleanup_commands(timeout_cleanup_history(&snapshot), |ctx, _| async move {
             let Err(Error::CooperativeCancellationRequested(interrupted)) =
                 ctx.sleep(Duration::from_secs(10)).await
             else {
@@ -6226,48 +6009,28 @@ fn timeout_cleanup_returning_from_cleanup_completes() {
             };
             assert!(interrupted.request.cause().is_timeout());
             Ok(json!("cleaned up"))
-        },
-    );
+        });
     assert_eq!(commands.len(), 1);
     assert_eq!(commands[0]["type"], "complete_workflow");
     assert!(commands[0].get("failure").is_none());
 }
 
 #[test]
-fn timeout_cleanup_non_cooperative_worker_never_sends_the_marker() {
-    let snapshot = root_timeout_snapshot(Some("timeout"));
-    // Replay of a history containing WorkflowTimeoutCleanupStarted still
-    // delivers the interruption; only the advertised marker is withheld.
-    let commands = timeout_cleanup_commands(false, timeout_cleanup_history(&snapshot), |ctx, _| {
-        sleep_through(ctx)
-    });
-    assert_unmarked(&commands);
-    assert_eq!(
-        commands[0]["exception_type"],
-        "WorkflowCancellationRequested"
-    );
-}
-
-#[test]
 fn timeout_cleanup_started_event_alone_replays_unchanged() {
     // The Server records WorkflowTimeoutCleanupStarted just before the request;
     // a replay that ends between them neither fails nor changes commands.
-    for cooperative in [false, true] {
-        let commands =
-            timeout_cleanup_commands(cooperative, vec![timeout_cleanup_started()], |ctx, _| {
-                sleep_through(ctx)
-            });
-        assert_eq!(commands.len(), 1, "{commands:?}");
-        assert_eq!(commands[0]["type"], "start_timer");
-    }
+    let commands =
+        timeout_cleanup_commands(vec![timeout_cleanup_started()], |ctx, _| sleep_through(ctx));
+    assert_eq!(commands.len(), 1, "{commands:?}");
+    assert_eq!(commands[0]["type"], "start_timer");
 }
 
 #[tokio::test]
-async fn timeout_cleanup_registration_advertises_version_one_only_with_cooperation() {
+async fn timeout_cleanup_registration_advertises_version_one_with_workflows() {
     let server = remote_activity_server();
-    let worker = Worker::new(client(&server, "register-valid"), "queue")
-        .worker_id("actual-owner")
-        .cooperative_cancellation(true);
+    let mut worker =
+        Worker::new(client(&server, "register-valid"), "queue").worker_id("actual-owner");
+    worker.register_workflow("example", |_, _| async { Ok(Value::Null) });
     worker.register().await.unwrap();
     let ordinary = Worker::new(client(&server, "register-valid"), "queue").worker_id("ordinary");
     ordinary.register().await.unwrap();

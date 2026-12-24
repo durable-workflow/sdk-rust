@@ -25,13 +25,5 @@ fn activity_failure_is_built_with_new_and_field_assignment() {
         released.lease_loss_reason(),
         Some(LeaseLossReason::WorkerLost)
     );
-    let expired = literal(
-        None,
-        Some("Workflow\\V2\\Exceptions\\ActivityLeaseExpiredException"),
-    );
-    assert_eq!(
-        expired.lease_loss_reason(),
-        Some(LeaseLossReason::LeaseExpired)
-    );
     assert_eq!(literal(Some("Declined"), None).lease_loss_reason(), None);
 }

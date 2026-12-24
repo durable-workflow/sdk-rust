@@ -511,7 +511,7 @@ This is an example, not another release.
                         "vcs_info": {"git": {"sha1": COMMIT}, "path_in_vcs": ""},
                         "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)"},
             "crate": {"mode": "pre-publication", "sha256": digest, "lock_checksum": digest, "source_commit": COMMIT,
-                      "registry_published": False, "baselines": {"pass": True}},
+                      "registry_published": False},
             "cells": {name: {"cell": name, "outcome": "pass", "cluster_info": {"version": "3.0.5"}}
                       for name in ("lifecycle", "deadline")},
             "checks_outcome": "pass",
@@ -838,7 +838,6 @@ This is an example, not another release.
             "file set": ({"package": {**package, "files": package["files"][1:]}}, "package.files"),
             "Cargo version": ({"package": {**package, "cargo_version": "cargo 1.99.0 (5f94df478 2026-08-27)"}}, "package.cargo_version"),
             "lock checksum": ({"crate": {**crate, "lock_checksum": "0" * 64}}, "crate"),
-            "baselines failed": ({"crate": {**crate, "baselines": {"pass": False}}}, "crate"),
             "failed cell": ({"cells": {**cells, "deadline": {**cells["deadline"], "outcome": "fail"}}}, "cells"),
             "missing cell": ({"cells": {"lifecycle": cells["lifecycle"]}}, "cells"),
             "cell on other Server": ({"cells": {**cells, "lifecycle": {**cells["lifecycle"], "cluster_info": {"version": "3.0.4"}}}}, "cells"),
@@ -856,6 +855,35 @@ This is an example, not another release.
         approval, _ = parse_approval(self.approval_bytes(archive, summary=not_object))
         with self.assertRaisesRegex(ReleasePackageError, "summary"):
             verify_acceptance_summary(approval, not_object)
+
+    def test_each_remaining_check_is_required_and_has_to_pass(self) -> None:
+        archive = self.archive()
+        checked = {
+            "mode": (), "outcome": (), "checks_outcome": (), "cleanup": ("pass", "errors", "leftover_containers"),
+            "harness_commit": (), "finished_at": (), "expected_server": ("version", "revision", "release_tag"),
+            "server": ("index", "executed_manifest", "platform"),
+            "package": ("package", "version", "commit", "vcs_info", "crate_sha256", "crate_sha256_after_cells",
+                        "files", "file_list_sha256", "cargo_version"),
+            "crate": ("sha256", "lock_checksum", "source_commit", "registry_published"),
+            "cells": ("lifecycle", "deadline"),
+        }
+        paths = [(field,) for field in checked] + [(field, part) for field, parts in checked.items() for part in parts]
+        paths += [("cells", cell, part) for cell in checked["cells"] for part in ("outcome", "cluster_info")]
+        for path in paths:
+            for label, change in (("missing", None), ("failed", "fail")):
+                summary = self.summary_dict(archive)
+                parent = summary
+                for step in path[:-1]:
+                    parent = parent[step]
+                if change is None:
+                    del parent[path[-1]]
+                else:
+                    parent[path[-1]] = change
+                record = json.dumps(summary).encode()
+                approval, _ = parse_approval(self.approval_bytes(archive, summary=record))
+                with self.subTest(path=path, label=label), \
+                        self.assertRaisesRegex(ReleasePackageError, "acceptance summary does not match"):
+                    verify_acceptance_summary(approval, record)
 
     def test_committed_summary_is_read_with_the_tracked_rules(self) -> None:
         archive = self.archive()

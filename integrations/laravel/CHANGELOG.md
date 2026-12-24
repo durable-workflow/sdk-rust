@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- A refused `cancel` is now `Error::WorkflowCommandRejected` of the SDK, with `status` and `reason`,
+  not `Error::Http`. `Error::sdk()` returns it as before.
+
 ## 0.9.0
 
 ### Changed

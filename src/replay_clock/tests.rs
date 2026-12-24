@@ -7,8 +7,6 @@ use crate::{
 };
 use std::{task::Poll, time::Duration};
 
-mod resolution;
-
 const RUN: &str = "clock-run";
 const START: &str = "2026-01-01T00:00:00.123456Z";
 
@@ -27,7 +25,7 @@ fn start() -> HistoryEvent {
 fn context(history: Vec<HistoryEvent>) -> WorkflowContext {
     WorkflowContext {
         state: Arc::new(Mutex::new(
-            WorkflowState::new(history, "clock-tests".into(), DEFAULT_CODEC.into(), None).unwrap(),
+            WorkflowState::new(history, "clock-tests".into(), DEFAULT_CODEC.into()).unwrap(),
         )),
         cancellation_scope_id: "root".into(),
     }
@@ -269,7 +267,7 @@ fn a_predicate_has_no_time() {
             Ok(AvroValue::Null)
         }),
     );
-    assert!(ctx.take_commands().unwrap().is_empty());
+    assert_eq!(ctx.take_commands().unwrap().len(), 2);
 }
 
 #[test]

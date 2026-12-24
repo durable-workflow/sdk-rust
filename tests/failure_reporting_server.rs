@@ -41,7 +41,6 @@ fn replay_worker(
     client: &Client,
     queue: &str,
     local: bool,
-    cooperative: bool,
     replacement: bool,
     calls: Arc<AtomicUsize>,
     observed: Arc<Mutex<Vec<Value>>>,
@@ -56,8 +55,7 @@ fn replay_worker(
             }
         ))
         .poll_timeout(Duration::from_millis(10))
-        .local_activities(local)
-        .cooperative_cancellation(cooperative);
+        .local_activities(local);
     worker.register_activity("large", move |ctx, _| {
         assert!(!replacement, "cold replay must not invoke callbacks");
         calls.fetch_add(1, Ordering::SeqCst);
@@ -92,7 +90,7 @@ fn replay_worker(
         .unwrap();
     worker
 }
-async fn check_worker(local: bool, cooperative: bool) {
+async fn check_worker(local: bool) {
     let client = client();
     let queue = format!("rust-bounded-{}", durable_workflow::Uuid::new_v4());
     let calls = Arc::new(AtomicUsize::new(0));
@@ -101,7 +99,6 @@ async fn check_worker(local: bool, cooperative: bool) {
         &client,
         &queue,
         local,
-        cooperative,
         false,
         calls.clone(),
         observed.clone(),
@@ -132,7 +129,6 @@ async fn check_worker(local: bool, cooperative: bool) {
         &client,
         &queue,
         local,
-        cooperative,
         true,
         calls.clone(),
         observed.clone(),
@@ -160,22 +156,17 @@ async fn check_worker(local: bool, cooperative: bool) {
         .unwrap()
         .iter()
         .all(|value| value == &initial));
-    println!("published bounded worker failure passed: local={local}, cooperative={cooperative}, two attempts, original type/nonretryable, exact observed/history/replay message");
+    println!("published bounded worker failure passed: local={local}, two attempts, original type/nonretryable, exact observed/history/replay message");
 }
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn normal_worker_delivers_large_failure_and_cold_replays() {
-    check_worker(false, false).await;
-}
-#[tokio::test]
-#[ignore = "requires isolated published Server"]
-async fn cooperative_worker_delivers_large_failure_and_cold_replays() {
-    check_worker(false, true).await;
+    check_worker(false).await;
 }
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn local_worker_bounds_before_observation_and_cold_replays() {
-    check_worker(true, false).await;
+    check_worker(true).await;
 }
 
 #[tokio::test]

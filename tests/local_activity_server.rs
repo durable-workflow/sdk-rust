@@ -265,7 +265,7 @@ async fn published_server_terminal_cancel_drops_local_callback_without_applicati
     .await
     .unwrap();
     handle
-        .cancel(WorkflowCommandOptions::default())
+        .terminate(WorkflowCommandOptions::default())
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), run)
@@ -276,11 +276,11 @@ async fn published_server_terminal_cancel_drops_local_callback_without_applicati
     assert!(dropped.load(Ordering::SeqCst));
     assert!(matches!(
         handle.result(WorkflowResultOptions::default()).await,
-        Err(Error::WorkflowCancelled(_))
+        Err(Error::WorkflowTerminated(_))
     ));
     assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 0);
     println!(
-        "terminal cancellation stopped local callback without application heartbeats: {}",
+        "termination stopped local callback without application heartbeats: {}",
         handle.workflow_id
     );
 }

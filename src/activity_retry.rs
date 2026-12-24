@@ -2,6 +2,16 @@
 
 use serde_json::Value;
 
+/// The seconds between a failed attempt and the next one. The policy's last
+/// interval repeats.
+pub(crate) fn wait_after(policy: &Value, attempt: u64) -> u64 {
+    policy["backoff_seconds"]
+        .as_array()
+        .and_then(|waits| waits.get(attempt.checked_sub(1)? as usize).or(waits.last()))
+        .and_then(Value::as_u64)
+        .unwrap_or(0)
+}
+
 /// The configured attempt budget in an activity's retry snapshot.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]

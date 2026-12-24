@@ -64,12 +64,6 @@ pub(crate) fn is_worker_request(method: &reqwest::Method, path: &str) -> bool {
     }
 }
 
-fn advertised(response: &Value) -> bool {
-    let descriptor = &response["server_capabilities"][CAPABILITY];
-    descriptor["supported"].as_bool() == Some(true)
-        && descriptor["field"].as_str() == Some("registration_token")
-}
-
 fn valid_token(token: &str) -> bool {
     token.len() == 32
         && token
@@ -86,8 +80,7 @@ impl Client {
             .filter(|token| valid_token(token))
             .filter(|_| {
                 response["registered"] == true && response["worker_id"].as_str() == Some(worker_id)
-            })
-            .filter(|_| advertised(response));
+            });
         if let Ok(mut tokens) = self.lease_registration_tokens.lock() {
             match token {
                 Some(token) => {

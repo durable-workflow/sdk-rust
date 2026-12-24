@@ -61,12 +61,6 @@ async fn posting_a_signal_url_twice_records_one_signal() {
             let workflows = laravel::resolve::<DurableWorkflow>()
                 .await
                 .expect("resolved");
-            assert!(
-                workflows
-                    .signal_urls_supported()
-                    .await
-                    .expect("cluster info")
-            );
             let workflow = workflows
                 .start_with(WORKFLOW, (), StartOptions::new().queue(queue.clone()))
                 .await

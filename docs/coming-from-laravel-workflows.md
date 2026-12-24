@@ -25,7 +25,7 @@ Both kinds of workflow can live side by side while you move them over one at a t
 | `Wait::resume_url` | `DurableWorkflow::signal_url(id, run_id, name, value, expires)` and `signal_url::routes` | A signed link for one signal to one run. `GET` asks for confirmation, and `POST` sends the signal once. |
 | `webhook_url` | A route in your application that calls `DurableWorkflow::signal` or `update` | You choose the URL, its authentication and its validation. |
 | `Wait::timeout(5.days())` | `ctx.next_signal("approve").timeout(Duration::from_secs(5 * 86_400))` | Returns `None` when the deadline passes, as Laravel does. |
-| `workflow::cancel(run_id)` | `workflows.cancel(id, Some("reason"))` | Cooperative cancellation scopes are available too. |
+| `workflow::cancel(run_id)` | `workflows.cancel(id, Some("reason"))` | The workflow gets time to clean up. A cancellation scope cancels part of a workflow. |
 | `workflow::find(run_id)` / `RunInfo` | `client.describe_workflow(id)`, run history and Waterline | |
 | `OnboardUser { .. }.start().await` | `workflows.start("users.onboard", input).await` | Starts on the configured task queue with a generated ID, unless `StartOptions` say otherwise. |
 | `workflow::fake()` and `assert_started` | `DurableWorkflow::fake(&app)` and `assert_workflow_started` | See [Testing](#testing). |
@@ -90,8 +90,7 @@ let approve = workflows
 Register `durable_workflow_laravel::signal_url::routes` to serve it. A `GET` of the link shows a
 confirmation page and sends nothing, so mail scanners that open links don't approve anything. The
 page's button posts the link, which sends the signal. Every post of one link carries the same
-request ID, so the Server records the signal once. Signal URLs therefore need a Server that
-deduplicates request IDs (native Server 3.9.0 and later), and refuse to send otherwise. See the
+request ID, so the Server records the signal once. See the
 [crate README](../integrations/laravel/README.md#send-a-signal-from-a-link) for the details.
 
 ## What you gain

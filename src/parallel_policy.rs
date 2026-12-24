@@ -65,10 +65,6 @@ impl Policies {
         self.0 == 0
     }
 
-    pub(super) fn intersect(self, other: Self) -> Self {
-        Self(self.0 & other.0)
-    }
-
     pub(super) fn descriptor(self) -> Value {
         json!({
             "supported": true, "version": 1,
@@ -76,30 +72,6 @@ impl Policies {
                 .filter(|policy| self.contains(*policy)).map(ParallelFailurePolicy::as_str)
                 .collect::<Vec<_>>(),
         })
-    }
-
-    pub(super) fn read_descriptor(value: &Value) -> Result<Self> {
-        let invalid =
-            || Error::WorkerLoop("invalid parallel_group_policies version 1 descriptor".into());
-        if !value.as_object().is_some_and(|fields| fields.len() == 3)
-            || value["supported"] != true
-            || value["version"].as_u64() != Some(1)
-        {
-            return Err(invalid());
-        }
-        let names = value["policies"]
-            .as_array()
-            .filter(|names| !names.is_empty())
-            .ok_or_else(invalid)?;
-        let mut policies = Self::default();
-        for name in names {
-            let policy = ParallelFailurePolicy::parse(name).ok_or_else(invalid)?;
-            if policies.contains(policy) {
-                return Err(invalid());
-            }
-            policies.0 |= policy.bit();
-        }
-        Ok(policies)
     }
 }
 
@@ -274,6 +246,23 @@ impl Recorded {
             return Err(Error::ParallelGroupPolicyUnavailable(policy));
         }
         Ok(())
+    }
+
+    /// The recorded policy of a group that history knows. It applies instead of
+    /// the authored one, if both end the group at its first failure and differ
+    /// only in what happens to the other members.
+    pub(super) fn instead_of(
+        &self,
+        group: &str,
+        authored: Option<ParallelFailurePolicy>,
+    ) -> Option<Option<ParallelFailurePolicy>> {
+        let settles = |policy| policy == Some(ParallelFailurePolicy::Settle);
+        let recorded = *self.groups.get(group)?;
+        Some(if settles(recorded) == settles(authored) {
+            recorded
+        } else {
+            authored
+        })
     }
 
     pub(super) fn match_group(

@@ -11,7 +11,6 @@ use std::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Mode {
     Remote,
-    Cooperative,
     Local,
     Session,
 }
@@ -32,8 +31,7 @@ async fn check_identity(mode: Mode) {
         .worker_id(format!("{queue}-worker"))
         .poll_timeout(Duration::from_millis(10))
         .local_activities(mode == Mode::Local)
-        .worker_sessions(mode == Mode::Session)
-        .cooperative_cancellation(mode == Mode::Cooperative);
+        .worker_sessions(mode == Mode::Session);
     if mode == Mode::Session {
         worker = worker.capabilities(["identity:fixture"]);
     }
@@ -143,11 +141,6 @@ async fn check_identity(mode: Mode) {
 #[ignore = "requires isolated published Server"]
 async fn normal_activity_retry_preserves_logical_execution_and_workflow_identity() {
     check_identity(Mode::Remote).await;
-}
-#[tokio::test]
-#[ignore = "requires isolated published Server"]
-async fn cooperative_activity_retry_preserves_logical_execution_and_workflow_identity() {
-    check_identity(Mode::Cooperative).await;
 }
 #[tokio::test]
 #[ignore = "requires isolated published Server"]

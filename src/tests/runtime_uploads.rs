@@ -764,7 +764,14 @@ async fn runtime_upload_bounds_chunked_responses_and_does_not_follow_location() 
                     }
                 }
                 if discovery {
-                    write_mock_response(&mut stream, "200 OK", &policy().to_string());
+                    let mut reply = MockReply {
+                        stream: &mut stream,
+                        path: "/api/cluster/info",
+                        namespace: "default",
+                        body: "",
+                        tasks: &server_fields::Tasks::default(),
+                    };
+                    write_mock_response(&mut reply, "200 OK", &policy().to_string());
                 } else {
                     let response = if redirect {
                         format!("HTTP/1.1 307 Temporary Redirect\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")

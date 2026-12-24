@@ -8,7 +8,7 @@ use std::{
     time::Duration,
 };
 
-async fn check_received_snapshot(cooperative: bool) {
+async fn check_received_snapshot() {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1")
@@ -22,8 +22,7 @@ async fn check_received_snapshot(cooperative: bool) {
     let saved = infos.clone();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-worker"))
-        .poll_timeout(Duration::from_millis(10))
-        .cooperative_cancellation(cooperative);
+        .poll_timeout(Duration::from_millis(10));
     worker.register_activity("inspect",move |ctx,input| {
         let saved=saved.clone();
         async move {
@@ -123,15 +122,10 @@ async fn check_received_snapshot(cooperative: bool) {
     assert!(policy["snapshot_version"].is_number());
     assert_eq!(infos[1].1.policy(), Some(policy));
     assert_eq!(infos[2].1.policy(), Some(policy));
-    println!("published Server retry snapshots passed: cooperative={cooperative}, attempts=[3,1,1], default policy omitted/unknown, nonretryable stops before budget");
+    println!("published Server retry snapshots passed: attempts=[3,1,1], default policy omitted/unknown, nonretryable stops before budget");
 }
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn normal_worker_receives_bounded_default_and_early_stop_snapshots() {
-    check_received_snapshot(false).await;
-}
-#[tokio::test]
-#[ignore = "requires isolated published Server"]
-async fn cooperative_worker_receives_bounded_default_and_early_stop_snapshots() {
-    check_received_snapshot(true).await;
+    check_received_snapshot().await;
 }

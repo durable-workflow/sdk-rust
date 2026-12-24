@@ -6,11 +6,10 @@
 
 use crate::{
     cancellation_scope::{self, CancellationScopeHistory},
-    cancellation_scope_capability, json, Error, HistoryEvent, QueryContext,
-    QueryTaskExecutionFailure, Result, Value,
+    json, Error, HistoryEvent, QueryContext, QueryTaskExecutionFailure, Result, Value,
 };
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -18,18 +17,10 @@ use std::{
 /// What an update handler's context may request. A query's context has none.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct UpdateScopeRequests {
-    advertised: bool,
     commands: Arc<Mutex<Vec<Value>>>,
 }
 
 impl UpdateScopeRequests {
-    pub(crate) fn new(advertised: bool) -> Self {
-        Self {
-            advertised,
-            commands: Arc::default(),
-        }
-    }
-
     /// The handler's `request_scope_cancellation` commands, in call order.
     pub(crate) fn take(&self) -> Vec<Value> {
         self.commands
@@ -144,10 +135,7 @@ impl QueryContext {
     /// call returns [`Error::CancellationScopeRequested`].
     ///
     /// A query handler gets [`Error::InvalidCooperativeCancellation`]:
-    /// queries stay read-only. Without a Server that advertises
-    /// `cancellation_scopes` version 1 to this cooperative worker, the workflow
-    /// task fails with [`Error::CancellationScopeExecutionUnavailable`], whatever
-    /// the handler returns, and the Server retries it.
+    /// queries stay read-only.
     pub fn request_scope_cancellation(&self, scope_id: &str, reason: Option<&str>) -> Result<()> {
         self.request_scope(scope_id, reason, None)
     }
@@ -174,11 +162,6 @@ impl QueryContext {
                 "invalid_scope_cancellation_request: query handlers are read-only; only an update handler can request a scope's cancellation".into(),
             ));
         };
-        if !requests.advertised {
-            return Err(
-                self.record_scope_read_failure(Error::CancellationScopeExecutionUnavailable)
-            );
-        }
         let cleanup_timeout_seconds =
             cancellation_scope::request_arguments(reason, cleanup_timeout)?;
         let opened = CancellationScopeHistory::read(
@@ -195,7 +178,7 @@ impl QueryContext {
             )));
         }
         let mut command =
-            json!({"type": cancellation_scope_capability::REQUEST_COMMAND, "scope_id": scope_id});
+            json!({"type": cancellation_scope::REQUEST_COMMAND, "scope_id": scope_id});
         if let Some(reason) = reason {
             command["reason"] = json!(reason);
         }
@@ -211,35 +194,27 @@ impl QueryContext {
     }
 }
 
-/// Sequences of `ScopeCancellationRequested` steps an update handler made:
-/// each shares its workflow task with an `UpdateApplied` or
-/// `UpdateCompleted` event. Workflow code never authors them, so replay
-/// leaves them out of its recorded commands.
+/// Sequences of `ScopeCancellationRequested` steps an update handler made: the
+/// answer to its update follows in the same workflow task. Workflow code never
+/// authors them, so replay leaves them out of its recorded commands.
 pub(crate) fn update_request_sequences(events: &[HistoryEvent]) -> BTreeSet<u64> {
-    let task = |event: &HistoryEvent| {
-        event
-            .raw
-            .get("workflow_task_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-            .map(str::to_owned)
-    };
-    let update_tasks: BTreeSet<String> = events
-        .iter()
-        .filter(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "UpdateApplied" | "UpdateCompleted"
-            )
-        })
-        .filter_map(task)
-        .collect();
-    events
-        .iter()
-        .filter(|event| event.event_type == "ScopeCancellationRequested")
-        .filter(|event| task(event).is_some_and(|id| update_tasks.contains(&id)))
-        .filter_map(|event| event.payload["sequence"].as_u64())
-        .collect()
+    let mut requested: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
+    let mut sequences = BTreeSet::new();
+    for event in events {
+        let task = event.raw.get("workflow_task_id").and_then(Value::as_str);
+        let Some(task) = task.filter(|id| !id.is_empty()) else {
+            continue;
+        };
+        match event.event_type.as_str() {
+            "ScopeCancellationRequested" => requested
+                .entry(task)
+                .or_default()
+                .extend(event.payload["sequence"].as_u64()),
+            "UpdateCompleted" => sequences.extend(requested.remove(task).unwrap_or_default()),
+            _ => {}
+        }
+    }
+    sequences
 }
 
 #[cfg(test)]
@@ -304,21 +279,8 @@ mod tests {
     }
 
     #[test]
-    fn an_update_needs_a_server_that_advertises_scopes() {
-        let requests = UpdateScopeRequests::new(false);
-        let ctx = context(scoped(), Some(requests.clone()));
-        ctx.request_scope_cancellation("scope-a", None).unwrap_err();
-        // The worker fails the task with it, whatever the handler returns.
-        assert!(matches!(
-            take_scope_read_failure(&ctx.scope_read_failure),
-            Some(Error::CancellationScopeExecutionUnavailable)
-        ));
-        assert!(requests.take().is_empty());
-    }
-
-    #[test]
     fn an_update_cancels_only_a_scope_this_run_opened() {
-        let requests = UpdateScopeRequests::new(true);
+        let requests = UpdateScopeRequests::default();
         let ctx = context(scoped(), Some(requests.clone()));
         let error = ctx
             .request_scope_cancellation("scope-elsewhere", None)
@@ -386,7 +348,7 @@ mod tests {
         // sdk-rust#595: an event without its namespace is not canonical.
         let mut unreadable = scoped();
         unreadable[2].raw.remove("namespace");
-        let ctx = context(unreadable, Some(UpdateScopeRequests::new(true)));
+        let ctx = context(unreadable, Some(UpdateScopeRequests::default()));
         assert_eq!(ctx.cancellation_scope_id(), None);
         let failure = take_scope_read_failure(&ctx.scope_read_failure)
             .expect("the reader error is kept for the worker");

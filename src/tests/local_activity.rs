@@ -46,9 +46,14 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             return Some(("200 OK", json!({"renewed":true}).to_string()));
         }
         let request: Value = serde_json::from_str(body).unwrap();
+        // The cancellation arrives while the first local activity runs.
+        let cancellation = (path.starts_with("/cancelled/") && number > 1).then(|| {
+            json!({"request_id":"request-one", "requested_at":"2098-12-31T23:59:00Z",
+                "cleanup_deadline_at":"2099-01-01T00:00:00Z", "history_refresh_page_token":"page"})
+        });
         return Some((
             "200 OK",
-            json!({"task_id":"local-task", "lease_owner":request["lease_owner"],
+            json!({"cancellation_request":cancellation, "task_id":"local-task", "lease_owner":request["lease_owner"],
             "workflow_task_attempt":request["workflow_task_attempt"], "renewed":true,
             "reason":null,"task_status":"leased","run_status":"running",
             "lease_expires_at":"2099-01-01T00:00:00Z"})
@@ -582,21 +587,8 @@ async fn disabled_local_execution_refuses_before_callback_or_lease_request() {
 }
 
 #[tokio::test]
-async fn inline_local_registration_cannot_claim_cooperative_supervision() {
-    let (server, worker, _) = setup("cooperative-inline");
-    let worker = worker.cooperative_cancellation(true);
-    assert!(matches!(
-        worker.register().await,
-        Err(Error::CooperativeCancellationUnavailable(_))
-    ));
-    assert!(server.captured_paths().is_empty());
-}
-
-#[tokio::test]
-async fn local_registration_requires_acknowledged_capability_and_actual_worker() {
+async fn local_registration_belongs_to_one_worker_id() {
     let (server, worker, _) = setup("registration");
-    assert!(worker.run_once().await.is_err());
-    assert!(server.captured_paths().is_empty());
     worker.register().await.unwrap();
     let request = server.request_body("/registration/api/worker/register");
     assert_eq!(
@@ -608,26 +600,15 @@ async fn local_registration_requires_acknowledged_capability_and_actual_worker()
         .unwrap()
         .iter()
         .any(|capability| capability == "local_activities"));
-    assert!(worker.local_registration_confirmed.load(Ordering::SeqCst));
+    assert!(worker.registered.load(Ordering::SeqCst));
     let changed = worker.clone().worker_id("another-worker");
-    assert!(!changed.local_registration_confirmed.load(Ordering::SeqCst));
-    assert!(worker.local_registration_confirmed.load(Ordering::SeqCst));
-
-    let (server, worker, _) = setup("bad-registration");
-    assert!(
-        matches!(worker.register().await, Err(Error::WorkerLoop(message)) if message.starts_with("local_activity_registration_unconfirmed:"))
-    );
-    assert!(!worker.local_registration_confirmed.load(Ordering::SeqCst));
-    assert_eq!(
-        server.request_count("/bad-registration/api/worker/registrations/local-worker"),
-        1
-    );
+    assert!(!changed.registered.load(Ordering::SeqCst));
+    assert!(worker.registered.load(Ordering::SeqCst));
 }
 
-/// .github#525: the first task past a marked wait keeps its confirmation
-/// while it resolves inline local work on the same claim.
+/// A condition that became true, then local work: one completion carries both.
 #[tokio::test]
-async fn marked_wait_confirmation_survives_inline_local_work() {
+async fn local_work_follows_a_condition_in_the_same_task() {
     let (_server, mut worker, mut task) = setup("clock");
     worker.register_workflow("local.workflow", |ctx, _| async move {
         let reads = ctx.clone();
@@ -639,35 +620,175 @@ async fn marked_wait_confirmation_survives_inline_local_work() {
         ctx.local_activity("echo", json!(["after"])).await
     });
     worker.register_activity("echo", |_ctx, args| async move { Ok(args) });
-    worker.ordered_condition_claim = condition_input_order::read_claim(
-        &json!({"condition_wait_resolution_clock_authoring":true}),
-    )
-    .unwrap();
-    let mut opened = history_event(
-        "ConditionWaitOpened",
-        json!({"sequence":1,"condition_wait_id":"wait-0",
-            "condition_wait_occurrence_id":"rust:condition-wait:0","condition_key":"ready",
-            "condition_definition_fingerprint":"sha256:ready",
-            "condition_wait_resolution_clock_policy":"task_start_v1"}),
-    );
-    opened.raw.insert("sequence".into(), json!(1));
-    opened
-        .raw
-        .insert("workflow_task_id".into(), json!("earlier-task"));
-    let mut signal = history_event(
-        "SignalReceived",
-        json!({"signal_name":"ready","arguments":fixture_envelope(json!([]))}),
-    );
-    signal.raw.insert("sequence".into(), json!(2));
-    task.history_events = vec![opened, signal];
+    task.history_events = vec![
+        history_event(
+            "ConditionWaitOpened",
+            json!({"sequence":1,"condition_wait_id":"wait-0","condition_key":"ready",
+                "condition_definition_fingerprint":"sha256:ready"}),
+        ),
+        history_event(
+            "SignalReceived",
+            json!({"signal_id":"signal-0","signal_name":"ready",
+                "arguments":fixture_envelope(json!([]))}),
+        ),
+        history_event(
+            "SignalApplied",
+            json!({"signal_id":"signal-0","signal_name":"ready"}),
+        ),
+    ];
     let decision = worker
         .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
+    let kinds: Vec<_> = decision
+        .commands
+        .iter()
+        .map(|command| &command["type"])
+        .collect();
     assert_eq!(
-        decision.condition_resolution_confirmation.as_deref(),
-        Some("wait-0")
+        kinds,
+        [
+            "resolve_condition_wait",
+            "record_local_activity",
+            "complete_workflow"
+        ]
     );
+}
+
+fn heartbeats(server: &MockWorkerServer) -> usize {
+    let paths = server.captured_paths();
+    paths
+        .iter()
+        .filter(|path| path.ends_with("/heartbeat"))
+        .count()
+}
+
+#[tokio::test]
+async fn a_running_local_activity_renews_its_claim_once_a_second() {
+    let (server, mut worker, task) = setup("slow");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        ctx.local_activity("slow", json!([])).await
+    });
+    worker.register_activity("slow", |_, _| async {
+        tokio::time::sleep(Duration::from_millis(3300)).await;
+        Ok(json!("done"))
+    });
+    let decision = worker
+        .execute_workflow_with_local_activities(task, None)
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(decision.commands[0]["type"], "record_local_activity");
+    // One before it starts, one a second, and one before its outcome counts.
+    assert_eq!(heartbeats(&server), 5);
+}
+
+#[tokio::test]
+async fn a_refused_renewal_ends_the_local_activity_and_is_not_repeated() {
+    let (server, mut worker, task) = setup("closed");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        ctx.local_activity("slow", json!([])).await
+    });
+    worker.register_activity("slow", |_, _| async {
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        Ok(json!("done"))
+    });
+    let started = Instant::now();
+    assert!(worker
+        .execute_workflow_with_local_activities(task, None)
+        .await
+        .unwrap()
+        .is_none());
+    assert!(started.elapsed() < Duration::from_secs(2));
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(heartbeats(&server), 2);
+    let paths = server.captured_paths();
+    let ended = |path: &String| path.ends_with("/complete") || path.ends_with("/fail");
+    assert!(!paths.iter().any(ended), "{paths:?}");
+}
+
+/// What a turn records when the cancellation arrives while `first` runs, and how
+/// often each activity ran.
+async fn turn_cancelled_during(
+    first: &'static str,
+    drop_cancelled: bool,
+) -> (crate::local_activity::WorkflowTurn, usize, usize) {
+    let (_server, worker, task) = setup("cancelled");
+    let mut worker = worker.drop_cancelled_activities(drop_cancelled);
+    let (firsts, seconds) = (Arc::new(AtomicUsize::new(0)), Arc::new(AtomicUsize::new(0)));
+    worker.register_workflow("local.workflow", move |ctx, _| async move {
+        let options = LocalActivityOptions::new().retry_policy(ActivityRetryPolicy::new(
+            if first == "retried" { 3 } else { 1 },
+        ));
+        let result = ctx
+            .local_activity_with_options(first, options, json!([]))
+            .await;
+        if result.as_ref().is_err_and(|error| error.is_cancellation()) {
+            return result;
+        }
+        ctx.local_activity("second", json!([])).await
+    });
+    let count = Arc::clone(&firsts);
+    worker.register_activity(first, move |ctx, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            if matches!(first, "heeds" | "ignores") {
+                while ctx.heartbeat(json!({})).await.is_ok() {
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
+            }
+            match first {
+                "heeds" => ctx.heartbeat(json!({})).await.map(|_| json!(null)),
+                "fails" | "retried" => Err(Error::WorkerLoop("no".into())),
+                "sleeps" => std::future::pending().await,
+                _ => Ok(json!("done")),
+            }
+        }
+    });
+    let count = Arc::clone(&seconds);
+    worker.register_activity("second", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!("done")) }
+    });
+    let turn = worker
+        .execute_workflow_turn(task, None, None)
+        .await
+        .unwrap();
+    let ran = |count: &AtomicUsize| count.load(Ordering::SeqCst);
+    (turn, ran(&firsts), ran(&seconds))
+}
+
+#[tokio::test]
+async fn an_outcome_is_kept_when_the_cancellation_arrives_during_a_local_activity() {
+    for (first, outcome) in [
+        ("ends", "completed"),
+        ("fails", "failed"),
+        ("ignores", "completed"),
+    ] {
+        let (turn, ran, second) = turn_cancelled_during(first, false).await;
+        let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
+            panic!("{first}: the outcome was dropped");
+        };
+        assert_eq!(decision.commands.len(), 1, "{first}");
+        assert_eq!(decision.commands[0]["type"], "record_local_activity");
+        assert_eq!(decision.commands[0]["outcome"], outcome, "{first}");
+        assert_eq!((ran, second), (1, 0), "{first}");
+    }
+}
+
+#[tokio::test]
+async fn a_local_activity_that_stops_for_the_cancellation_records_nothing() {
+    for (first, drop_cancelled) in [("heeds", false), ("retried", false), ("sleeps", true)] {
+        let (turn, ran, second) = turn_cancelled_during(first, drop_cancelled).await;
+        assert!(
+            matches!(
+                &turn,
+                crate::local_activity::WorkflowTurn::CancellationRequested(request)
+                    if request.request_id == "request-one"
+            ),
+            "{first}"
+        );
+        assert_eq!((ran, second), (1, 0), "{first}");
+    }
 }

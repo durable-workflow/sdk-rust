@@ -7,9 +7,7 @@ async fn main() -> durable_workflow::Result<()> {
     let queue = env::var("DURABLE_WORKFLOW_TASK_QUEUE").expect("isolated task queue");
     let token = env::var("DURABLE_WORKFLOW_WORKER_TOKEN").expect("worker token");
     let client = Client::builder(runtime).token(Some(token)).build()?;
-    let mut worker = Worker::new(client, queue)
-        .worker_id("positional-acceptance-rust")
-        .poll_timeout(Duration::from_secs(1));
+    let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_secs(1));
 
     worker.register_typed_activity_args(
         "positional.rust-charge",

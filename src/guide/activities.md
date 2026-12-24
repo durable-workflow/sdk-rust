@@ -52,11 +52,15 @@ argument that is a list, write `(vec![12_u64, 34],)`.
 
 ## Retries and their delays
 
-Without a retry policy, an activity gets one attempt. `max_attempts` counts the first one:
+Without a retry policy, a failed activity runs again without a limit, after 1, 2, 4, 8, 16, 32
+and 64 seconds, and then every 100 seconds. The worker's log names the error, the attempt and
+the time to the next one. A step that must not run twice needs a policy with one attempt:
 
 ```rust
 use durable_workflow::ActivityRetryPolicy;
 use std::time::Duration;
+
+let once = ActivityRetryPolicy::new(1);
 
 // 9 attempts, with 1, 2, 4, 8, 16, 32, 60 and 60 seconds between them.
 let policy = ActivityRetryPolicy::new(9).exponential_backoff(
@@ -64,11 +68,18 @@ let policy = ActivityRetryPolicy::new(9).exponential_backoff(
     2,
     Some(Duration::from_secs(60)),
 );
-# let _ = policy;
+
+// No limit, with 5 seconds between the attempts.
+let steady = ActivityRetryPolicy::unlimited().backoff_intervals([Duration::from_secs(5)]);
+# let _ = (once, policy, steady);
 ```
 
-You can change the policy and the timeouts while runs are open. The change applies to
-activities that start afterwards.
+The number counts the first attempt. What a policy doesn't name is as without a policy. A
+[local activity](crate::WorkflowContext::local_activity) runs inside the workflow's task and
+has one attempt, unless its policy names a number.
+
+You can change these options while runs are open. The change applies to activities that start
+afterwards.
 
 Inside the activity, [`ctx.retry_info()`](crate::ActivityContext::retry_info) tells which
 attempt it is, and `is_last_configured_attempt()` whether another one can follow. It returns
@@ -104,11 +115,19 @@ progress before a crash can be missing, so an item may be processed twice. The
 [batch example](https://github.com/durable-workflow/sdk-rust/blob/main/examples/CHECKPOINTED_BATCH.md)
 shows how to deal with that.
 
+If the workflow was cancelled, `heartbeat` returns an error. Clean up and return, or pass the
+error on with `?`. An activity without heartbeats runs to its end, and its result is dropped.
+[`Worker::drop_cancelled_activities(true)`](crate::Worker::drop_cancelled_activities) stops it
+at its next `.await` instead.
+
+After a timeout, `heartbeat` returns an error too. The worker then stops the activity at its
+next `.await`, because the next attempt may already run. Only `Drop` implementations still run.
+
 ## Code that blocks
 
 Activities run on Tokio. Run blocking code and long calculations with
 `tokio::task::spawn_blocking`. Otherwise they also stop the worker's other tasks, and
-the worker can't stop an activity that was cancelled or timed out.
+the worker can't stop an activity that timed out.
 
 While an activity runs, the worker renews its lease. You don't need heartbeats for
 that. If the Server can't be reached, the activity goes on until its last confirmed

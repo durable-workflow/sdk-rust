@@ -102,28 +102,23 @@ async fn natives_refusal_is_typed_and_starts_nothing() {
     assert_eq!(refusal.status.as_u16(), 422);
     assert!(refusal.message.contains(&empty), "{refusal:?}");
 
-    // A live worker without cooperative cancellation doesn't advertise it.
-    let plain = queue("plain");
-    let mut worker = Worker::new(client.clone(), &plain).poll_timeout(Duration::from_millis(10));
-    worker.register_workflow(ROOT, |_ctx, _| async move { Ok(Value::Null) });
-    worker.register().await.unwrap();
     let error = client
         .signal_with_start(
             ROOT,
-            &plain,
-            &format!("{plain}-intake"),
+            &empty,
+            &format!("{empty}-intake"),
             "go",
             (),
             (),
             SignalWithStartOptions::new().start(options.clone()),
         )
         .await
-        .expect_err("the worker doesn't advertise timeout cleanup");
+        .expect_err("no worker advertises timeout cleanup");
     assert!(
-        matches!(&error, Error::TimeoutCleanupNotSupported(refusal) if refusal.task_queue == plain),
+        matches!(&error, Error::TimeoutCleanupNotSupported(refusal) if refusal.task_queue == empty),
         "{error:?}"
     );
-    for workflow_id in [format!("{empty}-root"), format!("{plain}-intake")] {
+    for workflow_id in [format!("{empty}-root"), format!("{empty}-intake")] {
         let missing = client.describe_workflow(&workflow_id).await.unwrap_err();
         assert!(
             matches!(&missing, Error::Http { status, .. } if status.as_u16() == 404),
@@ -136,8 +131,8 @@ async fn natives_refusal_is_typed_and_starts_nothing() {
     client
         .start_workflow_with_options(
             ROOT,
-            &plain,
-            &format!("{plain}-plain"),
+            &empty,
+            &format!("{empty}-plain"),
             WorkflowStartOptions::new().execution_timeout_seconds(60),
             (),
         )
@@ -152,9 +147,7 @@ async fn root_signal_with_start_and_child_runs_clean_up_before_timing_out() {
     let client = client();
     let queue = queue("capable");
     let compensations = Arc::new(AtomicUsize::new(0));
-    let mut worker = Worker::new(client.clone(), &queue)
-        .cooperative_cancellation(true)
-        .poll_timeout(Duration::from_millis(10));
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(10));
     worker.register_workflow(ROOT, |ctx, _| wait_then_clean_up(ctx));
     let child_queue = queue.clone();
     worker.register_workflow(PARENT, move |ctx, input| {

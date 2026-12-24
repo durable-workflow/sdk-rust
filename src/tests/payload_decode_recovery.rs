@@ -28,6 +28,11 @@ fn case(id: &str) -> Value {
         .clone()
 }
 
+/// Where a workflow first sees the message: the Server applies it before it
+/// hands out the task, and the update arrived while the timer ran.
+const SIGNAL_APPLIED: u64 = 6;
+const TIMER_FIRED: u64 = 11;
+
 fn frame(payload: &Value) -> Value {
     json!({"codec": payload["codec"], "blob": payload["blob"]})
 }
@@ -114,13 +119,7 @@ fn task(case: &Value, checkpoint: u64) -> WorkflowTask {
             adapted
         })
         .collect();
-    let mut task = workflow_task(WORKFLOW, history, DEFAULT_CODEC);
-    if case["id"] == "signal_input" && checkpoint == case["fault_checkpoint_sequence"] {
-        task.workflow_signal_id = Some("recorded".into());
-        task.signal_name = Some(SIGNAL.into());
-        task.signal_arguments = signal_arguments;
-    }
-    task
+    workflow_task(WORKFLOW, history, DEFAULT_CODEC)
 }
 
 fn worker() -> Worker {
@@ -196,7 +195,7 @@ fn shared_activity_result_fault_and_compatible_replay() {
 #[test]
 fn shared_signal_input_fault_and_compatible_replay() {
     let case = case("signal_input");
-    let original = task(&case, case["fault_checkpoint_sequence"].as_u64().unwrap());
+    let original = task(&case, SIGNAL_APPLIED);
     let mut incompatible = worker();
     incompatible.register_workflow(WORKFLOW, |context, _| async move {
         let value = context.wait_signal_as::<(i64,)>(SIGNAL).await;
@@ -229,10 +228,7 @@ fn codec_corpus_distinguishes_binding_refusal_from_a_truncated_frame() {
     let arguments = encode_typed_envelope(&AvroValue::Array(vec![decoded]), DEFAULT_CODEC).unwrap();
     let truncated = json!({"codec": DEFAULT_CODEC, "blob": evidence["truncated_frame_base64"]});
     let template = case("signal_input");
-    let original = task(
-        &template,
-        template["fault_checkpoint_sequence"].as_u64().unwrap(),
-    );
+    let original = task(&template, SIGNAL_APPLIED);
     let mut worker = worker();
     worker.register_workflow(WORKFLOW, |context, _| async move {
         context
@@ -246,7 +242,6 @@ fn codec_corpus_distinguishes_binding_refusal_from_a_truncated_frame() {
         (truncated, &evidence["truncated_frame_codec_error"]),
     ] {
         let mut delivery = original.clone();
-        delivery.signal_arguments = Some(envelope.clone());
         delivery
             .history_events
             .iter_mut()
@@ -276,9 +271,10 @@ fn serde_range_and_length_errors_are_not_kind_mismatches() {
 #[test]
 fn shared_committed_update_input_fault_and_compatible_replay() {
     let case = case("update_input");
-    let original = task(&case, case["fault_checkpoint_sequence"].as_u64().unwrap());
+    let original = task(&case, TIMER_FIRED);
     let mut incompatible = worker();
     incompatible.register_workflow(WORKFLOW, |context, _| async move {
+        context.sleep(Duration::from_secs(1)).await?;
         let value = context.updates_as::<(BTreeMap<String, BTreeMap<String, i64>>,)>(UPDATE);
         assert!(matches!(value, Err(Error::UpdateReplayFault { .. })));
         Ok(json!("caught"))
@@ -287,9 +283,9 @@ fn shared_committed_update_input_fault_and_compatible_replay() {
 
     let mut compatible = worker();
     compatible.register_workflow(WORKFLOW, |context, _| async move {
+        context.sleep(Duration::from_secs(1)).await?;
         let updates = context.updates_as::<(BTreeMap<String, i64>,)>(UPDATE)?;
         assert_eq!(updates.len(), 1, "the committed update is read once");
-        context.sleep(Duration::from_secs(1)).await?;
         Ok(json!(updates[0].0["Value"]))
     });
     assert_repaired(&compatible, &case, &original);

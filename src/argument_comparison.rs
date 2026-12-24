@@ -317,10 +317,6 @@ fn differences(
     path: String,
     found: &mut Vec<Difference>,
 ) {
-    // Older Rust SDKs could record a JSON number as Serde's private map.
-    if let Some(number) = crate::avro_json_numbers::recorded_number(recorded) {
-        return differences(&number, current, path, found);
-    }
     let same = match (recorded, current) {
         (AvroValue::Map(left), AvroValue::Map(right)) => {
             for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {

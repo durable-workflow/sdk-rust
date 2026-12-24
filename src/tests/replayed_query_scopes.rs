@@ -79,9 +79,7 @@ struct Progress {
 
 /// A cooperative worker the Server confirmed with `cancellation_scopes` v1.
 fn advertised(mut worker: Worker) -> Worker {
-    worker.cooperative_registration_confirmed = Arc::new(AtomicBool::new(true));
-    *worker.cancellation_scopes.lock().unwrap() =
-        Some(cancellation_scope_capability::ScopeCapability::native_v1());
+    worker.registered = Arc::new(AtomicBool::new(true));
     worker
 }
 
@@ -90,7 +88,7 @@ fn worker_in(namespace: &str) -> Worker {
         .namespace(namespace)
         .build()
         .unwrap();
-    let mut worker = Worker::new(client, "queue").cooperative_cancellation(true);
+    let mut worker = Worker::new(client, "queue");
     worker.register_replayed_workflow(
         WORKFLOW,
         Progress::default,
@@ -207,29 +205,6 @@ async fn replayed_query_reads_a_run_whose_scope_closed() {
 }
 
 #[tokio::test]
-async fn replayed_query_without_the_scope_capability_stays_unavailable() {
-    // A worker the Server did not confirm with cancellation scopes cannot
-    // run the scope body, for a query as for a workflow task.
-    let worker = worker_in("sdk-root-scopes");
-    let failure = worker
-        .execute_query_task(query("progress", open_history()))
-        .await
-        .expect_err("no scope capability");
-    assert_eq!(failure.reason, "query_workflow_state_unavailable");
-    assert!(
-        failure
-            .message
-            .contains("cancellation_scope_execution_not_supported"),
-        "{}",
-        failure.message
-    );
-    assert!(matches!(
-        worker.execute_workflow_task_decision(workflow_task(open_history())),
-        Err(Error::CancellationScopeExecutionUnavailable)
-    ));
-}
-
-#[tokio::test]
 async fn query_history_without_namespaces_takes_the_workers_namespace() {
     // Native before Server #1920 sends query history without per-event
     // namespaces. The task was claimed in the worker's namespace.
@@ -288,7 +263,7 @@ fn update_task(mut history: Vec<Value>) -> WorkflowTask {
     history.push(json!({
         "id": "01m47mzw00000000000000update",
         "sequence": 6,
-        "event_type": "UpdateAccepted",
+        "event_type": "UpdateApplied",
         "namespace": "sdk-root-scopes",
         "payload": {
             "update_id": "update-one",
@@ -297,10 +272,7 @@ fn update_task(mut history: Vec<Value>) -> WorkflowTask {
         },
         "recorded_at": "2026-10-04T00:00:01.123456Z",
     }));
-    let mut task = workflow_task(history);
-    task.workflow_update_id = Some("update-one".into());
-    task.update_name = Some("waiting_in".into());
-    task
+    workflow_task(history)
 }
 
 #[test]

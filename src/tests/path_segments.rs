@@ -70,13 +70,6 @@ const ROUTES: &[(&str, &str, bool, Option<&str>)] = &[
     ("activities", "/runs/{r}/activities", true, None),
     ("history", "/runs/{r}/history", true, None),
     ("export", "/runs/{r}/history/export", true, None),
-    ("cooperative", "/request-cancellation", false, None),
-    (
-        "cooperative-run",
-        "/runs/{r}/request-cancellation",
-        true,
-        None,
-    ),
 ];
 
 async fn exercise(client: &Client, route: &str, w: &str, r: &str, n: &str) -> Result<()> {
@@ -159,14 +152,6 @@ async fn exercise(client: &Client, route: &str, w: &str, r: &str, n: &str) -> Re
             .await
             .map(|_| ()),
         "export" => client.export_workflow_history(w, r).await.map(|_| ()),
-        "cooperative" => client
-            .request_workflow_cancellation(w, Default::default())
-            .await
-            .map(|_| ()),
-        "cooperative-run" => client
-            .request_workflow_run_cancellation(w, r, Default::default())
-            .await
-            .map(|_| ()),
         _ => unreachable!("unknown route"),
     }
 }

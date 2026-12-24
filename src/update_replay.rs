@@ -1,7 +1,8 @@
 use crate::{
-    decode_task_avro_arguments, durable_event_sequence, history_signal_events, json, replay_clock,
-    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result, UpdateHandler, Value,
-    WorkflowTask,
+    applied_messages, decode_task_avro_arguments, decode_update_event_arguments,
+    durable_event_sequence, history_signal_events, json, recorded_history_sequence, replay_clock,
+    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result, SignalArguments,
+    UpdateHandler, Value, WorkflowTask,
 };
 use futures_util::task::noop_waker_ref;
 use std::{
@@ -12,56 +13,90 @@ use std::{
 
 pub(super) const ARGUMENT_DECODE_FAILED: &str = "update_argument_decode_failed";
 
-pub(super) fn claimed_id(task: &WorkflowTask) -> Option<&str> {
-    task.workflow_update_id
-        .as_deref()
-        .filter(|id| !id.is_empty())
-}
-
 pub(super) fn event_id(event: &HistoryEvent) -> Option<&str> {
     event.payload["update_id"]
         .as_str()
         .filter(|id| !id.is_empty())
 }
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum SettledArguments {
     Succeeded,
     DecodeRefused,
     ProtectedFailure,
+    /// No worker has answered the update yet.
+    Unanswered,
 }
 
 pub(super) fn settled_arguments(events: &[HistoryEvent]) -> HashMap<String, SettledArguments> {
-    events
-        .iter()
-        .filter(|event| event.event_type == "UpdateCompleted")
-        .filter_map(|event| {
-            let id = event_id(event)?;
-            let exception_type = &event.payload["exception_type"];
-            let disposition = if event.payload["failure_id"].is_null() {
-                SettledArguments::Succeeded
-            } else if exception_type == ARGUMENT_DECODE_FAILED {
-                SettledArguments::DecodeRefused
-            } else if exception_type.is_null()
-                && event.payload["exception_class"] == "ProtectedUpdateFailed"
-            {
-                SettledArguments::ProtectedFailure
-            } else {
-                return None;
-            };
-            Some((id.to_owned(), disposition))
-        })
-        .collect()
+    let mut settled = HashMap::new();
+    for event in events {
+        let Some(id) = event_id(event) else { continue };
+        match event.event_type.as_str() {
+            "UpdateAccepted" | "UpdateApplied" => {
+                settled
+                    .entry(id.to_owned())
+                    .or_insert(SettledArguments::Unanswered);
+            }
+            "UpdateCompleted" => {
+                match answered_arguments(&event.payload) {
+                    Some(arguments) => settled.insert(id.to_owned(), arguments),
+                    None => settled.remove(id),
+                };
+            }
+            _ => {}
+        }
+    }
+    settled
+}
+
+fn answered_arguments(answer: &Value) -> Option<SettledArguments> {
+    let exception_type = &answer["exception_type"];
+    if answer["failure_id"].is_null() {
+        Some(SettledArguments::Succeeded)
+    } else if exception_type == ARGUMENT_DECODE_FAILED {
+        Some(SettledArguments::DecodeRefused)
+    } else if exception_type.is_null() && answer["exception_class"] == "ProtectedUpdateFailed" {
+        Some(SettledArguments::ProtectedFailure)
+    } else {
+        None
+    }
 }
 
 pub(super) fn accepted_argument_disposition(
     event: &HistoryEvent,
     settled: &HashMap<String, SettledArguments>,
 ) -> Option<SettledArguments> {
-    if event.event_type == "UpdateAccepted" {
+    if matches!(
+        event.event_type.as_str(),
+        "UpdateAccepted" | "UpdateApplied"
+    ) {
         return event_id(event).and_then(|id| settled.get(id).copied());
     }
     None
+}
+
+/// The arguments that the workflow sees of an update, or `None` if the update
+/// was refused, or this task refuses it.
+pub(super) fn visible_arguments(
+    event: &HistoryEvent,
+    codec: &str,
+    settled: &HashMap<String, SettledArguments>,
+) -> Result<Option<SignalArguments>> {
+    let disposition = accepted_argument_disposition(event, settled);
+    if event.payload.get("arguments").is_none()
+        || disposition == Some(SettledArguments::DecodeRefused)
+    {
+        return Ok(None);
+    }
+    match decode_update_event_arguments(event, codec) {
+        Ok(values) => Ok(Some(SignalArguments {
+            values,
+            history_sequence: recorded_history_sequence(event),
+        })),
+        Err(_) if disposition == Some(SettledArguments::Unanswered) => Ok(None),
+        Err(error) => Err(payload_error(event, error)),
+    }
 }
 
 pub(super) fn require_committed_payload(
@@ -81,11 +116,8 @@ pub(super) fn require_committed_payload(
     Ok(())
 }
 
-pub(super) fn payload_error(claimed: Option<&str>, event: &HistoryEvent, error: Error) -> Error {
+pub(super) fn payload_error(event: &HistoryEvent, error: Error) -> Error {
     match event.event_type.as_str() {
-        "UpdateAccepted" if claimed.is_some_and(|id| event_id(event) == Some(id)) => {
-            Error::UpdateArgumentDecode
-        }
         "UpdateAccepted" | "UpdateApplied" | "UpdateCompleted" => replay_fault(event),
         _ => error,
     }
@@ -124,15 +156,28 @@ pub(super) fn task_failure(sequence: Option<u64>) -> Value {
     failure
 }
 
+/// What the handler of an update sees. `history` ends with the update's own
+/// `UpdateApplied`, which the handler doesn't see: it answers that update now.
 pub(super) fn context(
     task: &WorkflowTask,
     history: &[HistoryEvent],
     update_id: &str,
 ) -> Result<QueryContext> {
+    let before = &history[..history.len().saturating_sub(1)];
     let workflow_input_avro_value =
         decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
     let workflow_input = workflow_input_avro_value.clone().into_json()?;
-    let signal_events = history_signal_events(history, None, &task.payload_codec)?;
+    let unapplied = applied_messages::unapplied(history);
+    let applied: Vec<HistoryEvent> = history
+        .iter()
+        .filter(|event| {
+            event.payload["signal_id"]
+                .as_str()
+                .is_none_or(|id| !unapplied.contains(id))
+        })
+        .cloned()
+        .collect();
+    let signal_events = history_signal_events(&applied, None, &task.payload_codec)?;
     Ok(QueryContext {
         workflow_id: task.workflow_id.clone(),
         run_id: task.run_id.clone(),
@@ -141,7 +186,7 @@ pub(super) fn context(
         workflow_input,
         workflow_input_avro_value,
         replay_time: replay_clock::update_time(history, update_id),
-        history_events: Arc::new(history.to_vec()),
+        history_events: Arc::new(before.to_vec()),
         signal_events: Arc::new(signal_events),
         update_scopes: None,
         scope_read_failure: Arc::default(),

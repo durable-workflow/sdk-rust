@@ -330,6 +330,8 @@ fn transient_classification_matches_the_shared_definition() {
             r#"{"reason":"server_error","message":"Database runtime credential authentication is enabled but unavailable."}"#,
         ),
         http(503, r#"{"reason":"server_error"}"#),
+        // A reason that this SDK doesn't know.
+        http(503, r#"{"reason":"local_activity_codec_unavailable"}"#),
         Error::Timeout,
     ] {
         assert!(worker_error_is_transient(&transient), "{transient:?}");
@@ -342,7 +344,6 @@ fn transient_classification_matches_the_shared_definition() {
         http(429, r#"{"reason":"rate_limited"}"#),
         http(500, r#"{"reason":"internal_error"}"#),
         http(500, r#"{"reason":"server_error","retryable":false}"#),
-        http(503, r#"{"reason":"draining"}"#),
         http(501, ""),
         http(400, r#"{"retryable":true}"#),
         http(404, ""),
@@ -372,6 +373,7 @@ fn outage_backoff_uses_full_jitter_up_to_four_seconds() {
 }
 
 const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
+const RENEW: &str = "/api/worker/activity-tasks/retry-task/renew-lease";
 const COMPLETE: &str = "/api/worker/activity-tasks/retry-task/complete";
 
 fn stamp(after: Duration) -> String {
@@ -446,7 +448,7 @@ fn never_delivered(path: &str, _body: &str, number: usize) -> Option<(&'static s
     match (path, number) {
         (ACTIVITY_POLL, 1) => Some(("200 OK", activity_delivery(Duration::from_millis(400)))),
         (ACTIVITY_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
-        (COMPLETE, _) => Some(storage_unavailable()),
+        (COMPLETE | RENEW, _) => Some(storage_unavailable()),
         _ => None,
     }
 }
@@ -628,7 +630,7 @@ async fn startup_cluster_info_failures_are_waited_out() {
         drop_request: Some(refused_second),
         ..MockWorkerBehavior::default()
     });
-    let mut worker = worker(&server).require_query_task_authority(true);
+    let mut worker = worker(&server);
     worker.register_query("counter", "current", |_ctx, _args| async move {
         Ok(Value::Null)
     });
@@ -680,7 +682,7 @@ async fn run_time_cluster_info_failures_are_waited_out() {
         .await
         .expect("the completion must get past the outage")
         .expect("a cluster-info outage must not stop the worker");
-    assert_eq!(server.request_count(CLUSTER_INFO), 3);
+    assert_eq!(server.request_count(CLUSTER_INFO), 4);
     assert_eq!(server.request_count(COMPLETE), 1);
 }
 
@@ -1085,7 +1087,10 @@ fn completion_failover(path: &str, _body: &str, number: usize) -> Option<(&'stat
         )),
         (WORKFLOW_COMPLETE, 2) => Some((unavailable_until_two_seconds_from_now(), String::new())),
         (WORKFLOW_COMPLETE, _) => Some(("200 OK", recorded())),
-        (ACTIVITY_POLL, 1) => Some(("200 OK", activity_delivery(Duration::from_secs(60)))),
+        (ACTIVITY_POLL, 1) => Some((
+            "200 OK",
+            activity_delivery(Duration::from_secs(60)).replace("retry-worker", "recover-worker"),
+        )),
         (ACTIVITY_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
         (COMPLETE, 1) => Some(plain_500()),
         (COMPLETE, 2) => Some((UNAVAILABLE_RETRY_AFTER_2, String::new())),
@@ -1193,5 +1198,134 @@ async fn a_refusal_after_a_resend_ends_no_worse_than_not_resending() {
         server.request_count(WORKFLOW_COMPLETE),
         2,
         "a definitive refusal ends the resends"
+    );
+}
+
+const WORKFLOW_HEARTBEAT: &str = "/api/worker/workflow-tasks/recover-workflow/heartbeat";
+
+/// A workflow task whose lease lasts for `seconds`.
+fn leased_workflow_delivery(seconds: i64) -> String {
+    let now = crate::wire_time::now().unwrap();
+    let end = now + jiff::SignedDuration::from_secs(seconds);
+    let mut delivery: Value = serde_json::from_str(&workflow_delivery()).unwrap();
+    delivery["task"]["workflow_type"] = json!("local.workflow");
+    delivery["server_time"] = json!(crate::wire_time::format_micros(now));
+    delivery["task"]["lease_expires_at"] = json!(crate::wire_time::format_micros(end));
+    delivery.to_string()
+}
+
+fn renewed_for(body: &str, seconds: i64) -> String {
+    let request: Value = serde_json::from_str(body).unwrap();
+    let end = crate::wire_time::now().unwrap() + jiff::SignedDuration::from_secs(seconds);
+    json!({"task_id":"recover-workflow", "lease_owner":request["lease_owner"],
+        "workflow_task_attempt":request["workflow_task_attempt"], "renewed":true,
+        "reason":null, "task_status":"leased", "run_status":"running",
+        "cancellation_request":null, "lease_expires_at":crate::wire_time::format_micros(end)})
+    .to_string()
+}
+
+/// Runs a workflow with one local activity until `done`. Returns how often the
+/// activity ran.
+async fn local_activity_runs(
+    answers: RequestOverride,
+    activity: Duration,
+    done: impl Fn(&MockWorkerServer) -> bool,
+) -> usize {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(answers),
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = failover_worker(&server, false, false).local_activities(true);
+    worker.register_workflow("local.workflow", |ctx, _input| async move {
+        ctx.local_activity("local", json!([])).await
+    });
+    let runs = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&runs);
+    worker.register_activity("local", move |_ctx, _args| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async move {
+            tokio::time::sleep(activity).await;
+            Ok(json!("done"))
+        }
+    });
+    let ended = async {
+        while !done(&server) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    match tokio::time::timeout(Duration::from_secs(20), worker.run_until(ended)).await {
+        Ok(ended) => ended.unwrap(),
+        Err(_) => panic!(
+            "the worker doesn't end: {} runs, {} polls, {} heartbeats, {} reports",
+            runs.load(Ordering::SeqCst),
+            server.request_count(WORKFLOW_POLL),
+            server.request_count(WORKFLOW_HEARTBEAT),
+            server.request_count(WORKFLOW_COMPLETE)
+        ),
+    }
+    runs.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn the_report_of_a_workflow_task_is_sent_again_while_the_lease_runs() {
+    fn answers(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        match (path, number) {
+            // The Server hands the task out again when the report doesn't come.
+            (WORKFLOW_POLL, 1) => Some(("200 OK", leased_workflow_delivery(60))),
+            (WORKFLOW_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
+            (WORKFLOW_HEARTBEAT, _) => Some(("200 OK", renewed_for(body, 60))),
+            // Far more than the two retries of the policy.
+            (WORKFLOW_COMPLETE, 1..=12) => Some((UNAVAILABLE_RETRY_AFTER_2, String::new())),
+            (WORKFLOW_COMPLETE, _) => Some(("200 OK", recorded())),
+            _ => None,
+        }
+    }
+    let _waits = RecordedWaits::start();
+    let reported = |server: &MockWorkerServer| server.request_count(WORKFLOW_COMPLETE) == 13;
+    let runs = local_activity_runs(answers, Duration::ZERO, reported).await;
+    assert_eq!(runs, 1);
+}
+
+#[tokio::test]
+async fn a_renewal_without_an_answer_does_not_end_a_local_activity() {
+    fn answers(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        match (path, number) {
+            (WORKFLOW_POLL, 1) => Some(("200 OK", leased_workflow_delivery(60))),
+            (WORKFLOW_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
+            // The first one comes before the activity starts.
+            (WORKFLOW_HEARTBEAT, 2..=6) => Some(plain_500()),
+            (WORKFLOW_HEARTBEAT, _) => Some(("200 OK", renewed_for(body, 60))),
+            (WORKFLOW_COMPLETE, _) => Some(("200 OK", recorded())),
+            _ => None,
+        }
+    }
+    let reported = |server: &MockWorkerServer| server.request_count(WORKFLOW_COMPLETE) == 1;
+    let runs = local_activity_runs(answers, Duration::from_millis(3_300), reported).await;
+    assert_eq!(runs, 1);
+}
+
+/// The claim's own lease is over after a second, the renewed one after three.
+/// Then another worker may have the task.
+#[tokio::test]
+async fn a_local_activity_ends_with_the_renewed_lease() {
+    fn answers(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        match (path, number) {
+            (WORKFLOW_POLL, 1) => Some(("200 OK", leased_workflow_delivery(1))),
+            (WORKFLOW_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
+            (WORKFLOW_HEARTBEAT, 1) => Some(("200 OK", renewed_for(body, 3))),
+            (WORKFLOW_HEARTBEAT, _) => Some(plain_500()),
+            _ => None,
+        }
+    }
+    let started = Instant::now();
+    let runs = local_activity_runs(answers, Duration::from_secs(30), |server| {
+        // The lane polls again when the activity has ended.
+        server.request_count(WORKFLOW_POLL) >= 2
+    });
+    assert_eq!(runs.await, 1);
+    let lasted = started.elapsed();
+    assert!(
+        (Duration::from_millis(2_500)..Duration::from_secs(6)).contains(&lasted),
+        "{lasted:?}"
     );
 }

@@ -182,8 +182,7 @@ fn replay_refuses_the_activity_under_another_policy() {
     for name in ["held", "after"] {
         let fixture = fixture(name);
         let activity_queue = support::abandoned_queue(queue(&fixture));
-        let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), queue(&fixture))
-            .cooperative_cancellation(true);
+        let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), queue(&fixture));
         // The same workflow, with the scoped activity under TryCancel.
         worker.register_workflow(support::ABANDON, move |ctx, _| {
             let options = ActivityOptions::new()
@@ -207,23 +206,6 @@ fn replay_refuses_the_activity_under_another_policy() {
         let error = replay(worker, export(&fixture)).unwrap_err().to_string();
         assert!(
             error.contains("non-deterministic workflow replay"),
-            "{name}: {error}"
-        );
-    }
-}
-
-#[test]
-fn without_scopes_the_exports_are_refused_before_workflow_code_runs() {
-    for name in ["held", "update", "after", "elsewhere", "open"] {
-        let fixture = fixture(name);
-        let history = WorkflowHistory::from_export(export(&fixture)).unwrap();
-        let error = WorkflowEnvironment::from_worker(worker(&fixture))
-            .cancellation_scopes_supported(false)
-            .replay(&history)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            error.starts_with("cancellation_scope_execution_not_supported:"),
             "{name}: {error}"
         );
     }

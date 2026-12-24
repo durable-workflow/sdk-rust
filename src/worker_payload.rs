@@ -27,12 +27,11 @@ impl Worker {
             if !protection.can_write() {
                 return Err(ProtectionError::KeyUnavailable.into());
             }
-            if self.client.local_activities_enabled
-                || self.client.worker_sessions_enabled
-                || self.cooperative_cancellation_enabled
-                || self.nexus_cooperative_cancellation_enabled
-            {
-                return Err(ProtectionError::BoundaryUnsupported.into());
+            if self.client.local_activities_enabled {
+                return Err(ProtectionError::NotCovered("Payload protection doesn't cover local activities, so this worker can't start with both. Remove `local_activities(true)`.").into());
+            }
+            if self.client.worker_sessions_enabled {
+                return Err(ProtectionError::NotCovered("Payload protection doesn't cover worker sessions, so this worker can't start with both. Remove `worker_sessions(true)`.").into());
             }
         }
         Ok(())
@@ -155,7 +154,6 @@ impl Client {
             return Ok(());
         }
         self.project_required_input(&mut task.arguments, Boundary::WorkflowInput)?;
-        let claimed_update = task.workflow_update_id.as_deref();
         use crate::update_replay::{self, SettledArguments};
 
         let settled_updates = update_replay::settled_arguments(&task.history_events);
@@ -174,14 +172,14 @@ impl Client {
                     }
                     continue;
                 }
-                return Err(crate::workflow_history_payload_error(
-                    claimed_update,
-                    event,
-                    error,
-                ));
+                // Its answer says that the arguments can't be read.
+                if disposition == Some(SettledArguments::Unanswered) {
+                    continue;
+                }
+                return Err(crate::workflow_history_payload_error(event, error));
             }
         }
-        project_optional(self, task.signal_arguments.as_mut(), Boundary::SignalInput)
+        Ok(())
     }
 
     pub(super) fn project_activity_claim(&self, task: &mut ActivityTask) -> Result<()> {
@@ -243,14 +241,32 @@ impl Client {
     }
 
     pub(super) fn confirm_worker_checkpoint_is_supported(&self, details: &Value) -> Result<()> {
-        if !details.is_null()
-            && !details
-                .as_object()
-                .is_some_and(|details| details.is_empty())
-        {
+        if has_heartbeat_details(details) {
             self.refuse_unsupported_protected_boundary()?;
         }
         Ok(())
+    }
+
+    /// The details that a heartbeat sends: none while protection is on.
+    pub(super) fn heartbeat_details(&self, details: Value) -> Value {
+        #[cfg(feature = "payload-protection")]
+        if let Some(protection) = &self.payload_protection {
+            if has_heartbeat_details(&details) {
+                protection.report_left_out_heartbeat_details();
+            }
+            return Value::Null;
+        }
+        details
+    }
+
+    /// Say once that a failure's details stay in the worker.
+    pub(super) fn note_left_out_details(&self, _error: &crate::Error) {
+        #[cfg(feature = "payload-protection")]
+        if let Some(protection) = &self.payload_protection {
+            if crate::activity_error::has_details(_error) {
+                protection.report_left_out_details();
+            }
+        }
     }
 
     pub(super) fn seal_worker_payload(
@@ -282,6 +298,22 @@ impl Client {
                 | "signal_external_workflow"
                 | "start_service_operation" => {
                     self.refuse_unsupported_protected_boundary()?;
+                    None
+                }
+                crate::cancellation_scope::REQUEST_COMMAND => {
+                    let reason = command
+                        .as_object_mut()
+                        .and_then(|command| command.remove("reason"));
+                    #[cfg(feature = "payload-protection")]
+                    if let Some(protection) = self
+                        .payload_protection
+                        .as_ref()
+                        .filter(|_| reason.is_some())
+                    {
+                        protection.report_left_out_reason();
+                    }
+                    #[cfg(not(feature = "payload-protection"))]
+                    drop(reason);
                     None
                 }
                 "fail_update" => {
@@ -442,6 +474,13 @@ fn project_payload(client: &Client, value: &mut Value, boundary: Boundary) -> Re
     }
     *value = encode_typed_envelope(&plain, DEFAULT_CODEC)?;
     Ok(())
+}
+
+fn has_heartbeat_details(details: &Value) -> bool {
+    !details.is_null()
+        && !details
+            .as_object()
+            .is_some_and(|details| details.is_empty())
 }
 
 #[cfg(feature = "payload-protection")]
