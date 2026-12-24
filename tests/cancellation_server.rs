@@ -136,8 +136,9 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
                     while ctx.heartbeat(json!({})).await.is_ok() {
                         sleep(Duration::from_millis(200)).await;
                     }
-                    // Its own cleanup.
-                    sleep(Duration::from_secs(1)).await;
+                    // Its own cleanup, much shorter than that of the workflow: once
+                    // the run has closed, the worker confirms nothing.
+                    sleep(Duration::from_millis(200)).await;
                 }
             }
             Ok(json!("too late"))
