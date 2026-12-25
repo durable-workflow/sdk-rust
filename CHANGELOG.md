@@ -82,6 +82,9 @@ The latter gives "portable history checksum verification failed".
   and the cleanup of both runs. A cleanup that is running in the inner scope isn't disturbed. Runs that
   6.17.0 left standing go on with this release, if the Server hasn't closed them yet: it closes a
   cancelled run when the time for its cleanup is over (#740).
+- **A cancellation scope didn't open while a started wait was open,** for a signal, a condition or a
+  message of a stream. It opened only when the wait ended. With Server 3.79.0 it now opens at once. On an
+  older Server, open the scope before you start the wait (#728).
 - **A run stood still if a message came for a started receive during another step.** Such a run now goes on
   as soon as a worker with this release gets its next task (#752).
 - **The log says when the Server refuses the start of an activity,** for example because it was cancelled
