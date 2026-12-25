@@ -11688,10 +11688,21 @@ impl Worker {
                 .await;
             match result {
                 Err(_) if stopped && again && !registered => return Ok(()),
-                Err(error) if register_again::superseded(&error) => match stopped {
-                    true => return Ok(()),
-                    false => again = true,
-                },
+                Err(error) if register_again::superseded(&error) && stopped => return Ok(()),
+                Err(Error::WorkerTokenRefused { .. }) => return result,
+                // Registering finds out by itself what it can't cure.
+                Err(error) if self.registrations.superseded() && !stopped => {
+                    again = true;
+                    if !register_again::superseded(&error) {
+                        tracing::warn!(
+                            target: "durable_workflow::worker",
+                            worker_id = %self.worker_id,
+                            task_queue = %self.task_queue,
+                            error = %error,
+                            "a request failed that was open when the worker lost its registration"
+                        );
+                    }
+                }
                 result => return result,
             }
             tokio::select! {
@@ -11803,6 +11814,7 @@ impl Worker {
     /// (sdk-rust#638). Call this
     /// before setting `run_stop`.
     fn keep_activities_after(&self, error: &Error) {
+        self.registrations.ends_with(error);
         if register_again::id_taken(error) {
             let _ = self.id_taken_error();
         }
@@ -24647,6 +24659,7 @@ mod tests {
     mod query_failed_run;
     mod query_unfinished_steps;
     mod refused_registration;
+    mod rejoin;
     mod replayed_query_scopes;
     mod run_closed_settlement;
     mod runtime_payloads;

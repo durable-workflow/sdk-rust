@@ -47,6 +47,10 @@ The latter gives "portable history checksum verification failed".
 
 ### Fixed
 
+- **A worker no longer ends after a long pause.** If a worker stood still for more than about a minute,
+  for example in a paused virtual machine, and was just reporting a workflow task, `Worker::run` could
+  return that request's error ("transport error … /complete"), and the process ended. It now registers
+  again and goes on, as it already did when nothing was open (#743).
 - **A timer in the cleanup of a cancelled scope made the run stand still** if it was to fire after the
   cleanup time, 30 seconds unless you set another. The worker's log said `cleanup timer changes its
   original delivery or authority ceiling`. This was about a timer that the workflow starts in that
