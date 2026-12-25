@@ -57,7 +57,7 @@ fn with_far_date(events: Vec<Value>) -> Vec<Value> {
 fn before(case: &str) -> Vec<Value> {
     match case {
         "/before-deliver" => recorded("before_deliver"),
-        "/new-run" | "/without-field" => with_far_date(recorded("before_prepare")),
+        "/new-run" | "/without-field" | "/slow-stop" => with_far_date(recorded("before_prepare")),
         _ => recorded("before_prepare"),
     }
 }
@@ -178,6 +178,11 @@ fn server(path: &str, body: &str, number: usize) -> Option<(&'static str, String
             ] {
                 reply[field] = value;
             }
+            if delivering && case == "/slow-stop" {
+                reply["delivered"] = json!(false);
+                reply["reason"] = json!("cancellation_scope_activity_stop_not_acknowledged");
+                reply.as_object_mut().unwrap().remove("history_event_id");
+            }
             return ok(reply);
         }
         Some("/history") => {
@@ -264,6 +269,19 @@ async fn the_cleanup_time_comes_from_the_delivery() {
     assert_eq!(cleanup_timer("/new-run", [1, 1]).await, 15);
     let far = cleanup_timer("/without-field", [1, 1]).await;
     assert_eq!(far, (YEAR.as_secs() - 1) / 2);
+}
+
+/// The run waits like any other one, and the Server wakes it.
+#[tokio::test]
+async fn a_worker_lets_go_of_a_run_whose_activity_is_slow_to_stop() {
+    let (server, worker) = started("/slow-stop");
+    worker.poll_workflow_once().await.unwrap();
+    let reports = server.request_bodies("/slow-stop/api/worker/workflow-tasks/late/fail");
+    assert_eq!(reports.len(), 1);
+    assert_eq!(
+        reports[0]["failure"]["type"],
+        "WorkflowTaskWaitingForHistory"
+    );
 }
 
 #[tokio::test]

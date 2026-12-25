@@ -92,10 +92,7 @@ fn scope_response(path: &str, body: &str, number: usize) -> Option<(&'static str
         } else {
             "prepare-start"
         });
-        if case.starts_with("pending-")
-            && path.ends_with("/deliver")
-            && (number == 1 || case == "pending-budget")
-        {
+        if case.starts_with("pending-") && path.ends_with("/deliver") && number == 1 {
             result["delivered"] = json!(false);
             result["reason"] = json!("cancellation_scope_activity_stop_not_acknowledged");
             result.as_object_mut().unwrap().remove("history_event_id");
@@ -211,6 +208,12 @@ async fn scope_history_waits_for_callback_stop_without_changing_claim_or_prepara
         .prepare_cancellation_scope_on_claim(&task, &context, &boundary, &budget)
         .await
         .unwrap();
+    assert!(matches!(
+        client
+            .deliver_cancellation_scope_on_claim(&task, &prepared, &budget)
+            .await,
+        Err(Error::Timeout)
+    ));
     let delivered = client
         .deliver_cancellation_scope_on_claim(&task, &prepared, &budget)
         .await
@@ -234,7 +237,7 @@ async fn scope_history_waits_for_callback_stop_without_changing_claim_or_prepara
             .iter()
             .filter(|r| r.path.ends_with("/history"))
             .count(),
-        6
+        4
     );
 }
 
@@ -275,36 +278,6 @@ async fn scope_history_pending_stop_cannot_change_authority_or_invent_delivery()
             "{case}"
         );
     }
-}
-
-#[tokio::test]
-async fn scope_history_pending_stop_keeps_original_budget() {
-    let server = scope_server();
-    let client = scope_client(&server, "pending-budget");
-    let value = scalar_fixture();
-    let task = claim(&value);
-    let (context, boundary) = boundary(&value);
-    let budget = CancellationScopeDeliveryBudget::new();
-    let prepared = client
-        .prepare_cancellation_scope_on_claim(&task, &context, &boundary, &budget)
-        .await
-        .unwrap();
-    let budget = CancellationScopeDeliveryBudget::of(Duration::from_millis(250));
-    let started = Instant::now();
-    assert!(matches!(
-        client
-            .deliver_cancellation_scope_on_claim(&task, &prepared, &budget)
-            .await,
-        Err(Error::Timeout)
-    ));
-    assert!(started.elapsed() < Duration::from_secs(1));
-    let requests = server.requests.lock().unwrap();
-    let mutations: Vec<_> = requests
-        .iter()
-        .filter(|r| r.path.ends_with("/deliver"))
-        .collect();
-    assert!(mutations.len() >= 2);
-    assert!(mutations.iter().all(|r| r.body == mutations[0].body));
 }
 
 #[tokio::test]
