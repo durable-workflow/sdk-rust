@@ -422,7 +422,7 @@ where
 fn admit_member(member: ScopeMember) -> Result<()> {
     if matches!(member, ScopeMember::LocalActivity) {
         return Err(Error::CancellationScopeMemberRefused(
-            "a local activity can't run in a cancellation scope; call it outside the scope or use a remote activity".into(),
+            "a local activity can't run in a cancellation scope; call it outside the scope, or run an ordinary activity there with ctx.activity(...)".into(),
         ));
     }
     Ok(())

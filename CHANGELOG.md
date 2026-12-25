@@ -37,6 +37,8 @@ The latter gives "portable history checksum verification failed".
   `remaining()` and `deadline()` of the cancellation read it. A worker with an earlier SDK that
   replays such a run gets a time of up to one year there. If the workflow's next step depends on it,
   the run can stand still.
+- **The error of a local activity in a cancellation scope names `ctx.activity(...)`** as the call to use
+  there. It used to say "a remote activity" (durable-workflow/.github#1011).
 - **`Client::deregister_worker_registration` works only through the client that registered the worker,
   or a clone of it.** With Server 3.77.1 that was already so: any other client got HTTP 404. The new
   error `Error::WorkerNotRegisteredHere` now says so, and nothing is sent (#724).

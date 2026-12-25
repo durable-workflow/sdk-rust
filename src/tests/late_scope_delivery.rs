@@ -109,7 +109,11 @@ fn after(case: &str, delivered: bool) -> Vec<Value> {
         // Only the delivery names the end of the cleanup time here: a prepared
         // local activity can record the preparation without asking for it.
         if case != "/without-field" {
-            payload["cleanup_ends_at"] = at(&events, start + OLD_DATE);
+            // The time is counted from the preparation.
+            payload["cleanup_ends_at"] = match case {
+                "/before-deliver" => at(&events, OLD_DATE),
+                _ => at(&events, start + OLD_DATE),
+            };
         }
         let timer = events[position(&events, "TimerScheduled")]["payload"].clone();
         append(
@@ -249,9 +253,10 @@ async fn cleanup_timer(case: &str, requests: [usize; 2]) -> u64 {
 }
 
 #[tokio::test]
-async fn a_run_that_stood_still_goes_on_with_its_full_cleanup_time() {
+async fn a_run_that_stood_still_goes_on() {
     assert_eq!(cleanup_timer("/before-prepare", [1, 1]).await, 15);
-    assert_eq!(cleanup_timer("/before-deliver", [1, 1]).await, 15);
+    // No time is left, so the workflow waits for its shortest time.
+    assert_eq!(cleanup_timer("/before-deliver", [1, 1]).await, 1);
 }
 
 #[tokio::test]
