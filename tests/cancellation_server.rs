@@ -4,7 +4,8 @@ use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
     json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
     ChildWorkflowOptions, Client, ConditionWaitOptions, Error, LocalActivityOptions,
-    ParallelFailurePolicy, ParallelOperation, StickyCacheOptions, Value, Worker, WorkflowContext, WorkflowResultOptions,
+    ParallelFailurePolicy, ParallelOperation, StickyCacheOptions, Value, Worker, WorkflowContext,
+    WorkflowResultOptions,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
