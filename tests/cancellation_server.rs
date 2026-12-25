@@ -126,13 +126,17 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
         worker = worker.drop_cancelled_activities(true);
     }
     worker.register_workflow(WORKFLOW, |ctx, input| async move {
-        let result = work(&ctx, input[0].as_str().unwrap(), input[1].as_str().unwrap()).await;
+        let case = input[0].as_str().unwrap();
+        let result = work(&ctx, case, input[1].as_str().unwrap()).await;
         assert!(
             matches!(&result, Err(error) if error.is_cancellation()),
             "{result:?}"
         );
         let _shield = ctx.cancellation_shield()?;
-        ctx.sleep(Duration::from_secs(1)).await?;
+        // Once the run has closed, the worker confirms no stop. Here the workflow
+        // doesn't wait for the activity, so its cleanup takes much longer.
+        let cleanup = if case == "activity-try" { 5 } else { 1 };
+        ctx.sleep(Duration::from_secs(cleanup)).await?;
         ctx.activity("release", json!([])).await?;
         result
     });
@@ -156,8 +160,7 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
                     while ctx.heartbeat(json!({})).await.is_ok() {
                         sleep(Duration::from_millis(200)).await;
                     }
-                    // Its own cleanup, much shorter than that of the workflow: once
-                    // the run has closed, the worker confirms nothing.
+                    // Its own cleanup.
                     sleep(Duration::from_millis(200)).await;
                 }
             }
@@ -208,8 +211,21 @@ async fn cancel(client: Client, case: &'static str) -> Value {
         .start_workflow(WORKFLOW, &queue, &queue, json!([case, queue]))
         .await
         .unwrap();
-    if !case.starts_with("local-") {
-        sleep(Duration::from_millis(2500)).await;
+    let is_activity = |kind: &str| case.starts_with(kind);
+    let remote = is_activity("activity") || is_activity("silent") || is_activity("dropped");
+    if !is_activity("local-") {
+        if remote {
+            // One that hasn't started has nobody to confirm its stop.
+            let started = async {
+                while ran.load(Ordering::SeqCst) == 0 {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let started = tokio::time::timeout(Duration::from_secs(45), started).await;
+            started.unwrap_or_else(|_| panic!("{case}: the activity didn't start"));
+        } else {
+            sleep(Duration::from_millis(2500)).await;
+        }
         client
             .cancel_workflow(&queue, CancelOptions::new())
             .await
@@ -228,13 +244,7 @@ async fn cancel(client: Client, case: &'static str) -> Value {
         matches!(ended, Ok(Err(Error::WorkflowCancelled(_)))),
         "{case}: {ended:?}"
     );
-    let is_activity = |kind: &str| case.starts_with(kind);
-    let expected = usize::from(
-        is_activity("local")
-            || is_activity("activity")
-            || is_activity("silent")
-            || is_activity("dropped"),
-    );
+    let expected = usize::from(remote || is_activity("local"));
     assert_eq!(ran.load(Ordering::SeqCst), expected, "{case}");
     assert_eq!(another.load(Ordering::SeqCst), 0, "{case}");
     assert!(

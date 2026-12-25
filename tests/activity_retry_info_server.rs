@@ -32,10 +32,9 @@ async fn check_received_snapshot() {
             saved.lock().unwrap().push((case,info.clone()));
             assert_eq!(info.attempt_number(),ctx.attempt_number);
             if case==1 {
-                // This published PHP tuple omits policy for an unauthored retry policy.
-                // Preserve that absence instead of manufacturing a default snapshot.
-                assert_eq!(info.attempt_limit(),ActivityAttemptLimit::Unknown);
-                assert_eq!(info.policy(),None);
+                // Without a policy, the Server tries a failed activity again without a limit.
+                assert_eq!(info.attempt_limit(),ActivityAttemptLimit::Unlimited);
+                assert_eq!(info.policy().unwrap()["max_attempts"],Value::Null);
             } else { assert_eq!(info.attempt_limit(),ActivityAttemptLimit::Bounded(3)); }
             if case==2 { return Err(ActivityError::new("Permanent","stop before budget").non_retryable(true).into()); }
             if case==0 && info.is_last_configured_attempt()!=Some(true) {
@@ -97,8 +96,9 @@ async fn check_received_snapshot() {
     assert_eq!(result[0]["last"], true);
     assert_eq!(result[0]["policy"]["max_attempts"], 3);
     assert_eq!(result[1]["attempt"], 1);
-    assert_eq!(result[1]["last"], Value::Null);
-    assert_eq!(result[1]["policy"], Value::Null);
+    assert_eq!(result[1]["last"], false);
+    assert!(result[1]["policy"].is_object());
+    assert_eq!(result[1]["policy"]["max_attempts"], Value::Null);
     assert_eq!(result[2], json!({"case":2,"stopped_early":true}));
     let infos = infos.lock().unwrap();
     assert_eq!(
@@ -114,7 +114,7 @@ async fn check_received_snapshot() {
             (0, 1, Some(false)),
             (0, 2, Some(false)),
             (0, 3, Some(true)),
-            (1, 1, None),
+            (1, 1, Some(false)),
             (2, 1, Some(false))
         ]
     );
@@ -122,7 +122,7 @@ async fn check_received_snapshot() {
     assert!(policy["snapshot_version"].is_number());
     assert_eq!(infos[1].1.policy(), Some(policy));
     assert_eq!(infos[2].1.policy(), Some(policy));
-    println!("published Server retry snapshots passed: attempts=[3,1,1], default policy omitted/unknown, nonretryable stops before budget");
+    println!("published Server retry snapshots passed: attempts=[3,1,1], no limit without a policy, nonretryable stops before budget");
 }
 #[tokio::test]
 #[ignore = "requires isolated published Server"]

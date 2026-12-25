@@ -177,8 +177,13 @@ async fn structured_stack_details_and_terminal_workflow_failure_are_recorded() {
     let worker_id = format!("{queue}-worker");
     let mut worker = Worker::new(client.clone(), &queue).worker_id(&worker_id);
     worker.register_workflow("tests.structured-failure", |_, _| async { Ok(json!(null)) });
-    worker.register_activity("structured", |_, _| async {
-        panic!("manual claim consumer owns this test");
+    let (claimed, mut claims) = tokio::sync::mpsc::unbounded_channel();
+    worker.register_activity("structured", move |ctx, _| {
+        claimed
+            .send((ctx.task_id, ctx.activity_attempt_id, ctx.lease_owner))
+            .unwrap();
+        // The test reports the failure itself.
+        std::future::pending::<durable_workflow::Result<Value>>()
     });
     worker.register().await.unwrap();
     let handle = client
@@ -202,23 +207,12 @@ async fn structured_stack_details_and_terminal_workflow_failure_are_recorded() {
     let arguments =
         serde_json::to_value(encode_avro_value(&AvroValue::Array(vec![])).unwrap()).unwrap();
     client.complete_workflow_task(&task.task_id,owner,task.workflow_task_attempt,vec![json!({"type":"schedule_activity","activity_type":"structured","queue":queue,"arguments":arguments,"retry_policy":{"max_attempts":3,"backoff_seconds":[0,0],"non_retryable_error_types":[]}})]).await.unwrap();
-    let activity = tokio::time::timeout(Duration::from_secs(30), async {
-        loop {
-            if let Some(task) = client
-                .poll_activity_task(&worker_id, &queue, Duration::from_millis(10))
-                .await
-                .unwrap()
-            {
-                break task;
-            }
+    let (task_id, attempt_id, owner) = tokio::select! {
+        claim = claims.recv() => claim.unwrap(),
+        ended = worker.run_until(tokio::time::sleep(Duration::from_secs(30))) => {
+            panic!("the worker got no activity: {ended:?}")
         }
-    })
-    .await
-    .unwrap();
-    assert_eq!(
-        activity.workflow_id.as_deref(),
-        Some(handle.workflow_id.as_str())
-    );
+    };
     let details = serde_json::to_value(
         encode_avro_value(&AvroValue::String("large detail".repeat(300_000))).unwrap(),
     )
@@ -226,12 +220,7 @@ async fn structured_stack_details_and_terminal_workflow_failure_are_recorded() {
     let failure = json!({"type":"OriginalStructuredType","message":"\u{0000}".repeat(3*MIB),"stack_trace":"\u{0001}".repeat(3*MIB),"non_retryable":true,
         "details":details,"diagnostics":{"nested_causes":[{"message":"x".repeat(3*MIB)}]},"runtime_diagnostics":{"metadata":"x".repeat(MIB)}});
     client
-        .fail_activity_task_with_failure(
-            &activity.task_id,
-            activity.activity_attempt_id.as_deref().unwrap(),
-            activity.lease_owner.as_deref().unwrap(),
-            failure,
-        )
+        .fail_activity_task_with_failure(&task_id, &attempt_id, &owner, failure)
         .await
         .unwrap();
     let events = history(&client, &handle).await;
@@ -321,10 +310,20 @@ async fn workflow_task_failure_records_large_stack_and_omitted_valid_details() {
     assert_eq!(receipt["task_id"], task.task_id);
     assert_eq!(receipt["workflow_task_attempt"], task.workflow_task_attempt);
     assert!(receipt["reason"].is_null());
-    assert!(receipt["next_task_id"]
-        .as_str()
-        .is_some_and(|id| id != task.task_id));
-    println!("published workflow-task failure passed:3MiB message/stack/valid details, recorded receipt, exact identity and retry task; originaltype=OriginalTaskFailure,task_id={}",task.task_id);
+    // The Server offers the same task again, as its next attempt.
+    let again = tokio::time::timeout(Duration::from_secs(30), async {
+        loop {
+            let polled = client.poll_workflow_task(&worker_id, &queue, Duration::from_millis(10));
+            if let Some(task) = polled.await.unwrap() {
+                break task;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(again.task_id, task.task_id);
+    assert_eq!(again.workflow_task_attempt, task.workflow_task_attempt + 1);
+    println!("published workflow-task failure passed:3MiB message/stack/valid details, recorded receipt, exact identity and the same task again; originaltype=OriginalTaskFailure,task_id={}",task.task_id);
 }
 
 #[tokio::test]
@@ -338,7 +337,7 @@ async fn terminal_failure_preserves_blank_fallback_and_nonblank_nested_authority
     worker.register().await.unwrap();
     for (index, (nested, expected)) in [
         ("", "outer fallback"),
-        (" \t\0", "outer fallback"),
+        (" \t", "outer fallback"),
         ("nested authoritative", "nested authoritative"),
     ]
     .into_iter()

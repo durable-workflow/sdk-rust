@@ -25,7 +25,7 @@ mkdir -p "$results"
 work=$(mktemp -d)
 trap 'cleanup' EXIT
 cleanup() {
-  docker rm -f "$prefix-server" >/dev/null 2>&1 || true
+  docker rm -f -v "$prefix-server" >/dev/null 2>&1 || true
   docker network rm "$prefix" >/dev/null 2>&1 || true
   docker volume rm "$prefix-external" "$prefix-cargo" >/dev/null 2>&1 || true
   rm -rf "$work"

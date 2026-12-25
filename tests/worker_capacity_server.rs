@@ -1,6 +1,8 @@
 //! Concurrency acceptance against an isolated published Server.
 
-use durable_workflow::{json, Client, Error, Value, Worker, WorkflowResultOptions};
+use durable_workflow::{
+    json, ActivityOptions, ActivityRetryPolicy, Client, Error, Value, Worker, WorkflowResultOptions,
+};
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
@@ -64,7 +66,12 @@ async fn configured_activity_slots_make_progress_and_recover_after_success_and_f
         }
     });
     worker.register_workflow("tests.worker-capacity", |ctx, input| async move {
-        match ctx.activity("capacity.work", input).await {
+        // Without a policy, the Server tries a failed activity again without a limit.
+        let options = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
+        match ctx
+            .activity_with_options("capacity.work", options, input)
+            .await
+        {
             Ok(value) => Ok(value),
             Err(Error::ActivityFailed(_)) => Ok(json!("expected failure")),
             Err(error) => Err(error),
