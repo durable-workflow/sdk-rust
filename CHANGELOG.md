@@ -32,6 +32,18 @@ The latter gives "portable history checksum verification failed".
 
 ### Changed
 
+- **If a workflow is cancelled while it waits for a child workflow, the child is now cancelled as well.**
+  Until now the child ran on unless you had set a `cancellation_policy`, and nobody waited for its
+  result. The same goes for a child in a cancelled scope, and for the other children of a
+  `parallel_cancel_remaining` group after one has failed. The default of
+  `ChildWorkflowOptions::cancellation_policy` and of `CancellationPolicy` is now `TryCancel`.
+  - **To keep a child running,** set `.cancellation_policy(CancellationPolicy::Abandon)`.
+  - **Children that have already started** keep the policy they were started with.
+  - **If the parent is terminated, fails or ends,** the child still runs on. `parent_close_policy`
+    decides that, and its default stays `Abandon` (durable-workflow/.github#1002).
+  - **With Server 3.78.0,** a run can stand still if a scope is cancelled while its child is already
+    being cancelled by someone else, and the child's cleanup takes longer than the scope's. Server 3.79.0
+    fixes that.
 - **The remaining time of a cancelled scope can differ once, while you update the workers.** You can
   still replace them one by one. The Server will accept a scope's cancellation later than the end of
   the cleanup time, and send that end in a field of its own. `remaining()` and `deadline()` of the

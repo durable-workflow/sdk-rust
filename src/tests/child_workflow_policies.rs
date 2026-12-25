@@ -82,6 +82,20 @@ fn assert_policy_failure(error: Error, reason: &str) {
     assert_eq!(failure.sequence, Some(1));
 }
 
+/// Like an activity's. Server 3.78.0 takes no policy as `abandon`.
+#[test]
+fn a_child_without_a_policy_is_cancelled_with_its_parent() {
+    let options = ChildWorkflowOptions::new("queue");
+    let worker = policy_worker(
+        options.parent_close_policy,
+        options.cancellation_policy,
+        "sequential",
+    );
+    let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
+    assert_eq!(commands[0]["cancellation_policy"], "try_cancel");
+    assert_eq!(commands[0]["parent_close_policy"], "abandon");
+}
+
 #[test]
 fn child_policies_encode_all_choices_and_replay_the_same_snapshot() {
     for parent in [
@@ -97,11 +111,7 @@ fn child_policies_encode_all_choices_and_replay_the_same_snapshot() {
             let worker = policy_worker(parent, operation, "sequential");
             let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
             assert_eq!(commands[0]["parent_close_policy"], parent.as_str());
-            if operation == CancellationPolicy::Abandon {
-                assert!(commands[0].get("cancellation_policy").is_none());
-            } else {
-                assert_eq!(commands[0]["cancellation_policy"], operation.as_str());
-            }
+            assert_eq!(commands[0]["cancellation_policy"], operation.as_str());
             assert_eq!(
                 decode_wire_value(&commands[0]["arguments"], DEFAULT_CODEC).unwrap(),
                 json!(["argument"])
@@ -178,13 +188,10 @@ fn child_policies_preserve_historical_defaults_after_later_changes() {
         "sequential",
     );
     let commands = worker.execute_workflow_task(policy_task(vec![])).unwrap();
-    assert!(commands[0].get("cancellation_policy").is_none());
     let mut events = scheduled_policy_history(&commands[0]);
-    events[0]
-        .payload
-        .as_object_mut()
-        .unwrap()
-        .remove("parent_close_policy");
+    let scheduled = events[0].payload.as_object_mut().unwrap();
+    scheduled.remove("cancellation_policy");
+    scheduled.remove("parent_close_policy");
     assert!(worker
         .execute_workflow_task(policy_task(events.clone()))
         .unwrap()

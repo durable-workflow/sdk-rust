@@ -80,9 +80,7 @@ A cancellation scope groups steps, so that you can cancel them together while th
 workflow goes on.
 
 ```rust,no_run
-use durable_workflow::{
-    json, CancellationPolicy, ChildWorkflowOptions, Error, Value, Worker,
-};
+use durable_workflow::{json, ChildWorkflowOptions, Error, Value, Worker};
 use std::time::Duration;
 # fn configure(worker: &mut Worker) {
 
@@ -94,8 +92,7 @@ worker.register_workflow("order", |ctx, _input| async move {
     let hold = ctx.start(work.sleep(Duration::from_secs(3600)));
     let shipping = ctx.start(work.start_child_workflow(
         "ship",
-        ChildWorkflowOptions::new("shipping")
-            .cancellation_policy(CancellationPolicy::TryCancel),
+        ChildWorkflowOptions::new("shipping"),
         json!([42]),
     ));
     scope.cancel(Some("customer withdrew"))?;
@@ -125,7 +122,7 @@ worker.register_workflow("order", |ctx, _input| async move {
 - After `scope.cancel`, the step that the workflow waits for returns
   [`Error::CancellationScopeRequested`](crate::Error::CancellationScopeRequested). A result
   that was already there stays.
-- Child workflows follow their `CancellationPolicy`. An activity with
+- Activities and child workflows in the scope are cancelled. One with
   `CancellationPolicy::Abandon` runs on.
 - Scopes can be nested. Cancelling the run also cancels its scopes, except those that you
   opened with `open_cancellation_scope(true)`.

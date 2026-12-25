@@ -2579,16 +2579,17 @@ impl ParentClosePolicy {
     }
 }
 
-/// Cancellation at an awaiting operation. Activities default to Try, children to Abandon.
+/// What happens to an activity or a child workflow when the workflow, or a scope
+/// around the step, is cancelled, and in a group with `cancel_remaining`.
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CancellationPolicy {
-    /// Request cancellation and continue without waiting. Historical Activity default.
+    /// Request cancellation and continue without waiting. The default.
+    #[default]
     TryCancel,
     /// Wait for recorded child termination or the original Activity attempt's stop receipt.
     WaitCancellationCompleted,
-    /// Leave work independent. Historical child default. Remote Activities require a total timeout.
-    #[default]
+    /// Leave the work running. An activity needs a total timeout for this.
     Abandon,
 }
 
@@ -2636,7 +2637,7 @@ impl ChildWorkflowOptions {
         Self {
             task_queue: task_queue.into(),
             parent_close_policy: ParentClosePolicy::Abandon,
-            cancellation_policy: CancellationPolicy::Abandon,
+            cancellation_policy: CancellationPolicy::TryCancel,
             retry_policy: None,
             execution_timeout_seconds: None,
             run_timeout_seconds: None,
@@ -2698,6 +2699,10 @@ impl ChildWorkflowOptions {
         self
     }
 
+    /// What happens to the child if the workflow is cancelled while it waits for
+    /// the child, if a scope around the child is cancelled, or if another member
+    /// of its `cancel_remaining` group fails. By default the child is cancelled.
+    /// To keep it running, set [`CancellationPolicy::Abandon`].
     pub fn cancellation_policy(mut self, policy: CancellationPolicy) -> Self {
         self.cancellation_policy = policy;
         self
@@ -21589,17 +21594,12 @@ impl ChildWorkflowCall {
                 "workflow_type": self.workflow_type,
                 "queue": self.options.task_queue,
                 "parent_close_policy": self.options.parent_close_policy.as_str(),
+                "cancellation_policy": self.options.cancellation_policy.as_str(),
                 "arguments": arguments,
             });
             let object = command
                 .as_object_mut()
                 .expect("child workflow command is always an object");
-            if self.options.cancellation_policy != CancellationPolicy::Abandon {
-                object.insert(
-                    "cancellation_policy".to_string(),
-                    json!(self.options.cancellation_policy.as_str()),
-                );
-            }
             if let Some(policy) = &self.options.retry_policy {
                 let mut retry_policy = serde_json::Map::new();
                 if let Some(max_attempts) = policy.max_attempts {
