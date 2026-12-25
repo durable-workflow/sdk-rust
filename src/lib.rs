@@ -10263,9 +10263,24 @@ struct ShutdownTime {
     graceful: Arc<AtomicBool>,
     /// The Server wants no more polls, but still takes results.
     finish: Arc<AtomicBool>,
+    tasks: [Arc<worker_capacity::TaskCapacity>; 3],
 }
 
 impl WorkerStorageAdmission {
+    /// A worker that was asked to stop keeps its open polls while it runs a task.
+    async fn wait_until_polls_end(&self) {
+        wait_for_worker_stop(&self.stop).await;
+        let Some(shutdown) = &self.shutdown else {
+            return;
+        };
+        while shutdown.graceful.load(Ordering::SeqCst)
+            && !self.work_is_over()
+            && shutdown.tasks.iter().any(|tasks| tasks.busy())
+        {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
+
     /// Whether the work that runs has to end now. A worker that was asked to
     /// stop finishes it within its shutdown time (sdk-rust#736).
     fn work_is_over(&self) -> bool {
@@ -10328,6 +10343,7 @@ pub struct Worker {
     max_concurrent_activity_tasks: usize,
     workflow_capacity: Arc<worker_capacity::TaskCapacity>,
     activity_capacity: Arc<worker_capacity::TaskCapacity>,
+    query_capacity: Arc<worker_capacity::TaskCapacity>,
     poll_timeout: Duration,
     heartbeat_interval: Duration,
     retry_policy: WorkerRetryPolicy,
@@ -10387,6 +10403,7 @@ impl Worker {
             max_concurrent_activity_tasks: 10,
             workflow_capacity: worker_capacity::TaskCapacity::new(10),
             activity_capacity: worker_capacity::TaskCapacity::new(10),
+            query_capacity: worker_capacity::TaskCapacity::new(1),
             poll_timeout: Duration::from_secs(30),
             heartbeat_interval: Duration::from_secs(60),
             retry_policy: WorkerRetryPolicy::default(),
@@ -11746,6 +11763,11 @@ impl Worker {
                 ends: Arc::clone(&drain_deadline),
                 graceful: Arc::clone(&worker.graceful_stop),
                 finish: Arc::clone(&worker.finish_activities),
+                tasks: [
+                    Arc::clone(&worker.workflow_capacity),
+                    Arc::clone(&worker.activity_capacity),
+                    Arc::clone(&worker.query_capacity),
+                ],
             });
         }
         let refused = Arc::new(refused_token::RefusedToken::new(self.refused_token_timeout));
@@ -13149,7 +13171,7 @@ impl Worker {
             let outcome = tokio::select! {
                 biased;
                 _ = self.wait_for_poller_drain_end(&stop, false) => break,
-                outcome = self.poll_query_once() => outcome,
+                outcome = self.poll_query() => outcome,
             };
             match outcome {
                 Ok(ManagedPollOutcome::Stop) => {
@@ -24648,6 +24670,7 @@ mod tests {
     mod history_transaction_limit;
     mod interceptors;
     mod late_scope_delivery;
+    mod late_tasks;
     mod local_activity;
     mod message_delivery;
     mod namespaces;
