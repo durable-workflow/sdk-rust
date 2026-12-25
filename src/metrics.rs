@@ -412,19 +412,17 @@ impl Client {
 }
 
 impl Client {
-    /// Run a worker long poll's HTTP exchange, abandoning it when the running
-    /// worker is asked to stop before any response arrives.
+    /// Run a worker long poll's HTTP exchange. A running worker that is asked to
+    /// stop starts no new poll. It keeps an open one while it still runs a task,
+    /// and abandons it when nothing runs any more (sdk-rust#741): waiting for
+    /// the rest of a long poll would only delay the end of an idle worker. If the
+    /// Server gave a task to an abandoned poll, the worker's deregistration gives
+    /// it back.
     ///
-    /// Until a response arrives the poll holds no task the worker could
-    /// handle, so waiting out the rest of the long poll only delays shutdown.
     /// Once a response has started (`responded`), the exchange finishes as
     /// before: a task in it is handled under the usual drain rules, and a
-    /// refusal keeps its stop-aware admission handling. If the Server leased a
-    /// task to a response abandoned here, the worker's deregistration recovers
-    /// the lease (the workflow task is redelivered; an activity attempt is
-    /// settled as lost with `worker_deregistered` and retried under its
-    /// policy), and an unrecovered lease expires. `run_once` and direct client
-    /// polls are never abandoned.
+    /// refusal keeps its stop-aware admission handling. `run_once` and direct
+    /// client polls are never abandoned.
     async fn unless_worker_stopped<F: std::future::Future>(
         &self,
         request: F,
@@ -440,7 +438,7 @@ impl Client {
         tokio::select! {
             biased;
             response = &mut request => return Some(response),
-            _ = crate::wait_for_worker_stop(&admission.stop) => {}
+            () = admission.wait_until_polls_end() => {}
         }
         if responded() {
             return Some(request.await);

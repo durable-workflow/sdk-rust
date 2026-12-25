@@ -117,10 +117,11 @@ The latter gives "portable history checksum verification failed".
   ends: the workflow first saw it without them, and with them later. A run whose next step depended on
   that text stood still. The workflow now sees the message as it was sent. A run that already
   stands still for this reason doesn't go on by itself (#732).
-- **A run stood still because a stopping worker had dropped its workflow task.** If a worker was asked to
-  stop while it loaded a run's history, it dropped the task without telling the Server. The run went on
-  only when that worker had finished its last activity, up to 25 seconds later. This also happened with a
-  short history if the workflow cache was on. The worker now does such a task (#741).
+- **A run could stand still for up to 25 seconds while a worker stopped.** If the Server gave a stopping
+  worker a task that was still on its way, or whose history it was still loading, the worker dropped the
+  task without telling the Server. Another worker got it only when the first had finished its last
+  activity. As long as a stopping worker runs something, it now does such a task or gives it back. An
+  idle worker still stops at once (#741).
 - **A local activity that ran while its worker was asked to stop ran twice.** The worker dropped it at
   once, and the next worker ran it again. With every deployment, a card could be charged twice, and
   history showed one charge. The worker now finishes local activities and queries within its 25

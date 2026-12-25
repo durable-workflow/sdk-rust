@@ -29,6 +29,11 @@ impl TaskCapacity {
             .saturating_sub(self.active.load(Ordering::SeqCst))
     }
 
+    /// Whether a task runs.
+    pub(super) fn busy(&self) -> bool {
+        self.active.load(Ordering::SeqCst) > 0
+    }
+
     async fn reserve(&self, stop: Option<&Arc<AtomicBool>>) -> Option<Reservation> {
         let stopped = async {
             match stop {
@@ -182,6 +187,15 @@ impl Worker {
         let result = worker.poll_activity_once_reserved().await;
         self.stop_on_terminal_poll(&result, seen);
         result
+    }
+
+    pub(super) async fn poll_query(&self) -> Result<ManagedPollOutcome> {
+        let Some(slot) = self.query_capacity.reserve(self.run_stop.as_ref()).await else {
+            return Ok(ManagedPollOutcome::Idle);
+        };
+        let mut worker = self.clone();
+        worker.client.worker_task_slot = Some(slot.marker.clone());
+        worker.poll_query_once().await
     }
 
     fn stop_on_terminal_poll(&self, result: &Result<ManagedPollOutcome>, seen: u64) {
