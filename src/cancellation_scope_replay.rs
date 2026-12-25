@@ -284,12 +284,18 @@ impl ScopeReplay {
             }
             boundary_states.insert(preparation.context.scope_id().to_owned(), states);
         }
+        // A scope keeps the cancellation that reached it first. A later one of a
+        // scope around it is only about the others (sdk-rust#740).
+        let mut deliveries: Vec<_> = canonical.deliveries.values().collect();
+        deliveries.sort_by_key(|delivery| delivery.event.raw["sequence"].as_u64());
         let mut delivered_scopes = BTreeSet::new();
-        for delivery in canonical.deliveries.values() {
-            for scope in boundary_states[delivery.context.scope_id()].keys() {
-                if !delivered_scopes.insert(scope.clone()) {
-                    return Err(Error::CancellationScopeExecutionUnavailable);
-                }
+        for delivery in deliveries {
+            let own = delivery.context.scope_id();
+            if delivered_scopes.contains(own) {
+                return Err(Error::CancellationScopeExecutionUnavailable);
+            }
+            if let Some(states) = boundary_states.get_mut(own) {
+                states.retain(|scope, _| delivered_scopes.insert(scope.clone()));
             }
         }
         let updates = crate::update_scope::update_request_sequences(history);

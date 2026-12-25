@@ -1640,8 +1640,15 @@ impl CommittedCancellationScopeHistory {
             .collect();
         let mut id = scope;
         let mut request = self.pending_requests.get(scope);
+        // A cancellation that is already on its way to a step arrives first,
+        // also if a scope around it is cancelled meanwhile (sdk-rust#740).
+        let prepared =
+            |request: &&ScopeRequest| self.preparations.contains_key(request.context.scope_id());
         while let Some(opening) = addresses.get(id).filter(|opening| !opening.shield_parent) {
             id = &opening.parent_scope_id;
+            if request.as_ref().is_some_and(prepared) {
+                break;
+            }
             if let Some(ancestor) = self.pending_requests.get(id) {
                 request = Some(ancestor);
             }

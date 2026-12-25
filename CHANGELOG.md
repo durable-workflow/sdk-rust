@@ -77,6 +77,11 @@ The latter gives "portable history checksum verification failed".
     on with this release. `dw workflow:describe` shows `Status: waiting` and no `Wait Kind`, and no step
     starts after `CancellationScopeDelivered`. Start the run again if you still need its result.
   - **Runs that weren't cancelled yet** are not affected, also if 6.17.0 began them.
+- **A run stood still or failed if a scope was cancelled first and then the scope or the run around it.**
+  The inner cancellation now arrives first, then the outer one at the next step outside the inner scope,
+  and the cleanup of both runs. A cleanup that is running in the inner scope isn't disturbed. Runs that
+  6.17.0 left standing go on with this release, if the Server hasn't closed them yet: it closes a
+  cancelled run when the time for its cleanup is over (#740).
 - **A worker no longer ends after a long pause.** If a worker stood still for more than about a minute,
   for example in a paused virtual machine, and was just reporting a workflow task, `Worker::run` could
   return that request's error ("transport error … /complete"), and the process ended. It now registers
