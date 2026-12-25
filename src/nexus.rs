@@ -457,6 +457,27 @@ impl NexusServiceCall {
     }
 }
 
+impl NexusServiceCall {
+    fn validate_identity(&self) -> Result<()> {
+        let names = [
+            &self.endpoint_name,
+            &self.service_name,
+            &self.operation_name,
+        ];
+        let options = [
+            &self.options.target_namespace,
+            &self.options.idempotency_key,
+        ];
+        let mut values = names.into_iter().chain(options.into_iter().flatten());
+        if values.any(|value| value.trim().is_empty()) {
+            return Err(Error::WorkerLoop(
+                "Nexus service identity must be non-empty".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Future for NexusServiceCall {
     type Output = Result<NexusOperationResult>;
 
@@ -489,6 +510,11 @@ impl Future for NexusServiceCall {
             Ok(recorded) => recorded,
             Err(error) => return Poll::Ready(Err(error)),
         };
+        // A workflow can catch this error and go on, so the history has its next
+        // step here.
+        if !matches!(recorded, Some(RecordedCommand::ServiceOperation { .. })) {
+            self.validate_identity()?;
+        }
         if let Some(recorded) = recorded {
             let RecordedCommand::ServiceOperation { sequence, call } = recorded else {
                 return Poll::Ready(Err(command_mismatch(&recorded, "service operation")));
@@ -541,28 +567,6 @@ impl Future for NexusServiceCall {
             state.observation_pending = true;
             self.suspended = true;
             return Poll::Pending;
-        }
-        if [
-            self.endpoint_name.as_str(),
-            self.service_name.as_str(),
-            self.operation_name.as_str(),
-        ]
-        .iter()
-        .any(|name| name.trim().is_empty())
-            || self
-                .options
-                .target_namespace
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-            || self
-                .options
-                .idempotency_key
-                .as_ref()
-                .is_some_and(|value| value.trim().is_empty())
-        {
-            return Poll::Ready(Err(Error::WorkerLoop(
-                "Nexus service identity must be non-empty".into(),
-            )));
         }
         if self.options.completion_wait() {
             match state.prepare_scalar_cancellation(

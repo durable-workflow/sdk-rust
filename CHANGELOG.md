@@ -30,8 +30,23 @@ The run stays open in each case. Start a worker on 6.17.0 again, and it goes on 
 points applies to its run, or if the file has an empty map or a map with the keys `0`, `1` and so on.
 The latter gives "portable history checksum verification failed".
 
+### Changed
+
+- **`Client::deregister_worker_registration` works only through the client that registered the worker,
+  or a clone of it.** With Server 3.77.1 that was already so: any other client got HTTP 404. The new
+  error `Error::WorkerNotRegisteredHere` now says so, and nothing is sent (#724).
+
 ### Fixed
 
+- **A condition whose key or predicate identity began or ended with an invisible character such as
+  `U+200B` stood still.** The Server records it without that character, and the replay then found
+  another key. The worker now removes the same characters as the Server. A run that stands still for
+  this reason goes on with this release.
+- **A workflow that caught the error of a refused step got another error on replay,**
+  `recorded_command_mismatch`. A run stood still if its next step depended on which error it was, and
+  a result could contain the wrong text. This is about a child workflow with an empty task queue, a
+  time limit of 0, 0 attempts or an empty retry policy, and a service call with an empty endpoint,
+  service or operation. The workflow now gets the same error each time.
 - **A cancellation scope didn't open, and the run stood still, without a word in the worker's log.**
   It happened if the run had read a message of a stream and then, directly before the scope, answered
   an update or recorded a side effect, a version marker, a memo or a search attribute. More than 100
@@ -53,12 +68,6 @@ The latter gives "portable history checksum verification failed".
 
 ## [6.17.0] - 2026-12-24
 
-**Some programs no longer compile with this release, above all those that cancel workflows.**
-`cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take other options and return
-another answer.
-`cargo update` installs 6.17.0 also where `Cargo.toml` says `6.16`. The table below names everything
-that is gone or has changed.
-
 **This release needs Durable Workflow Server 3.77.1.** Stop all workers, update the Server, then
 start the workers with this release. A worker doesn't start with an older Server and says which
 version it found:
@@ -68,6 +77,12 @@ This SDK needs Durable Workflow Server 3.77.0 or later. The Server at http://loc
 ```
 
 The message names 3.77.0, but that version was never published. Install 3.77.1.
+
+**Some programs no longer compile with this release, above all those that cancel workflows.**
+`cancel_workflow`, `cancel_workflow_run` and `WorkflowHandle::cancel` take other options and return
+another answer.
+`cargo update` installs 6.17.0 also where `Cargo.toml` says `6.16`. The table below names everything
+that is gone or has changed.
 
 **If you use `durable-workflow-laravel`, update it to 0.10.0 with this release.** 0.9.0 doesn't compile
 with it.
