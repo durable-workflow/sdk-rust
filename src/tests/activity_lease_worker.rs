@@ -808,6 +808,7 @@ async fn managed_worker_stop_physically_drops_the_callback_before_any_terminal_p
         policy: WorkerRetryPolicy::default(),
         stop: stop.clone(),
         workflow_completion_retry_deadline: None,
+        shutdown: None,
     });
     let dropped = Arc::new(AtomicBool::new(false));
     let seen = dropped.clone();

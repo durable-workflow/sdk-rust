@@ -303,3 +303,77 @@ fn run_scope_replay_refuses_changed_native_cleanup_authority_before_factory() {
         assert_eq!(invoked.load(Ordering::SeqCst), 0, "{field}");
     }
 }
+
+/// Records that the run's time limit is the reason, wherever a request's context names one.
+fn timed_out(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(timed_out),
+        Value::Object(fields) => {
+            if fields.get("schema") == Some(&json!("durable-workflow.cancellation-context/v1")) {
+                fields.insert("cause".into(), json!("timeout"));
+            }
+            fields.values_mut().for_each(timed_out);
+        }
+        _ => {}
+    }
+}
+
+/// How the workflow ends after its scope got the cancellation of the run.
+fn failure_after_a_scope(history: &Value, ending: &'static str) -> Value {
+    let mut worker = Worker::new(Client::new("http://unused.invalid").unwrap(), "queue");
+    worker.register_workflow("scope-replay", move |ctx, _| async move {
+        let cancelled = ctx
+            .cancellation_scope(false, |outer| async move {
+                outer
+                    .cancellation_scope(false, |inner| async move {
+                        inner.sleep(Duration::from_secs(300)).await?;
+                        Ok(Value::Null)
+                    })
+                    .await
+            })
+            .await
+            .unwrap_err();
+        let Error::CancellationScopeRequested(mut scope) = cancelled else {
+            panic!("expected the scope's cancellation, got {cancelled:?}");
+        };
+        Err(match ending {
+            "the same error" => Error::CancellationScopeRequested(scope),
+            "another step" => {
+                scope.delivery.sequence += 1;
+                Error::CancellationScopeRequested(scope)
+            }
+            "a wrapper" => Error::ParallelFailed(crate::ParallelFailure {
+                group_id: "group".into(),
+                member_path: vec![0],
+                group_path: Vec::new(),
+                completed: Vec::new(),
+                cause: Box::new(Error::CancellationScopeRequested(scope)),
+            }),
+            _ => Error::WorkflowCancellationRequested(crate::WorkflowCancellationRequested),
+        })
+    });
+    let commands = worker.execute_workflow_task(task(history)).unwrap();
+    assert_eq!(commands.last().unwrap()["type"], "fail_workflow");
+    commands.last().unwrap()["failure"].clone()
+}
+
+/// .github#985: the run said that its cleanup failed if its time limit was reached in a scope.
+#[test]
+fn only_the_error_that_a_scope_got_for_the_run_is_marked() {
+    let cancelled = at_phase(&source(), "scope_delivered");
+    let mut limit = cancelled.clone();
+    timed_out(&mut limit);
+    for (history, marker) in [(cancelled, "cancellation"), (limit, "timeout_cleanup")] {
+        assert_eq!(
+            failure_after_a_scope(&history, "the same error"),
+            json!({"interruption": marker})
+        );
+        for ending in ["another step", "a wrapper", "an error of its own"] {
+            assert_eq!(
+                failure_after_a_scope(&history, ending),
+                Value::Null,
+                "{ending}"
+            );
+        }
+    }
+}

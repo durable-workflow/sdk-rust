@@ -548,9 +548,10 @@ impl Worker {
         self.observe_workflow_task(&task, core).await.0
     }
 
+    /// Ends when a running local activity has to end with its worker.
     async fn local_worker_stopped(&self) {
         match &self.client.worker_storage_admission {
-            Some(admission) => wait_for_worker_stop(&admission.stop).await,
+            Some(admission) => admission.wait_until_work_is_over().await,
             None => std::future::pending::<()>().await,
         }
     }

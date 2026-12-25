@@ -10245,6 +10245,38 @@ struct WorkerStorageAdmission {
     policy: WorkerRetryPolicy,
     stop: Arc<AtomicBool>,
     workflow_completion_retry_deadline: Option<tokio::time::Instant>,
+    /// Only a running worker has one.
+    shutdown: Option<ShutdownTime>,
+}
+
+/// How long a worker that takes no more tasks still has for what it runs.
+#[derive(Clone, Debug)]
+struct ShutdownTime {
+    ends: Arc<OnceLock<tokio::time::Instant>>,
+    /// The worker was asked to stop, so it may use the time.
+    graceful: Arc<AtomicBool>,
+    /// The Server wants no more polls, but still takes results.
+    finish: Arc<AtomicBool>,
+}
+
+impl WorkerStorageAdmission {
+    /// Whether the work that runs has to end now. A worker that was asked to
+    /// stop finishes it within its shutdown time (sdk-rust#736).
+    fn work_is_over(&self) -> bool {
+        let still_has_time = |shutdown: &ShutdownTime| match shutdown.ends.get() {
+            Some(end) => {
+                shutdown.graceful.load(Ordering::SeqCst) && tokio::time::Instant::now() < *end
+            }
+            None => shutdown.finish.load(Ordering::SeqCst),
+        };
+        self.stop.load(Ordering::SeqCst) && !self.shutdown.as_ref().is_some_and(still_has_time)
+    }
+
+    async fn wait_until_work_is_over(&self) {
+        while !self.work_is_over() {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+    }
 }
 
 struct StopWorkerOnDrop(Arc<AtomicBool>);
@@ -11692,6 +11724,13 @@ impl Worker {
         worker.drain_deadline = Some(Arc::clone(&drain_deadline));
         worker.finish_activities = Arc::default();
         worker.graceful_stop = Arc::default();
+        if let Some(admission) = worker.client.worker_storage_admission.as_mut() {
+            admission.shutdown = Some(ShutdownTime {
+                ends: Arc::clone(&drain_deadline),
+                graceful: Arc::clone(&worker.graceful_stop),
+                finish: Arc::clone(&worker.finish_activities),
+            });
+        }
         let refused = Arc::new(refused_token::RefusedToken::new(self.refused_token_timeout));
         if self.recover_transient_outages && self.retry_policy.max_retries > 0 {
             worker.client.refused_token = Some(Arc::clone(&refused));
@@ -11785,6 +11824,7 @@ impl Worker {
             policy: self.retry_policy,
             stop,
             workflow_completion_retry_deadline: None,
+            shutdown: None,
         });
         worker
     }

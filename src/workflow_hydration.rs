@@ -365,6 +365,7 @@ mod tests {
             policy: WorkerRetryPolicy::default(),
             stop: stop.clone(),
             workflow_completion_retry_deadline: None,
+            shutdown: None,
         });
         let dropped = Arc::new(AtomicBool::new(false));
         let release = LoadingDrop(dropped.clone());
