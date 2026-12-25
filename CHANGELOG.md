@@ -59,6 +59,19 @@ The latter gives "portable history checksum verification failed".
 
 ### Fixed
 
+- **A run could stand still if it was cancelled after it had started a step with `ctx.start(..)`.** The
+  cancellation arrived at the started step, not at the step the workflow waited for, so the workflow
+  never saw it. This is about any started step (activity, child workflow, timer, group or race) that the
+  workflow wasn't awaiting. If the workflow waited for a timer in a cancelled scope, the run stood still
+  as well. The cancellation now arrives where the workflow waits (#746).
+  - **A step started outside a cancelled scope** runs on now. It used to be cancelled, because the
+    cancellation arrived there.
+  - **A started group or race that the workflow awaits after it has cancelled the scope itself** is now
+    cancelled. Until now its steps ran on, and the workflow waited for them.
+  - **A run that already stands still** doesn't go on with this release. Its history shows
+    `CooperativeCancellationDelivered` or `CancellationScopeDelivered` at the started step, and nothing
+    follows. Terminate such a run, and start it again if you still need its result. Runs that weren't
+    cancelled yet are not affected, also if 6.17.0 began them.
 - **A worker no longer ends after a long pause.** If a worker stood still for more than about a minute,
   for example in a paused virtual machine, and was just reporting a workflow task, `Worker::run` could
   return that request's error ("transport error … /complete"), and the process ended. It now registers

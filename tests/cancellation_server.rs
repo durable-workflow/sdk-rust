@@ -774,6 +774,92 @@ async fn children_are_cancelled_with_the_step_that_waits_for_them() {
     first.run_until(checks).await.unwrap();
 }
 
+/// sdk-rust#746: starts a step, doesn't await it, and waits for another one.
+async fn starts_a_step(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
+    let scope = match input[1] == "scope" {
+        true => Some(ctx.open_cancellation_scope(false).await?),
+        false => None,
+    };
+    let at = scope.as_ref().map_or(&ctx, |scope| scope.context());
+    let nowhere = || ActivityOptions::new().task_queue("no-worker");
+    let charge = || ParallelOperation::activity_with_options("charge", nowhere(), json!([]));
+    let kid = ChildWorkflowOptions::new(input[2].as_str().unwrap());
+    // The started calls stay alive, as in a workflow that awaits them later.
+    let (mut child, mut group) = (None, None);
+    match input[0].as_str().unwrap() {
+        "child" => child = Some(ctx.start(at.start_child_workflow("kid", kid, json!([])))),
+        _ => group = Some(ctx.start(at.parallel(vec![charge(), charge()]))),
+    }
+    let ended = at.sleep(DAY).await;
+    drop((child.take(), group.take()));
+    let _shield = ctx.cancellation_shield()?;
+    ctx.activity("release", json!([])).await?;
+    ended.map(|()| Value::Null)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cancellation_reaches_a_workflow_that_only_started_a_step() {
+    let client = client();
+    let queue = format!("started-{}", durable_workflow::Uuid::new_v4());
+    let worker = |client: Client| {
+        let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
+        worker.register_workflow("starts-a-step", starts_a_step);
+        worker.register_workflow("kid", |ctx, _| async move {
+            ctx.sleep(DAY).await?;
+            Ok(Value::Null)
+        });
+        worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+        worker
+    };
+    let mut runs = Vec::new();
+    for step in ["child", "group"] {
+        for place in ["root", "scope"] {
+            let id = format!("{step}-{place}-{queue}");
+            let input = json!([step, place, queue]);
+            let started = client.start_workflow("starts-a-step", &queue, &id, input);
+            runs.push((step, place, started.await.unwrap()));
+        }
+    }
+    let checks = async {
+        sleep(Duration::from_secs(4)).await;
+        for (.., handle) in &runs {
+            handle.cancel(CancelOptions::new()).await.unwrap();
+        }
+        sleep(Duration::from_secs(8)).await;
+        for (step, place, handle) in &runs {
+            let run = handle.describe().await.unwrap();
+            assert_eq!(run.status.as_deref(), Some("cancelled"), "{step}, {place}");
+            let run = run.run_id.unwrap();
+            let export = client.export_workflow_history(&handle.workflow_id, &run);
+            let export = export.await.unwrap();
+            for event in export["history_events"].as_array().unwrap() {
+                if event["type"] == "ChildWorkflowScheduled" {
+                    let id = event["payload"]["child_workflow_instance_id"].as_str();
+                    let child = client.workflow_handle(id.unwrap(), None);
+                    let status = child.describe().await.unwrap().status.unwrap();
+                    // Nobody cancelled the child outside the scope.
+                    let expected = if *place == "root" {
+                        "waiting"
+                    } else {
+                        "cancelled"
+                    };
+                    assert_eq!(status, expected, "{place}");
+                    if status == "waiting" {
+                        child.cancel(CancelOptions::new()).await.unwrap();
+                    }
+                }
+            }
+            let offline = worker(Client::new("http://127.0.0.1:9").unwrap());
+            let replayed = WorkflowEnvironment::from_worker(offline)
+                .replay(&WorkflowHistory::from_export(export).unwrap())
+                .unwrap();
+            assert!(replayed.completed, "{step}, {place}: {replayed:?}");
+        }
+    };
+    worker(client.clone()).run_until(checks).await.unwrap();
+}
+
 /// The run is cancelled while no worker runs, right before one of `BEFORE`. Its
 /// cleanup begins with one of `CLEANUPS`.
 async fn met_at_once(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {

@@ -118,7 +118,8 @@ worker.register_workflow("order", |ctx, _input| async move {
   never starts. A [`Saga`](crate::Saga) shields its compensations itself.
 - Steps that you start from `scope.context()` belong to the scope.
 - [`ctx.start`](crate::WorkflowContext::start) starts a step without waiting for it. Await
-  what it returns later.
+  what it returns later. A cancellation arrives at the step the workflow waits for, not at one it has
+  only started.
 - After `scope.cancel`, the step that the workflow waits for returns
   [`Error::CancellationScopeRequested`](crate::Error::CancellationScopeRequested). A result
   that was already there stays.
