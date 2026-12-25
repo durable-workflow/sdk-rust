@@ -70,6 +70,7 @@ mod server_link;
 mod server_retry_after;
 mod server_version;
 mod signal_with_start;
+mod started_step;
 mod sticky_worker;
 mod sticky_workflow_cache;
 mod stop_signal;
@@ -169,7 +170,7 @@ use std::{
     pin::Pin,
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex, OnceLock,
+        Arc, Mutex, OnceLock, Weak,
     },
     task::{Context as TaskContext, Poll},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
@@ -13972,7 +13973,11 @@ impl Worker {
     ) -> Result<Poll<Result<AvroValue>>> {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         let _clock = replay_clock::Guard::enter(ctx);
-        Ok(future.as_mut().poll(&mut cx))
+        let outcome = future.as_mut().poll(&mut cx);
+        if outcome.is_pending() {
+            ctx.deliver_to_started_steps()?;
+        }
+        Ok(outcome)
     }
 
     fn finish_workflow_task_execution(
@@ -16592,6 +16597,7 @@ struct WorkflowState {
     cancellation_consumed: bool,
     replay_clock: replay_clock::Clock,
     cancellation_shield_depth: u64,
+    starting: started_step::Starting,
     /// How many shields stood when a scope opened, if any did.
     scope_shields: HashMap<String, u64>,
     cancellation_delivery_enabled: bool,
@@ -17005,6 +17011,7 @@ impl WorkflowState {
             cancellation_history,
             cancellation_consumed: false,
             cancellation_shield_depth: 0,
+            starting: started_step::Starting::default(),
             scope_shields: HashMap::new(),
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
@@ -24670,6 +24677,7 @@ mod tests {
     pub(crate) mod server_fields;
     mod server_history_events;
     mod signal_clock;
+    mod started_steps;
     mod static_credentials;
     mod task_containment;
     mod timeout_cleanup_start;

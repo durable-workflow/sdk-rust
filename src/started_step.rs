@@ -1,0 +1,219 @@
+//! Steps that [`WorkflowContext::start`] only starts. A cancellation arrives
+//! where the workflow waits, never at such a step (sdk-rust#746).
+
+use super::*;
+
+/// Where a cancellation can arrive while the workflow awaits a started step.
+#[derive(Clone, Debug)]
+struct Place {
+    scope: String,
+    sequence: u64,
+    kind: CancellationCallKind,
+    span: u64,
+    shield_depth: u64,
+}
+
+/// The step that `start` polls for the first time.
+#[derive(Debug, Default)]
+pub(super) struct Starting {
+    now: bool,
+    /// How many commands the task had before the step.
+    commands_before: usize,
+    place: Option<Place>,
+    /// Whether the step belongs to a scope whose cancellation can arrive now.
+    in_cancelled_scope: bool,
+    open_in_cancelled_scopes: Vec<Place>,
+}
+
+/// A started step that's still open.
+#[derive(Debug)]
+pub(super) struct StartedStep {
+    state: Weak<Mutex<WorkflowState>>,
+    place: Place,
+    /// Where its commands begin, if this task sends them.
+    unsent_from: Option<usize>,
+}
+
+impl WorkflowContext {
+    pub(super) fn begin_start(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.starting.now = true;
+            state.starting.commands_before = state.commands.len();
+            state.starting.place = None;
+            state.starting.in_cancelled_scope = false;
+        }
+    }
+
+    pub(super) fn end_start(&self, open: bool) -> Option<StartedStep> {
+        let mut state = self.state.lock().ok()?;
+        state.starting.now = false;
+        let place = state.starting.place.take().filter(|_| open)?;
+        if state.starting.in_cancelled_scope {
+            state.starting.open_in_cancelled_scopes.push(place.clone());
+        }
+        let before = state.starting.commands_before;
+        Some(StartedStep {
+            state: Arc::downgrade(&self.state),
+            place,
+            unsent_from: (state.commands.len() > before).then_some(before),
+        })
+    }
+
+    /// The workflow waits, and no call took a cancellation. If it waits outside
+    /// a scope that was cancelled, a started step in the scope takes the
+    /// scope's cancellation, so that the Server cancels the scope's steps.
+    pub(super) fn deliver_to_started_steps(&self) -> Result<()> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        if !state.local_activity_requests.is_empty() {
+            return Ok(());
+        }
+        for place in std::mem::take(&mut state.starting.open_in_cancelled_scopes) {
+            if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
+                break;
+            }
+            let shields =
+                std::mem::replace(&mut state.cancellation_shield_depth, place.shield_depth);
+            let delivers = state.prepare_started_cancellation(
+                &place.scope,
+                place.sequence,
+                place.kind,
+                place.span,
+            );
+            state.cancellation_shield_depth = shields;
+            delivers?;
+        }
+        Ok(())
+    }
+}
+
+impl StartedStep {
+    /// The workflow awaits the step and it's still open: a cancellation that
+    /// was requested arrives here.
+    pub(super) fn awaited(&self) {
+        let Some(state) = self.state.upgrade() else {
+            return;
+        };
+        let Ok(mut state) = state.lock() else {
+            return;
+        };
+        if let Err(error) = self.take_cancellation(&mut state) {
+            state.refuse_step(error);
+        }
+    }
+
+    fn take_cancellation(&self, state: &mut WorkflowState) -> Result<()> {
+        if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
+            return Ok(());
+        }
+        let place = &self.place;
+        let delivers = state.prepare_started_cancellation(
+            &place.scope,
+            place.sequence,
+            place.kind,
+            place.span,
+        )?;
+        if let Some(from) = self.unsent_from.filter(|_| delivers) {
+            // The Server doesn't know the step yet, so it never starts. Steps
+            // started after it get their commands from the next task.
+            state.commands.truncate(from);
+            state.cancellation_delivery_command_count = from;
+            state
+                .local_activity_requests
+                .retain(|request| request.command_index < from);
+        }
+        Ok(())
+    }
+}
+
+impl Starting {
+    pub(super) fn now(&self) -> bool {
+        self.now
+    }
+}
+
+impl WorkflowState {
+    fn note_started(&mut self, place: Place, in_cancelled_scope: bool) {
+        // A group comes before its members.
+        if self.starting.place.is_none() {
+            self.starting.place = Some(place);
+            self.starting.in_cancelled_scope = in_cancelled_scope;
+        }
+    }
+
+    /// Whether the workflow only starts the call where the run's cancellation
+    /// could arrive.
+    pub(super) fn only_starts(&mut self, delivery: &CancellationDelivery) -> bool {
+        if !self.starting.now {
+            return false;
+        }
+        let place = Place {
+            scope: "root".into(),
+            sequence: delivery.sequence,
+            kind: delivery.call_kind,
+            span: delivery.sequence_span,
+            shield_depth: self.cancellation_shield_depth,
+        };
+        self.note_started(place, false);
+        true
+    }
+
+    /// The same for a scope's cancellation. A step that history doesn't have
+    /// yet can't start in a cancelled scope, so it takes the cancellation. So
+    /// does a step where the Server already prepared the delivery.
+    pub(super) fn only_starts_in_scope(
+        &mut self,
+        index: usize,
+        sequence: u64,
+        kind: CancellationCallKind,
+        span: u64,
+        request: &cancellation_scope_history::ScopeRequest,
+    ) -> bool {
+        if !self.starting.now || index >= self.recorded_commands.len() {
+            return false;
+        }
+        let prepared = self.scope_prepared_at(request, sequence, kind, span);
+        let authored = self.scope_request_authored(request.context.request_id());
+        let shielded = self.shield_holds(&request.context);
+        let scope = self
+            .scope_delivery
+            .as_ref()
+            .map_or("root", |replay| replay.active_scope.as_str())
+            .to_owned();
+        let place = Place {
+            scope,
+            sequence,
+            kind,
+            span,
+            shield_depth: self.cancellation_shield_depth,
+        };
+        self.note_started(place, authored && !shielded);
+        !prepared
+    }
+
+    /// Whether the Server prepared the delivery of `request` at this step.
+    pub(super) fn scope_prepared_at(
+        &self,
+        request: &cancellation_scope_history::ScopeRequest,
+        sequence: u64,
+        kind: CancellationCallKind,
+        span: u64,
+    ) -> bool {
+        self.scope_delivery
+            .as_ref()
+            .and_then(|replay| {
+                replay
+                    .canonical
+                    .preparations
+                    .get(request.context.scope_id())
+            })
+            .is_some_and(|prepared| {
+                let boundary = &prepared.boundary;
+                boundary.sequence == sequence
+                    && boundary.call_kind == kind
+                    && boundary.sequence_span == span
+            })
+    }
+}
