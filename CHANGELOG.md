@@ -32,11 +32,13 @@ The latter gives "portable history checksum verification failed".
 
 ### Changed
 
-- **Update all workers of a task queue together.** The Server will accept the cancellation of a scope
-  later than the end of its cleanup time. It then sends that end in a field of its own, and
-  `remaining()` and `deadline()` of the cancellation read it. A worker with an earlier SDK that
-  replays such a run gets a time of up to one year there. If the workflow's next step depends on it,
-  the run can stand still.
+- **The remaining time of a cancelled scope can differ once, while you update the workers.** You can
+  still replace them one by one. The Server will accept a scope's cancellation later than the end of
+  the cleanup time, and send that end in a field of its own. `remaining()` and `deadline()` of the
+  cancellation now read it. If a worker with an earlier SDK then replays such a run, it gets a time of
+  up to one year there. A timer or a timeout that the workflow made from it keeps its recorded length.
+  A run stands still only if the workflow decides by that time which step comes next, and only until a
+  worker with this release gets it again.
 - **The error of a local activity in a cancellation scope names `ctx.activity(...)`** as the call to use
   there. It used to say "a remote activity" (durable-workflow/.github#1011).
 - **`Client::deregister_worker_registration` works only through the client that registered the worker,
