@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.18.0] - 2026-12-25
 
 **Workflows that wait for months:** an open run goes on after an upgrade to the next minor version. A
 run that began two minor versions earlier may stop with an error. Before you upgrade, read
