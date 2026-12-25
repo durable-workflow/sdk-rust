@@ -3,8 +3,9 @@
 //! DURABLE_WORKFLOW_LOCAL_ISOLATED=1. Ordinary cargo tests leave these ignored.
 
 use durable_workflow::{
-    json, ActivityRetryPolicy, AvroValue, Client, Error, LocalActivityOptions, StickyCacheOptions,
-    Value, Worker, WorkflowCommandOptions, WorkflowHandle, WorkflowResultOptions,
+    json, ActivityError, ActivityRetryPolicy, AvroValue, Client, Error, LocalActivityOptions,
+    StickyCacheOptions, Value, Worker, WorkflowCommandOptions, WorkflowHandle,
+    WorkflowResultOptions,
 };
 use std::{
     collections::BTreeMap,
@@ -792,4 +793,50 @@ async fn published_server_committed_local_completion_survives_lost_acknowledgeme
     assert_eq!(callbacks.load(Ordering::SeqCst), 2);
     assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 1);
     println!("actual Server commit with lost SDK acknowledgement survived cold replay: {}, receipt={receipt}", handle.workflow_id);
+}
+
+/// Which step comes next depends on the text, so a replay that sees another
+/// text stops the run (sdk-rust#732).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires isolated published Server"]
+async fn server_local_error_message_is_the_same_on_replay() {
+    let client = client();
+    let queue = queue();
+    let mut worker = Worker::new(client.clone(), &queue)
+        .poll_timeout(Duration::from_millis(100))
+        .local_activities(true);
+    worker.register_workflow("tests.rust-local-message", |ctx, input| async move {
+        let result = ctx.local_activity("fail", input).await;
+        let Err(Error::ActivityFailed(failure)) = result else {
+            panic!("the activity fails");
+        };
+        let plain = failure.message.trim() == failure.message;
+        let next = if plain { "plain" } else { "padded" };
+        ctx.activity(next, json!([])).await?;
+        Ok(json!(failure.message))
+    });
+    worker.register_activity("fail", |_, input| async move {
+        let message = input[0].as_str().unwrap();
+        Err(ActivityError::new("shop.out_of_stock", message)
+            .non_retryable(true)
+            .into())
+    });
+    for name in ["plain", "padded"] {
+        worker.register_activity(name, |_, _| async { Ok(json!(null)) });
+    }
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let running =
+        tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
+    for (index, message) in ["none", " none", "\nnone", "none \n"].iter().enumerate() {
+        let id = format!("{queue}-{index}");
+        let handle = client
+            .start_workflow("tests.rust-local-message", &queue, &id, json!([message]))
+            .await
+            .unwrap();
+        let mut options = WorkflowResultOptions::default();
+        options.timeout = Duration::from_secs(20);
+        assert_eq!(handle.result(options).await.unwrap(), json!(message));
+    }
+    stop.send(()).unwrap();
+    running.await.unwrap().unwrap();
 }
