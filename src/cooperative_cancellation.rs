@@ -2651,22 +2651,22 @@ impl Worker {
                     decision.cancellation_scope_delivery = None;
                     return Ok(Some(decision));
                 }
-                let budget = CancellationScopeDeliveryBudget::new();
                 let (prepared, _) = self
                     .client
                     .prepare_cancellation_scope_with_history(
                         &task,
                         &intent.context,
                         &intent.boundary,
-                        &budget,
+                        &CancellationScopeDeliveryBudget::new(),
                         snapshot,
                     )
                     .await?;
                 let (delivered, history) = match self
-                    .client
-                    .deliver_cancellation_scope_with_history(&task, &prepared, &budget, snapshot)
+                    .deliver_scope_cancellation(&task, &prepared, snapshot)
                     .await
                 {
+                    Ok(None) => return Ok(None),
+                    Ok(Some(delivered)) => delivered,
                     // A `wait_cancellation_completed` child (or one that had
                     // closed) holds the barrier until its close is resolved.
                     // Complete this turn without commands: the child's close
@@ -2675,7 +2675,7 @@ impl Worker {
                         decision.cancellation_scope_delivery = None;
                         return Ok(Some(decision));
                     }
-                    delivered => delivered?,
+                    Err(error) => return Err(error),
                 };
                 worker.apply_cooperative_refresh(
                     &mut task,

@@ -6,7 +6,7 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, CancelOptions, CancellationPolicy, ChildWorkflowOptions, Client, Error,
+    json, ActivityOptions, CancelOptions, CancellationPolicy, ChildWorkflowOptions, Client, Error,
     ParallelOperation, SearchAttributeUpdate, Value, Worker, WorkflowHandle, WorkflowResultOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1550,4 +1550,44 @@ async fn server_scope_cleanup_goes_on_after_the_cleanup_time() {
     assert_eq!(result, json!(["clean", "clean", "clean"]));
     let export = export(&client, &handle, "scope-long-cleanup").await;
     replays(long_cleanup_worker(&client, &queue), export);
+}
+
+/// The activity confirms its stop 8 seconds after the cancellation. The worker
+/// holds the workflow task until then.
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_scope_waits_for_an_activity_that_is_slow_to_stop() {
+    let (client, queue) = (client(), queue());
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(100));
+    worker.register_workflow("slow-stop", |ctx, _input| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let options = ActivityOptions::new()
+            .cancellation_policy(CancellationPolicy::WaitCancellationCompleted);
+        let work = scope
+            .context()
+            .activity_with_options("slow-stop", options, json!([]));
+        let work = ctx.start(work);
+        ctx.sleep(Duration::from_secs(2)).await?;
+        scope.cancel(Some("not needed"))?;
+        let stopped = matches!(work.await, Err(Error::CancellationScopeRequested(_)));
+        Ok(json!(stopped))
+    });
+    worker.register_activity("slow-stop", |ctx, _input| async move {
+        // The heartbeat fails once the activity is cancelled.
+        while ctx.heartbeat(json!({})).await.is_ok() {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        tokio::time::sleep(Duration::from_secs(8)).await;
+        Ok(Value::Null)
+    });
+    let handle = client
+        .start_workflow("slow-stop", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let options = WorkflowResultOptions::new().timeout(Duration::from_secs(30));
+    let result = tokio::select! {
+        ended = worker.run() => panic!("the worker ended: {ended:?}"),
+        result = handle.result_selected_run(options) => result,
+    };
+    assert_eq!(result.expect("the run ends soon after the stop"), true);
 }

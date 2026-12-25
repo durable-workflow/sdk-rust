@@ -1916,7 +1916,8 @@ impl Client {
             ));
         }
         self.cancellation_scope_boundary_on_claim(task, context, boundary, None, budget, tracked)
-            .await
+            .await?
+            .ok_or_else(|| invalid("a scope preparation waits for nothing"))
     }
 
     /// Candidate delivery requires the earlier original preparation proof.
@@ -1928,20 +1929,25 @@ impl Client {
         budget: &CancellationScopeDeliveryBudget,
     ) -> Result<CancellationScopeDeliveryReceipt> {
         self.deliver_cancellation_scope_with_history(task, original, budget, None)
-            .await
+            .await?
             .map(|(receipt, _)| receipt)
+            .ok_or(Error::Timeout)
     }
 
+    /// `None` while an activity of the scope with `wait_cancellation_completed`
+    /// hasn't confirmed that it stopped. The Server decides how long that lasts.
     pub(super) async fn deliver_cancellation_scope_with_history(
         &self,
         task: &WorkflowTask,
         original: &CancellationScopeDeliveryReceipt,
         budget: &CancellationScopeDeliveryBudget,
         tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<(
-        CancellationScopeDeliveryReceipt,
-        Option<tracked_history::TrackedWorkflowTaskHistory>,
-    )> {
+    ) -> Result<
+        Option<(
+            CancellationScopeDeliveryReceipt,
+            Option<tracked_history::TrackedWorkflowTaskHistory>,
+        )>,
+    > {
         self.cancellation_scope_boundary_on_claim(
             task,
             original.context(),
@@ -1961,10 +1967,12 @@ impl Client {
         original: Option<&CancellationScopeDeliveryReceipt>,
         budget: &CancellationScopeDeliveryBudget,
         tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<(
-        CancellationScopeDeliveryReceipt,
-        Option<tracked_history::TrackedWorkflowTaskHistory>,
-    )> {
+    ) -> Result<
+        Option<(
+            CancellationScopeDeliveryReceipt,
+            Option<tracked_history::TrackedWorkflowTaskHistory>,
+        )>,
+    > {
         let (owner, run) = cooperative_cancellation::cancellation_claim(task)?;
         let workflow = task.workflow_id.as_deref().unwrap_or_default();
         if [
@@ -2026,33 +2034,35 @@ impl Client {
             let boundary_path = format!("{path}/cancellation-scopes/{}", if delivering { "deliver" } else { "prepare" });
             let request = || self.request_json::<Value, _>(reqwest::Method::POST, &boundary_path,
                 RequestProtocol::Worker("1.20"), Some(&body));
-            loop {
             budget.remaining()?;
             let mut receipt = match request().await {
                 Err(error) if worker_operation_is_retryable(&error) => request().await?,
                 result => result?,
             };
-            let pending = delivering && receipt["reason"].as_str()
-                == Some("cancellation_scope_activity_stop_not_acknowledged");
-            if pending {
+            if let Some(original) = original.filter(|_| {
+                receipt["reason"].as_str() == Some("cancellation_scope_activity_stop_not_acknowledged")
+            }) {
                 if receipt.get("history_event_id").is_some() {
                     return Err(invalid("pending scope stop cannot claim a committed delivery"));
                 }
-                // A pending stop proves only the retained preparation. Never expose
-                // it to workflow cleanup as a delivery or renew the original budget.
+                // This answer proves only the original preparation.
                 receipt["reason"] = Value::Null;
-                receipt["history_event_id"] = json!(original.unwrap().preparation_history_event_id());
+                receipt["history_event_id"] = json!(original.preparation_history_event_id());
+                CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, false)?;
+                if receipt["preparation_history_event_id"] != receipt["history_event_id"]
+                    || timestamp(&receipt["authority_deadline_at"])? != original.preparation.authority_deadline
+                {
+                    return Err(invalid("pending scope stop changes its original preparation"));
+                }
+                return Ok(None);
             }
-            let committed = delivering && !pending;
-            let first = CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, committed)?;
+            let first = CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, delivering)?;
             if let Some(claim) = tracked {
                 let history = self.refresh_tracked_workflow_task_history(claim, first).await?;
-                let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history.events.clone(), &expected, committed)?;
+                let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history.events.clone(), &expected, delivering)?;
                 if let Some(original) = original { proved.assert_original_preparation(original)?; }
                 budget.remaining()?;
-                if !pending { return Ok((proved, Some(history))); }
-                tokio::time::sleep(Duration::from_millis(100)).await;
-                continue;
+                return Ok(Some((proved, Some(history))));
             }
             let mut token = Some(first.to_owned());
             let mut seen = BTreeSet::new();
@@ -2079,14 +2089,10 @@ impl Client {
                 };
                 for event in batch { history.push(serde_json::from_value(event.clone()).map_err(|_| invalid("scope history event is malformed"))?); }
             }
-            let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history, &expected, committed)?;
+            let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history, &expected, delivering)?;
             if let Some(original) = original { proved.assert_original_preparation(original)?; }
             budget.remaining()?;
-            if !pending { return Ok((proved, None)); }
-            // Yield so the activity supervisor can stop and acknowledge the
-            // original callback while this workflow retains its hosting claim.
-            tokio::time::sleep(Duration::from_millis(100)).await;
-            }
+            Ok(Some((proved, None)))
         }).await.map_err(|_| Error::Timeout)?
     }
 }

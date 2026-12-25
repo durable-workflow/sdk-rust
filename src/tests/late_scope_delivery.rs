@@ -57,7 +57,7 @@ fn with_far_date(events: Vec<Value>) -> Vec<Value> {
 fn before(case: &str) -> Vec<Value> {
     match case {
         "/before-deliver" => recorded("before_deliver"),
-        "/new-run" | "/without-field" => with_far_date(recorded("before_prepare")),
+        "/new-run" | "/without-field" | "/slow-stop" => with_far_date(recorded("before_prepare")),
         _ => recorded("before_prepare"),
     }
 }
@@ -178,7 +178,24 @@ fn server(path: &str, body: &str, number: usize) -> Option<(&'static str, String
             ] {
                 reply[field] = value;
             }
+            // An activity takes a while to stop. An outage falls into that time.
+            if delivering && case == "/slow-stop" && number <= 9 {
+                if number == 5 {
+                    return Some(("503 Service Unavailable", String::new()));
+                }
+                reply["delivered"] = json!(false);
+                reply["reason"] = json!("cancellation_scope_activity_stop_not_acknowledged");
+                reply.as_object_mut().unwrap().remove("history_event_id");
+            }
             return ok(reply);
+        }
+        Some("/heartbeat") => {
+            let sent: Value = serde_json::from_str(body).unwrap();
+            return ok(
+                json!({"task_id": "late", "workflow_task_attempt": 3, "renewed": true,
+                "lease_owner": sent["lease_owner"], "reason": null, "task_status": "leased",
+                "run_status": "running", "lease_expires_at": "2099-01-01T00:00:00.000000Z"}),
+            );
         }
         Some("/history") => {
             let events = after(case, body.contains("deliver"));
@@ -264,6 +281,14 @@ async fn the_cleanup_time_comes_from_the_delivery() {
     assert_eq!(cleanup_timer("/new-run", [1, 1]).await, 15);
     let far = cleanup_timer("/without-field", [1, 1]).await;
     assert_eq!(far, (YEAR.as_secs() - 1) / 2);
+}
+
+/// The Server asks to wait for longer than the 5 seconds of one request.
+#[tokio::test]
+async fn the_worker_waits_until_the_activities_of_the_scope_have_stopped() {
+    let started = Instant::now();
+    assert_eq!(cleanup_timer("/slow-stop", [1, 10]).await, 15);
+    assert!(started.elapsed() > Duration::from_secs(5));
 }
 
 #[tokio::test]

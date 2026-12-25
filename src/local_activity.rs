@@ -548,6 +548,55 @@ impl Worker {
         self.observe_workflow_task(&task, core).await.0
     }
 
+    /// Asks until the Server delivers. An activity of the scope that has to
+    /// confirm its stop can take its whole cleanup time. The claim stays held
+    /// until then. Returns `None` if the claim is lost or the worker stops.
+    pub(super) async fn deliver_scope_cancellation(
+        &self,
+        task: &WorkflowTask,
+        prepared: &CancellationScopeDeliveryReceipt,
+        tracked: Option<&tracked_history::ClaimSnapshot>,
+    ) -> Result<
+        Option<(
+            CancellationScopeDeliveryReceipt,
+            Option<tracked_history::TrackedWorkflowTaskHistory>,
+        )>,
+    > {
+        let claim = LocalClaim {
+            worker: self,
+            task,
+            listens: false,
+            request: Mutex::new(None),
+        };
+        let client = &self.client;
+        let (mut delay, mut tries) = (Duration::from_millis(100), 0);
+        loop {
+            let budget = CancellationScopeDeliveryBudget::new();
+            match client
+                .deliver_cancellation_scope_with_history(task, prepared, &budget, tracked)
+                .await
+            {
+                Ok(None) => tries = 0,
+                Err(error)
+                    if client
+                        .try_workflow_task_again(&error, "cancellation-scopes/deliver", &mut tries)
+                        .await =>
+                {
+                    continue;
+                }
+                delivered => return delivered,
+            }
+            tokio::select! {
+                () = self.local_worker_stopped() => return Ok(None),
+                () = tokio::time::sleep(delay) => {}
+            }
+            delay = (delay * 2).min(LEASE_RENEWAL_INTERVAL);
+            if !claim.is_held().await {
+                return Ok(None);
+            }
+        }
+    }
+
     /// Ends when a running local activity has to end with its worker.
     async fn local_worker_stopped(&self) {
         match &self.client.worker_storage_admission {
