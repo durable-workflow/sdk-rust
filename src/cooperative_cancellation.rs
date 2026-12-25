@@ -1061,6 +1061,12 @@ impl CancellationHistory {
         if state.request.is_none() {
             return Ok(state);
         }
+        // A group that settles waits for its other members when one has failed.
+        let settles = events
+            .iter()
+            .filter(|event| event.payload[crate::parallel_policy::FIELD] == "settle")
+            .filter_map(|event| event.payload["sequence"].as_u64())
+            .collect::<BTreeSet<_>>();
         for event in &events[..state.request_index] {
             if matches!(
                 event.event_type.as_str(),
@@ -1118,7 +1124,8 @@ impl CancellationHistory {
                         | "ChildRunTerminated"
                         | "ServiceCallFailed"
                         | "ServiceCallCancelled"
-                ) {
+                ) && !settles.contains(&sequence)
+                {
                     state.failed_before_request.insert(sequence);
                 }
             }

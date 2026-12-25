@@ -5980,3 +5980,90 @@ async fn timeout_cleanup_is_not_a_resource_capability() {
         .iter()
         .any(|request| request.path.ends_with("/worker/register")));
 }
+
+/// The first member has failed for good, the second one is still open.
+fn half_failed_group(policy: &str) -> Vec<HistoryEvent> {
+    let member = |kind: &str, index: u64, fields: Value| {
+        let mut payload = json!({
+            "sequence": index + 1, "activity_type": "step", "parallel_group_id": "parallel-activities:1:2",
+            "parallel_group_kind": "activity", "parallel_group_base_sequence": 1, "parallel_group_size": 2,
+            "parallel_group_index": index, "parallel_group_policy": policy,
+        });
+        payload["parallel_group_path"] = json!([payload.clone()]);
+        for field in ["sequence", "activity_type"] {
+            payload["parallel_group_path"][0]
+                .as_object_mut()
+                .unwrap()
+                .remove(field);
+        }
+        let payload_fields = payload.as_object_mut().unwrap();
+        payload_fields.extend(fields.as_object().unwrap().clone());
+        event(kind, payload)
+    };
+    let mut events = vec![
+        member("ActivityScheduled", 0, json!({})),
+        member("ActivityScheduled", 1, json!({})),
+        member(
+            "ActivityFailed",
+            0,
+            json!({"exception_type": "Refused", "exception": {"class": "Refused", "message": "no"}}),
+        ),
+        canonical_request(),
+    ];
+    for (event, sequence) in events.iter_mut().zip(1..) {
+        event.raw.insert("sequence".into(), json!(sequence));
+    }
+    events
+}
+
+/// server#2252: a group that waits for every member still waits after a failure.
+#[test]
+fn a_settled_group_takes_the_cancellation_after_a_member_has_failed() {
+    let mut worker = cancellation_worker().parallel_group_policies([ParallelFailurePolicy::Settle]);
+    worker.register_workflow("cancel", |ctx, _input| async move {
+        let step = || ParallelOperation::activity("step", json!([]));
+        match ctx.parallel_settled(vec![step(), step()]).await {
+            Err(Error::CooperativeCancellationRequested(_)) => {}
+            other => panic!("the group must end with the cancellation: {other:?}"),
+        }
+        let _shield = ctx.cancellation_shield()?;
+        ctx.activity("cleanup", json!([])).await
+    });
+    let mut events = half_failed_group("settle");
+    let decide = |events: &[HistoryEvent]| {
+        worker
+            .execute_workflow_task_decision_with_cancellation(
+                intent_task(events.to_vec()),
+                Some(&original_observation()),
+            )
+            .unwrap()
+    };
+
+    let pending = decide(&events);
+    assert!(pending.commands.is_empty());
+    let delivery = pending
+        .cancellation_delivery
+        .expect("the group is still open");
+    assert_eq!((delivery.sequence, delivery.sequence_span), (1, 2));
+    assert_eq!(delivery.call_kind, CancellationCallKind::Parallel);
+
+    let mut delivered = canonical_delivery(1, "parallel");
+    delivered.payload["sequence_span"] = json!(2);
+    events.push(delivered);
+    let decision = decide(&events);
+    assert!(decision.cancellation_delivery.is_none());
+    assert_eq!(decision.commands.len(), 1);
+    assert_eq!(decision.commands[0]["activity_type"], "cleanup");
+}
+
+#[test]
+fn another_group_has_passed_the_cancellation_after_a_failure() {
+    for policy in ["propagate", "cancel_remaining"] {
+        let mut events = half_failed_group(policy);
+        assert!(!history(&events).unwrap().eligible(1, 2), "{policy}");
+        let mut delivered = canonical_delivery(1, "parallel");
+        delivered.payload["sequence_span"] = json!(2);
+        events.push(delivered);
+        assert!(history(&events).is_err(), "{policy}");
+    }
+}
