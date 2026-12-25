@@ -256,6 +256,28 @@ async fn started_receive(ctx: WorkflowContext, _: Value) -> Result<Value> {
     Ok(json!("done"))
 }
 
+/// Starts a step in a scope whose outer scope is cancelled, goes on, and then
+/// awaits the step or `leaves` it (sdk-rust#754).
+async fn started_in_a_cancelled_scope(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let outer = ctx.open_cancellation_scope(false).await?;
+    outer.cancel(Some("stop"))?;
+    {
+        let _shield = ctx.cancellation_shield()?;
+        ctx.activity("release", json!(["first"])).await?;
+    }
+    let inner = outer.context().open_cancellation_scope(false).await?;
+    let at = inner.context();
+    let step = at.start(at.activity("release", json!(["never"])));
+    inner.cancel(Some("stop"))?;
+    ctx.side_effect(|| 1)?;
+    if input[0] != "leaves" {
+        assert!(step.await.is_err_and(|error| error.is_cancellation()));
+        let _shield = ctx.cancellation_shield()?;
+        ctx.activity("release", json!(["last"])).await?;
+    }
+    Ok(json!("done"))
+}
+
 pub fn register(worker: Worker, changed: bool) -> Worker {
     let mut worker = worker.parallel_group_policies([
         ParallelFailurePolicy::Propagate,
@@ -271,5 +293,6 @@ pub fn register(worker: Worker, changed: bool) -> Worker {
     worker.register_workflow("true-next", true_next);
     worker.register_workflow("shielded", shielded);
     worker.register_workflow("started-receive", started_receive);
+    worker.register_workflow("started-in-a-cancelled-scope", started_in_a_cancelled_scope);
     worker
 }
