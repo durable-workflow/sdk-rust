@@ -49,6 +49,7 @@ struct Delivery<'a> {
     attempt_id: &'a str,
     lease_owner: &'a str,
     attempt: u64,
+    task: &'a Value,
 }
 
 impl<'a> Delivery<'a> {
@@ -68,6 +69,7 @@ impl<'a> Delivery<'a> {
                     attempt_id,
                     lease_owner: owner,
                     attempt,
+                    task,
                 })
             }
             _ => Err(Error::WorkerLoop(
@@ -132,7 +134,10 @@ impl<'a> Delivery<'a> {
                         "invalid activity delivery receipt".into(),
                     ))
                 }
-                Err(Error::Http { status, .. }) if status == reqwest::StatusCode::CONFLICT => {
+                Err(Error::Http { status, body }) if status == reqwest::StatusCode::CONFLICT => {
+                    if !release {
+                        self.log_refused_start(&body);
+                    }
                     return Err(abandoned());
                 }
                 Err(error)
@@ -146,6 +151,22 @@ impl<'a> Delivery<'a> {
                 Err(error) => return Err(error),
             }
         }
+    }
+
+    /// The function of this activity never runs, so the log says why.
+    fn log_refused_start(&self, body: &str) {
+        let answer: Value = serde_json::from_str(body).unwrap_or_default();
+        tracing::warn!(
+            target: "durable_workflow::worker",
+            worker_id = %self.lease_owner,
+            activity_type = self.task["activity_type"].as_str(),
+            workflow_id = self.task["workflow_id"].as_str(),
+            run_id = self.task["run_id"].as_str(),
+            task_id = %self.task_id,
+            activity_attempt_id = %self.attempt_id,
+            reason = answer["reason"].as_str().unwrap_or("none given"),
+            "the Server refused the start of an activity; this attempt doesn't run"
+        );
     }
 }
 

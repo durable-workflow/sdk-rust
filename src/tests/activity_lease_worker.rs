@@ -1385,13 +1385,23 @@ fn unaccepted(
 }
 
 async fn run_after(overrides: RequestOverride) -> (Result<()>, usize, String) {
+    run_logged(
+        overrides,
+        Arc::new(WorkerLogCapture::new(tracing::Level::ERROR)),
+    )
+    .await
+}
+
+async fn run_logged(
+    overrides: RequestOverride,
+    log: Arc<WorkerLogCapture>,
+) -> (Result<()>, usize, String) {
     let server = server(overrides);
     let mut worker = worker(&server)
         .max_concurrent_activity_tasks(1)
         .refused_token_timeout(Duration::ZERO)
         .poll_timeout(Duration::from_millis(10));
     worker.register_activity("LeaseActivity", |_, _| async { Ok(json!(true)) });
-    let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
     let _log = tracing::subscriber::set_default(log.clone());
     let done = async {
         while server.request_count(COMPLETE) == 0 {
@@ -1402,6 +1412,24 @@ async fn run_after(overrides: RequestOverride) -> (Result<()>, usize, String) {
         .await
         .expect("the worker completes the next activity or stops");
     (result, server.request_count(COMPLETE), log.fields())
+}
+
+/// Such an attempt never runs. Its cancellation is the usual reason.
+#[tokio::test]
+async fn a_refused_start_is_logged_with_the_reason_of_the_server() {
+    let (result, completions, log) = run_logged(
+        |path, body, number| {
+            let refusal = json!({"reason":"activity_delivery_cancelled"});
+            unaccepted(path, body, number, ("409 Conflict", refusal))
+        },
+        Arc::new(WorkerLogCapture::new(tracing::Level::WARN)),
+    )
+    .await;
+    result.unwrap();
+    assert_eq!(completions, 1);
+    for part in ["LeaseActivity", "lease-task", "activity_delivery_cancelled"] {
+        assert!(log.contains(part), "{part}: {log}");
+    }
 }
 
 #[tokio::test]
