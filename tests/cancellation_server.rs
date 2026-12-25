@@ -2,9 +2,9 @@
 //! cleanup on. Each run is then replayed from its history.
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
     ChildWorkflowOptions, Client, ConditionWaitOptions, Error, LocalActivityOptions,
-    ParallelOperation, StickyCacheOptions, Value, Worker, WorkflowContext, WorkflowResultOptions,
+    ParallelFailurePolicy, ParallelOperation, StickyCacheOptions, Value, Worker, WorkflowContext, WorkflowResultOptions,
 };
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
@@ -661,6 +661,116 @@ async fn a_cleanup_reaches_other_workflows_and_services() {
         }
     }
     assert_eq!(wrong, Vec::<&str>::new());
+}
+
+/// Waits for children in one of the shapes below. Only the policy `abandon` is set.
+async fn waits_for_children(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
+    let child = |kind: &str| {
+        let mut options = ChildWorkflowOptions::new(input[2].as_str().unwrap());
+        if input[1] == "abandon" {
+            options = options.cancellation_policy(CancellationPolicy::Abandon);
+        }
+        ParallelOperation::child_workflow(kind, options, json!([]))
+    };
+    let long = || ParallelOperation::timer(DAY);
+    let pair = || ParallelOperation::group(vec![child("kid"), child("kid")]);
+    let ended = match input[0].as_str().unwrap() {
+        "children" => ctx.parallel(vec![child("kid"), child("kid")]).await.err(),
+        "others" => ctx.parallel(vec![long(), child("kid")]).await.err(),
+        "nested" => {
+            let inner = ParallelOperation::group(vec![child("kid"), long()]);
+            ctx.parallel(vec![child("kid"), inner]).await.err()
+        }
+        "race" => ctx.select(vec![child("kid"), long()]).await.err(),
+        "race of a group" => ctx.select(vec![pair(), long()]).await.err(),
+        _ => {
+            let children = vec![child("fails"), child("kid"), child("kid")];
+            let failed = ctx.parallel_cancel_remaining(children).await.err();
+            ctx.activity("release", json!([])).await?;
+            return Ok(json!(matches!(failed, Some(Error::ParallelFailed(_)))));
+        }
+    };
+    let _shield = ctx.cancellation_shield()?;
+    ctx.activity("release", json!([])).await?;
+    Err(ended.expect("nothing here ends by itself"))
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn children_are_cancelled_with_the_step_that_waits_for_them() {
+    let client = client();
+    let queue = format!("children-{}", durable_workflow::Uuid::new_v4());
+    let worker = |client: Client| {
+        let mut worker = Worker::new(client, &queue)
+            .poll_timeout(Duration::from_millis(500))
+            .parallel_group_policies([ParallelFailurePolicy::CancelRemaining]);
+        worker.register_workflow("waits-for-children", waits_for_children);
+        worker.register_workflow("kid", |ctx, _| async move {
+            ctx.sleep(DAY).await?;
+            Ok(Value::Null)
+        });
+        worker.register_workflow("fails", |ctx, _| async move {
+            ctx.sleep(Duration::from_secs(1)).await?;
+            Err::<Value, _>(ActivityError::new("SoldOut", "sold out").into())
+        });
+        worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+        worker
+    };
+    let mut runs = Vec::new();
+    for (shape, open) in [
+        ("children", 2),
+        ("others", 1),
+        ("nested", 2),
+        ("race", 1),
+        ("race of a group", 2),
+        ("one fails", 2),
+    ] {
+        for (policy, status) in [("default", "cancelled"), ("abandon", "waiting")] {
+            let id = format!("{}-{policy}-{queue}", shape.replace(' ', "-"));
+            let input = json!([shape, policy, queue]);
+            let started = client.start_workflow("waits-for-children", &queue, &id, input);
+            runs.push((shape, open, policy, status, started.await.unwrap()));
+        }
+    }
+    let first = worker(client.clone());
+    let checks = async {
+        sleep(Duration::from_secs(5)).await;
+        let mut wrong = Vec::new();
+        for (shape, .., handle) in &runs {
+            if *shape != "one fails" {
+                handle.cancel(CancelOptions::new()).await.unwrap();
+            }
+        }
+        sleep(Duration::from_secs(8)).await;
+        for (shape, open, policy, status, handle) in &runs {
+            let run = handle.describe().await.unwrap().run_id.unwrap();
+            let export = client.export_workflow_history(&handle.workflow_id, &run);
+            let export = export.await.unwrap();
+            let mut found = Vec::new();
+            for event in export["history_events"].as_array().unwrap() {
+                if event["type"] == "ChildWorkflowScheduled" {
+                    let id = event["payload"]["child_workflow_instance_id"].as_str();
+                    let child = client.workflow_handle(id.unwrap(), None);
+                    let status = child.describe().await.unwrap().status.unwrap();
+                    if status == "waiting" {
+                        child.cancel(CancelOptions::new()).await.unwrap();
+                    }
+                    found.push(status);
+                }
+            }
+            let offline = worker(Client::new("http://127.0.0.1:9").unwrap());
+            let replayed = WorkflowEnvironment::from_worker(offline)
+                .replay(&WorkflowHistory::from_export(export).unwrap());
+            println!("{shape}, {policy}: {found:?}, {replayed:?}");
+            if found.iter().filter(|found| found == status).count() != *open
+                || !replayed.is_ok_and(|replayed| replayed.completed)
+            {
+                wrong.push((*shape, *policy));
+            }
+        }
+        assert_eq!(wrong, Vec::new());
+    };
+    first.run_until(checks).await.unwrap();
 }
 
 /// The run is cancelled while no worker runs, right before one of `BEFORE`. Its
