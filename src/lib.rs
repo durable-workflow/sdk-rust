@@ -11399,7 +11399,16 @@ impl Worker {
                 .map(|handlers| handlers.keys().cloned().collect::<Vec<_>>())
                 .unwrap_or_default();
             updates.sort();
-            let signals = self.signals.get(workflow_type).cloned().unwrap_or_default();
+            // Without this name, the Server hands out one waiting message of a
+            // stream with each task, and not all of them with the next one.
+            let mut signals = vec![MESSAGE_STREAM_SIGNAL.to_owned()];
+            signals.extend(
+                self.signals
+                    .get(workflow_type)
+                    .into_iter()
+                    .flatten()
+                    .cloned(),
+            );
             let mut update_validators = self
                 .update_validators
                 .get(workflow_type)
@@ -36933,8 +36942,13 @@ mod tests {
         assert_eq!(declaration["query_contracts"], expected_contracts);
         assert_eq!(declaration["updates"], json!(["a-avro", "z-json"]));
         assert_eq!(declaration["update_contracts"], expected_contracts);
-        assert_eq!(declaration["signals"], json!(["a-avro", "z-json"]));
-        assert_eq!(declaration["signal_contracts"], expected_contracts);
+        assert_eq!(
+            declaration["signals"],
+            json!([MESSAGE_STREAM_SIGNAL, "a-avro", "z-json"])
+        );
+        let contracts = declaration["signal_contracts"].as_array().unwrap();
+        assert_eq!(contracts[0]["name"], MESSAGE_STREAM_SIGNAL);
+        assert_eq!(json!(contracts[1..]), expected_contracts);
         assert_eq!(declaration["update_validators"], json!([]));
     }
 
@@ -36957,18 +36971,14 @@ mod tests {
         assert_eq!(
             server.request_body("/api/worker/register")["workflow_command_contracts"]["orders"]
                 ["signals"],
-            json!(["finish"])
+            json!([MESSAGE_STREAM_SIGNAL, "finish"])
         );
         worker.declare_workflow_signals("orders", &[]).unwrap();
         worker.register().await.unwrap();
         let registrations = server.request_bodies("/api/worker/register");
         assert_eq!(
             registrations[1]["workflow_command_contracts"]["orders"]["signals"],
-            json!([])
-        );
-        assert_eq!(
-            registrations[1]["workflow_command_contracts"]["orders"]["signal_contracts"],
-            json!([])
+            json!([MESSAGE_STREAM_SIGNAL])
         );
     }
 
@@ -38651,8 +38661,15 @@ mod tests {
                         "default_available": false, "default": null,
                     }],
                 }],
-                "signals": ["finish"],
+                "signals": [MESSAGE_STREAM_SIGNAL, "finish"],
                 "signal_contracts": [{
+                    "name": MESSAGE_STREAM_SIGNAL,
+                    "parameters": [{
+                        "name": "args", "position": 0, "required": false,
+                        "variadic": true, "type": null, "allows_null": true,
+                        "default_available": false, "default": null,
+                    }],
+                }, {
                     "name": "finish",
                     "parameters": [{
                         "name": "args", "position": 0, "required": false,
