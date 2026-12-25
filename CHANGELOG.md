@@ -68,10 +68,15 @@ The latter gives "portable history checksum verification failed".
     cancellation arrived there.
   - **A started group or race that the workflow awaits after it has cancelled the scope itself** is now
     cancelled. Until now its steps ran on, and the workflow waited for them.
-  - **A run that already stands still** doesn't go on with this release. Its history shows
-    `CooperativeCancellationDelivered` or `CancellationScopeDelivered` at the started step, and nothing
-    follows. Terminate such a run, and start it again if you still need its result. Runs that weren't
-    cancelled yet are not affected, also if 6.17.0 began them.
+  - **A run that shows `Status: cancelled` and `Closed Reason: cleanup_timed_out` may lack its cleanup,
+    for example a refund.** If the run itself was cancelled, the Server closed it when the time for its
+    cleanup was over, ten minutes unless you set another. Look for such runs with `dw workflow:describe`.
+    If `dw workflow:history` shows no step that starts after `CooperativeCancellationDelivered` or
+    `CancellationScopeDelivered`, do by hand what the cleanup would have done.
+  - **Terminate runs that stand still because only a scope was cancelled.** They stay open and don't go
+    on with this release. `dw workflow:describe` shows `Status: waiting` and no `Wait Kind`, and no step
+    starts after `CancellationScopeDelivered`. Start the run again if you still need its result.
+  - **Runs that weren't cancelled yet** are not affected, also if 6.17.0 began them.
 - **A worker no longer ends after a long pause.** If a worker stood still for more than about a minute,
   for example in a paused virtual machine, and was just reporting a workflow task, `Worker::run` could
   return that request's error ("transport error … /complete"), and the process ended. It now registers
