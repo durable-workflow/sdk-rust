@@ -244,6 +244,18 @@ async fn shielded(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!(seen))
 }
 
+/// A message comes for a receive that the workflow only started, while it waits
+/// for a timer (sdk-rust#752).
+async fn started_receive(ctx: WorkflowContext, _: Value) -> Result<Value> {
+    let orders = ctx.message_stream("orders")?;
+    let message = ctx.start(Box::pin(async move { orders.receive_one().await }));
+    ctx.sleep(seconds(4)).await?;
+    let first = message.await?.position;
+    let second = ctx.message_stream("orders")?.receive_one().await?.position;
+    assert_eq!((first, second), (1, 2));
+    Ok(json!("done"))
+}
+
 pub fn register(worker: Worker, changed: bool) -> Worker {
     let mut worker = worker.parallel_group_policies([
         ParallelFailurePolicy::Propagate,
@@ -258,5 +270,6 @@ pub fn register(worker: Worker, changed: bool) -> Worker {
     worker.register_workflow("corpus.condition-cleanup", cancelled);
     worker.register_workflow("true-next", true_next);
     worker.register_workflow("shielded", shielded);
+    worker.register_workflow("started-receive", started_receive);
     worker
 }

@@ -14989,14 +14989,17 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         let cursor = state.message_stream_cursors.get(name).copied().unwrap_or(0);
-        let available = state
+        let (available, returned) = state
             .stream_reads
             .get(name)
-            .map_or(0, |reads| reads.available);
+            .map_or((0, 0), |reads| (reads.available, reads.returned));
         let available = match state.stream_cursor_before_recorded_wait(name) {
             Some(read) => read.min(available),
             None => available,
         };
+        // A receive that was only started gets its message on replay before the
+        // steps that the workflow took in between (sdk-rust#752).
+        let available = available.max(returned);
         let unread = state
             .message_stream_messages
             .entry(name.to_string())

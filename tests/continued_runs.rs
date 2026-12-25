@@ -57,6 +57,12 @@ fn changed_options_of_conditions_races_and_groups() {
     }
 }
 
+/// The run of sdk-rust#752 stood still from the ninth event on.
+#[test]
+fn a_started_receive_gets_a_message_that_came_during_another_step() {
+    continues("started-receive", &[4, 9], 10, false);
+}
+
 #[test]
 fn cancelled_runs_clean_up_again() {
     for name in [
