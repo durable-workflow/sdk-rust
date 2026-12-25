@@ -63,7 +63,9 @@ services:
     image: node@sha256:eae779f20e0cdf264247f6f3b4e62510d91f168a615117ed38430ba295f55590
     user: '1000:1000'
     command: [node, /qualification/local-activity-ack-proxy.mjs]
-    volumes: ['./scripts/ci/local-activity-ack-proxy.mjs:/qualification/local-activity-ack-proxy.mjs:ro']
+    volumes:
+      - ./scripts/ci/local-activity-ack-proxy.mjs:/qualification/local-activity-ack-proxy.mjs:ro
+      - ./scripts/ci/proxy-target-url.mjs:/qualification/proxy-target-url.mjs:ro
     environment:
       DURABLE_WORKFLOW_ACK_UPSTREAM: http://server:8080
     ports: ['127.0.0.1::3000']
