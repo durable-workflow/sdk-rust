@@ -82,6 +82,9 @@ The latter gives "portable history checksum verification failed".
   and the cleanup of both runs. A cleanup that is running in the inner scope isn't disturbed. Runs that
   6.17.0 left standing go on with this release, if the Server hasn't closed them yet: it closes a
   cancelled run when the time for its cleanup is over (#740).
+- **The log says when the Server refuses the start of an activity,** for example because it was cancelled
+  before it began: `the Server refused the start of an activity; this attempt doesn't run`. The warning names
+  the activity, the run and the Server's reason. Until now such an activity just never ran.
 - **A worker no longer ends after a long pause.** If a worker stood still for more than about a minute,
   for example in a paused virtual machine, and was just reporting a workflow task, `Worker::run` could
   return that request's error ("transport error … /complete"), and the process ended. It now registers
