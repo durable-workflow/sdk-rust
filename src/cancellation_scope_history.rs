@@ -2040,7 +2040,7 @@ impl Client {
                 result => result?,
             };
             if let Some(original) = original.filter(|_| {
-                receipt["reason"].as_str() == Some("cancellation_scope_activity_stop_not_acknowledged")
+                receipt["reason"].as_str() == Some(cooperative_cancellation::SCOPE_ACTIVITY_STOP_PENDING)
             }) {
                 if receipt.get("history_event_id").is_some() {
                     return Err(invalid("pending scope stop cannot claim a committed delivery"));

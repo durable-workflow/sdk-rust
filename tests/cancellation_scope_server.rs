@@ -1552,8 +1552,8 @@ async fn server_scope_cleanup_goes_on_after_the_cleanup_time() {
     replays(long_cleanup_worker(&client, &queue), export);
 }
 
-/// The activity confirms its stop 8 seconds after the cancellation. The worker
-/// holds the workflow task until then.
+/// The activity confirms its stop 8 seconds after the cancellation, and that
+/// wakes the run.
 #[tokio::test]
 #[ignore = "requires a Native Server that advertises cancellation_scopes"]
 async fn server_scope_waits_for_an_activity_that_is_slow_to_stop() {

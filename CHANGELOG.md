@@ -59,8 +59,8 @@ The latter gives "portable history checksum verification failed".
 - **A run stood still if it cancelled a scope while an activity in it was slow to stop.** This is about an
   activity with `CancellationPolicy::WaitCancellationCompleted` that takes more than 5 seconds to stop.
   The worker gave up after those 5 seconds, and the Server gave the workflow task out again only after
-  the cleanup time. The worker now holds the task and asks until the Server delivers the cancellation.
-  Until then the run takes one of the worker's places for workflow tasks (durable-workflow/server#2054).
+  the cleanup time. The worker now ends the workflow task properly, and the run goes on as soon as the
+  activity has stopped (durable-workflow/server#2054).
 - **A condition whose key or predicate identity began or ended with an invisible character such as
   `U+200B` stood still.** The Server records it without that character, and the replay then found
   another key. The worker now removes the same characters as the Server. A run that stands still for

@@ -20,6 +20,10 @@ fn scope_child_completion_pending(error: &Error) -> bool {
             && body.contains("cancellation_scope_child_completion_not_established"))
 }
 
+/// The Server's reason while an activity of the scope hasn't confirmed its stop.
+pub(super) const SCOPE_ACTIVITY_STOP_PENDING: &str =
+    "cancellation_scope_activity_stop_not_acknowledged";
+
 /// A delivery acknowledgment bound to one workflow task and durable run.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -2665,8 +2669,21 @@ impl Worker {
                     .deliver_scope_cancellation(&task, &prepared, snapshot)
                     .await
                 {
-                    Ok(None) => return Ok(None),
                     Ok(Some(delivered)) => delivered,
+                    // An activity needs longer to stop. The turn ends without
+                    // commands, and its stop wakes the run, also if it was
+                    // recorded during this turn.
+                    Ok(None) => {
+                        tracing::info!(
+                            target: "durable_workflow::worker",
+                            workflow_id = task.workflow_id.as_deref(),
+                            run_id = task.run_id.as_deref(),
+                            reason = SCOPE_ACTIVITY_STOP_PENDING,
+                            "the run waits until the activities of its cancelled scope have stopped"
+                        );
+                        decision.cancellation_scope_delivery = None;
+                        return Ok(Some(decision));
+                    }
                     // A `wait_cancellation_completed` child (or one that had
                     // closed) holds the barrier until its close is resolved.
                     // Complete this turn without commands: the child's close
@@ -2758,6 +2775,35 @@ impl Worker {
         Err(invalid(
             "workflow replay did not converge on its canonical cancellation boundary",
         ))
+    }
+
+    /// Asks for up to 5 seconds. `None`: an activity of the scope needs longer
+    /// to stop.
+    async fn deliver_scope_cancellation(
+        &self,
+        task: &WorkflowTask,
+        prepared: &CancellationScopeDeliveryReceipt,
+        tracked: Option<&tracked_history::ClaimSnapshot>,
+    ) -> Result<
+        Option<(
+            CancellationScopeDeliveryReceipt,
+            Option<tracked_history::TrackedWorkflowTaskHistory>,
+        )>,
+    > {
+        let end = tokio::time::Instant::now() + CONTROL_BUDGET;
+        let mut delay = Duration::from_millis(100);
+        loop {
+            let budget = CancellationScopeDeliveryBudget::new();
+            let delivered = self
+                .client
+                .deliver_cancellation_scope_with_history(task, prepared, &budget, tracked)
+                .await?;
+            if delivered.is_some() || tokio::time::Instant::now() + delay > end {
+                return Ok(delivered);
+            }
+            tokio::time::sleep(delay).await;
+            delay = (delay * 2).min(Duration::from_secs(1));
+        }
     }
 
     async fn refresh_cooperative_history(
