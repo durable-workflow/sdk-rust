@@ -515,6 +515,34 @@ async fn a_local_activity_that_fails_without_a_message_is_reported() {
     );
 }
 
+/// The Server records the text as it was sent, so a replay sees it like that (#732).
+#[tokio::test]
+async fn a_workflow_sees_a_local_error_message_as_it_was_sent() {
+    for message in [" no stock", "\nno stock", "no stock \n", "\0no stock"] {
+        let (_server, mut worker, task) = setup("padded-message");
+        worker.register_workflow("local.workflow", move |ctx, _| async move {
+            let Err(Error::ActivityFailed(failure)) = ctx.local_activity("fail", json!([])).await
+            else {
+                panic!("the activity fails");
+            };
+            assert_eq!(failure.message, message);
+            Ok(Value::Null)
+        });
+        worker.register_activity("fail", move |_, _| async move {
+            Err(ActivityError::new("shop.out_of_stock", message)
+                .non_retryable(true)
+                .into())
+        });
+        let decision = worker
+            .execute_workflow_with_local_activities(task, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(decision.commands[0]["message"], message);
+        assert_eq!(decision.commands[1]["type"], "complete_workflow");
+    }
+}
+
 #[tokio::test]
 async fn local_non_retryable_type_and_missing_registration_do_not_retry() {
     for registered in [true, false] {

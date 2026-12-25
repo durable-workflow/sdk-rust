@@ -117,8 +117,7 @@ impl LocalText {
     }
 }
 
-/// Match published failure/local-command normalization's PHP trim character set.
-/// Apply to the observed outcome, without rewriting the outgoing original.
+/// Text without the spaces, line ends and NULs at its ends.
 pub(super) fn committed_message(message: &str) -> &str {
     message.trim_matches(|ch| matches!(ch, '\0' | '\t' | '\n' | '\r' | '\u{000b}' | ' '))
 }
@@ -950,7 +949,7 @@ mod tests {
     }
 
     #[test]
-    fn local_observation_matches_php_trim_without_changing_small_wire_message() {
+    fn a_small_local_message_is_sent_as_it_is_unless_it_is_blank() {
         let message = "\0\t \r\n\u{000b} original \0\t\r\n";
         assert_eq!(committed_message(message), "original");
         assert_eq!(

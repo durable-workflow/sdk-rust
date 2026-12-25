@@ -909,10 +909,6 @@ impl Worker {
                     payload["exception"] =
                         json!({"details": details, "details_payload_codec": DEFAULT_CODEC});
                 }
-                if let Some(message) = payload["message"].as_str() {
-                    payload["message"] =
-                        json!(crate::failure_reporting::committed_message(message));
-                }
                 payload["attempt_number"] = json!(number);
                 payload["failure_category"] = json!(if timeout_kind.is_some() {
                     "timeout"

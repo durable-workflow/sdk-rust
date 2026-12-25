@@ -46,6 +46,10 @@ The latter gives "portable history checksum verification failed".
   one in each. For 1,000 waiting messages that took minutes (#718). The Server now also gives the run
   a task when a message of a stream arrives while the workflow does something else, as it does for a
   declared signal.
+- **The error message of a local activity changed on replay** if it had spaces or line ends at its
+  ends: the workflow first saw it without them, and with them later. A run whose next step depended on
+  that text stood still. The workflow now sees the message as it was sent. A run that already
+  stands still for this reason doesn't go on by itself (#732).
 
 ## [6.17.0] - 2026-12-24
 
