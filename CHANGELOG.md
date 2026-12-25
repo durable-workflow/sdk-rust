@@ -1,13 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## [6.18.1] - 2026-12-26
 
 ### Fixed
 
 - **A cancelled run no longer stands still at a group that waits for all its members after one has failed.** That is
   `parallel_settled` with a failed member and another one that is still open. The worker didn't deliver the run's
-  cancellation there, and it didn't accept a delivery that history already had. The Server has to allow it as well
-  ([server#2252](https://github.com/durable-workflow/server/issues/2252)).
+  cancellation there, and it didn't accept a delivery that history already had. The fix needs Server 3.80.0,
+  because older Servers refuse that delivery ([server#2252](https://github.com/durable-workflow/server/issues/2252)).
 
 ## [6.18.0] - 2026-12-25
 
