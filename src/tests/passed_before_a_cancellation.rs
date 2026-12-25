@@ -128,7 +128,7 @@ fn an_update_beside_a_scope_cancellation_is_not_checkpointed() {
     assert!(kinds.eq(["complete_update"; 2]));
     let delivery = decision.cancellation_scope_delivery.as_ref().unwrap();
     assert_eq!(delivery.boundary.sequence, 4);
-    let prefix = crate::cooperative_cancellation::ScopePrefix::before_boundary(&decision);
+    let prefix = crate::cooperative_cancellation::ScopePrefix::before_boundary(&decision, false);
     assert!(prefix.is_none());
 }
 

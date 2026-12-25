@@ -71,6 +71,8 @@ pub struct CooperativeWorkflowTask {
     sticky_snapshot: Option<sticky_worker::StickySnapshot>,
     verified_payloads: runtime_payloads::VerifiedPayloads,
     tracked: Option<CooperativeTrackedClaim>,
+    /// The Server's capability of that name (Server 3.79.0).
+    checkpoint_waits: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -91,7 +93,11 @@ pub(super) struct ScopePrefix {
 }
 
 impl ScopePrefix {
-    pub(super) fn before_boundary(decision: &WorkflowTaskDecision) -> Option<Self> {
+    /// `open_waits` says whether the Server takes a wait here that is still open.
+    pub(super) fn before_boundary(
+        decision: &WorkflowTaskDecision,
+        open_waits: bool,
+    ) -> Option<Self> {
         let boundary = decision
             .cancellation_scope_opening
             .as_ref()
@@ -113,7 +119,7 @@ impl ScopePrefix {
         // How far the streams were read goes with the task's completion. It
         // doesn't keep a command back: without the opening, nothing might wake
         // the run again (sdk-rust#726).
-        if commands.is_empty() || !scope_prefix(&commands) {
+        if commands.is_empty() || !scope_prefix(&commands, open_waits) {
             return None;
         }
         let start = boundary
@@ -200,12 +206,14 @@ impl ScopePrefix {
 
 /// Whether the checkpoint route commits these commands under a retained claim:
 /// no terminal command, selection cancellation, scope request, child start
-/// turn or external signal, which belong to the task's completion. A wait does
-/// too, unless the workflow has already gone on after one.
-fn scope_prefix(commands: &[Value]) -> bool {
-    let resolves = commands
-        .iter()
-        .any(|command| command["type"] == "resolve_condition_wait");
+/// turn or external signal, which belong to the task's completion. For a Server
+/// without `checkpoint_waits`, a wait does too, unless the workflow has already
+/// gone on after one.
+fn scope_prefix(commands: &[Value], open_waits: bool) -> bool {
+    let waits = open_waits
+        || commands
+            .iter()
+            .any(|command| command["type"] == "resolve_condition_wait");
     commands.iter().all(|command| {
         let kind = command["type"].as_str().unwrap_or_default();
         !(matches!(
@@ -216,7 +224,7 @@ fn scope_prefix(commands: &[Value]) -> bool {
                 | "cancel_selection_operation"
                 | "signal_external_workflow"
                 | cancellation_scope::REQUEST_COMMAND
-        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
+        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !waits
             || kind == "start_child_workflow" && command["await"] == "started")
     })
 }
@@ -1885,6 +1893,7 @@ impl Client {
                     sticky_snapshot: None,
                     verified_payloads,
                     tracked: None,
+                    checkpoint_waits: value["server_capabilities"]["checkpoint_waits"] == true,
                 };
                 let task_wire = &value["task"];
                 if task_wire.get("workflow_task_turn").is_some() {
@@ -2639,7 +2648,9 @@ impl Worker {
                 }
             }
             if observation.is_none() {
-                if let Some(prefix) = ScopePrefix::before_boundary(&decision) {
+                if let Some(prefix) =
+                    ScopePrefix::before_boundary(&decision, claim.checkpoint_waits)
+                {
                     let history = prefix
                         .checkpoint(&self.client, &mut task, tracked.as_ref())
                         .await?;
@@ -2946,7 +2957,7 @@ mod scope_prefix_tests {
             ],
             4,
         );
-        let checkpoint = ScopePrefix::before_boundary(&prefix).expect("checkpointed prefix");
+        let checkpoint = ScopePrefix::before_boundary(&prefix, false).expect("checkpointed prefix");
         assert_eq!((checkpoint.start, checkpoint.boundary), (1, 4));
         assert_eq!(checkpoint.commands.len(), 3);
     }
@@ -2966,7 +2977,7 @@ mod scope_prefix_tests {
             let mut read = decision(vec![command.clone()], 4);
             read.message_stream_cursors = vec![json!({"stream_name":"s","through_position":1})];
             read.message_stream_waits = vec![json!({"stream_name":"t","after_position":0})];
-            let checkpoint = ScopePrefix::before_boundary(&read);
+            let checkpoint = ScopePrefix::before_boundary(&read, false);
             let checkpoint = checkpoint.unwrap_or_else(|| panic!("{command}"));
             let found = (checkpoint.start, checkpoint.boundary);
             assert_eq!(found, (4 - steps, 4), "{command}");
@@ -2979,7 +2990,7 @@ mod scope_prefix_tests {
         let first = |commands: Vec<Value>| {
             let boundary = 1 + steps(&commands);
             let decision = decision(commands, boundary);
-            let checkpoint = ScopePrefix::before_boundary(&decision).unwrap();
+            let checkpoint = ScopePrefix::before_boundary(&decision, false).unwrap();
             assert_eq!(checkpoint.start, 1);
             (checkpoint.commands.len(), checkpoint.boundary)
         };
@@ -3005,19 +3016,36 @@ mod scope_prefix_tests {
                 vec![json!({"type":"record_side_effect"}), command.clone()],
                 3,
             );
-            assert!(ScopePrefix::before_boundary(&prefix).is_none(), "{command}");
+            assert!(
+                ScopePrefix::before_boundary(&prefix, false).is_none(),
+                "{command}"
+            );
         }
         // Nothing to checkpoint, or no boundary.
-        assert!(ScopePrefix::before_boundary(&decision(Vec::new(), 1)).is_none());
+        assert!(ScopePrefix::before_boundary(&decision(Vec::new(), 1), false).is_none());
         let mut plain = decision(vec![json!({"type":"start_timer"})], 2);
         plain.cancellation_scope_opening = None;
-        assert!(ScopePrefix::before_boundary(&plain).is_none());
+        assert!(ScopePrefix::before_boundary(&plain, false).is_none());
         // A prefix longer than the sequences before the boundary is invalid.
-        assert!(ScopePrefix::before_boundary(&decision(
-            vec![json!({"type":"start_timer"}), json!({"type":"start_timer"})],
-            2
-        ))
+        assert!(ScopePrefix::before_boundary(
+            &decision(
+                vec![json!({"type":"start_timer"}), json!({"type":"start_timer"})],
+                2
+            ),
+            false
+        )
         .is_none());
+    }
+
+    /// The scope opened only when the wait ended (sdk-rust#728).
+    #[test]
+    fn an_open_wait_goes_with_the_checkpoint_if_the_server_takes_it() {
+        for wait in ["open_signal_wait", "open_condition_wait"] {
+            let prefix = decision(vec![json!({"type":"start_timer"}), json!({"type":wait})], 3);
+            assert!(ScopePrefix::before_boundary(&prefix, false).is_none());
+            let checkpoint = ScopePrefix::before_boundary(&prefix, true).expect(wait);
+            assert_eq!((checkpoint.start, checkpoint.boundary), (1, 3), "{wait}");
+        }
     }
 }
 

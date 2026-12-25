@@ -135,7 +135,8 @@ async fn commands_before_a_scope_leave_the_worker_encrypted() {
         task.workflow_task_attempt = 1;
         let decision = worker.execute_workflow_task_decision(task.clone()).unwrap();
         let prefix =
-            crate::cooperative_cancellation::ScopePrefix::before_boundary(&decision).unwrap();
+            crate::cooperative_cancellation::ScopePrefix::before_boundary(&decision, false)
+                .unwrap();
         // The answer of this Server doesn't matter here.
         let _ = prefix.checkpoint(&worker.client, &mut task, None).await;
         let path = "/api/worker/workflow-tasks/wft-steps/cancellation-scopes/checkpoint";

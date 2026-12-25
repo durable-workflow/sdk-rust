@@ -6,8 +6,9 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, ActivityOptions, CancelOptions, CancellationPolicy, ChildWorkflowOptions, Client, Error,
-    ParallelOperation, SearchAttributeUpdate, Value, Worker, WorkflowHandle, WorkflowResultOptions,
+    json, ActivityOptions, CancelOptions, CancellationPolicy, ChildWorkflowOptions, Client,
+    ConditionWaitOptions, ConditionWaitResult, Error, ParallelOperation, SearchAttributeUpdate,
+    Value, Worker, WorkflowHandle, WorkflowResultOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1498,6 +1499,132 @@ async fn server_scope_opens_after_any_step_of_a_run_that_has_read_a_stream() {
         stuck.is_empty(),
         "these stand still, with so many scopes: {stuck:?}"
     );
+}
+
+const SCOPE_BEHIND_A_WAIT: &str = "tests.rust-scope-behind-a-wait";
+const LIMIT: Duration = Duration::from_secs(4);
+
+/// Starts a wait, opens a scope and works in it, and only then awaits the wait.
+fn scope_behind_a_wait_worker(client: &Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(200));
+    worker.register_workflow(SCOPE_BEHIND_A_WAIT, |ctx, input: Value| async move {
+        let limited = input[1] == "limit";
+        let (own, kind) = (ctx.clone(), input[0].as_str().unwrap().to_owned());
+        let wait = ctx.start(Box::pin(async move {
+            match kind.as_str() {
+                "signal" if limited => {
+                    let signal = own.next_signal("go").timeout(LIMIT).await?;
+                    Ok(json!(signal.is_some()))
+                }
+                "signal" => own.wait_signal("go").await.map(|_| json!(true)),
+                "condition" => {
+                    let options = ConditionWaitOptions::new("gone", "signalled");
+                    let options = if limited {
+                        options.timeout(LIMIT)
+                    } else {
+                        options
+                    };
+                    let seen = own.clone();
+                    own.wait_condition(options, move || Ok(!seen.signals("go")?.is_empty()))
+                        .await
+                        .map(|end| json!(end == ConditionWaitResult::Satisfied))
+                }
+                _ => own
+                    .message_stream("orders")?
+                    .receive_one()
+                    .await
+                    .map(|_| json!(true)),
+            }
+        }));
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let quick = scope.context().activity("quick", json!([])).await?;
+        let ended = wait.await;
+        if ended.is_err() {
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("quick", json!([])).await?;
+        }
+        ended.map(|met| json!([quick, met]))
+    });
+    worker
+        .declare_workflow_signals(SCOPE_BEHIND_A_WAIT, &["go"])
+        .unwrap();
+    worker.register_activity("quick", |_, _| async { Ok(json!(1)) });
+    worker
+}
+
+/// sdk-rust#728: the scope opened only when the wait ended. A Server without
+/// `checkpoint_waits` still does that.
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_scope_opens_while_a_wait_is_open() {
+    let client = client();
+    let info = client.cluster_info().await.unwrap();
+    let at_once = info["worker_protocol"]["server_capabilities"]["checkpoint_waits"] == true;
+    println!("checkpoint_waits: {at_once}");
+    for kind in ["signal", "condition", "stream"] {
+        for end in ["before", "later", "limit", "cancel"] {
+            if (kind, end) == ("stream", "limit") {
+                continue;
+            }
+            println!("case {kind} {end}");
+            let queue = queue();
+            let worker = scope_behind_a_wait_worker(&client, &queue);
+            worker.register().await.unwrap();
+            let handle = client
+                .start_workflow(SCOPE_BEHIND_A_WAIT, &queue, &queue, json!([kind, end]))
+                .await
+                .unwrap();
+            let come = async {
+                if kind == "stream" {
+                    let message = json!({"n": 1});
+                    let sent = client.append_message_stream(&queue, "orders", "one", message);
+                    sent.await.unwrap();
+                } else {
+                    let sent = client.signal_workflow(&queue, "go", json!([]));
+                    sent.await.unwrap();
+                }
+            };
+            if end == "before" {
+                come.await;
+            } else {
+                if at_once {
+                    tick_until_recorded(&worker, &client, &handle, "ActivityCompleted").await;
+                } else {
+                    tick(&worker).await;
+                }
+                if end == "later" {
+                    come.await;
+                }
+            }
+            if end == "cancel" {
+                handle.cancel(CancelOptions::new()).await.unwrap();
+                let closed =
+                    tick_until_recorded(&worker, &client, &handle, "WorkflowCancelled").await;
+                let cleaned = events(&closed, "ActivityCompleted").len();
+                // Without the checkpoint, the workflow is still at the opening.
+                assert_eq!(cleaned, if at_once { 2 } else { 0 }, "{kind}: {closed}");
+            } else {
+                let result = tick_until_closed(&worker, &handle).await;
+                assert_eq!(result, json!([1, end != "limit"]), "{kind} {end}");
+            }
+            let export = export(&client, &handle, "scope-behind-a-wait").await;
+            if at_once && matches!(end, "later" | "limit") {
+                let ends = if end == "limit" {
+                    "TimerFired"
+                } else {
+                    "SignalReceived"
+                };
+                if kind != "stream" {
+                    assert!(
+                        position(&export, "CancellationScopeOpened") < position(&export, ends),
+                        "{kind} {end}: {export}"
+                    );
+                }
+            }
+            // A worker that knows nothing of the run finds the same.
+            replays(scope_behind_a_wait_worker(&client, &queue), export);
+        }
+    }
 }
 
 /// Every kind of step ends, and then begins, after a cleanup time of five seconds.

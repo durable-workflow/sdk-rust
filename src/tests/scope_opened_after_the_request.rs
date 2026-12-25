@@ -139,6 +139,7 @@ async fn replay(
         sticky_snapshot: None,
         verified_payloads: Default::default(),
         tracked: None,
+        checkpoint_waits: false,
     };
     let decision = worker
         .replay_workflow_claim(&claim, None, None, &AtomicBool::new(false))
