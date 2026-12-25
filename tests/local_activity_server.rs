@@ -704,60 +704,41 @@ async fn published_server_sigkill_reclaims_uncommitted_local_effect_once_in_hist
 
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
-async fn published_server_shutdown_drops_pending_local_callback_and_replacement_recovers() {
+async fn published_server_shutdown_finishes_the_running_local_callback() {
     let client = client();
     let queue = queue();
-    let mut original = crash_worker(&client, &queue, &format!("{queue}-shutdown"));
-    let entered = Arc::new(AtomicBool::new(false));
+    let mut worker = crash_worker(&client, &queue, &format!("{queue}-shutdown"));
+    let entered = Arc::new(AtomicUsize::new(0));
     let observed = entered.clone();
-    let dropped = Arc::new(AtomicBool::new(false));
-    let stopped = dropped.clone();
-    original.register_activity("effect", move |_, _| {
-        observed.store(true, Ordering::SeqCst);
-        let guard = Dropped(stopped.clone());
-        async move {
-            let _guard = guard;
-            std::future::pending::<durable_workflow::Result<Value>>().await
+    worker.register_activity("effect", move |_, _| {
+        observed.fetch_add(1, Ordering::SeqCst);
+        async {
+            tokio::time::sleep(Duration::from_secs(3)).await;
+            Ok(json!("finished during shutdown"))
         }
-    });
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel();
-    let run = tokio::spawn(async move {
-        original
-            .run_until(async {
-                let _ = stop_rx.await;
-            })
-            .await
     });
     let handle = client
         .start_workflow("tests.rust-local-crash", &queue, &queue, json!([]))
         .await
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(10), async {
-        while !entered.load(Ordering::SeqCst) {
+    let stop = async {
+        while entered.load(Ordering::SeqCst) == 0 {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    })
-    .await
-    .unwrap();
-    stop_tx.send(()).unwrap();
-    tokio::time::timeout(Duration::from_secs(5), run)
+    };
+    tokio::time::timeout(Duration::from_secs(30), worker.run_until(stop))
         .await
-        .unwrap()
-        .unwrap()
+        .expect("the worker ends within its shutdown time")
         .unwrap();
-    assert!(dropped.load(Ordering::SeqCst));
-    assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 0);
-    let mut replacement = crash_worker(&client, &queue, &format!("{queue}-replacement"));
-    replacement.register_activity("effect", |_, _| async {
-        Ok(json!("recovered after shutdown"))
-    });
-    replacement.register().await.unwrap();
-    finish_on(&replacement, &handle).await;
-    assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 1);
-    println!(
-        "shutdown dropped inline callback and replacement recovered: {}",
-        handle.workflow_id
+    assert_eq!(
+        handle
+            .result(WorkflowResultOptions::default())
+            .await
+            .unwrap(),
+        json!("finished during shutdown")
     );
+    assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 1);
+    assert_eq!(entered.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

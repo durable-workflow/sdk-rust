@@ -98,13 +98,10 @@ impl HydrationClaim {
         let Some(claim) = claim.as_mut() else {
             return Ok((loading.await?, None));
         };
-        let stop = client
-            .worker_storage_admission
-            .as_ref()
-            .map(|value| &*value.stop);
+        // A worker that was asked to stop still does this task (sdk-rust#741).
         let stopped = async {
-            match stop {
-                Some(stop) => wait_for_worker_stop(stop).await,
+            match &client.worker_storage_admission {
+                Some(admission) => admission.wait_until_work_is_over().await,
                 None => std::future::pending::<()>().await,
             }
         };
