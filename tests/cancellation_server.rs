@@ -126,13 +126,17 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
         worker = worker.drop_cancelled_activities(true);
     }
     worker.register_workflow(WORKFLOW, |ctx, input| async move {
-        let result = work(&ctx, input[0].as_str().unwrap(), input[1].as_str().unwrap()).await;
+        let case = input[0].as_str().unwrap();
+        let result = work(&ctx, case, input[1].as_str().unwrap()).await;
         assert!(
             matches!(&result, Err(error) if error.is_cancellation()),
             "{result:?}"
         );
         let _shield = ctx.cancellation_shield()?;
-        ctx.sleep(Duration::from_secs(1)).await?;
+        // Once the run has closed, the worker confirms no stop. Here the workflow
+        // doesn't wait for the activity, so its cleanup takes much longer.
+        let cleanup = if case == "activity-try" { 5 } else { 1 };
+        ctx.sleep(Duration::from_secs(cleanup)).await?;
         ctx.activity("release", json!([])).await?;
         result
     });
@@ -156,8 +160,7 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
                     while ctx.heartbeat(json!({})).await.is_ok() {
                         sleep(Duration::from_millis(200)).await;
                     }
-                    // Its own cleanup, much shorter than that of the workflow: once
-                    // the run has closed, the worker confirms nothing.
+                    // Its own cleanup.
                     sleep(Duration::from_millis(200)).await;
                 }
             }

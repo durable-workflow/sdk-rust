@@ -242,6 +242,9 @@ fn workflow_worker(client: &Client, queue: &str, holder: &str) -> Worker {
         }
     });
     worker
+        .declare_workflow_signals("tests.rust-session-replay", &["finish"])
+        .unwrap();
+    worker
 }
 
 #[tokio::test]
@@ -489,10 +492,6 @@ async fn server_session_sigkill_rebuilds_resources_and_fences_the_stale_attempt(
     assert_eq!(count(&recorded, "WorkflowCompleted"), 1);
     assert_eq!(count(&recorded, "ActivityHeartbeatRecorded"), 0);
     stop(&replacement).await;
-    client
-        .deregister_worker_registration(original["worker_id"].as_str().unwrap())
-        .await
-        .unwrap();
     println!("actual SIGKILL, real attempt recovery, resource rebuilding, original TTL and stale-attempt fence passed: {queue}");
 }
 

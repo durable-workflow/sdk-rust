@@ -136,6 +136,9 @@ fn replay_worker(
         }
     });
     worker
+        .declare_workflow_signals("tests.rust-local-replay", &["finish"])
+        .unwrap();
+    worker
 }
 
 #[tokio::test]
@@ -321,6 +324,9 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
             .await?;
         Ok(args)
     });
+    worker
+        .declare_workflow_signals("tests.rust-local-external", &["finish"])
+        .unwrap();
     worker.register().await.unwrap();
     let handle = client
         .start_workflow("tests.rust-local-external", &queue, &queue, json!([]))
@@ -349,6 +355,9 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
     replacement.register_activity_avro_value("external", |_, _| async {
         panic!("cold external replay cannot execute the local callback")
     });
+    replacement
+        .declare_workflow_signals("tests.rust-local-external", &["finish"])
+        .unwrap();
     replacement.register().await.unwrap();
     handle.signal("finish", json!([])).await.unwrap();
     for _ in 0..10 {
@@ -392,6 +401,9 @@ fn mixed_worker(client: &Client, queue: &str, stage: usize, calls: Arc<AtomicUsi
             async move { Ok(json!(name)) }
         });
     }
+    worker
+        .declare_workflow_signals("tests.rust-local-mixed", &["finish"])
+        .unwrap();
     worker
 }
 
@@ -515,6 +527,9 @@ fn failures_worker(client: &Client, queue: &str, replacement: bool) -> Worker {
         assert!(!replacement, "committed failure must replay");
         Err(Error::WorkerLoop("planned local failure".into()))
     });
+    worker
+        .declare_workflow_signals("tests.rust-local-failures", &["finish"])
+        .unwrap();
     worker
 }
 
@@ -763,11 +778,8 @@ async fn published_server_committed_local_completion_survives_lost_acknowledgeme
         .start_workflow("tests.rust-local-replay", &queue, &queue, json!([]))
         .await
         .unwrap();
-    let result = original.run_once().await;
-    assert!(
-        result.is_err(),
-        "the SDK must actually lose the successful completion acknowledgement"
-    );
+    // The proxy drops the answer to the completion, and the SDK sends it again.
+    original.run_once().await.unwrap();
     let receipt = reqwest::get(format!("{proxy_url}/__qualification/lost-ack"))
         .await
         .unwrap()

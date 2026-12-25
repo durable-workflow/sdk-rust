@@ -367,36 +367,22 @@ fn instant(value: &Value) -> durable_workflow::jiff::Timestamp {
     value.as_str().unwrap().parse().unwrap()
 }
 
+/// Only the worker that holds an attempt has the token for it. The Server names
+/// no other reason to anybody else (its server reference, "lease_credential_mismatch").
 fn assert_stale_refusal(
     result: durable_workflow::Result<durable_workflow::ActivityHeartbeatResponse>,
     original: &Value,
 ) {
-    match result {
-        Err(Error::ActivityTaskRejected(rejection)) => {
-            assert_eq!(rejection.status, 409);
-            assert!(matches!(
-                rejection.reason.as_str(),
-                "stale_attempt"
-                    | "attempt_closed"
-                    | "activity_not_running"
-                    | "task_not_leased"
-                    | "attempt_not_found"
-            ));
-            assert_eq!(rejection.task_id, original["task"].as_str().unwrap());
-            assert_eq!(
-                rejection.activity_attempt_id,
-                original["attempt"].as_str().unwrap()
-            );
-        }
-        Ok(response) => {
-            assert!(!response.heartbeat_recorded && response.can_continue == Some(false));
-            assert!(matches!(
-                response.reason.as_deref(),
-                Some("stale_attempt" | "attempt_closed" | "activity_not_running")
-            ));
-        }
-        other => panic!("expected a fenced stale-write refusal, got {other:?}"),
-    }
+    let Err(Error::ActivityTaskRejected(rejection)) = result else {
+        panic!("expected a fenced stale-write refusal, got {result:?}");
+    };
+    assert_eq!(rejection.status, 409);
+    assert_eq!(rejection.reason, "lease_credential_mismatch");
+    assert_eq!(rejection.task_id, original["task"].as_str().unwrap());
+    assert_eq!(
+        rejection.activity_attempt_id,
+        original["attempt"].as_str().unwrap()
+    );
 }
 
 fn assert_heartbeat_record(
@@ -477,13 +463,6 @@ fn child_stream_reader_refuses_oversized_output_during_reads() {
 #[test]
 fn stale_write_observer_refuses_transport_and_unrelated_errors() {
     let original = json!({"task":"owned-task","attempt":"old-attempt"});
-    let accepted = || {
-        serde_json::from_value(
-            json!({"heartbeat_recorded":false,"can_continue":false,"reason":"stale_attempt"}),
-        )
-        .unwrap()
-    };
-    assert_stale_refusal(Ok(accepted()), &original);
     assert!(std::panic::catch_unwind(|| assert_stale_refusal(
         Err(Error::Codec("not a producer refusal".into())),
         &original
@@ -571,7 +550,6 @@ async fn published_cold_replacement_preserves_acknowledged_activity_checkpoint()
             }
             assert_heartbeat_record(recorded.last().unwrap(),&retained,&json!({"cursor":8}),&completed_ack["at"]);
             client.deregister_worker_registration(&format!("{queue}-0")).await.unwrap();
-            client.deregister_worker_registration(&format!("{queue}-1")).await.unwrap();
             let report=json!({"case":case,"original":original,"replacement":replacement,"retained":retained,
                 "worker1_killed":true,"stale_write_refused":true,"history":history});
             let report=report.to_string();assert!(report.len()<=512*1024);println!("ACTIVITY_CHECKPOINT {report}");

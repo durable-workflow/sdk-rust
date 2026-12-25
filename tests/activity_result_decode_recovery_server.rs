@@ -261,7 +261,8 @@ async fn live_caught_activity_result_mismatch_faults_the_task_and_recovers_the_r
     let relay = Relay::start(origin.clone()).await;
 
     let incompatible_id = format!("{id}-incompatible");
-    let mut worker = Worker::new(client(&relay.url, &token), &id)
+    let worker_client = client(&relay.url, &token);
+    let mut worker = Worker::new(worker_client.clone(), &id)
         .worker_id(&incompatible_id)
         .poll_timeout(Duration::from_millis(200));
     let observed = caught.clone();
@@ -380,13 +381,14 @@ async fn live_caught_activity_result_mismatch_faults_the_task_and_recovers_the_r
     );
 
     // Stop the incompatible worker before the replacement takes the task.
-    control
+    worker_client
         .deregister_worker_registration(&incompatible_id)
         .await
         .unwrap();
     drop(worker);
 
-    let mut replacement = Worker::new(client(&relay.url, &token), &id)
+    let replacement_client = client(&relay.url, &token);
+    let mut replacement = Worker::new(replacement_client.clone(), &id)
         .worker_id(format!("{id}-compatible"))
         .poll_timeout(Duration::from_millis(200));
     replacement.register_workflow(&kind, |ctx, _| compatible(ctx));
@@ -453,7 +455,7 @@ async fn live_caught_activity_result_mismatch_faults_the_task_and_recovers_the_r
         })
         .count();
     assert_eq!(fails, 1, "only the incompatible worker faulted a task");
-    control
+    replacement_client
         .deregister_worker_registration(&format!("{id}-compatible"))
         .await
         .unwrap();
