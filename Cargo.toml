@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow"
-version = "6.17.0"
+version = "6.18.0"
 edition = "2021"
 description = "Write long-running processes as ordinary Rust code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server."
 license = "MIT"
@@ -34,7 +34,7 @@ include = [
 ]
 
 [package.metadata.durable-workflow]
-product-train = "6.17.0"
+product-train = "6.18.0"
 compatibility-authority = "protocol-manifests"
 worker-protocol-version = "1.20"
 portable-worker-affinity-minimum-worker-protocol-version = "1.18"
