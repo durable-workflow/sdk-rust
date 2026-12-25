@@ -32,12 +32,30 @@ The latter gives "portable history checksum verification failed".
 
 ### Changed
 
+- **The remaining time of a cancelled scope can differ once, while you update the workers.** You can
+  still replace them one by one. The Server will accept a scope's cancellation later than the end of
+  the cleanup time, and send that end in a field of its own. `remaining()` and `deadline()` of the
+  cancellation now read it. If a worker with an earlier SDK then replays such a run, it gets a time of
+  up to one year there. A timer or a timeout that the workflow made from it keeps its recorded length.
+  A run stands still only if the workflow decides by that time which step comes next, and only until a
+  worker with this release gets it again.
+- **The error of a local activity in a cancellation scope names `ctx.activity(...)`** as the call to use
+  there. It used to say "a remote activity" (durable-workflow/.github#1011).
 - **`Client::deregister_worker_registration` works only through the client that registered the worker,
   or a clone of it.** With Server 3.77.1 that was already so: any other client got HTTP 404. The new
   error `Error::WorkerNotRegisteredHere` now says so, and nothing is sent (#724).
 
 ### Fixed
 
+- **A timer in the cleanup of a cancelled scope made the run stand still** if it was to fire after the
+  cleanup time, 30 seconds unless you set another. The worker's log said `cleanup timer changes its
+  original delivery or authority ceiling`. This was about a timer that the workflow starts in that
+  scope under `cancellation_shield()`, also in a parallel group. The run now goes on, and so does one
+  that already stands still.
+- **A run stood still if it cancelled a scope and couldn't reach the Server for the whole cleanup time.**
+  The worker now sends the cancellation however late it is. Server 3.78.0 and earlier still refuse it
+  then, and the run waits. The worker's log now says that the cleanup time of the scope is over
+  (durable-workflow/server#2054).
 - **A condition whose key or predicate identity began or ended with an invisible character such as
   `U+200B` stood still.** The Server records it without that character, and the replay then found
   another key. The worker now removes the same characters as the Server. A run that stands still for

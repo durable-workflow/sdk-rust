@@ -199,9 +199,7 @@ fn cleanup_timer(event: &HistoryEvent, prefix: &[HistoryEvent]) -> Result<bool> 
                 .is_none_or(|prior| prior >= sequence)
         })
         || event_time(event)? < event_time(delivery)?
-        || event_time(event)? >= *ceiling
         || timestamp(&p["fire_at"])? < event_time(event)?
-        || timestamp(&p["fire_at"])? >= *ceiling
         || !p["timer_kind"].is_null()
     {
         return Err(invalid(
@@ -981,6 +979,9 @@ pub(super) struct ScopeBoundary {
     pub context: ScopedCancellationContext,
     pub boundary: CancellationDelivery,
     pub authority_deadline: Timestamp,
+    /// The end of the cleanup time, if the Server names one apart from the
+    /// date until which it accepts a delivery.
+    pub cleanup_ends: Option<Timestamp>,
     pub event: HistoryEvent,
 }
 
@@ -1433,11 +1434,11 @@ impl CommittedCancellationScopeHistory {
             let mut payload = p.clone();
             payload["workflow_command_id"] = json!(context.request_id());
             let boundary = CancellationDelivery::from_payload(&payload)?;
+            // Only the Server decides whether a boundary comes too late.
             let deadline = timestamp(&p["authority_deadline_at"])?;
             if boundary.sequence <= *opening_sequence
                 || deadline < context.requested_instant()
                 || deadline > context.deadline_instant()
-                || time > deadline
             {
                 return Err(invalid(
                     "scope boundary changes or exceeds its original authority ceiling",
@@ -1563,6 +1564,7 @@ impl CommittedCancellationScopeHistory {
                         context,
                         boundary,
                         authority_deadline: deadline,
+                        cleanup_ends: None,
                         event: event.clone(),
                     },
                 );
@@ -1585,12 +1587,20 @@ impl CommittedCancellationScopeHistory {
                 ));
             }
             delivered.insert(id.to_owned());
+            // Not from the preparation: a request that doesn't ask for this
+            // field can record one, too.
+            let cleanup_ends = p
+                .get("cleanup_ends_at")
+                .filter(|end| !end.is_null())
+                .map(timestamp)
+                .transpose()?;
             committed.deliveries.insert(
                 boundary.sequence,
                 ScopeBoundary {
                     context,
                     boundary,
                     authority_deadline: deadline,
+                    cleanup_ends,
                     event: event.clone(),
                 },
             );
@@ -1654,21 +1664,13 @@ impl Default for CancellationScopeDeliveryBudget {
 
 impl CancellationScopeDeliveryBudget {
     pub fn new() -> Self {
+        Self::of(Duration::from_secs(5))
+    }
+
+    pub(super) fn of(budget: Duration) -> Self {
         Self {
-            expires_at: tokio::time::Instant::now() + Duration::from_secs(5),
+            expires_at: tokio::time::Instant::now() + budget,
         }
-    }
-
-    /// Narrow the original budget, without granting a new request or lease.
-    pub fn restrict(&mut self, authority_deadline: jiff::Timestamp) -> Result<()> {
-        self.restrict_instant(authority_deadline)
-    }
-
-    pub(crate) fn restrict_instant(&mut self, authority_deadline: Timestamp) -> Result<()> {
-        let now = wire_time::now().ok_or(Error::Timeout)?;
-        let remaining = wire_time::until(authority_deadline, now).unwrap_or(Duration::ZERO);
-        self.expires_at = self.expires_at.min(tokio::time::Instant::now() + remaining);
-        self.remaining()
     }
 
     fn remaining(&self) -> Result<()> {
@@ -1698,9 +1700,6 @@ impl CancellationScopeDeliveryReceipt {
         &self.preparation.boundary
     }
     pub fn authority_deadline(&self) -> jiff::Timestamp {
-        self.preparation.authority_deadline
-    }
-    pub(crate) fn authority_deadline_instant(&self) -> Timestamp {
         self.preparation.authority_deadline
     }
     pub fn history(&self) -> &[HistoryEvent] {
@@ -2005,7 +2004,7 @@ impl Client {
             ));
         }
         budget.remaining()?;
-        let body = json!({"scope_id":context.scope_id(), "request_id":context.request_id(),
+        let mut body = json!({"scope_id":context.scope_id(), "request_id":context.request_id(),
             "sequence":boundary.sequence, "call_kind":boundary.call_kind, "sequence_span":boundary.sequence_span,
             "operation_sequence":boundary.operation_sequence, "operation_sequence_span":boundary.operation_sequence_span,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt});
@@ -2017,6 +2016,7 @@ impl Client {
         expected["workflow_run_id"] = json!(run);
         expected["workflow_instance_id"] = json!(workflow);
         expected["namespace"] = json!(self.namespace);
+        body["accepts_cleanup_ends_at"] = json!(true);
         let path = format!(
             "/worker/workflow-tasks/{}",
             percent_encode_path_segment(&task.task_id)

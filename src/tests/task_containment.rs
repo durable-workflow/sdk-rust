@@ -22,7 +22,11 @@ fn workflow_task(id: &str, history: Value) -> Option<(&'static str, String)> {
     Some(("200 OK", json!({"task":task}).to_string()))
 }
 
-fn faulty_then_next(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+pub(super) fn faulty_then_next(
+    path: &str,
+    body: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
     if path == "/api/worker/register" {
         let request: Value = serde_json::from_str(body).unwrap();
         let reply = json!({"registered":true, "worker_id":request["worker_id"],

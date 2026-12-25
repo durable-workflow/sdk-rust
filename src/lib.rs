@@ -24628,6 +24628,7 @@ mod tests {
     mod formal_compensation;
     mod history_transaction_limit;
     mod interceptors;
+    mod late_scope_delivery;
     mod local_activity;
     mod message_delivery;
     mod namespaces;

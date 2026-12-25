@@ -160,13 +160,15 @@ fn brief(worker: &Worker, error: &Error) -> String {
             body.retain(|field, _| {
                 !matches!(field.as_str(), "server_capabilities" | "protocol_version")
             });
-            let hint = if body.get("reason").and_then(Value::as_str)
-                == Some("development_selection_shape_unqualified")
-            {
-                " A select() can only race the pairs of steps that the Server lists in \
-                 selection_member_pairs. Two activities or two timers aren't among them."
-            } else {
-                ""
+            let hint = match body.get("reason").and_then(Value::as_str) {
+                Some("development_selection_shape_unqualified") => {
+                    " A select() can only race the pairs of steps that the Server lists in \
+                     selection_member_pairs. Two activities or two timers aren't among them."
+                }
+                Some("cancellation_scope_authority_expired") => {
+                    " The cleanup time of the cancelled scope is over."
+                }
+                _ => "",
             };
             return format!(
                 "the Server refused the task with HTTP {status}: {}{hint}",
@@ -334,8 +336,7 @@ impl Worker {
         let error = match result {
             Err(error) if self.contains(&error) => error,
             Err(error) if self.run_stop.is_some() && self.client.outlasts(&error) => {
-                // The lane's own warning names no run. Without this one, a run
-                // whose scope outlived its cleanup time looks like an outage.
+                // The lane's own warning names no run.
                 tracing::warn!(
                     target: "durable_workflow::worker",
                     worker_id = %self.worker_id,

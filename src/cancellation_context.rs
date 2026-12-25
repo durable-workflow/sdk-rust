@@ -647,6 +647,15 @@ impl ScopedCancellationContext {
         })
     }
 
+    /// The same request with `end` as the end of the cleanup time.
+    pub(super) fn ending_at(mut self, end: Timestamp) -> Self {
+        self.root_context.cleanup_deadline_at = end;
+        for entry in &mut self.lineage {
+            entry.cleanup_deadline_at = end;
+        }
+        self
+    }
+
     pub fn root_context(&self) -> &CancellationContext {
         &self.root_context
     }
