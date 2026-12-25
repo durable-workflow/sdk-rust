@@ -262,6 +262,21 @@ fn validate_user_signal_name(signal_name: &str) -> Result<()> {
     Ok(())
 }
 
+/// `text` as the Server records it: without spaces, line ends and invisible
+/// characters at its ends. The Server's set is fixed, and `str::trim` knows
+/// fewer characters.
+fn as_recorded(text: &str) -> &str {
+    text.trim_matches(|ch| {
+        matches!(ch,
+            '\0' | '\t'..='\r' | ' ' | '\u{85}' | '\u{a0}' | '\u{ad}' | '\u{34f}' | '\u{61c}'
+            | '\u{115f}' | '\u{1160}' | '\u{1680}' | '\u{17b4}' | '\u{17b5}' | '\u{180e}'
+            | '\u{2000}'..='\u{200f}' | '\u{2028}' | '\u{2029}' | '\u{202f}' | '\u{205f}'
+            | '\u{2060}'..='\u{2065}' | '\u{206a}'..='\u{206f}' | '\u{2800}' | '\u{3000}'
+            | '\u{3164}' | '\u{feff}' | '\u{ffa0}' | '\u{1d159}' | '\u{1d173}'..='\u{1d17a}'
+            | '\u{e0020}')
+    })
+}
+
 const REQUEST_ID_CONFLICT_REASON: &str = "request_id_conflict";
 const REQUEST_ID_AMBIGUOUS_REASON: &str = "request_id_ambiguous";
 const MAX_REQUEST_ID_CHARACTERS: usize = 255;
@@ -759,6 +774,10 @@ pub enum Error {
         status: u16,
         refused_for: Duration,
     },
+    /// [`Client::deregister_worker_registration`] was called for a worker that
+    /// this client didn't register, or that has already deregistered.
+    #[error("worker {worker_id:?} isn't registered through this client; only the client that registered a worker, or a clone of it, can deregister it")]
+    WorkerNotRegisteredHere { worker_id: String },
     #[error("activity execution no longer owns its claim: {0}")]
     ActivityExecutionAbandoned(String),
     /// The workflow-task core's own error, as a workflow-task interceptor
@@ -1124,14 +1143,16 @@ impl ConditionWaitOptions {
     fn validate(
         &self,
     ) -> std::result::Result<ValidatedConditionWaitOptions, ConditionWaitOptionsError> {
-        let condition_key = self.condition_key.trim();
-        if condition_key.is_empty() {
+        // One with only invisible characters goes to the Server, which refuses
+        // it. An error here would end the run.
+        if self.condition_key.trim().is_empty() {
             return Err(ConditionWaitOptionsError::EmptyKey);
         }
-        let predicate_identity = self.predicate_identity.trim();
-        if predicate_identity.is_empty() {
+        if self.predicate_identity.trim().is_empty() {
             return Err(ConditionWaitOptionsError::EmptyPredicateIdentity);
         }
+        let condition_key = as_recorded(&self.condition_key);
+        let predicate_identity = as_recorded(&self.predicate_identity);
         let timeout_seconds = self
             .timeout
             .map(|timeout| {
@@ -6044,6 +6065,9 @@ impl Client {
     /// This operation is separate from operator-facing worker management. It
     /// uses worker-protocol authentication and returns the server's lease
     /// recovery result.
+    ///
+    /// Only the client that registered the worker, or a clone of it, has the
+    /// token for this. Any other returns [`Error::WorkerNotRegisteredHere`].
     pub async fn deregister_worker_registration(
         &self,
         worker_id: &str,
@@ -6056,38 +6080,25 @@ impl Client {
         worker_id: &str,
         staged: Option<&workflow_turn_replay::Registration>,
     ) -> Result<WorkerDeregistrationEnvelope> {
-        // Keep the token until the Server confirms: a failed attempt must be
-        // retried through the same fenced route.
-        let lease_token = self.lease_registration_token(worker_id);
+        // Keep the token until the Server confirms: a failed attempt needs it again.
         let result = if let Some(staged) = staged {
             staged.deregister(self, worker_id).await
         } else {
-            let path = format!(
-                "/worker/registrations/{}",
-                percent_encode_path_segment(worker_id)
-            );
-            // A worker that proves its leases with its registration token is
-            // released only through the fenced route, which checks that token.
-            match lease_token {
-                Some(token) => {
-                    self.request_json(
-                        reqwest::Method::POST,
-                        &format!("{path}/deregister"),
-                        RequestProtocol::DefaultWorker,
-                        Some(&json!({"registration_token": token})),
-                    )
-                    .await
+            let token = self.lease_registration_token(worker_id).ok_or_else(|| {
+                Error::WorkerNotRegisteredHere {
+                    worker_id: worker_id.to_owned(),
                 }
-                None => {
-                    self.request_json(
-                        reqwest::Method::DELETE,
-                        &path,
-                        RequestProtocol::DefaultWorker,
-                        Option::<&Value>::None,
-                    )
-                    .await
-                }
-            }
+            })?;
+            self.request_json(
+                reqwest::Method::POST,
+                &format!(
+                    "/worker/registrations/{}/deregister",
+                    percent_encode_path_segment(worker_id)
+                ),
+                RequestProtocol::DefaultWorker,
+                Some(&json!({"registration_token": token})),
+            )
+            .await
         };
         if result.is_ok() {
             self.forget_lease_registration_token(worker_id);
@@ -18110,6 +18121,22 @@ fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()>
     validate_child_timeout_cleanup(options)
 }
 
+/// What the options of a child can't be, whatever the history says.
+fn validate_child_options(options: &ChildWorkflowOptions) -> Result<()> {
+    validate_parallel_child_options(options)?;
+    let empty = |policy: &ChildWorkflowRetryPolicy| {
+        policy.max_attempts.is_none()
+            && policy.backoff_seconds.is_empty()
+            && policy.non_retryable_error_types.is_empty()
+    };
+    if options.retry_policy.as_ref().is_some_and(empty) {
+        return Err(Error::InvalidChildWorkflowOptions(
+            "retry_policy must configure at least one field".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 fn parallel_shape(operations: &[ParallelOperation]) -> ParallelShape {
     ParallelShape::Group(
         operations
@@ -21407,6 +21434,11 @@ impl ChildWorkflowCall {
             Ok(recorded) => recorded,
             Err(error) => return Poll::Ready(Err(error)),
         };
+        // A workflow can catch this error and go on, so the history has its next
+        // step here. A recorded child keeps its options.
+        if !self.scheduled && !matches!(recorded, Some(RecordedCommand::ChildWorkflow { .. })) {
+            validate_child_options(&self.options)?;
+        }
         if let Some(recorded) = recorded {
             let sequence = recorded.sequence();
             match recorded {
@@ -21489,31 +21521,6 @@ impl ChildWorkflowCall {
         }
 
         if !self.scheduled {
-            if self.options.task_queue.trim().is_empty() {
-                return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(
-                    "task_queue must not be empty".to_string(),
-                )));
-            }
-            if let Err(error) = validate_child_workflow_id(self.options.workflow_id.as_deref()) {
-                return Poll::Ready(Err(error));
-            }
-            for (name, value) in [
-                (
-                    "execution_timeout_seconds",
-                    self.options.execution_timeout_seconds,
-                ),
-                ("run_timeout_seconds", self.options.run_timeout_seconds),
-            ] {
-                if value == Some(0) {
-                    return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(format!(
-                        "{name} must be at least 1"
-                    ))));
-                }
-            }
-            if let Err(error) = validate_child_timeout_cleanup(&self.options) {
-                return Poll::Ready(Err(error));
-            }
-
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
                 Err(error) => return Poll::Ready(Err(error)),
@@ -21544,11 +21551,6 @@ impl ChildWorkflowCall {
             if let Some(policy) = &self.options.retry_policy {
                 let mut retry_policy = serde_json::Map::new();
                 if let Some(max_attempts) = policy.max_attempts {
-                    if max_attempts == 0 {
-                        return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(
-                            "retry_policy.max_attempts must be at least 1".to_string(),
-                        )));
-                    }
                     retry_policy.insert("max_attempts".to_string(), json!(max_attempts));
                 }
                 if !policy.backoff_seconds.is_empty() {
@@ -21560,11 +21562,6 @@ impl ChildWorkflowCall {
                         "non_retryable_error_types".to_string(),
                         json!(policy.non_retryable_error_types),
                     );
-                }
-                if retry_policy.is_empty() {
-                    return Poll::Ready(Err(Error::InvalidChildWorkflowOptions(
-                        "retry_policy must configure at least one field".to_string(),
-                    )));
                 }
                 object.insert("retry_policy".to_string(), Value::Object(retry_policy));
             }
@@ -24577,6 +24574,7 @@ mod tests {
     mod cancellation_scope_replay;
     mod cancelled_groups;
     mod cancelled_scope_steps;
+    mod caught_refusals;
     mod child_workflow_id_conflict;
     mod child_workflow_policies;
     mod completion_limits;
@@ -36812,14 +36810,31 @@ mod tests {
             .timeout(Duration::from_secs(2))
             .build()
             .expect("client");
-        let path = "/api/worker/registrations/worker%2F%CE%B1%20space";
+        let path = "/api/worker/registrations/worker%2F%CE%B1%20space/deregister";
+        let worker = Worker::new(client.clone(), "orders").worker_id("worker/α space");
+        worker.register().await.expect("registration");
+
+        let stranger = Client::new(server.base_url()).expect("another client");
+        let refused = stranger
+            .deregister_worker_registration("worker/α space")
+            .await;
+        let message = refused
+            .expect_err("another client has no token")
+            .to_string();
+        assert!(message.contains("a clone of it"), "{message}");
+        assert_eq!(server.request_count(path), 0);
 
         let result = client
+            .clone()
             .deregister_worker_registration("worker/α space")
             .await
             .expect("deregister worker registration");
 
-        assert_eq!(server.method_for(path).as_deref(), Some("DELETE"));
+        assert_eq!(server.method_for(path).as_deref(), Some("POST"));
+        assert_eq!(
+            server.request_body(path)["registration_token"],
+            server_fields::REGISTRATION_TOKEN
+        );
         assert_eq!(
             server.worker_protocol_for(path).as_deref(),
             Some(WORKER_PROTOCOL_VERSION)

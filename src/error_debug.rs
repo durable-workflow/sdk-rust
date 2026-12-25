@@ -117,6 +117,7 @@ impl fmt::Debug for Error {
             CancelledScopeLoop(a);
             InvalidCooperativeCancellation(a);
             WorkerTokenRefused { route, status, refused_for };
+            WorkerNotRegisteredHere { worker_id };
             ActivityExecutionAbandoned(a);
             WorkflowTaskFailed(a);
             WorkflowTaskInterceptor(a);
