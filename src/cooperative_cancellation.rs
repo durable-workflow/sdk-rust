@@ -1210,7 +1210,9 @@ impl WorkflowState {
         &mut self,
         delivery: CancellationDelivery,
     ) -> Result<bool> {
-        if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
+        if !self.cancellation_delivery_enabled
+            || self.cancellation_shield_depth > 0 && !self.starting.now()
+        {
             return Ok(false);
         }
         if !self.outside_every_scope() {
@@ -1219,6 +1221,9 @@ impl WorkflowState {
         if self.cancellation_delivery_intent.is_some() {
             self.matched_recorded_pending = true;
             return Ok(true);
+        }
+        if self.only_starts(&delivery) {
+            return Ok(false);
         }
         let (base, span) = delivery.range();
         if !self.cancellation_history.eligible(base, span) {
@@ -1269,7 +1274,9 @@ impl WorkflowState {
         if self.prepare_scalar_scope_cancellation(index, kind, group_path)? {
             return Ok(true);
         }
-        if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
+        if !self.cancellation_delivery_enabled
+            || self.cancellation_shield_depth > 0 && !self.starting.now()
+        {
             return Ok(false);
         }
         // A call in a scope takes only its scopes' cancellations. Native

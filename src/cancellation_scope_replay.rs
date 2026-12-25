@@ -482,11 +482,35 @@ impl WorkflowState {
         };
         let span = descriptors.len() as u64;
         if replay.contexts.contains_key(request.context.scope_id())
+            || self.only_starts_in_scope(
+                index,
+                sequence,
+                CancellationCallKind::Parallel,
+                span,
+                &request,
+            )
             || self.shield_holds(&request.context)
-            || !self.scope_request_authored(request.context.request_id())
         {
             return Ok(false);
         }
+        if !self.scope_request_authored(request.context.request_id()) {
+            // A started group that's prepared as the boundary stays open until
+            // the workflow made the request again and awaits the group.
+            let prepared =
+                self.scope_prepared_at(&request, sequence, CancellationCallKind::Parallel, span);
+            if prepared {
+                self.matched_recorded_pending = true;
+                self.command_cursor = scoped_group_end(
+                    &self.recorded_commands,
+                    index,
+                    sequence,
+                    span,
+                    &descriptors[0].group_path[0].parallel_group_id,
+                );
+            }
+            return Ok(prepared);
+        }
+        let replay = self.scope_delivery.as_ref().expect("read above");
         let resolved = |sequence| {
             self.ended_before(sequence, &request) || self.passed_since(sequence, &request)
         };
@@ -700,15 +724,20 @@ impl WorkflowState {
         else {
             return Ok(false);
         };
-        if replay.contexts.contains_key(request.context.scope_id())
-            || self.shield_holds(&request.context)
-        {
+        if replay.contexts.contains_key(request.context.scope_id()) {
             return Ok(false);
         }
+        let request = &request.clone();
         let sequence = self.recorded_commands.get(index).map_or_else(
             || self.next_scope_cancellation_sequence(),
             |command| Ok(command.sequence()),
         )?;
+        if self.only_starts_in_scope(index, sequence, kind, 1, request)
+            || self.shield_holds(&request.context)
+        {
+            return Ok(false);
+        }
+        let replay = self.scope_delivery.as_ref().expect("read above");
         if !self.scope_request_authored(request.context.request_id()) {
             // A call started before workflow code made the request, and
             // prepared as its boundary, stays open until it is awaited: a
@@ -944,7 +973,7 @@ impl WorkflowState {
     /// `request_id`. A request made by workflow code is never delivered
     /// before its own request in workflow order. Other requests (a run
     /// cancellation's, or a request the scope already held) are not steps.
-    fn scope_request_authored(&self, request_id: &str) -> bool {
+    pub(super) fn scope_request_authored(&self, request_id: &str) -> bool {
         let Some(step) = self
             .scope_delivery
             .as_ref()
@@ -969,6 +998,7 @@ impl WorkflowState {
         scope: &str,
         sequence: u64,
         kind: CancellationCallKind,
+        span: u64,
     ) -> Result<bool> {
         if let Some(replay) = &mut self.scope_delivery {
             replay.active_scope = scope.to_owned();
@@ -984,23 +1014,17 @@ impl WorkflowState {
                 if !replay.contexts.contains_key(request.context.scope_id())
                     && !self.shield_holds(&request.context)
                     && self.scope_request_authored(request.context.request_id())
-                    && !self
-                        .history_events
-                        .iter()
-                        .take(request.history_index)
-                        .any(|event| {
-                            durable_event_sequence(event) == Some(sequence)
-                                && scope_operation_terminal(&event.event_type)
-                        })
+                    && !(sequence..sequence + span)
+                        .all(|sequence| self.ended_before(sequence, &request))
                 {
-                    if !scalar(kind) {
+                    if !scalar(kind) && kind != CancellationCallKind::Parallel {
                         return Err(Error::CancellationScopeExecutionUnavailable);
                     }
                     let boundary = CancellationDelivery {
                         request_id: request.context.request_id().into(),
                         sequence,
                         call_kind: kind,
-                        sequence_span: 1,
+                        sequence_span: span,
                         operation_sequence: None,
                         operation_sequence_span: 1,
                     };
@@ -1036,7 +1060,7 @@ impl WorkflowState {
             request_id: request.request_id.clone(),
             sequence,
             call_kind: kind,
-            sequence_span: 1,
+            sequence_span: span,
             operation_sequence: None,
             operation_sequence_span: 1,
         };
@@ -1301,7 +1325,7 @@ impl WorkflowContext {
                 ))
             }));
         }
-        match state.prepare_started_cancellation(&self.cancellation_scope_id, sequence, kind) {
+        match state.prepare_started_cancellation(&self.cancellation_scope_id, sequence, kind, 1) {
             Ok(_) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),
         }

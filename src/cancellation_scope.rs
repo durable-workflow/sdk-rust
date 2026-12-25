@@ -388,12 +388,14 @@ impl WorkflowContext {
     where
         F: Future + Unpin,
     {
+        self.begin_start();
         let output = match Pin::new(&mut call).poll(&mut TaskContext::from_waker(noop_waker_ref()))
         {
             Poll::Ready(output) => Some(output),
             Poll::Pending => None,
         };
-        StartedCall { call, output }
+        let step = self.end_start(output.is_none());
+        StartedCall { call, output, step }
     }
 }
 
@@ -402,6 +404,8 @@ impl WorkflowContext {
 pub struct StartedCall<F: Future> {
     call: F,
     output: Option<F::Output>,
+    /// Where a cancellation can arrive while the workflow awaits this call.
+    step: Option<started_step::StartedStep>,
 }
 
 impl<F: Future + Unpin> Future for StartedCall<F>
@@ -414,7 +418,13 @@ where
         if let Some(output) = self.output.take() {
             return Poll::Ready(output);
         }
-        Pin::new(&mut self.call).poll(cx)
+        let output = Pin::new(&mut self.call).poll(cx);
+        if output.is_pending() {
+            if let Some(step) = &self.step {
+                step.awaited();
+            }
+        }
+        output
     }
 }
 
