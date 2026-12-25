@@ -65,6 +65,17 @@ The latter gives "portable history checksum verification failed".
   ends: the workflow first saw it without them, and with them later. A run whose next step depended on
   that text stood still. The workflow now sees the message as it was sent. A run that already
   stands still for this reason doesn't go on by itself (#732).
+- **A local activity that ran while its worker was asked to stop ran twice.** The worker dropped it at
+  once, and the next worker ran it again. With every deployment, a card could be charged twice, and
+  history showed one charge. The worker now finishes local activities and queries within its 25
+  seconds, as it already did with other activities. After that, the next worker runs them again (#736).
+- **A run says rightly whether its cleanup worked.** A run that reached its time limit inside a
+  cancellation scope closed with `timeout_cleanup.outcome: "failed"`, even if its cleanup finished. A
+  cancelled run counted as cleaned up even if the cleanup gave up: it cancelled a scope of its own,
+  and the workflow ended with that error. Now the cleanup only counts as finished if the workflow
+  ends with the very error that it got for the run's cancellation or time limit. **To end the run
+  after its cleanup, return that error unchanged.** An `Error::WorkflowCancelled` of your own, or that
+  of another scope, counts as a failed cleanup.
 
 ## [6.17.0] - 2026-12-24
 

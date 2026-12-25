@@ -154,9 +154,11 @@ impl Authority {
         authority.confirm(&worker.client).await?;
         tokio::pin!(operation);
         let stopped = async {
-            match &worker.run_stop {
-                Some(stop) => wait_for_worker_stop(stop).await,
-                None => std::future::pending::<()>().await,
+            match &worker.client.worker_storage_admission {
+                Some(admission) if worker.run_stop.is_some() => {
+                    admission.wait_until_work_is_over().await;
+                }
+                _ => std::future::pending::<()>().await,
             }
         };
         tokio::pin!(stopped);

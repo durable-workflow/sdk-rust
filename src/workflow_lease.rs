@@ -95,10 +95,7 @@ impl Client {
         let Some(admission) = self.worker_storage_admission.as_ref() else {
             return false;
         };
-        if !self.outlasts(error)
-            || admission.policy.max_retries == 0
-            || admission.stop.load(Ordering::SeqCst)
-        {
+        if !self.outlasts(error) || admission.policy.max_retries == 0 || admission.work_is_over() {
             return false;
         }
         *tries += 1;
@@ -123,8 +120,8 @@ impl Client {
             "the Server didn't take a request for a workflow task; sending it again"
         );
         tokio::select! {
-            _ = server_retry_after::sleep(delay) => !admission.stop.load(Ordering::SeqCst),
-            _ = wait_for_worker_stop(&admission.stop) => false,
+            _ = server_retry_after::sleep(delay) => !admission.work_is_over(),
+            _ = admission.wait_until_work_is_over() => false,
         }
     }
 }
