@@ -34,6 +34,8 @@ fn explicit_parallel_workflow(value: Option<&str>) -> bool {
 
 #[path = "replay_regression_corpus/caught_refusals.rs"]
 mod caught_refusals;
+#[path = "replay_regression_corpus/cleanup_timers.rs"]
+mod cleanup_timers;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
 mod server_fields;
@@ -666,6 +668,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
+    }
+    if workflow_type == cleanup_timers::WORKFLOW_TYPE {
+        return cleanup_timers::execute(fixture);
     }
     if workflow_type == clock_beside_steps::WORKFLOW_TYPE {
         return clock_beside_steps::execute(fixture);

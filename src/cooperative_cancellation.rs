@@ -2651,8 +2651,7 @@ impl Worker {
                     decision.cancellation_scope_delivery = None;
                     return Ok(Some(decision));
                 }
-                let mut budget = CancellationScopeDeliveryBudget::new();
-                budget.restrict_instant(intent.context.deadline_instant())?;
+                let budget = CancellationScopeDeliveryBudget::new();
                 let (prepared, _) = self
                     .client
                     .prepare_cancellation_scope_with_history(
@@ -2663,7 +2662,6 @@ impl Worker {
                         snapshot,
                     )
                     .await?;
-                budget.restrict_instant(prepared.authority_deadline_instant())?;
                 let (delivered, history) = match self
                     .client
                     .deliver_cancellation_scope_with_history(&task, &prepared, &budget, snapshot)

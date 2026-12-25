@@ -284,26 +284,12 @@ async fn scope_history_pending_stop_keeps_original_budget() {
     let value = scalar_fixture();
     let task = claim(&value);
     let (context, boundary) = boundary(&value);
-    let mut budget = CancellationScopeDeliveryBudget::new();
+    let budget = CancellationScopeDeliveryBudget::new();
     let prepared = client
         .prepare_cancellation_scope_on_claim(&task, &context, &boundary, &budget)
         .await
         .unwrap();
-    budget
-        .restrict(
-            jiff::Timestamp::from_millisecond(
-                i64::try_from(
-                    SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .unwrap()
-                        .as_millis(),
-                )
-                .unwrap()
-                    + 250,
-            )
-            .unwrap(),
-        )
-        .unwrap();
+    let budget = CancellationScopeDeliveryBudget::of(Duration::from_millis(250));
     let started = Instant::now();
     assert!(matches!(
         client
@@ -557,8 +543,7 @@ async fn scope_history_expired_budget_or_borrowed_claim_perform_no_io() {
     let client = scope_client(&server, "valid");
     let value = scalar_fixture();
     let (context, boundary) = boundary(&value);
-    let mut budget = CancellationScopeDeliveryBudget::new();
-    assert!(budget.restrict(jiff::Timestamp::UNIX_EPOCH).is_err());
+    let budget = CancellationScopeDeliveryBudget::of(Duration::ZERO);
     assert!(matches!(
         client
             .prepare_cancellation_scope_on_claim(&claim(&value), &context, &boundary, &budget)

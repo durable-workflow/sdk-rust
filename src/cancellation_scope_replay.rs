@@ -1196,9 +1196,15 @@ impl WorkflowState {
         self.observe_cancellation_delivery(Some(&delivered.event));
         let replay = self.scope_delivery.as_mut().unwrap();
         replay.consumed.insert(sequence);
+        let states = replay.boundary_states[delivered.context.scope_id()].clone();
         replay
             .contexts
-            .extend(replay.boundary_states[delivered.context.scope_id()].clone());
+            .extend(states.into_iter().map(|(scope, (context, authority))| {
+                match delivered.cleanup_ends {
+                    Some(end) => (scope, (context.ending_at(end), end)),
+                    None => (scope, (context, authority)),
+                }
+            }));
         let active_context = replay.contexts[&replay.active_scope].0.clone();
         self.command_cursor = if kind == CancellationCallKind::Parallel {
             // A condition that a signal left false was opened again. Those

@@ -6,8 +6,8 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, CancelOptions, CancellationPolicy, Client, ParallelOperation, SearchAttributeUpdate,
-    Value, Worker, WorkflowHandle, WorkflowResultOptions,
+    json, CancelOptions, CancellationPolicy, ChildWorkflowOptions, Client, Error,
+    ParallelOperation, SearchAttributeUpdate, Value, Worker, WorkflowHandle, WorkflowResultOptions,
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -1498,4 +1498,56 @@ async fn server_scope_opens_after_any_step_of_a_run_that_has_read_a_stream() {
         stuck.is_empty(),
         "these stand still, with so many scopes: {stuck:?}"
     );
+}
+
+/// Every kind of step ends, and then begins, after a cleanup time of five seconds.
+fn long_cleanup_worker(client: &Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client.clone(), queue)
+        .local_activities(true)
+        .poll_timeout(Duration::from_millis(100));
+    worker.register_workflow("long-cleanup", |ctx, input| async move {
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let scoped = scope.context();
+        let work = ctx.start(scoped.sleep(Duration::from_secs(3600)));
+        scope.cancel_with_cleanup_timeout(Some("not needed"), Duration::from_secs(5))?;
+        let Err(Error::CancellationScopeRequested(_)) = work.await else {
+            panic!("the scope is cancelled");
+        };
+        let _shield = scoped.cancellation_shield()?;
+        scoped.sleep(Duration::from_secs(6)).await?;
+        scoped
+            .parallel(vec![
+                ParallelOperation::timer(Duration::from_secs(1)),
+                ParallelOperation::activity("clean", json!([])),
+            ])
+            .await?;
+        let child = ChildWorkflowOptions::new(input[0].as_str().unwrap());
+        Ok(json!([
+            scoped.activity("clean", json!([])).await?,
+            scoped.local_activity("clean", json!([])).await?,
+            scoped
+                .start_child_workflow("clean-child", child, json!([]))
+                .await?
+                .result,
+        ]))
+    });
+    worker.register_workflow("clean-child", |_ctx, _input| async { Ok(json!("clean")) });
+    worker.register_activity("clean", |_ctx, _input| async { Ok(json!("clean")) });
+    worker
+}
+
+#[tokio::test]
+#[ignore = "requires a Native Server that advertises cancellation_scopes"]
+async fn server_scope_cleanup_goes_on_after_the_cleanup_time() {
+    let (client, queue) = (client(), queue());
+    let worker = long_cleanup_worker(&client, &queue);
+    worker.register().await.unwrap();
+    let handle = client
+        .start_workflow("long-cleanup", &queue, &queue, json!([queue]))
+        .await
+        .unwrap();
+    let result = tick_until_closed(&worker, &handle).await;
+    assert_eq!(result, json!(["clean", "clean", "clean"]));
+    let export = export(&client, &handle, "scope-long-cleanup").await;
+    replays(long_cleanup_worker(&client, &queue), export);
 }
