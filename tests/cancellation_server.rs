@@ -211,8 +211,21 @@ async fn cancel(client: Client, case: &'static str) -> Value {
         .start_workflow(WORKFLOW, &queue, &queue, json!([case, queue]))
         .await
         .unwrap();
-    if !case.starts_with("local-") {
-        sleep(Duration::from_millis(2500)).await;
+    let is_activity = |kind: &str| case.starts_with(kind);
+    let remote = is_activity("activity") || is_activity("silent") || is_activity("dropped");
+    if !is_activity("local-") {
+        if remote {
+            // One that hasn't started has nobody to confirm its stop.
+            let started = async {
+                while ran.load(Ordering::SeqCst) == 0 {
+                    sleep(Duration::from_millis(20)).await;
+                }
+            };
+            let started = tokio::time::timeout(Duration::from_secs(45), started).await;
+            started.unwrap_or_else(|_| panic!("{case}: the activity didn't start"));
+        } else {
+            sleep(Duration::from_millis(2500)).await;
+        }
         client
             .cancel_workflow(&queue, CancelOptions::new())
             .await
@@ -231,13 +244,7 @@ async fn cancel(client: Client, case: &'static str) -> Value {
         matches!(ended, Ok(Err(Error::WorkflowCancelled(_)))),
         "{case}: {ended:?}"
     );
-    let is_activity = |kind: &str| case.starts_with(kind);
-    let expected = usize::from(
-        is_activity("local")
-            || is_activity("activity")
-            || is_activity("silent")
-            || is_activity("dropped"),
-    );
+    let expected = usize::from(remote || is_activity("local"));
     assert_eq!(ran.load(Ordering::SeqCst), expected, "{case}");
     assert_eq!(another.load(Ordering::SeqCst), 0, "{case}");
     assert!(
