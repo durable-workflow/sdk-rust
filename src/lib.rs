@@ -24677,6 +24677,7 @@ mod tests {
     mod nexus;
     mod observation_side_effect;
     mod older_runs;
+    mod outer_after_inner;
     mod passed_before_a_cancellation;
     mod path_segments;
     mod payload_decode_recovery;
