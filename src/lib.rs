@@ -14110,10 +14110,11 @@ impl Worker {
     fn message_stream_decision(
         &self,
         ctx: &WorkflowContext,
-        commands: Vec<Value>,
+        mut commands: Vec<Value>,
     ) -> Result<WorkflowTaskDecision> {
         let (message_stream_cursors, message_stream_waits) = ctx.message_stream_metadata()?;
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        commands.truncate(state.sent_before_a_start().unwrap_or(usize::MAX));
         let scope_delivery = state
             .scope_delivery
             .as_ref()

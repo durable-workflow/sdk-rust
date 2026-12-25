@@ -23,6 +23,9 @@ pub(super) struct Starting {
     /// Whether the step belongs to a scope whose cancellation can arrive now.
     in_cancelled_scope: bool,
     open_in_cancelled_scopes: Vec<Place>,
+    /// Whether a new step took the cancellation of its scope when it started.
+    /// The workflow doesn't see that until it awaits the step.
+    delivers: bool,
 }
 
 /// A started step that's still open.
@@ -41,12 +44,14 @@ impl WorkflowContext {
             state.starting.commands_before = state.commands.len();
             state.starting.place = None;
             state.starting.in_cancelled_scope = false;
+            state.starting.delivers |= !state.scope_delivers();
         }
     }
 
     pub(super) fn end_start(&self, open: bool) -> Option<StartedStep> {
         let mut state = self.state.lock().ok()?;
         state.starting.now = false;
+        state.starting.delivers &= state.scope_delivers();
         let place = state.starting.place.take().filter(|_| open)?;
         if state.starting.in_cancelled_scope {
             state.starting.open_in_cancelled_scopes.push(place.clone());
@@ -67,6 +72,11 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
+        if let Some(sent) = state.sent_before_a_start() {
+            state
+                .local_activity_requests
+                .retain(|request| request.command_index < sent);
+        }
         if !state.local_activity_requests.is_empty() {
             return Ok(());
         }
@@ -135,6 +145,18 @@ impl Starting {
 }
 
 impl WorkflowState {
+    fn scope_delivers(&self) -> bool {
+        let delivery = self.scope_delivery.as_ref();
+        delivery.is_some_and(|replay| replay.intent.is_some())
+    }
+
+    /// How many commands go out if a step took a cancellation when it started.
+    /// The workflow went on, and writes the others again in the next task.
+    pub(super) fn sent_before_a_start(&self) -> Option<usize> {
+        let intent = self.scope_delivery.as_ref()?.intent.as_ref()?;
+        self.starting.delivers.then_some(intent.command_count)
+    }
+
     fn note_started(&mut self, place: Place, in_cancelled_scope: bool) {
         // A group comes before its members.
         if self.starting.place.is_none() {

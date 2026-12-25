@@ -63,6 +63,13 @@ fn a_started_receive_gets_a_message_that_came_during_another_step() {
     continues("started-receive", &[4, 9], 10, false);
 }
 
+/// The runs of sdk-rust#754 stood still after the ninth event.
+#[test]
+fn the_workflow_goes_on_after_it_started_a_step_in_a_cancelled_scope() {
+    continues("started-in-a-cancelled-scope-awaits", &[9], 18, false);
+    continues("started-in-a-cancelled-scope-leaves", &[9], 15, false);
+}
+
 #[test]
 fn cancelled_runs_clean_up_again() {
     for name in [
