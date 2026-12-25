@@ -33,7 +33,7 @@ pub(crate) fn unknown(error: &Error) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|body| body["reason"] == "worker_not_registered")
 }
 
-/// Whether the worker ended because the Server had given up on its registration.
+/// Whether the Server had given up on the registration of `error`'s request.
 pub(crate) fn superseded(error: &Error) -> bool {
     has_reason(error, "worker_registration_superseded")
 }
@@ -87,6 +87,7 @@ pub(crate) struct Registrations {
     renewing: AtomicBool,
     refused: AtomicBool,
     taken: AtomicBool,
+    superseded: AtomicBool,
     again: tokio::sync::Mutex<Again>,
 }
 
@@ -120,6 +121,20 @@ impl Registrations {
     /// A new run of the worker finds out anew whether its ID is free.
     pub(crate) fn begin(&self) {
         self.taken.store(false, Ordering::SeqCst);
+        self.superseded.store(false, Ordering::SeqCst);
+    }
+
+    /// The worker ends this registration because of `error`.
+    pub(crate) fn ends_with(&self, error: &Error) {
+        self.superseded
+            .fetch_or(superseded(error), Ordering::SeqCst);
+    }
+
+    /// Whether the worker takes a new registration, because the Server had
+    /// given up on this one. What was open then can fail in any way, so the
+    /// error that the run ended with doesn't count (sdk-rust#743).
+    pub(crate) fn superseded(&self) -> bool {
+        self.superseded.load(Ordering::SeqCst) && !self.refused() && !self.id_taken()
     }
 
     /// Whether a refusal can be about the registration before this worker
