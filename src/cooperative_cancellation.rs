@@ -200,12 +200,8 @@ impl ScopePrefix {
 
 /// Whether the checkpoint route commits these commands under a retained claim:
 /// no terminal command, selection cancellation, scope request, child start
-/// turn or external signal, which belong to the task's completion. A wait does
-/// too, unless the workflow has already gone on after one.
+/// turn or external signal, which belong to the task's completion.
 fn scope_prefix(commands: &[Value]) -> bool {
-    let resolves = commands
-        .iter()
-        .any(|command| command["type"] == "resolve_condition_wait");
     commands.iter().all(|command| {
         let kind = command["type"].as_str().unwrap_or_default();
         !(matches!(
@@ -216,8 +212,7 @@ fn scope_prefix(commands: &[Value]) -> bool {
                 | "cancel_selection_operation"
                 | "signal_external_workflow"
                 | cancellation_scope::REQUEST_COMMAND
-        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
-            || kind == "start_child_workflow" && command["await"] == "started")
+        ) || kind == "start_child_workflow" && command["await"] == "started")
     })
 }
 
@@ -2977,6 +2972,8 @@ mod scope_prefix_tests {
             (json!({"type":"complete_update","update_id":"u"}), 0),
             (json!({"type":"fail_update","update_id":"u"}), 0),
             (json!({"type":"record_side_effect"}), 1),
+            (json!({"type":"open_signal_wait","signal_name":"go"}), 1),
+            (json!({"type":"open_condition_wait"}), 1),
             (json!({"type":"record_version_marker"}), 1),
             (json!({"type":"upsert_memo"}), 1),
             (json!({"type":"upsert_search_attributes"}), 1),
@@ -3013,8 +3010,6 @@ mod scope_prefix_tests {
     #[test]
     fn completion_only_commands_keep_the_opening_for_a_later_turn() {
         for command in [
-            json!({"type":"open_signal_wait","signal_name":"go"}),
-            json!({"type":"open_condition_wait"}),
             json!({"type":"request_scope_cancellation","scope_id":"s"}),
             json!({"type":"signal_external_workflow"}),
             json!({"type":"start_child_workflow","await":"started"}),
