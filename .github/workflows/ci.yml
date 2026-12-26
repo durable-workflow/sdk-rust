@@ -674,11 +674,11 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 20
     env:
-      # durable-workflow/.github#228: published native Server 3.77.1 with a
+      # durable-workflow/.github#228: published native Server 3.80.0 with a
       # lowered history-transaction budget, so a fan-out within the completion
       # size limit is refused with 409 history_transaction_limit_exceeded.
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
-      DURABLE_WORKFLOW_EXPECT_SERVER_VERSION: 3.77.1
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37
+      DURABLE_WORKFLOW_EXPECT_SERVER_VERSION: 3.80.0
       DURABLE_WORKFLOW_HISTORY_TRANSACTION_BYTES: '65536'
       DURABLE_WORKFLOW_AUTH_TOKEN: history-limit-test-token
       DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
@@ -770,9 +770,9 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 45
     env:
-      # Published native Server 3.77.1. Retried remote, cooperative, local and
+      # Published native Server 3.80.0. Retried remote, cooperative, local and
       # session activities keep their logical identity and cold-replay (#496).
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37
       DURABLE_WORKFLOW_AUTH_TOKEN: identity-test-token
       DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
       DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8080
@@ -866,7 +866,7 @@ jobs:
         working-directory: integrations/laravel
     env:
       # The published native Server image that history-limit-server also uses.
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37
       DURABLE_WORKFLOW_TOKEN: laravel-integration-token
       DURABLE_WORKFLOW_RUNTIME_URL: http://127.0.0.1:8080
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
