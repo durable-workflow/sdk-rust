@@ -37,7 +37,7 @@ async fn wait(ctx: &WorkflowContext, form: &str) -> durable_workflow::Result<()>
         _ => {
             // The request arrives during the shielded wait, so the next call
             // is cancelled before it starts.
-            let shielded = ctx.open_cancellation_scope(true).await?;
+            let shielded = ctx.cancellation_scope(true, kept).await?;
             shielded.context().sleep(Duration::from_secs(6)).await?;
             let members = vec![activity(30), timer(600)];
             if form == "next-select" {
@@ -53,7 +53,7 @@ fn worker(queue: &str) -> Worker {
     let client = Client::new("http://127.0.0.1:9").expect("offline client");
     let mut worker = Worker::new(client, queue);
     worker.register_workflow(WORKFLOW_TYPE, |ctx, args| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let form = args[0]["form"].as_str().unwrap_or_default();
         match wait(scope.context(), form).await {
             Err(Error::CancellationScopeRequested(_)) => {
@@ -87,4 +87,11 @@ pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
     let actual = json!({"completed": replay.completed, "commands": commands});
     fixture_matches(&fixture["expected"], &actual, "cancelled group history")?;
     Ok(actual)
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

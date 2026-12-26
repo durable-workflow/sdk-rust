@@ -376,7 +376,7 @@ fn late_scope_worker(client: Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
     worker.register_workflow(NAME, |ctx, input| async move {
         let case = input[0].as_str().unwrap().to_owned();
-        let outer = ctx.open_cancellation_scope(false).await?;
+        let outer = ctx.cancellation_scope(false, kept).await?;
         if case != "during" {
             let signals = ctx.clone();
             ctx.wait_condition(ConditionWaitOptions::new("go", "v1"), move || {
@@ -388,7 +388,7 @@ fn late_scope_worker(client: Client, queue: &str) -> Worker {
             outer.cancel(Some("customer withdrew"))?;
         }
         let work = async {
-            let inner = outer.context().open_cancellation_scope(false).await?;
+            let inner = outer.context().cancellation_scope(false, kept).await?;
             let inner = inner.context();
             let run = input[1].as_str().unwrap().to_owned();
             inner
@@ -581,7 +581,7 @@ async fn a_cleanup_reaches_other_workflows_and_services() {
                 let stopped = ctx.sleep(DAY).await.unwrap_err();
                 assert!(stopped.is_cancellation(), "{stopped}");
                 let part = || async {
-                    let scope = ctx.open_cancellation_scope(false).await?;
+                    let scope = ctx.cancellation_scope(false, kept).await?;
                     Ok::<_, Error>(scope.context().clone())
                 };
                 fn done(value: impl std::fmt::Debug) -> String {
@@ -777,7 +777,7 @@ async fn children_are_cancelled_with_the_step_that_waits_for_them() {
 /// sdk-rust#746: starts a step, doesn't await it, and waits for another one.
 async fn starts_a_step(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
     let scope = match input[1] == "scope" {
-        true => Some(ctx.open_cancellation_scope(false).await?),
+        true => Some(ctx.cancellation_scope(false, kept).await?),
         false => None,
     };
     let at = scope.as_ref().map_or(&ctx, |scope| scope.context());
@@ -977,7 +977,7 @@ async fn steps_that_end_at_once_keep_their_place_in_a_cancelled_run() {
 /// for a signal.
 async fn lost_in_cleanup(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
     let place = if input[0] == "scope" {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         scope.cancel(Some("too slow"))?;
         scope.context().clone()
     } else {
@@ -1343,7 +1343,7 @@ async fn only_another_error_is_a_failed_cleanup() {
                             .await
                     }
                     "group in a scope" => {
-                        let scope = ctx.open_cancellation_scope(false).await?;
+                        let scope = ctx.cancellation_scope(false, kept).await?;
                         let group = scope.context().parallel(vec![day(), day()]);
                         group.await.map(drop)
                     }
@@ -1516,4 +1516,11 @@ fn replay_end(export: &Value) -> durable_workflow::Result<()> {
     WorkflowEnvironment::from_worker(worker)
         .replay(&history)
         .map(drop)
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

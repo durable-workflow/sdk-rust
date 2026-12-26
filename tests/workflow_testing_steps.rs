@@ -412,7 +412,7 @@ async fn a_cleanup_has_a_deadline() {
 #[tokio::test]
 async fn a_scope_runs_its_steps_and_needs_a_server_for_its_cancellation() {
     let mut env = env(|ctx| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let work = scope.context();
         let shipped = work.activity("ship", json!([])).await?;
         work.sleep(MINUTE).await?;
@@ -671,4 +671,11 @@ async fn a_race_that_the_server_refuses_fails_the_test() {
             (other, _) => panic!("{refused:?}: {other:?}"),
         }
     }
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

@@ -29,26 +29,39 @@ fn step(at: &WorkflowContext, kind: &str) -> Step {
     }
 }
 
-async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
-    let part = |index: usize| input[index].as_str().unwrap().to_owned();
-    let (started, wait, cancel) = (part(0), part(1), part(3));
-    let scope = match part(2).as_str() {
-        "in" => Some(ctx.open_cancellation_scope(false).await?),
-        _ => None,
-    };
-    let at = scope.as_ref().map_or(&ctx, |scope| scope.context());
+/// Waits for the steps at `at`, and gives the workflow what comes of it. So a
+/// scope around them ends without an error.
+async fn waits(
+    ctx: &WorkflowContext,
+    at: WorkflowContext,
+    [started, wait, cancel]: [&str; 3],
+) -> Result<Result<()>> {
     if cancel == "late" {
         let _shield = ctx.cancellation_shield()?;
         ctx.activity("nap", json!([])).await?;
     }
-    let own = ctx.start(step(at, &started));
+    let own = ctx.start(step(&at, started));
     if cancel == "self" {
         ctx.sleep(Duration::from_secs(2)).await?;
-        scope.as_ref().unwrap().cancel(Some("self"))?;
+        let scope = at.current_cancellation_scope().unwrap();
+        scope.cancel(Some("self"))?;
     }
-    let result = match wait.as_str() {
+    Ok(match wait {
         "own" => own.await,
-        wait => step(at, wait).await,
+        wait => step(&at, wait).await,
+    })
+}
+
+async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let part = |index: usize| input[index].as_str().unwrap();
+    let cancel = part(3);
+    let parts = [part(0), part(1), cancel];
+    let result = match part(2) {
+        "in" => {
+            ctx.cancellation_scope(false, |at| waits(&ctx, at, parts))
+                .await?
+        }
+        _ => waits(&ctx, ctx.clone(), parts).await?,
     };
     let after = |how: &'static str| {
         let ctx = ctx.clone();

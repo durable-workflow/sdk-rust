@@ -157,7 +157,7 @@ async fn local_activity_through(outage: Outage) -> Result<(), String> {
     });
     worker.register_workflow("outage", |ctx, _| async move {
         let done = ctx.local_activity("local", json!([])).await?;
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         scope.context().sleep(Duration::from_secs(1)).await?;
         Ok(done)
     });
@@ -296,4 +296,11 @@ async fn a_worker_with_a_session_stops_without_an_error_and_the_next_one_goes_on
     let ended = async { *result.lock().unwrap() = Some(handle.result(options).await) };
     next.run_until(ended).await.unwrap();
     assert_eq!(result.into_inner().unwrap().unwrap().unwrap(), json!(2));
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

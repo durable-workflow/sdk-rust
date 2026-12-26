@@ -32,8 +32,10 @@ fn worker() -> Worker {
         |ctx, input, stage| async move {
             let mode = input[0]["mode"].as_str().unwrap().to_owned();
             let outcome = if mode.contains("scope") {
-                let scope = ctx.open_cancellation_scope(false).await?;
-                work(scope.context(), &mode).await
+                // The scope handles its error, so the run's cancellation comes later.
+                let mode = &mode;
+                ctx.cancellation_scope(false, |ctx| async move { Ok(work(&ctx, mode).await) })
+                    .await?
             } else {
                 work(&ctx, &mode).await
             };

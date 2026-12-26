@@ -33,7 +33,7 @@ fn client() -> Client {
 async fn uncovered(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
     ctx.activity("work", json!([NAME])).await?;
     let place = if input[1] == true {
-        ctx.open_cancellation_scope(false).await?.context().clone()
+        ctx.cancellation_scope(false, kept).await?.context().clone()
     } else {
         ctx.clone()
     };
@@ -68,7 +68,7 @@ async fn before(ctx: WorkflowContext, _: Value) -> durable_workflow::Result<Valu
     ctx.append_workflow_stream("log", &[WorkflowStreamAppendItem::new(1)?], None)?;
     let inbox = ctx.message_stream("inbox")?;
     inbox.receive_one().await?;
-    let scope = ctx.open_cancellation_scope(false).await?;
+    let scope = ctx.cancellation_scope(false, kept).await?;
     scope.cancel(Some("too slow"))?;
     let stopped = scope.context().sleep(Duration::from_secs(600)).await;
     ctx.close_workflow_stream("log", None)?;
@@ -101,7 +101,7 @@ fn holds(value: &Value, text: &str) -> bool {
 async fn named(ctx: WorkflowContext, _: Value) -> durable_workflow::Result<Value> {
     ctx.side_effect(|| NAME.to_owned())?;
     let _open = ctx.start(ctx.activity("work", json!([NAME])));
-    let scope = ctx.open_cancellation_scope(false).await?;
+    let scope = ctx.cancellation_scope(false, kept).await?;
     scope.cancel(Some(NAME))?;
     let stopped = scope.context().sleep(Duration::from_secs(600)).await;
     let reads = ctx.clone();
@@ -361,4 +361,11 @@ async fn details_stay_in_the_worker() {
         let export = client.export_workflow_history(&id, &run).await.unwrap();
         assert!(!holds(&export, NAME), "{id}");
     }
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

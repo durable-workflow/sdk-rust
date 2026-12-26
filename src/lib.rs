@@ -28,6 +28,7 @@ mod failure_reporting;
 pub mod guide;
 pub mod interceptors;
 mod lease_credential;
+mod leaving_a_scope;
 mod local_activity;
 pub mod metrics;
 mod namespaces;
@@ -16623,6 +16624,7 @@ struct WorkflowState {
     starting: started_step::Starting,
     /// How many shields stood when a scope opened, if any did.
     scope_shields: HashMap<String, u64>,
+    scope_bodies: leaving_a_scope::ScopeBodies,
     cancellation_delivery_enabled: bool,
     cancellation_delivery_intent: Option<CancellationDelivery>,
     cancellation_delivery_command_count: usize,
@@ -17036,6 +17038,7 @@ impl WorkflowState {
             cancellation_shield_depth: 0,
             starting: started_step::Starting::default(),
             scope_shields: HashMap::new(),
+            scope_bodies: leaving_a_scope::ScopeBodies::default(),
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
             cancellation_delivery_command_count: 0,
@@ -18535,6 +18538,12 @@ impl ParallelCall {
     }
 
     fn poll_members(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        let this = self;
+        let outcome = this.poll_group(cx);
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_group(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.operations.is_some() {
             if let Err(error) = self.initialize() {
                 let ended = cancelled_scope::end_group(&self.ctx, error);
@@ -19283,7 +19292,18 @@ impl SelectCall {
 impl Future for SelectCall {
     type Output = Result<SelectionResult>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_group(cx);
+        this.ctx.leave_scope(outcome)
+    }
+}
+
+impl SelectCall {
+    fn poll_group(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<SelectionResult>> {
         if self.operations.is_some() {
             if let Err(error) = self.initialize() {
                 let ended = cancelled_scope::end_group(&self.ctx, error);
@@ -20066,6 +20086,14 @@ impl Future for DurableOperationAwaitCall {
     type Output = Result<ParallelResult>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_member(cx);
+        this.handle.ctx.leave_scope(outcome)
+    }
+}
+
+impl DurableOperationAwaitCall {
+    fn poll_member(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<ParallelResult>> {
         if let Some(member) = &self.handle.unstarted {
             return member.poll(&self.handle, cx);
         }
@@ -20464,6 +20492,18 @@ impl ActivityCall {
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(AvroValue, Option<u64>)>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
         let source = self.source;
         self.poll_history(cx)
             .map(|result| result.map_err(|error| replay_error_at(error, source)))
@@ -20838,7 +20878,16 @@ impl Future for TimerCall {
 }
 
 impl TimerCall {
-    fn poll_history(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+    fn poll_history(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.matched_pending {
             return self
                 .ctx
@@ -20985,7 +21034,21 @@ pub struct ConditionWaitCall {
 impl Future for ConditionWaitCall {
     type Output = Result<ConditionWaitResult>;
 
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+}
+
+impl ConditionWaitCall {
+    fn poll_step(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<ConditionWaitResult>> {
         if self.opened_wait {
             if self.started_sequence.is_some() {
                 return self
@@ -21494,6 +21557,18 @@ impl ChildWorkflowCall {
     }
 
     fn poll_recorded_result(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
@@ -21768,6 +21843,18 @@ impl SignalCall {
     }
 
     fn poll_arguments(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<SignalArguments>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<SignalArguments>> {
@@ -24639,6 +24726,12 @@ extern crate self as durable_workflow;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens a scope and keeps its handle for later code.
+    pub(crate) async fn kept(ctx: WorkflowContext) -> Result<CancellationScope> {
+        Ok(ctx.current_cancellation_scope().unwrap())
+    }
+
     #[cfg(feature = "telemetry")]
     static OBSERVABILITY_PROPAGATOR_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());

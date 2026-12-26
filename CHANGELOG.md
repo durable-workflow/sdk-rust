@@ -1,9 +1,34 @@
 # Changelog
 
-## [Unreleased]
+## [6.19.0] - 2026-12-26
+
+**This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
+workers. This version needs that Server to clean up after a cancellation scope.
+
+### Changed
+
+- **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**
+  ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
+  error of `cancellation_scope` leaves the outermost scope. Before, it interrupted the next step, so the first step of the
+  cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
+  `ctx.is_cancellation_requested()` first. A run that was
+  cancelled in a scope before the upgrade may fail its replay as non-deterministic.
+- **`open_cancellation_scope` is marked as deprecated.** It works as before, but this scope has no end, so a cleanup after
+  it needs a shield. Use `cancellation_scope`, and return the steps or the handle that later code needs from its closure.
 
 ### Fixed
 
+- **A lost request no longer delays a cancelled run.** If the request that delivers the run's cancellation is lost, the
+  worker sends it once more right away. Before, the run waited until its workflow task ran out.
+- **`scope.cancel()` stops the open steps of a scope that the workflow no longer waits in**
+  ([#747](https://github.com/durable-workflow/sdk-rust/issues/747)). Before, an activity, a timer or a child that was
+  started in the scope ran on until the workflow awaited it. One case is left: if another open step of the scope was
+  started in a shield, all of them still run on
+  ([#764](https://github.com/durable-workflow/sdk-rust/issues/764)).
+- **A cancellation scope opens at once beside a wait that was started and not awaited yet**
+  ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
+  of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. It needs
+  Server 3.79.0 or later.
 - **A stopping worker runs an activity that the Server has started already**
   ([#765](https://github.com/durable-workflow/sdk-rust/issues/765)). If the answer to a poll arrived while the worker was
   finishing its other work, it gave up such an activity, which cost an attempt. With one attempt, the activity failed

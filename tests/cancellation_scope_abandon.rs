@@ -190,7 +190,7 @@ fn replay_refuses_the_activity_under_another_policy() {
                 .schedule_to_close_timeout(Duration::from_secs(60))
                 .cancellation_policy(CancellationPolicy::TryCancel);
             async move {
-                let scope = ctx.open_cancellation_scope(false).await?;
+                let scope = ctx.cancellation_scope(false, kept).await?;
                 let activity = ctx.start(scope.context().activity_with_options(
                     support::ABANDONED_ACTIVITY,
                     options,
@@ -209,4 +209,11 @@ fn replay_refuses_the_activity_under_another_policy() {
             "{name}: {error}"
         );
     }
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

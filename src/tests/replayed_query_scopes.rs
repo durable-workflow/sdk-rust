@@ -353,7 +353,7 @@ async fn replayed_queries_follow_a_scope_through_its_cancellation() {
     let run = &source["history_export"]["workflow"];
     let mut worker = worker_in("default");
     worker.register_replayed_workflow(UPDATED, Held::default, |ctx, _, state| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
         let id = scope.id().to_string();
         state.update(|held| held.scope = Some(id))?;
         let held = match scope.context().sleep(Duration::from_secs(3600)).await {

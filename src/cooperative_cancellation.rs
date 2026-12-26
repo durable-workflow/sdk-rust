@@ -200,12 +200,8 @@ impl ScopePrefix {
 
 /// Whether the checkpoint route commits these commands under a retained claim:
 /// no terminal command, selection cancellation, scope request, child start
-/// turn or external signal, which belong to the task's completion. A wait does
-/// too, unless the workflow has already gone on after one.
+/// turn or external signal, which belong to the task's completion.
 fn scope_prefix(commands: &[Value]) -> bool {
-    let resolves = commands
-        .iter()
-        .any(|command| command["type"] == "resolve_condition_wait");
     commands.iter().all(|command| {
         let kind = command["type"].as_str().unwrap_or_default();
         !(matches!(
@@ -216,8 +212,7 @@ fn scope_prefix(commands: &[Value]) -> bool {
                 | "cancel_selection_operation"
                 | "signal_external_workflow"
                 | cancellation_scope::REQUEST_COMMAND
-        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
-            || kind == "start_child_workflow" && command["await"] == "started")
+        ) || kind == "start_child_workflow" && command["await"] == "started")
     })
 }
 
@@ -700,6 +695,8 @@ pub enum CancellationCallKind {
     Parallel,
     SelectionHandle,
     ServiceOperation,
+    /// Where the error of a cancelled scope left the outermost scope.
+    CancellationScope,
 }
 
 /// One committed delivery marker, bound to the original cancellation request.
@@ -2610,6 +2607,7 @@ impl Worker {
             }
         }
 
+        let mut delivered_again = false;
         for _ in 0..1000 {
             let turn = worker
                 .execute_workflow_turn(task.clone(), observation.as_ref(), failure_details_limit)
@@ -2778,6 +2776,14 @@ impl Worker {
                 .await?;
             let canonical =
                 CancellationHistory::from_events(&task.history_events, run_id, Some(observation))?;
+            // The request got lost on its way, but the claim still holds. The
+            // cleanup time can be over before another claim.
+            if canonical.delivery.is_none()
+                && !std::mem::replace(&mut delivered_again, true)
+                && matches!(delivery_error, Some(Error::Transport(_) | Error::Timeout))
+            {
+                continue;
+            }
             if canonical.delivery.as_ref() != Some(intent) {
                 return Err(delivery_error.unwrap_or_else(|| {
                     invalid(
@@ -2966,6 +2972,8 @@ mod scope_prefix_tests {
             (json!({"type":"complete_update","update_id":"u"}), 0),
             (json!({"type":"fail_update","update_id":"u"}), 0),
             (json!({"type":"record_side_effect"}), 1),
+            (json!({"type":"open_signal_wait","signal_name":"go"}), 1),
+            (json!({"type":"open_condition_wait"}), 1),
             (json!({"type":"record_version_marker"}), 1),
             (json!({"type":"upsert_memo"}), 1),
             (json!({"type":"upsert_search_attributes"}), 1),
@@ -3002,8 +3010,6 @@ mod scope_prefix_tests {
     #[test]
     fn completion_only_commands_keep_the_opening_for_a_later_turn() {
         for command in [
-            json!({"type":"open_signal_wait","signal_name":"go"}),
-            json!({"type":"open_condition_wait"}),
             json!({"type":"request_scope_cancellation","scope_id":"s"}),
             json!({"type":"signal_external_workflow"}),
             json!({"type":"start_child_workflow","await":"started"}),

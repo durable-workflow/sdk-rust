@@ -56,7 +56,7 @@ async fn groups(ctx: &WorkflowContext) -> Result<Value, Error> {
 /// A held wait right before a scope opens, and as the last step in it.
 async fn scopes(ctx: &WorkflowContext) -> Result<Value, Error> {
     ctx.wait_condition(key("held"), || Ok(true)).await?;
-    let scope = ctx.open_cancellation_scope(false).await?;
+    let scope = ctx.cancellation_scope(false, kept).await?;
     scope.context().sleep(Duration::from_secs(1)).await?;
     scope
         .context()
@@ -88,7 +88,7 @@ pub fn worker(client: Client, queue: &str) -> Worker {
             "scopes" => scopes(&ctx).await,
             "cancelled run" => cancelled(&ctx).await,
             _ => {
-                let scope = ctx.open_cancellation_scope(false).await?;
+                let scope = ctx.cancellation_scope(false, kept).await?;
                 cancelled(scope.context()).await
             }
         }
@@ -101,4 +101,9 @@ pub fn worker(client: Client, queue: &str) -> Worker {
         Ok(json!(scope))
     });
     worker
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(ctx: durable_workflow::WorkflowContext) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

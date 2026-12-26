@@ -85,38 +85,37 @@ use std::time::Duration;
 # fn configure(worker: &mut Worker) {
 
 worker.register_workflow("order", |ctx, _input| async move {
-    let scope = ctx.open_cancellation_scope(false).await?;
-    let work = scope.context();
-    // Start the scope's work without waiting for it.
-    let payment = ctx.start(work.activity("charge-card", json!([42])));
-    let hold = ctx.start(work.sleep(Duration::from_secs(3600)));
-    let shipping = ctx.start(work.start_child_workflow(
-        "ship",
-        ChildWorkflowOptions::new("shipping"),
-        json!([42]),
-    ));
-    scope.cancel(Some("customer withdrew"))?;
-    match shipping.await {
-        Err(Error::CancellationScopeRequested(cancelled)) => {
-            let _ = cancelled.context.scope_id();
+    let ended = ctx.cancellation_scope(false, |work| async move {
+        // Start the scope's work without waiting for it.
+        let payment = work.start(work.activity("charge-card", json!([42])));
+        let hold = work.start(work.sleep(Duration::from_secs(3600)));
+        let shipping = work.start(work.start_child_workflow(
+            "ship",
+            ChildWorkflowOptions::new("shipping"),
+            json!([42]),
+        ));
+        if let Some(scope) = work.current_cancellation_scope() {
+            scope.cancel(Some("customer withdrew"))?;
+        }
+        let shipped = shipping.await;
+        let _ = (payment.await, hold.await);
+        shipped
+    });
+    match ended.await {
+        Err(Error::CancellationScopeRequested(_)) => {
+            ctx.activity("refund", json!([42])).await?;
         }
         other => {
             other?;
         }
     }
-    let _ = (payment.await, hold.await);
     // The workflow keeps running after its scope was cancelled.
-    let _shield = ctx.cancellation_shield()?;
-    ctx.activity("refund", json!([42])).await?;
     Ok(Value::Null)
 });
 # }
 ```
 
-- Take the guard of `ctx.cancellation_shield()` before you clean up. The run itself may have been
-  cancelled, and without the guard the first cleanup step then receives that cancellation and
-  never starts. A [`Saga`](crate::Saga) shields its compensations itself.
-- Steps that you start from `scope.context()` belong to the scope.
+- Steps that you start from the context in the closure belong to the scope.
 - [`ctx.start`](crate::WorkflowContext::start) starts a step without waiting for it. Await
   what it returns later. A cancellation arrives at the step the workflow waits for, not at one it has
   only started.
@@ -126,13 +125,23 @@ worker.register_workflow("order", |ctx, _input| async move {
 - Activities and child workflows in the scope are cancelled. One with
   `CancellationPolicy::Abandon` runs on.
 - Scopes can be nested. Cancelling the run also cancels its scopes, except those that you
-  opened with `open_cancellation_scope(true)`.
+  opened with `cancellation_scope(true, …)`.
+- To keep a step or the scope's handle for later code, return it from the closure.
 
 ### Clean up a scope
 
-A cancelled scope starts no new steps. Clean up after the scope or inside it, in both cases
-while you hold the guard that
-[`ctx.cancellation_shield()`](crate::WorkflowContext::cancellation_shield) returns.
+A cancelled scope starts no new steps. The easiest place for the cleanup is after the scope, as
+in the example.
+
+If the whole run was cancelled, that cancellation arrives together with the scope's error where it
+leaves the outermost scope. The steps after that run without a shield. Before the workflow goes on
+with other work, ask
+[`ctx.is_cancellation_requested()`](crate::WorkflowContext::is_cancellation_requested): if it's
+true, clean up and return the error. If you handle the error inside the scope and don't return it,
+the next step outside the scope gets the run's cancellation.
+
+To clean up inside the scope, hold the guard that
+[`ctx.cancellation_shield()`](crate::WorkflowContext::cancellation_shield) returns meanwhile.
 
 ### Wait for a signal or a condition in a scope
 
@@ -144,20 +153,25 @@ use std::time::Duration;
 # fn configure(worker: &mut Worker) {
 
 worker.register_workflow("approval", |ctx, _input| async move {
-    let scope = ctx.open_cancellation_scope(false).await?;
-    let approval = ctx.start(scope.context().wait_signal("approve"));
-    let ready = ctx.start(scope.context().wait_condition(
-        ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(3600)),
-        || Ok(false),
-    ));
-    scope.cancel(Some("no longer needed"))?;
-    match approval.await {
+    let ended = ctx.cancellation_scope(false, |scoped| async move {
+        let approval = scoped.start(scoped.wait_signal("approve"));
+        let ready = scoped.start(scoped.wait_condition(
+            ConditionWaitOptions::new("ready", "sha256:ready").timeout(Duration::from_secs(3600)),
+            || Ok(false),
+        ));
+        if let Some(scope) = scoped.current_cancellation_scope() {
+            scope.cancel(Some("no longer needed"))?;
+        }
+        let approved = approval.await;
+        let _ = ready.await;
+        approved
+    });
+    match ended.await {
         Err(Error::CancellationScopeRequested(_)) => {}
         other => {
             other?;
         }
     }
-    let _ = ready.await;
     Ok(json!("done"))
 });
 # }

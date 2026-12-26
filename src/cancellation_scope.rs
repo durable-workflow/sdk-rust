@@ -343,15 +343,20 @@ impl WorkflowContext {
     ///
     /// After the scope's cancellation arrived, no new step starts in it: each one
     /// returns the same [`Error::CancellationScopeRequested`] at once. Run cleanup
-    /// under [`WorkflowContext::cancellation_shield`], also after the scope: if the
-    /// run was cancelled, the first step without it receives that cancellation.
+    /// in the body under [`WorkflowContext::cancellation_shield`], or after the scope.
+    ///
+    /// If the whole run is cancelled, its cancellation arrives with the scope's
+    /// error where that leaves the outermost scope, also as the `source()` of
+    /// another error. The steps after it are cleanup steps and need no shield. If
+    /// the body handles the error, the next step outside gets the run's own.
     pub async fn cancellation_scope<F, Fut, T>(&self, shield_parent: bool, body: F) -> Result<T>
     where
         F: FnOnce(WorkflowContext) -> Fut,
         Fut: Future<Output = Result<T>>,
     {
-        let scope = self.open_cancellation_scope(shield_parent).await?;
-        body(scope.ctx).await
+        let scope = self.open_scope(shield_parent).await?;
+        let id = scope.ctx.cancellation_scope_id.clone();
+        self.run_scope_body(&id, body(scope.ctx)).await
     }
 
     /// Open a cancellation scope under this context's scope and return its handle.
@@ -360,7 +365,14 @@ impl WorkflowContext {
     /// work from [`CancellationScope::context`], and cancel it with
     /// [`CancellationScope::cancel`]. Needs the same capability as
     /// [`WorkflowContext::cancellation_scope`].
+    #[deprecated(
+        note = "this scope has no end, so a cleanup after it needs a shield; use `cancellation_scope`"
+    )]
     pub async fn open_cancellation_scope(&self, shield_parent: bool) -> Result<CancellationScope> {
+        self.open_scope(shield_parent).await
+    }
+
+    async fn open_scope(&self, shield_parent: bool) -> Result<CancellationScope> {
         let scope_id = ScopeOpeningCall {
             ctx: self.clone(),
             shield_parent,
@@ -395,7 +407,17 @@ impl WorkflowContext {
             Poll::Pending => None,
         };
         let step = self.end_start(output.is_none());
-        StartedCall { call, output, step }
+        let leaves = output.is_some()
+            && self
+                .state
+                .lock()
+                .is_ok_and(|state| state.starting.leaves_scope);
+        StartedCall {
+            call,
+            output,
+            step,
+            leaves: leaves.then(|| self.clone()),
+        }
     }
 }
 
@@ -406,6 +428,8 @@ pub struct StartedCall<F: Future> {
     output: Option<F::Output>,
     /// Where a cancellation can arrive while the workflow awaits this call.
     step: Option<started_step::StartedStep>,
+    /// Set if the output is the run's cancellation, from the call's scope.
+    leaves: Option<WorkflowContext>,
 }
 
 impl<F: Future + Unpin> Future for StartedCall<F>
@@ -415,6 +439,20 @@ where
     type Output = F::Output;
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        if let Some(ctx) = &self.leaves {
+            match ctx.leave_scope_after_start() {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(Ok(())) => {}
+                // The output's type is the caller's, so the task fails instead.
+                Poll::Ready(Err(error)) => {
+                    if let Ok(mut state) = ctx.state.lock() {
+                        state.refuse_step(error);
+                    }
+                    return Poll::Pending;
+                }
+            }
+            self.leaves = None;
+        }
         if let Some(output) = self.output.take() {
             return Poll::Ready(output);
         }

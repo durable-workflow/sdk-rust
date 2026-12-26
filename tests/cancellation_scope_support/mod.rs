@@ -72,7 +72,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     worker.register_workflow(PARENT, move |ctx, _| {
         let child_queue = child_queue.clone();
         async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             let scoped = scope.context();
             // No worker polls this queue, so the activity is still open
             // when the scope's cancellation fences it.
@@ -108,9 +108,9 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         Ok(json!("child finished"))
     });
     worker.register_workflow(NESTED, |ctx, _| async move {
-        let outer = ctx.open_cancellation_scope(false).await?;
-        let inner = outer.context().open_cancellation_scope(false).await?;
-        let shielded = outer.context().open_cancellation_scope(true).await?;
+        let outer = ctx.cancellation_scope(false, kept).await?;
+        let inner = outer.context().cancellation_scope(false, kept).await?;
+        let shielded = outer.context().cancellation_scope(true, kept).await?;
         let inner_timer = ctx.start(inner.context().sleep(Duration::from_secs(3600)));
         let shielded_timer = ctx.start(shielded.context().sleep(Duration::from_secs(2)));
         outer.cancel(None)?;
@@ -122,7 +122,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // The scope is cancelled from the root after a signal, while an update
     // handler reads the run between the turns.
     worker.register_workflow(SIGNALLED, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let hold = ctx.start(scope.context().sleep(Duration::from_secs(3600)));
         ctx.wait_signal("withdraw").await?;
         scope.cancel_with_cleanup_timeout(Some("withdrawn"), Duration::from_secs(120))?;
@@ -135,7 +135,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // The first run requests its scope's cancellation in the batch that
     // continues as new. The successor starts with no scopes.
     worker.register_workflow(CONTINUED, |ctx, input| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         if input == json!([]) {
             let _hold = ctx.start(scope.context().sleep(Duration::from_secs(3600)));
             scope.cancel(None)?;
@@ -147,7 +147,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // A side effect earlier in the turn is checkpointed before the opening.
     worker.register_workflow(PREFIXED, |ctx, _| async move {
         let before: u64 = ctx.side_effect(|| 5)?;
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         scope.context().sleep(Duration::from_secs(1)).await?;
         Ok(json!({"before": before, "scope": scope.id()}))
     });
@@ -155,7 +155,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // workflow waits outside it: the scope keeps its own request, and Native
     // records the competing root as a conflict.
     worker.register_workflow(RUN_CONFLICT, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let _held = ctx.start(scope.context().sleep(Duration::from_secs(3600)));
         scope.cancel(Some("scope first"))?;
         match ctx.sleep(Duration::from_secs(3600)).await {
@@ -167,8 +167,8 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     });
     // An inner scope is cancelled directly, then its outer scope.
     worker.register_workflow(NESTED_CONFLICT, |ctx, _| async move {
-        let outer = ctx.open_cancellation_scope(false).await?;
-        let inner = outer.context().open_cancellation_scope(false).await?;
+        let outer = ctx.cancellation_scope(false, kept).await?;
+        let inner = outer.context().cancellation_scope(false, kept).await?;
         let inner_timer = ctx.start(inner.context().sleep(Duration::from_secs(3600)));
         let outer_timer = ctx.start(outer.context().sleep(Duration::from_secs(3600)));
         inner.cancel(Some("inner first"))?;
@@ -182,7 +182,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // The cancellation reaches the scope's timer on a later workflow task,
     // and the run keeps going outside the scope.
     worker.register_workflow(UPDATED, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let held = outcome(
             scope
                 .context()
@@ -210,7 +210,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // after the fence is not applied to the cancelled wait: it stays
     // buffered for the run, and the next read of its name takes it.
     worker.register_workflow(WAIT_SIGNAL, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let wait = ctx.start(scope.context().wait_signal("approve"));
         scope.cancel(Some("approval withdrawn"))?;
         let cancelled = outcome(wait.await.map(|values| json!(values)));
@@ -226,7 +226,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // A scoped condition wait with a timeout: the scope's cancellation
     // cancels the wait and fences its timeout timer in the same transaction.
     worker.register_workflow(WAIT_CONDITION, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let wait = ctx.start(
             scope.context().wait_condition(
                 ConditionWaitOptions::new("ready", "sha256:never-ready")
@@ -242,7 +242,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // Waits that resolved before the cancellation keep their results; the
     // cancellation reaches the scope's timer.
     worker.register_workflow(WAIT_RESOLVED, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let scoped = scope.context().clone();
         let signal = scoped.wait_signal("approve").await?;
         let reads = scoped.clone();
@@ -269,7 +269,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // outcome, the wait returns the cancellation, and a later workflow task
     // applies the signal.
     worker.register_workflow(WAIT_KEPT, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let wait = outcome(
             scope
                 .context()
@@ -296,7 +296,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // cancellation is a selection-handle delivery, which fences the open
     // wait and returns the scope's cancellation.
     worker.register_workflow(WAIT_SELECTED, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let selected = scope
             .context()
             .select_keyed(vec![
@@ -329,7 +329,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     // cancels the scope while the workflow awaits the group: its delivery at
     // the group fences the wait, its timeout and the timer.
     worker.register_workflow(WAIT_GROUP, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let group = scope
             .context()
             .parallel(vec![
@@ -360,7 +360,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     worker.register_workflow(ABANDON, move |ctx, input| {
         let options = abandoned_activity(&abandon_queue);
         async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             let activity = ctx.start(scope.context().activity_with_options(
                 ABANDONED_ACTIVITY,
                 options,
@@ -388,7 +388,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     worker.register_workflow(ABANDON_ELSEWHERE, move |ctx, _| {
         let options = abandoned_activity(&abandon_queue);
         async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             let activity = ctx.start(scope.context().activity_with_options(
                 ABANDONED_ACTIVITY,
                 options,
@@ -412,7 +412,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
     worker.register_workflow(ABANDON_UPDATED, move |ctx, _| {
         let options = abandoned_activity(&abandon_queue);
         async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             let activity = outcome(
                 scope
                     .context()
@@ -431,4 +431,11 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         Ok(json!(scope))
     });
     worker
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

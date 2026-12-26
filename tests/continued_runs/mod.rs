@@ -45,7 +45,7 @@ async fn changed_options(ctx: WorkflowContext, changed: bool) -> Result<Value> {
     ctx.start_child_workflow("shared.changed-options-child", options, json!([{"n": 2}]))
         .await?;
     ctx.sleep(hour_or(2)).await?;
-    let scope = ctx.open_cancellation_scope(!changed).await?;
+    let scope = ctx.cancellation_scope(!changed, kept).await?;
     scope.context().sleep(hour_or(2)).await?;
     Ok(json!("done"))
 }
@@ -89,32 +89,14 @@ async fn changed_waits(ctx: WorkflowContext, changed: bool) -> Result<Value> {
 async fn cancelled(ctx: WorkflowContext, input: Value) -> Result<Value> {
     let name = input[0].as_str().unwrap();
     let (held, shielded) = (name.starts_with("held"), name.starts_with("shielded"));
-    let last = if held { 86_400 } else { 5 };
-    let scope = match shielded || name.contains("scope") {
-        true => ctx
-            .open_cancellation_scope(shielded)
-            .await?
-            .context()
-            .clone(),
-        false => ctx.clone(),
+    let in_scope = |at| until_cancelled(at, name, held);
+    let stopped = match shielded || name.contains("scope") {
+        true => ctx.cancellation_scope(shielded, in_scope).await?,
+        false => in_scope(ctx.clone()).await?,
     };
-    let reads = ctx.clone();
-    let voted = move || Ok(!reads.signals("vote")?.is_empty());
-    let options = ConditionWaitOptions::new("voted", "v1");
-    let timer = |length| ParallelOperation::timer(seconds(length));
-    match name.rsplit('-').next().unwrap() {
-        "race" => {
-            let condition = ParallelOperation::condition(options, voted);
-            scope.select(vec![condition, timer(last)]).await.map(drop)
-        }
-        "group" => scope.parallel(vec![timer(1), timer(5)]).await.map(drop),
-        _ => scope.wait_condition(options, voted).await.map(drop),
-    }?;
-    let stopped = if held {
-        scope.sleep(seconds(last)).await
-    } else {
-        scope.activity("slow", json!([])).await?;
-        ctx.sleep(seconds(86_400)).await
+    let stopped = match held {
+        true => stopped,
+        false => ctx.sleep(seconds(86_400)).await,
     };
     match stopped {
         Err(error) if error.is_cancellation() => {}
@@ -127,6 +109,28 @@ async fn cancelled(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!("release"))
 }
 
+/// Returns how the last wait ended, so that a scope around it ends without an error.
+async fn until_cancelled(at: WorkflowContext, name: &str, held: bool) -> Result<Result<()>> {
+    let last = if held { 86_400 } else { 5 };
+    let reads = at.clone();
+    let voted = move || Ok(!reads.signals("vote")?.is_empty());
+    let options = ConditionWaitOptions::new("voted", "v1");
+    let timer = |length| ParallelOperation::timer(seconds(length));
+    match name.rsplit('-').next().unwrap() {
+        "race" => {
+            let condition = ParallelOperation::condition(options, voted);
+            at.select(vec![condition, timer(last)]).await.map(drop)
+        }
+        "group" => at.parallel(vec![timer(1), timer(5)]).await.map(drop),
+        _ => at.wait_condition(options, voted).await.map(drop),
+    }?;
+    if held {
+        return Ok(at.sleep(seconds(last)).await);
+    }
+    at.activity("slow", json!([])).await?;
+    Ok(Ok(()))
+}
+
 /// The next call after a cancellation waits for a condition that is already
 /// true, alone, in a race or in a group. In a cancelled scope, a second one
 /// then only returns that it's true.
@@ -136,9 +140,9 @@ async fn true_next(ctx: WorkflowContext, input: Value) -> Result<Value> {
         ctx.sleep(Duration::from_secs(3)).await?;
         ctx.clone()
     } else {
-        let outer = ctx.open_cancellation_scope(false).await?;
+        let outer = ctx.cancellation_scope(false, kept).await?;
         outer.cancel(Some("customer withdrew"))?;
-        let inner = outer.context().open_cancellation_scope(false).await?;
+        let inner = outer.context().cancellation_scope(false, kept).await?;
         inner.context().clone()
     };
     let is_true = || ConditionWaitOptions::new("true", "v1");
@@ -214,30 +218,34 @@ async fn shielded(ctx: WorkflowContext, input: Value) -> Result<Value> {
         Err(error) if error.is_cancellation() => Ok(true),
         other => other.map(|()| false),
     };
+    let (place, step) = (&place, &step);
+    let within = |around: WorkflowContext| async move {
+        let mut seen = Vec::new();
+        {
+            let _shield = around.cancellation_shield()?;
+            if place != "around" {
+                let scope = around.cancellation_scope(false, kept).await?;
+                scope.cancel(Some("too slow"))?;
+                seen.push(cancelled(long_step(scope.context(), step).await)?);
+            }
+            seen.push(cancelled(around.sleep(seconds(5)).await)?);
+            around.activity("release", json!(["held"])).await?;
+        }
+        if place == "around" {
+            seen.push(cancelled(long_step(&around, step).await)?);
+        }
+        Ok(seen)
+    };
     let mut seen = Vec::new();
-    let mut around = ctx.clone();
-    match place.as_str() {
-        "cleanup" => seen.push(cancelled(ctx.sleep(seconds(600)).await)?),
-        "around" => {
-            around = ctx.open_cancellation_scope(false).await?.context().clone();
-        }
-        _ => {}
+    if place == "cleanup" {
+        seen.push(cancelled(ctx.sleep(seconds(600)).await)?);
     }
-    {
-        let _shield = around.cancellation_shield()?;
-        if place != "around" {
-            let scope = around.open_cancellation_scope(false).await?;
-            scope.cancel(Some("too slow"))?;
-            seen.push(cancelled(long_step(scope.context(), &step).await)?);
-        }
-        seen.push(cancelled(around.sleep(seconds(5)).await)?);
-        around.activity("release", json!(["held"])).await?;
-    }
-    if place == "around" {
-        seen.push(cancelled(long_step(&around, &step).await)?);
-    }
+    seen.extend(match place.as_str() {
+        "around" => ctx.cancellation_scope(false, within).await?,
+        _ => within(ctx.clone()).await?,
+    });
     if place != "cleanup" {
-        seen.push(cancelled(long_step(&ctx, &step).await)?);
+        seen.push(cancelled(long_step(&ctx, step).await)?);
     }
     let _shield = ctx.cancellation_shield()?;
     ctx.activity("release", json!([seen])).await?;
@@ -259,13 +267,13 @@ async fn started_receive(ctx: WorkflowContext, _: Value) -> Result<Value> {
 /// Starts a step in a scope whose outer scope is cancelled, goes on, and then
 /// awaits the step or `leaves` it (sdk-rust#754).
 async fn started_in_a_cancelled_scope(ctx: WorkflowContext, input: Value) -> Result<Value> {
-    let outer = ctx.open_cancellation_scope(false).await?;
+    let outer = ctx.cancellation_scope(false, kept).await?;
     outer.cancel(Some("stop"))?;
     {
         let _shield = ctx.cancellation_shield()?;
         ctx.activity("release", json!(["first"])).await?;
     }
-    let inner = outer.context().open_cancellation_scope(false).await?;
+    let inner = outer.context().cancellation_scope(false, kept).await?;
     let at = inner.context();
     let step = at.start(at.activity("release", json!(["never"])));
     inner.cancel(Some("stop"))?;
@@ -295,4 +303,11 @@ pub fn register(worker: Worker, changed: bool) -> Worker {
     worker.register_workflow("started-receive", started_receive);
     worker.register_workflow("started-in-a-cancelled-scope", started_in_a_cancelled_scope);
     worker
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }
