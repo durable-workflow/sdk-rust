@@ -15,9 +15,9 @@ def capture(*args):
     return subprocess.check_output(args, text=True).strip()
 
 
-SERVER_IMAGE = 'ghcr.io/durable-workflow/server@sha256:a0e0a16f07e90571d69612c1c95263dcded04e0beee32802dc919485889fe418'
-SERVER_VERSION = '3.77.1'
-SERVER_REVISION = '7e494c51339af399580741ad5dd0ed4b38ab8866'
+SERVER_IMAGE = 'ghcr.io/durable-workflow/server@sha256:8155f760d486f924efc438c82548c57f69966dcf3ae0ce2cbcb2f8450e869a37'
+SERVER_VERSION = '3.80.0'
+SERVER_REVISION = '09ae52250d77d9d8b5d7a78f0a0d8e4d40446e2f'
 
 
 def loopback_origin(address):
