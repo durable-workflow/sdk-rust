@@ -37,47 +37,67 @@ impl Order {
         }
     }
 
+    /// Both scopes handle their cancellation themselves.
     async fn run(&mut self, when: &str, wait: &str) -> Result<()> {
-        let outer = self.ctx.open_cancellation_scope(false).await?;
-        self.names.insert(outer.id().into(), "outer");
-        let inner = outer.context().open_cancellation_scope(false).await?;
-        self.names.insert(inner.id().into(), "inner");
+        let ctx = self.ctx.clone();
+        ctx.cancellation_scope(false, |outer| self.outer(outer, when, wait))
+            .await?;
+        if !self.call(&ctx, "after").await {
+            let _shield = ctx.cancellation_shield()?;
+            self.call(&ctx, "clean-root").await;
+        }
+        Ok(())
+    }
+
+    async fn outer(&mut self, outer: WorkflowContext, when: &str, wait: &str) -> Result<()> {
+        let scope = outer.current_cancellation_scope().unwrap();
+        self.names.insert(scope.id().into(), "outer");
+        outer
+            .cancellation_scope(false, |inner| self.inner(&outer, inner, when, wait))
+            .await?;
+        if when == "self" {
+            scope.cancel(Some("outer"))?;
+        }
+        let went_on = match when {
+            "caught" => self.wait(&outer, wait).await,
+            _ => self.call(&outer, "outer-next").await,
+        };
+        if !went_on {
+            let _shield = outer.cancellation_shield()?;
+            self.call(&outer, "clean-outer").await;
+        }
+        Ok(())
+    }
+
+    async fn inner(
+        &mut self,
+        outer: &WorkflowContext,
+        inner: WorkflowContext,
+        when: &str,
+        wait: &str,
+    ) -> Result<()> {
+        let scope = inner.current_cancellation_scope().unwrap();
+        self.names.insert(scope.id().into(), "inner");
         if when == "stopping" {
             let options = ActivityOptions::new()
                 .cancellation_policy(CancellationPolicy::WaitCancellationCompleted)
                 .heartbeat_timeout(Duration::from_secs(30))
                 .start_to_close_timeout(Duration::from_secs(60));
-            let slow = inner
-                .context()
-                .activity_with_options("slow", options, json!([]));
-            let slow = self.ctx.start(slow);
-            outer.context().sleep(Duration::from_secs(2)).await?;
-            inner.cancel(Some("inner"))?;
+            let slow = self
+                .ctx
+                .start(inner.activity_with_options("slow", options, json!([])));
+            outer.sleep(Duration::from_secs(2)).await?;
+            scope.cancel(Some("inner"))?;
             self.note("slow", slow.await);
         } else {
-            inner.cancel(Some("inner"))?;
-            let waited = inner.context().sleep(Duration::from_secs(600)).await;
+            scope.cancel(Some("inner"))?;
+            let waited = inner.sleep(Duration::from_secs(600)).await;
             self.note("inner-wait", waited);
         }
         if when == "cleanup" {
-            let _shield = outer.context().cancellation_shield()?;
-            self.wait(inner.context(), wait).await;
-            self.call(inner.context(), "second").await;
-        }
-        if when == "self" {
-            outer.cancel(Some("outer"))?;
-        }
-        let went_on = match when {
-            "caught" => self.wait(outer.context(), wait).await,
-            _ => self.call(outer.context(), "outer-next").await,
-        };
-        if !went_on {
-            let _shield = outer.context().cancellation_shield()?;
-            self.call(outer.context(), "clean-outer").await;
-        }
-        if !self.call(&self.ctx, "after").await {
-            let _shield = self.ctx.cancellation_shield()?;
-            self.call(&self.ctx, "clean-root").await;
+            let _shield = outer.cancellation_shield()?;
+            self.wait(&inner, wait).await;
+            self.call(&inner, "second").await;
         }
         Ok(())
     }

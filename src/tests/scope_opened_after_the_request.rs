@@ -119,7 +119,7 @@ async fn replay(
     let client = Client::builder(base).build().unwrap();
     let mut worker = Worker::new(client, "queue");
     worker.register_workflow("late-scope", move |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(shielded).await?;
+        let scope = ctx.cancellation_scope(shielded, crate::tests::kept).await?;
         scope.context().sleep(Duration::from_secs(200)).await?;
         Ok(Value::Null)
     });

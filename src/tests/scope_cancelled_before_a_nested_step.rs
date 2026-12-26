@@ -23,10 +23,16 @@ fn worker(wait_in_the_run: bool) -> Worker {
     let mut worker = Worker::new(client, "rust-workers");
     worker.registered = Arc::new(AtomicBool::new(true));
     worker.register_workflow("ne", move |ctx, _| async move {
-        let outer = ctx.open_cancellation_scope(false).await?;
+        let outer = ctx.cancellation_scope(false, crate::tests::kept).await?;
         outer.cancel_with_cleanup_timeout(Some("stop"), Duration::from_secs(600))?;
-        let middle = outer.context().open_cancellation_scope(false).await?;
-        let inner = middle.context().open_cancellation_scope(false).await?;
+        let middle = outer
+            .context()
+            .cancellation_scope(false, crate::tests::kept)
+            .await?;
+        let inner = middle
+            .context()
+            .cancellation_scope(false, crate::tests::kept)
+            .await?;
         let waiting = if wait_in_the_run {
             ctx.clone()
         } else {

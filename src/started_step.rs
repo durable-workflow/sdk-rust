@@ -23,6 +23,9 @@ pub(super) struct Starting {
     /// Whether the step belongs to a scope whose cancellation can arrive now.
     in_cancelled_scope: bool,
     open_in_cancelled_scopes: Vec<Place>,
+    /// Whether the step ended with the cancellation of its scope, which is
+    /// also the run's. The workflow doesn't see that until it awaits the step.
+    pub(super) leaves_scope: bool,
     /// Whether a new step took the cancellation of its scope when it started.
     /// The workflow doesn't see that until it awaits the step.
     delivers: bool,
@@ -44,6 +47,7 @@ impl WorkflowContext {
             state.starting.commands_before = state.commands.len();
             state.starting.place = None;
             state.starting.in_cancelled_scope = false;
+            state.starting.leaves_scope = false;
             state.starting.delivers |= !state.scope_delivers();
         }
     }

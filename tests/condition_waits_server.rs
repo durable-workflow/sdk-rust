@@ -56,7 +56,7 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         let shielded = kind.starts_with("shielded");
         let scope = match shielded || kind.contains("scope") {
             true => ctx
-                .open_cancellation_scope(shielded)
+                .cancellation_scope(shielded, kept)
                 .await?
                 .context()
                 .clone(),
@@ -530,4 +530,11 @@ async fn replay(client: &Client, queue: &str, id: &str) -> Value {
     let differences = differences.lock().unwrap().clone();
     assert!(differences.is_empty(), "{id}: {differences:#?}");
     export
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

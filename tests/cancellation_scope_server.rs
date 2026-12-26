@@ -851,7 +851,7 @@ fn queried_worker(client: &Client, queue: &str) -> Worker {
         QUERIED,
         ScopeProgress::default,
         |ctx, _, state| async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             let id = scope.id().to_string();
             state.update(|progress| {
                 progress.phase = "in scope".into();
@@ -1422,7 +1422,7 @@ fn stream_then_scope_worker(client: &Client, queue: &str) -> Worker {
                 }
                 _ => {}
             }
-            ctx.open_cancellation_scope(false).await?;
+            ctx.cancellation_scope(false, kept).await?;
         }
         Ok(json!("done"))
     });
@@ -1506,7 +1506,7 @@ fn long_cleanup_worker(client: &Client, queue: &str) -> Worker {
         .local_activities(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow("long-cleanup", |ctx, input| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let scoped = scope.context();
         let work = ctx.start(scoped.sleep(Duration::from_secs(3600)));
         scope.cancel_with_cleanup_timeout(Some("not needed"), Duration::from_secs(5))?;
@@ -1560,7 +1560,7 @@ async fn server_scope_waits_for_an_activity_that_is_slow_to_stop() {
     let (client, queue) = (client(), queue());
     let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(100));
     worker.register_workflow("slow-stop", |ctx, _input| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         let options = ActivityOptions::new()
             .cancellation_policy(CancellationPolicy::WaitCancellationCompleted);
         let work = scope
@@ -1590,4 +1590,11 @@ async fn server_scope_waits_for_an_activity_that_is_slow_to_stop() {
         result = handle.result_selected_run(options) => result,
     };
     assert_eq!(result.expect("the run ends soon after the stop"), true);
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

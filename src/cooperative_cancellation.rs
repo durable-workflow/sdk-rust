@@ -700,6 +700,8 @@ pub enum CancellationCallKind {
     Parallel,
     SelectionHandle,
     ServiceOperation,
+    /// Where the error of a cancelled scope left the outermost scope.
+    CancellationScope,
 }
 
 /// One committed delivery marker, bound to the original cancellation request.
@@ -2610,6 +2612,7 @@ impl Worker {
             }
         }
 
+        let mut delivered_again = false;
         for _ in 0..1000 {
             let turn = worker
                 .execute_workflow_turn(task.clone(), observation.as_ref(), failure_details_limit)
@@ -2778,6 +2781,14 @@ impl Worker {
                 .await?;
             let canonical =
                 CancellationHistory::from_events(&task.history_events, run_id, Some(observation))?;
+            // The request got lost on its way, but the claim still holds. The
+            // cleanup time can be over before another claim.
+            if canonical.delivery.is_none()
+                && !std::mem::replace(&mut delivered_again, true)
+                && matches!(delivery_error, Some(Error::Transport(_) | Error::Timeout))
+            {
+                continue;
+            }
             if canonical.delivery.as_ref() != Some(intent) {
                 return Err(delivery_error.unwrap_or_else(|| {
                     invalid(

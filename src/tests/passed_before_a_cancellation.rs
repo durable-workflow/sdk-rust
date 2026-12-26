@@ -115,7 +115,7 @@ fn an_update_beside_a_scope_cancellation_is_not_checkpointed() {
     let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "queue");
     worker.register_workflow("matrix.messages", |ctx, _| async move {
         ctx.activity("matrix.step", json!(["step"])).await?;
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
         scope.cancel(Some("given up"))?;
         scope.context().wait_signal("a").await?;
         Ok(Value::Null)
@@ -193,7 +193,9 @@ fn a_cleanup_opens_a_scope_and_works_in_it() {
                     true => Some(ctx.cancellation_shield()?),
                     false => None,
                 };
-                let scope = ctx.open_cancellation_scope(shield_parent).await?;
+                let scope = ctx
+                    .cancellation_scope(shield_parent, crate::tests::kept)
+                    .await?;
                 scope.context().activity("refund", json!([])).await
             });
             worker

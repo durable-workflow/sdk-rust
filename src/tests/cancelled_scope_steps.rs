@@ -46,7 +46,7 @@ where
     worker.register_workflow("late", move |ctx, _| {
         let after = after.clone();
         async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
             let options = ActivityOptions::default()
                 .task_queue("late-7957201-work")
                 .start_to_close_timeout(Duration::from_secs(180))
@@ -103,7 +103,10 @@ async fn step(ctx: WorkflowContext, kind: &'static str) -> Result<()> {
             ])
             .await
             .map(|_| ()),
-        "scope" => ctx.open_cancellation_scope(false).await.map(|_| ()),
+        "scope" => ctx
+            .cancellation_scope(false, crate::tests::kept)
+            .await
+            .map(|_| ()),
         _ => unreachable!(),
     }
 }
@@ -193,7 +196,7 @@ fn shielded_cleanup_after_the_delivery_leaves_the_cancelled_scope() {
 #[test]
 fn a_shielded_scope_opens_outside_the_cancelled_one() {
     let decision = worker(|scope| async move {
-        let inner = scope.open_cancellation_scope(true).await?;
+        let inner = scope.cancellation_scope(true, crate::tests::kept).await?;
         inner.context().sleep(Duration::from_secs(1)).await
     })
     .execute_workflow_task_decision(recorded())
@@ -240,7 +243,7 @@ fn a_refused_step_fails_the_task_and_not_the_workflow() {
                 let refused = async {
                     match kind {
                         "nexus" => {
-                            let scope = ctx.open_cancellation_scope(false).await?;
+                            let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
                             scope
                                 .context()
                                 .call_nexus_service("payments", "billing", "charge", json!([]))
@@ -248,7 +251,7 @@ fn a_refused_step_fails_the_task_and_not_the_workflow() {
                                 .map(|_| ())
                         }
                         _ => {
-                            let scope = ctx.open_cancellation_scope(false).await?;
+                            let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
                             step(scope.context().clone(), kind).await
                         }
                     }

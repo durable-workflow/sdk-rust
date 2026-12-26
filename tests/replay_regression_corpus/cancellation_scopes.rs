@@ -90,7 +90,7 @@ pub(super) fn execute_after_delivery(fixture: &Value) -> Result<Value, String> {
     worker.register_workflow("late", move |ctx, _| {
         let counted = Arc::clone(&counted);
         async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             for step in [22, 23] {
                 let options = ActivityOptions::default()
                     .task_queue("late-7957201-work")
@@ -121,4 +121,11 @@ pub(super) fn execute_after_delivery(fixture: &Value) -> Result<Value, String> {
     });
     fixture_matches(&fixture["expected"], &actual, "step after a scope delivery")?;
     Ok(actual)
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

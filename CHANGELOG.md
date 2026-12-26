@@ -1,5 +1,23 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**
+  ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
+  error of `cancellation_scope` leaves the outermost scope. Before, it interrupted the next step, so the first step of the
+  cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
+  `ctx.is_cancellation_requested()` first. This needs the Server version that accepts the new place. A run that was
+  cancelled in a scope before the upgrade may fail its replay as non-deterministic.
+- **`open_cancellation_scope` is marked as deprecated.** It works as before, but this scope has no end, so a cleanup after
+  it needs a shield. Use `cancellation_scope`, and return the steps or the handle that later code needs from its closure.
+
+### Fixed
+
+- **A lost request no longer delays a cancelled run.** If the request that delivers the run's cancellation is lost, the
+  worker sends it once more right away. Before, the run waited until its workflow task ran out.
+
 ## [6.18.1] - 2026-12-26
 
 ### Fixed

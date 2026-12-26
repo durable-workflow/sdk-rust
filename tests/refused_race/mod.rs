@@ -22,7 +22,7 @@ fn approval(ctx: &WorkflowContext, key: &str, limit: Option<Duration>) -> Parall
 }
 
 async fn race(ctx: WorkflowContext, input: Value) -> Result<Value> {
-    let scope = ctx.open_cancellation_scope(false).await?;
+    let scope = ctx.cancellation_scope(false, kept).await?;
     let work = scope.context();
     let ended = match input[0].as_str().unwrap() {
         "limit" => work
@@ -62,4 +62,11 @@ pub fn register(worker: &mut Worker) {
     worker
         .declare_workflow_signals(WORKFLOW_TYPE, &["approve"])
         .unwrap();
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }
