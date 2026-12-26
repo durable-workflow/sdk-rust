@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A worker no longer ends after it was away for a while,** for example because its machine was asleep. If the Server
+  had given it a task meanwhile and the answer got lost, the next poll was refused with `poll_cached_task_expired`, and
+  the worker stopped with that error. Now it goes on.
+
 ## [6.18.1] - 2026-12-26
 
 ### Fixed
