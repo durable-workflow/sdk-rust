@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A cancellation scope opens at once beside a wait that was started and not awaited yet**
+  ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
+  of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. This needs
+  Server 3.79.0.
+
 ## [6.18.1] - 2026-12-26
 
 ### Fixed
