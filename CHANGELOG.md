@@ -17,6 +17,15 @@
 
 - **A lost request no longer delays a cancelled run.** If the request that delivers the run's cancellation is lost, the
   worker sends it once more right away. Before, the run waited until its workflow task ran out.
+- **`scope.cancel()` stops the open steps of a scope that the workflow no longer waits in**
+  ([#747](https://github.com/durable-workflow/sdk-rust/issues/747)). Before, an activity, a timer or a child that was
+  started in the scope ran on until the workflow awaited it. One case is left: if another open step of the scope was
+  started in a shield, all of them still run on
+  ([#764](https://github.com/durable-workflow/sdk-rust/issues/764)).
+- **A cancellation scope opens at once beside a wait that was started and not awaited yet**
+  ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
+  of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. This needs
+  Server 3.79.0.
 
 ## [6.18.1] - 2026-12-26
 

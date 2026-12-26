@@ -812,7 +812,7 @@ jobs:
           grep -o 'published activity identity passed: mode=[A-Za-z]*' activity-identity-results.log | cut -d= -f2 | sort | diff <(printf '%s\n' Local Remote Session) -
           grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
       - name: Cancel runs at every kind of step, clean up and cold-replay
-        run: cargo test --locked --features payload-protection --test cancellation_server --test run_cancellation_around_a_scope -- --ignored --nocapture --test-threads=1
+        run: cargo test --locked --features payload-protection --test cancellation_server --test run_cancellation_around_a_scope --test scope_beside_an_open_wait --test steps_left_in_a_scope -- --ignored --nocapture --test-threads=1
       - name: Finish what runs when the worker is asked to stop
         run: cargo test --locked --test stopping_worker_server -- --ignored --nocapture --test-threads=1
       - name: Run each step once while the Server is away, and in a closed session

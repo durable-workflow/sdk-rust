@@ -20,9 +20,11 @@ pub(super) struct Starting {
     /// How many commands the task had before the step.
     commands_before: usize,
     place: Option<Place>,
-    /// Whether the step belongs to a scope whose cancellation can arrive now.
-    in_cancelled_scope: bool,
-    open_in_cancelled_scopes: Vec<Place>,
+    /// The request to cancel the scope of the step, and whether a shield holds
+    /// it back. The workflow can reach the request after the step (sdk-rust#747).
+    request: Option<(String, bool)>,
+    /// The open steps with such a request.
+    requested: Vec<(Place, String, bool)>,
     /// Whether the step ended with the cancellation of its scope, which is
     /// also the run's. The workflow doesn't see that until it awaits the step.
     pub(super) leaves_scope: bool,
@@ -46,7 +48,7 @@ impl WorkflowContext {
             state.starting.now = true;
             state.starting.commands_before = state.commands.len();
             state.starting.place = None;
-            state.starting.in_cancelled_scope = false;
+            state.starting.request = None;
             state.starting.leaves_scope = false;
             state.starting.delivers |= !state.scope_delivers();
         }
@@ -57,8 +59,9 @@ impl WorkflowContext {
         state.starting.now = false;
         state.starting.delivers &= state.scope_delivers();
         let place = state.starting.place.take().filter(|_| open)?;
-        if state.starting.in_cancelled_scope {
-            state.starting.open_in_cancelled_scopes.push(place.clone());
+        if let Some((request, shielded)) = state.starting.request.take() {
+            let step = (place.clone(), request, shielded);
+            state.starting.requested.push(step);
         }
         let before = state.starting.commands_before;
         Some(StartedStep {
@@ -84,7 +87,14 @@ impl WorkflowContext {
         if !state.local_activity_requests.is_empty() {
             return Ok(());
         }
-        for place in std::mem::take(&mut state.starting.open_in_cancelled_scopes) {
+        let steps = std::mem::take(&mut state.starting.requested);
+        // With the delivery, the Server cancels every step of the scope, also
+        // one in a shield. So a scope with such a step waits for the workflow.
+        let shielded = |id: &str| steps.iter().any(|(_, of, shielded)| *shielded && of == id);
+        for (place, request, _) in &steps {
+            if shielded(request) {
+                continue;
+            }
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
@@ -161,11 +171,11 @@ impl WorkflowState {
         self.starting.delivers.then_some(intent.command_count)
     }
 
-    fn note_started(&mut self, place: Place, in_cancelled_scope: bool) {
+    fn note_started(&mut self, place: Place, request: Option<(String, bool)>) {
         // A group comes before its members.
         if self.starting.place.is_none() {
             self.starting.place = Some(place);
-            self.starting.in_cancelled_scope = in_cancelled_scope;
+            self.starting.request = request;
         }
     }
 
@@ -182,7 +192,7 @@ impl WorkflowState {
             span: delivery.sequence_span,
             shield_depth: self.cancellation_shield_depth,
         };
-        self.note_started(place, false);
+        self.note_started(place, None);
         true
     }
 
@@ -201,7 +211,6 @@ impl WorkflowState {
             return false;
         }
         let prepared = self.scope_prepared_at(request, sequence, kind, span);
-        let authored = self.scope_request_authored(request.context.request_id());
         let shielded = self.shield_holds(&request.context);
         let scope = self
             .scope_delivery
@@ -215,7 +224,8 @@ impl WorkflowState {
             span,
             shield_depth: self.cancellation_shield_depth,
         };
-        self.note_started(place, authored && !shielded);
+        let id = request.context.request_id().to_owned();
+        self.note_started(place, Some((id, shielded)));
         !prepared
     }
 
