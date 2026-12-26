@@ -2,6 +2,7 @@ use super::*;
 use tracing::instrument::WithSubscriber;
 
 const WORKFLOW_POLL: &str = "/api/worker/workflow-tasks/poll";
+const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
 
 fn storage_unavailable() -> (&'static str, String) {
     (
@@ -88,6 +89,38 @@ async fn a_lost_server_is_logged_once_and_once_when_it_is_back() {
         assert_eq!(fields.matches(line).count(), 1, "{line}: {fields}");
         assert_eq!(fields.matches("message=").count(), 1, "{line}: {fields}");
     }
+}
+
+fn expired_after_a_lost_answer(
+    path: &str,
+    _body: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
+    let expired = json!({"reason":"poll_cached_task_expired","message":"poll_cached_task_expired"});
+    match (path.ends_with("/poll"), number) {
+        (true, 2) => Some(("502 Bad Gateway", String::new())),
+        (true, 3) => Some(("409 Conflict", expired.to_string())),
+        _ => None,
+    }
+}
+
+#[tokio::test]
+async fn a_worker_goes_on_after_the_task_of_a_lost_answer_has_expired() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(expired_after_a_lost_answer),
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = worker(&server).max_concurrent_activity_tasks(1);
+    worker.register_activity("charge", |_, _| async { Ok(Value::Null) });
+    let resumed = async {
+        while server.request_count(WORKFLOW_POLL) < 5 || server.request_count(ACTIVITY_POLL) < 5 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), worker.run_until(resumed))
+        .await
+        .expect("polling must resume")
+        .expect("another worker has the task, so nothing is lost for this one");
 }
 
 fn upstream_and_retryable(
@@ -372,7 +405,6 @@ fn outage_backoff_uses_full_jitter_up_to_four_seconds() {
     }
 }
 
-const ACTIVITY_POLL: &str = "/api/worker/activity-tasks/poll";
 const RENEW: &str = "/api/worker/activity-tasks/retry-task/renew-lease";
 const COMPLETE: &str = "/api/worker/activity-tasks/retry-task/complete";
 
