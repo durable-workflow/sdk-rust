@@ -800,35 +800,6 @@ async fn missing_required_session_renewal_abandons_without_running_user_code() {
 }
 
 #[tokio::test]
-async fn managed_worker_stop_physically_drops_the_callback_before_any_terminal_post() {
-    let server = server(replies);
-    let stop = Arc::new(AtomicBool::new(false));
-    let mut worker = worker(&server);
-    worker.client.worker_storage_admission = Some(WorkerStorageAdmission {
-        policy: WorkerRetryPolicy::default(),
-        stop: stop.clone(),
-        workflow_completion_retry_deadline: None,
-        shutdown: None,
-    });
-    let dropped = Arc::new(AtomicBool::new(false));
-    let seen = dropped.clone();
-    worker.register_activity("LeaseActivity", move |_ctx, _args| {
-        let seen = seen.clone();
-        let stop = stop.clone();
-        async move {
-            let _guard = Dropped(seen);
-            stop.store(true, Ordering::SeqCst);
-            tokio::time::sleep(Duration::from_secs(2)).await;
-            Ok(json!(true))
-        }
-    });
-    worker.poll_activity_once().await.unwrap();
-    assert!(dropped.load(Ordering::SeqCst));
-    assert_eq!(server.request_count(COMPLETE), 0);
-    assert_eq!(server.request_count(FAIL), 0);
-}
-
-#[tokio::test]
 async fn graceful_shutdown_keeps_an_admitted_activity_lease_until_completion() {
     let server = server(replies);
     let mut worker = worker(&server).max_concurrent_activity_tasks(1);

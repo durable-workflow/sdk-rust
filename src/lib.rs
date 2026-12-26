@@ -6669,7 +6669,7 @@ impl Client {
                 "a provisional activity needs managed worker admission".into(),
             ));
         }
-        self.resolve_activity_task_poll(wire, worker_id, task_queue, times, false)
+        self.resolve_activity_task_poll(wire, worker_id, task_queue, times)
             .await
     }
 
@@ -6707,7 +6707,6 @@ impl Client {
         worker_id: &str,
         task_queue: &str,
         times: PollTimes,
-        admission_confirmed: bool,
     ) -> Result<worker_session::SessionPollResponse> {
         let ready_age = metrics::ready_age_from_poll(&wire);
         let lease_deadline = poll_lease_deadline(&wire, times.arrived);
@@ -6754,7 +6753,6 @@ impl Client {
         if let Some(task) = data.task.as_mut() {
             task.activity_lease = lease;
             task.lease_deadline = lease_deadline;
-            task.admission_confirmed = admission_confirmed;
             self.worker_dispatch_metrics
                 .ready_age("activity", task_queue, ready_age);
         }
@@ -12516,10 +12514,13 @@ impl Worker {
                 0,
             )
             .await?;
+        // The Server has started the activity, or does so with the admission. The activity
+        // poller owns the drain deadline, so finish hydration even if shutdown began in flight.
+        let mut client = self.client.clone();
+        client.worker_storage_admission = None;
         let Some(registration) = self.activity_delivery_incarnation(&wire)? else {
-            return self
-                .client
-                .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times, false)
+            return client
+                .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times)
                 .await;
         };
         self.client.release_worker_poll();
@@ -12527,12 +12528,8 @@ impl Worker {
         let accepted = Box::pin(async {
             self.settle_activity_delivery(&mut wire, times, &registration)
                 .await?;
-            // This is now admitted work. The activity poller owns the drain
-            // deadline, so finish hydration even if shutdown began in flight.
-            let mut client = self.client.clone();
-            client.worker_storage_admission = None;
             client
-                .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times, true)
+                .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times)
                 .await
         });
         let accepted = accepted.await;
@@ -12546,14 +12543,10 @@ impl Worker {
         let mut task_metrics = self.metrics.worker(true, "activity", &self.task_queue);
         task_metrics.outcome("failed");
         let lease = task.activity_lease.clone();
-        if (!task.admission_confirmed
-            && self
-                .run_stop
-                .as_ref()
-                .is_some_and(|stop| stop.load(Ordering::SeqCst)))
-            || lease
-                .as_ref()
-                .is_some_and(|lease| lease.authority.admit(self.drain_deadline.as_ref()).is_err())
+        // The Server has recorded the start, so a stopping worker runs it too, within its drain time.
+        if lease
+            .as_ref()
+            .is_some_and(|lease| lease.authority.admit(self.drain_deadline.as_ref()).is_err())
         {
             task_metrics.outcome("expired");
             return Ok(ManagedPollOutcome::Handled);
