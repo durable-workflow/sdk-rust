@@ -29,6 +29,11 @@ workers. This version needs that Server to clean up after a cancellation scope.
   ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
   of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. It needs
   Server 3.79.0 or later.
+- **A stopping worker runs an activity that the Server has started already**
+  ([#765](https://github.com/durable-workflow/sdk-rust/issues/765)). If the answer to a poll arrived while the worker was
+  finishing its other work, it gave up such an activity, which cost an attempt. With one attempt, the activity failed
+  and had never run. That was so for an activity in the cleanup of a cancelled run and for one in a worker session. Now
+  it runs in the time that the worker has for its shutdown.
 - **A worker no longer ends after it was away for a while,** for example because its machine was asleep. If the Server
   had given it a task meanwhile and the answer got lost, the next poll was refused with `poll_cached_task_expired`, and
   the worker stopped with that error. Now it goes on.

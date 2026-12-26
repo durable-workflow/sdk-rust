@@ -56,6 +56,19 @@ async fn a_stopping_worker_does_a_task_whose_history_it_still_loads() {
 /// The first poll for an activity gets one that runs for two seconds. A second
 /// after that, each poll that is open then gets a task.
 fn tasks_for_a_busy_worker(path: &str, _: &str, number: usize) -> Option<(&'static str, String)> {
+    busy_worker_answer(path, number, true)
+}
+
+/// The Server starts the activity of a worker session with the poll.
+fn started_tasks_for_a_busy_worker(
+    path: &str,
+    _: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
+    busy_worker_answer(path, number, false)
+}
+
+fn busy_worker_answer(path: &str, number: usize, reserved: bool) -> Option<(&'static str, String)> {
     let path = path.strip_prefix("/api/worker/")?;
     if let Some(kind) = path.strip_suffix("-tasks/poll") {
         let mut id = format!("late-{kind}");
@@ -70,7 +83,7 @@ fn tasks_for_a_busy_worker(path: &str, _: &str, number: usize) -> Option<(&'stat
             "activity_attempt_id": "a", "attempt_number": 1, "workflow_task_attempt": 1,
             "query_task_attempt": 1, "query_name": "state", "lease_owner": "stopping", "namespace": "default",
             "task_queue": "queue", "lease_expires_at": "2099-01-01T00:00:00Z", "payload_codec": DEFAULT_CODEC,
-            "arguments": input, "workflow_arguments": input, "query_arguments": input, "history_events": []});
+            "admission_required": reserved, "arguments": input, "workflow_arguments": input, "query_arguments": input, "history_events": []});
         let answer = json!({"protocol_version": "1.20", "task": task});
         return Some(("200 OK", answer.to_string()));
     }
@@ -86,8 +99,24 @@ fn tasks_for_a_busy_worker(path: &str, _: &str, number: usize) -> Option<(&'stat
 
 #[tokio::test]
 async fn a_stopping_worker_keeps_its_polls_while_it_runs_something() {
+    // It gives the reserved activity back, and runs the one that the Server has started.
+    for (tasks, activity) in [
+        (
+            tasks_for_a_busy_worker as fn(&str, &str, usize) -> _,
+            [0, 1],
+        ),
+        (started_tasks_for_a_busy_worker, [1, 0]),
+    ] {
+        keeps_its_polls(tasks, activity).await;
+    }
+}
+
+async fn keeps_its_polls(
+    tasks: fn(&str, &str, usize) -> Option<(&'static str, String)>,
+    activity: [usize; 2],
+) {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-        request_override: Some(tasks_for_a_busy_worker),
+        request_override: Some(tasks),
         concurrent_requests: true,
         ..MockWorkerBehavior::default()
     });
@@ -115,7 +144,8 @@ async fn a_stopping_worker_keeps_its_polls_while_it_runs_something() {
         assert_eq!(requests(format!("{kind}-tasks/poll")), count, "{kind}");
         let settled =
             ["complete", "release"].map(|end| requests(format!("{kind}-tasks/late-{kind}/{end}")));
-        assert_eq!(settled.iter().sum::<usize>(), 1, "{kind}: {settled:?}");
+        let expected = if kind == "activity" { activity } else { [1, 0] };
+        assert_eq!(settled, expected, "{kind}");
     }
     assert_eq!(requests("activity-tasks/running/complete".into()), 1);
 }
