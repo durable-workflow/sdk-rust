@@ -33,6 +33,13 @@ pub(crate) fn unknown(error: &Error) -> bool {
     serde_json::from_str::<Value>(body).is_ok_and(|body| body["reason"] == "worker_not_registered")
 }
 
+/// Whether the Server refused a repeated poll: it had leased a task to it, the
+/// answer got lost, and the task isn't this worker's any more. The next poll has
+/// a new ID.
+pub(crate) fn task_expired(error: &Error) -> bool {
+    has_reason(error, "poll_cached_task_expired")
+}
+
 /// Whether the Server had given up on the registration of `error`'s request.
 pub(crate) fn superseded(error: &Error) -> bool {
     has_reason(error, "worker_registration_superseded")

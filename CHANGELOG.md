@@ -1,6 +1,9 @@
 # Changelog
 
-## [Unreleased]
+## [6.19.0] - 2026-12-26
+
+**This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
+workers. This version needs that Server to clean up after a cancellation scope.
 
 ### Changed
 
@@ -8,7 +11,7 @@
   ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
   error of `cancellation_scope` leaves the outermost scope. Before, it interrupted the next step, so the first step of the
   cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
-  `ctx.is_cancellation_requested()` first. This needs the Server version that accepts the new place. A run that was
+  `ctx.is_cancellation_requested()` first. A run that was
   cancelled in a scope before the upgrade may fail its replay as non-deterministic.
 - **`open_cancellation_scope` is marked as deprecated.** It works as before, but this scope has no end, so a cleanup after
   it needs a shield. Use `cancellation_scope`, and return the steps or the handle that later code needs from its closure.
@@ -24,8 +27,11 @@
   ([#764](https://github.com/durable-workflow/sdk-rust/issues/764)).
 - **A cancellation scope opens at once beside a wait that was started and not awaited yet**
   ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
-  of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. This needs
-  Server 3.79.0.
+  of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. It needs
+  Server 3.79.0 or later.
+- **A worker no longer ends after it was away for a while,** for example because its machine was asleep. If the Server
+  had given it a task meanwhile and the answer got lost, the next poll was refused with `poll_cached_task_expired`, and
+  the worker stopped with that error. Now it goes on.
 
 ## [6.18.1] - 2026-12-26
 

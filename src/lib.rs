@@ -13201,6 +13201,7 @@ impl Worker {
     pub(crate) fn outlives(&self, error: &Error) -> bool {
         self.run_stop.is_some()
             && (register_again::unknown(error)
+                || register_again::task_expired(error)
                 || self.recover_transient_outages
                     && self.retry_policy.max_retries > 0
                     && self.client.outlasts(error))
@@ -13245,6 +13246,9 @@ impl Worker {
         if register_again::id_taken(error) && self.registrations.is_stale(outage.registration).await
         {
             // It answers a request from before this worker registered again.
+            return true;
+        }
+        if register_again::task_expired(error) {
             return true;
         }
         if !self.outlives(error) {
