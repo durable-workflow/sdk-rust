@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **Replaying workflows with many condition waits or `next_signal` calls now scales linearly**
+  ([#717](https://github.com/durable-workflow/sdk-rust/issues/717)). `recorded_condition_wait` previously scanned the
+  entire history for every recorded condition wait (O(N²)). Condition-wait outcomes are now indexed in a single pass,
+  and `WorkflowContext::signal_count`, `signal_at`, `update_count`, and `update_at` let condition predicates read the
+  count or a single entry without cloning every prior signal or update.
 - **Unanswered workflow-task control requests are retried while the task lease lasts**
   ([#663](https://github.com/durable-workflow/sdk-rust/issues/663)). If a connection to `cancellation-scopes/prepare`,
   `cancellation-scopes/deliver`, `cancellation-scopes/open`, `deliver-cancellation`, or workflow-task `history` refresh

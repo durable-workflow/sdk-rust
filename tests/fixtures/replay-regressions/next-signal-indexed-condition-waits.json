@@ -1,0 +1,138 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-next-signal-indexed-condition-waits",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.next-signal-indexed",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 1,
+        "condition_wait_id": "cw-1",
+        "condition_key": "next_signal:go",
+        "condition_definition_fingerprint": "sha256:8a27dcb9f8df6990054ccd70d9ba20d59c5207ebc8aede5cbab37d7df8314917"
+      }
+    },
+    {
+      "sequence": 2,
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "sig-1",
+        "signal_name": "go",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgJ2AA=="
+        },
+        "payload_codec": "avro"
+      }
+    },
+    {
+      "sequence": 3,
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_id": "sig-1",
+        "signal_name": "go"
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ConditionWaitSatisfied",
+      "payload": {
+        "sequence": 1,
+        "condition_wait_id": "cw-1",
+        "condition_key": "next_signal:go",
+        "resolved_at": "2026-12-28T00:00:01Z"
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "cw-2",
+        "condition_key": "next_signal:go",
+        "condition_definition_fingerprint": "sha256:8800bac6fde0da7c2bed3bb695404c358ce9ee1819eab76fa59078b5a46a8b58"
+      }
+    },
+    {
+      "sequence": 6,
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "sig-2",
+        "signal_name": "go",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgJ2AA=="
+        },
+        "payload_codec": "avro"
+      }
+    },
+    {
+      "sequence": 7,
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_id": "sig-2",
+        "signal_name": "go"
+      }
+    },
+    {
+      "sequence": 8,
+      "event_type": "ConditionWaitSatisfied",
+      "payload": {
+        "sequence": 2,
+        "condition_wait_id": "cw-2",
+        "condition_key": "next_signal:go",
+        "resolved_at": "2026-12-28T00:00:02Z"
+      }
+    },
+    {
+      "sequence": 9,
+      "event_type": "ConditionWaitOpened",
+      "payload": {
+        "sequence": 3,
+        "condition_wait_id": "cw-3",
+        "condition_key": "done",
+        "condition_definition_fingerprint": "sha256:corpus-done-v1"
+      }
+    },
+    {
+      "sequence": 10,
+      "event_type": "ConditionWaitTimedOut",
+      "payload": {
+        "sequence": 3,
+        "condition_wait_id": "cw-3",
+        "condition_key": "done",
+        "resolved_at": "2026-12-28T00:00:32Z"
+      }
+    }
+  ],
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": {
+        "count": 2,
+        "first": "v",
+        "second": "v",
+        "timed_out": true
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": {
+      "count": 2,
+      "first": "v",
+      "second": "v",
+      "timed_out": true
+    }
+  }
+}
