@@ -75,8 +75,7 @@ fn resolve(env: &Env, names: &[&str]) -> Option<String> {
 /// then `DURABLE_WORKFLOW_TOKEN`; the client's as `DURABLE_WORKFLOW_CLIENT_TOKEN`, then the same
 /// shared names. A config callback overrides every variable.
 ///
-/// `runtime_url` is the Server origin or the complete Cloud namespace runtime URL, without
-/// `/api`. `token` is a credential shared by both roles. Only `durable-workflow:work` receives
+/// `runtime_url` is the Server origin, without `/api`. `token` is a credential shared by both roles. Only `durable-workflow:work` receives
 /// `worker_token`, so a web process can run without the worker credential; the worker uses
 /// `worker_token` (or `token`) for task polling and `control_token` (or `token`) for control-plane
 /// requests. The section's `Debug` output redacts every credential.
@@ -92,7 +91,7 @@ fn resolve(env: &Env, names: &[&str]) -> Option<String> {
 #[derive(Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DurableWorkflowConfig {
-    /// The Server origin or complete Cloud namespace runtime URL.
+    /// The Server origin.
     pub runtime_url: String,
     /// The namespace that workflows run in.
     pub namespace: String,
@@ -184,7 +183,7 @@ impl DurableWorkflowConfig {
         let runtime_url = self.runtime_url.trim();
         if !(runtime_url.starts_with("http://") || runtime_url.starts_with("https://")) {
             return Err(Error::Config(
-                "runtime_url must be an http or https URL; set DURABLE_WORKFLOW_SERVER_URL to the Server origin or complete Cloud namespace runtime URL".to_owned(),
+                "runtime_url must be an http or https URL; set DURABLE_WORKFLOW_SERVER_URL to the Server origin".to_owned(),
             ));
         }
         for (name, value) in [

@@ -118,10 +118,9 @@ saga-compensation-failure-policy = "stop-first-preserve-initiating-and-compensat
 saga-cancellation = "cooperative"
 
 [package.metadata.durable-workflow.documentation]
-path-order = ["general", "cloud"]
-availability = { general = "generally-available", cloud = "limited-early-access" }
+path-order = ["general"]
+availability = { general = "generally-available" }
 general-destinations = ["crate-install", "local-self-hosted", "api-reference", "sdk-guide"]
-cloud-destinations = ["cloud-access", "cloud-guide"]
 
 [lib]
 name = "durable_workflow"
