@@ -10,7 +10,6 @@ struct Place {
     sequence: u64,
     kind: CancellationCallKind,
     span: u64,
-    shield_depth: u64,
 }
 
 /// The step that `start` polls for the first time.
@@ -84,16 +83,15 @@ impl WorkflowContext {
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
-            let shields =
-                std::mem::replace(&mut state.cancellation_shield_depth, place.shield_depth);
-            let delivers = state.prepare_started_cancellation(
+            // Respect the shield active where the workflow waits (sdk-rust#764):
+            // a shield holds delivery back until it ends instead of restoring
+            // the earlier shield depth where the step started.
+            state.prepare_started_cancellation(
                 &place.scope,
                 place.sequence,
                 place.kind,
                 place.span,
-            );
-            state.cancellation_shield_depth = shields;
-            delivers?;
+            )?;
         }
         Ok(())
     }
@@ -176,7 +174,6 @@ impl WorkflowState {
             sequence: delivery.sequence,
             kind: delivery.call_kind,
             span: delivery.sequence_span,
-            shield_depth: self.cancellation_shield_depth,
         };
         self.note_started(place, false);
         true
@@ -209,7 +206,6 @@ impl WorkflowState {
             sequence,
             kind,
             span,
-            shield_depth: self.cancellation_shield_depth,
         };
         self.note_started(place, authored && !shielded);
         !prepared

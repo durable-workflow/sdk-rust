@@ -746,6 +746,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.wait-signal"
             | "corpus.next-signal-indexed"
             | "corpus.activity-timeout-boundary"
+            | "corpus.shielded-step-in-cancelled-scope"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1429,6 +1430,31 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             // failed_activity_execution_id when an activity times out.
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 ctx.activity("corpus.timeout.work", json!([])).await
+            });
+        }
+        "corpus.shielded-step-in-cancelled-scope" => {
+            // sdk-rust#764: a step started under cancellation_shield() beside an earlier
+            // open step in a cancelled scope keeps its recorded scope membership on replay.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let (one, two) = ctx
+                    .cancellation_scope(false, |scope| async move {
+                        let one = scope.start(scope.sleep(Duration::from_secs(600)));
+                        let _shield = scope.cancellation_shield()?;
+                        let two = scope.start(scope.activity("shielded-work", json!([])));
+                        Ok((one, two))
+                    })
+                    .await?;
+                let first_cancelled =
+                    matches!(one.await, Err(Error::CancellationScopeRequested(_)));
+                let second_cancelled = matches!(
+                    two.await,
+                    Err(Error::ActivityFailed(ref failure))
+                        if failure.kind == durable_workflow::ActivityFailureKind::Cancelled
+                );
+                Ok(json!({
+                    "first_cancelled": first_cancelled,
+                    "second_cancelled": second_cancelled,
+                }))
             });
         }
         "corpus.next-signal-indexed" => {
