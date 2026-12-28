@@ -24729,6 +24729,7 @@ mod tests {
     mod timeout_cleanup_start;
     mod typed_activity_arguments;
     mod typed_signal_readers;
+    mod unanswered_control_request;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;

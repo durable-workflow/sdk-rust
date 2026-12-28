@@ -336,6 +336,7 @@ impl Worker {
         let error = match result {
             Err(error) if self.contains(&error) => error,
             Err(error) if self.run_stop.is_some() && self.client.outlasts(&error) => {
+                self.discard_sticky_snapshot(claim.snapshot.as_ref())?;
                 // The lane's own warning names no run.
                 tracing::warn!(
                     target: "durable_workflow::worker",
