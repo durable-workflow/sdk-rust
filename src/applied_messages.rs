@@ -192,8 +192,9 @@ impl Messages {
 #[derive(Default)]
 struct LeftWaits {
     cancelled: HashSet<u64>,
-    /// The event that decided each race, by the race's first step.
-    decided: HashMap<u64, usize>,
+    /// The event that decided each race and its winning member's step range, by
+    /// the race's first step.
+    decided: HashMap<u64, (usize, Option<(u64, u64)>)>,
 }
 
 impl LeftWaits {
@@ -206,7 +207,11 @@ impl LeftWaits {
                 }
                 "SelectionResolved" => {
                     if let Some(race) = event.payload["selection_group_base_sequence"].as_u64() {
-                        left.decided.entry(race).or_insert(index);
+                        let winner = event.payload["member_base_sequence"].as_u64().map(|base| {
+                            let size = event.payload["member_size"].as_u64().unwrap_or(1);
+                            (base, base.saturating_add(size))
+                        });
+                        left.decided.entry(race).or_insert((index, winner));
                     }
                 }
                 _ => {}
@@ -222,7 +227,12 @@ impl LeftWaits {
         steps.any(|step| self.cancelled.contains(&step))
             || race
                 .and_then(|race| self.decided.get(&race))
-                .is_some_and(|decided| *decided < index)
+                .is_some_and(|(decided, winner)| {
+                    *decided < index
+                        || field("sequence").is_some_and(|sequence| {
+                            winner.is_some_and(|(start, end)| sequence < start || sequence >= end)
+                        })
+                })
     }
 }
 
