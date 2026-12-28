@@ -1,0 +1,375 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "shielded-step-beside-open-step-in-cancelled-scope",
+  "description": "Regression fixture for sdk-rust#764: a scope with a started timer and a step started under cancellation_shield() is cancelled once the shield ends; replay keeps the shielded step's recorded scope membership instead of failing with cancellation_scope_membership_changed.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.shielded-step-in-cancelled-scope",
+    "task_queue": "rust-workers",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "id": "01SHIELD764EVT000000000001",
+      "namespace": "default",
+      "sequence": 1,
+      "recorded_at": "2026-12-28T00:05:00.000000Z",
+      "type": "WorkflowStarted",
+      "payload": {
+        "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+        "workflow_run_id": "regression-corpus-run",
+        "workflow_type": "corpus.shielded-step-in-cancelled-scope"
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000002",
+      "namespace": "default",
+      "sequence": 2,
+      "recorded_at": "2026-12-28T00:05:00.100000Z",
+      "type": "CancellationScopeOpened",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+        "parent_scope_id": "root",
+        "shield_parent": false,
+        "sequence": 1
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000003",
+      "namespace": "default",
+      "sequence": 3,
+      "recorded_at": "2026-12-28T00:05:00.200000Z",
+      "type": "TimerScheduled",
+      "payload": {
+        "sequence": 2,
+        "cancellation_scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+        "timer_id": "01SHIELD764TMR000000000001",
+        "delay_seconds": 600,
+        "fire_at": "2026-12-28T00:15:00.200000Z"
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000004",
+      "namespace": "default",
+      "sequence": 4,
+      "recorded_at": "2026-12-28T00:05:00.300000Z",
+      "type": "ActivityScheduled",
+      "payload": {
+        "sequence": 3,
+        "cancellation_scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+        "activity_type": "shielded-work",
+        "activity_execution_id": "01SHIELD764ACT000000000001",
+        "cancellation_policy": "try_cancel",
+        "activity": {
+          "id": "01SHIELD764ACT000000000001",
+          "cancellation_scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+          "cancellation_policy": "try_cancel"
+        }
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000005",
+      "namespace": "default",
+      "sequence": 5,
+      "recorded_at": "2026-12-28T00:05:00.400000Z",
+      "type": "CancellationScopeRequested",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-request/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+        "parent_scope_id": null,
+        "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "lineage": [
+            {
+              "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "workflow_run_id": "regression-corpus-run",
+              "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+              "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z"
+            }
+          ],
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+            "root_request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+            "parent_request_id": null,
+            "root_workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+            "root_workflow_run_id": "regression-corpus-run",
+            "source": "workflow",
+            "reason": "stop",
+            "requested_at": "2026-12-28T00:05:00.000000Z",
+            "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
+            "requester": {
+              "type": "workflow",
+              "id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "label": "Workflow"
+            },
+            "lineage": [
+              {
+                "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "workflow_run_id": "regression-corpus-run"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000006",
+      "namespace": "default",
+      "sequence": 6,
+      "recorded_at": "2026-12-28T00:05:00.500000Z",
+      "type": "CancellationScopeDeliveryPrepared",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-preparation/v5",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+        "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+        "sequence": 2,
+        "call_kind": "timer",
+        "sequence_span": 1,
+        "operation_sequence": null,
+        "operation_sequence_span": 1,
+        "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "lineage": [
+            {
+              "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "workflow_run_id": "regression-corpus-run",
+              "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+              "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z"
+            }
+          ],
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+            "root_request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+            "parent_request_id": null,
+            "root_workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+            "root_workflow_run_id": "regression-corpus-run",
+            "source": "workflow",
+            "reason": "stop",
+            "requested_at": "2026-12-28T00:05:00.000000Z",
+            "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
+            "requester": {
+              "type": "workflow",
+              "id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "label": "Workflow"
+            },
+            "lineage": [
+              {
+                "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "workflow_run_id": "regression-corpus-run"
+              }
+            ]
+          }
+        },
+        "activity_members": [
+          {
+            "activity_execution_id": "01SHIELD764ACT000000000001",
+            "descriptor_hash": "a755dcb6b783678ad985d36b69d65358fe3f471411198d754add29ef0b902aa8",
+            "sequence": 3
+          }
+        ],
+        "child_members": [],
+        "descendant_members": [],
+        "timer_members": [
+          {
+            "descriptor_hash": "d0bfb805e98c624cc046ad6570853fed699a8916ce4d7433a25113d3168c4307",
+            "sequence": 2,
+            "timer_id": "01SHIELD764TMR000000000001"
+          }
+        ],
+        "wait_members": []
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000007",
+      "namespace": "default",
+      "sequence": 7,
+      "recorded_at": "2026-12-28T00:05:00.600000Z",
+      "type": "TimerCancelled",
+      "payload": {
+        "sequence": 2,
+        "timer_id": "01SHIELD764TMR000000000001",
+        "cancellation_scope": {
+          "schema": "durable-workflow.scoped-timer-cancellation/v1",
+          "workflow_run_id": "regression-corpus-run",
+          "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+          "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+          "request_history_event_id": "01SHIELD764EVT000000000005",
+          "preparation_history_event_id": "01SHIELD764EVT000000000006",
+          "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+          "cancellation": {
+            "schema": "durable-workflow.scoped-cancellation-context/v1",
+            "lineage": [
+              {
+                "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "workflow_run_id": "regression-corpus-run",
+                "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+                "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z"
+              }
+            ],
+            "root_context": {
+              "schema": "durable-workflow.cancellation-context/v1",
+              "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "root_request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "parent_request_id": null,
+              "root_workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "root_workflow_run_id": "regression-corpus-run",
+              "source": "workflow",
+              "reason": "stop",
+              "requested_at": "2026-12-28T00:05:00.000000Z",
+              "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
+              "requester": {
+                "type": "workflow",
+                "id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "label": "Workflow"
+              },
+              "lineage": [
+                {
+                  "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                  "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                  "workflow_run_id": "regression-corpus-run"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000008",
+      "namespace": "default",
+      "sequence": 8,
+      "recorded_at": "2026-12-28T00:05:00.700000Z",
+      "type": "ActivityCancelled",
+      "payload": {
+        "sequence": 3,
+        "activity_execution_id": "01SHIELD764ACT000000000001",
+        "cancellation_scope": {
+          "schema": "durable-workflow.scoped-activity-cancellation/v1",
+          "workflow_run_id": "regression-corpus-run",
+          "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+          "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+          "request_history_event_id": "01SHIELD764EVT000000000005",
+          "preparation_history_event_id": "01SHIELD764EVT000000000006",
+          "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+          "cancellation": {
+            "schema": "durable-workflow.scoped-cancellation-context/v1",
+            "lineage": [
+              {
+                "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "workflow_run_id": "regression-corpus-run",
+                "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+                "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z"
+              }
+            ],
+            "root_context": {
+              "schema": "durable-workflow.cancellation-context/v1",
+              "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "root_request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "parent_request_id": null,
+              "root_workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "root_workflow_run_id": "regression-corpus-run",
+              "source": "workflow",
+              "reason": "stop",
+              "requested_at": "2026-12-28T00:05:00.000000Z",
+              "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
+              "requester": {
+                "type": "workflow",
+                "id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "label": "Workflow"
+              },
+              "lineage": [
+                {
+                  "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                  "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                  "workflow_run_id": "regression-corpus-run"
+                }
+              ]
+            }
+          }
+        }
+      }
+    },
+    {
+      "id": "01SHIELD764EVT000000000009",
+      "namespace": "default",
+      "sequence": 9,
+      "recorded_at": "2026-12-28T00:05:00.800000Z",
+      "type": "CancellationScopeDelivered",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-delivery/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+        "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+        "preparation_history_event_id": "01SHIELD764EVT000000000006",
+        "sequence": 2,
+        "call_kind": "timer",
+        "sequence_span": 1,
+        "operation_sequence": null,
+        "operation_sequence_span": 1,
+        "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "lineage": [
+            {
+              "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "workflow_run_id": "regression-corpus-run",
+              "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC764",
+              "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+              "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z"
+            }
+          ],
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+            "root_request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+            "parent_request_id": null,
+            "root_workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+            "root_workflow_run_id": "regression-corpus-run",
+            "source": "workflow",
+            "reason": "stop",
+            "requested_at": "2026-12-28T00:05:00.000000Z",
+            "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
+            "requester": {
+              "type": "workflow",
+              "id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+              "label": "Workflow"
+            },
+            "lineage": [
+              {
+                "request_id": "01MAHZ04BP96YTY1DNGJEFJ764",
+                "workflow_instance_id": "regression-corpus-shielded-step-beside-open-step-in-cancelled-scope",
+                "workflow_run_id": "regression-corpus-run"
+              }
+            ]
+          }
+        }
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": {
+      "first_cancelled": true,
+      "second_cancelled": true
+    }
+  }
+}

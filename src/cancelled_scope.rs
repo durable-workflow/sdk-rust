@@ -244,7 +244,10 @@ impl WorkflowContext {
             return;
         }
         let scope = match self.state.lock() {
-            Ok(state) if state.shielded_from_delivered(&self.cancellation_scope_id) => {
+            Ok(state)
+                if state.shielded_from_delivered(&self.cancellation_scope_id)
+                    && !self.next_step_is_in_scope(&state) =>
+            {
                 state.uncancelled_scope(&self.cancellation_scope_id)
             }
             _ => return,
@@ -255,7 +258,9 @@ impl WorkflowContext {
     /// The scope a new scope opens in. A shielded one opens outside its
     /// cancelled parent.
     pub(super) fn opening_parent(&self, state: &WorkflowState, shield_parent: bool) -> String {
-        if shield_parent || state.shielded_since(&self.cancellation_scope_id) {
+        if (shield_parent || state.shielded_since(&self.cancellation_scope_id))
+            && !self.next_step_is_in_scope(state)
+        {
             state.uncancelled_scope(&self.cancellation_scope_id)
         } else {
             self.cancellation_scope_id.clone()
