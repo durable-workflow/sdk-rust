@@ -265,9 +265,10 @@ impl SelectCall {
         Ok(None)
     }
 
-    /// The handles of a selection whose member `index` won when it began.
+    /// The handles of a selection whose member `winner` won when it began.
     pub(super) fn unstarted_handles(
         &self,
+        winner: usize,
         descriptors: Vec<ParallelDescriptor>,
         members: &[SelectionMemberPlan],
     ) -> Vec<DurableOperationHandle> {
@@ -283,6 +284,11 @@ impl SelectCall {
             .iter()
             .map(|member| {
                 let operation = authored(&member.shape, &mut operations);
+                let state = if member.index != winner && member.kind == "signal" {
+                    Member::Cancelled
+                } else {
+                    Member::Unstarted(Box::new(operation))
+                };
                 DurableOperationHandle {
                     ctx: self.ctx.clone(),
                     key: member.key.clone(),
@@ -293,8 +299,9 @@ impl SelectCall {
                     size: member.size,
                     selection_group_id: group_id.clone(),
                     shape: member.shape.clone(),
-                    unstarted: Some(UnstartedMember::new(Member::Unstarted(Box::new(operation)))),
+                    unstarted: Some(UnstartedMember::new(state)),
                     lost: None,
+                    lost_signal: false,
                 }
             })
             .collect()

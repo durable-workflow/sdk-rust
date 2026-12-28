@@ -4,6 +4,11 @@
 
 ### Fixed
 
+- **A losing signal handle of a decided selection takes no more signals**
+  ([#716](https://github.com/durable-workflow/sdk-rust/issues/716)). Previously, awaiting a losing signal handle from
+  `select()` could return a signal that the next `wait_signal()` for the same name also returned, or wait indefinitely
+  if the signal's `SignalApplied` event named no wait. Awaiting a losing signal handle now returns
+  `Error::DurableOperationCancelled`, leaving subsequent signals of that name to `wait_signal()`.
 - **A stopping worker runs an activity that the Server has started already**
   ([#765](https://github.com/durable-workflow/sdk-rust/issues/765)). If the answer to a poll arrived while the worker was
   finishing its other work, it gave up such an activity, which cost an attempt. With one attempt, the activity failed

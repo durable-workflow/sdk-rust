@@ -15336,13 +15336,16 @@ impl WorkflowContext {
     /// Start several steps and return the first one that ends.
     ///
     /// The others keep running. Await or cancel them through
-    /// [`SelectionResult::handles`].
+    /// [`SelectionResult::handles`]. A losing signal handle takes no more
+    /// signals: awaiting it returns [`Error::DurableOperationCancelled`], and
+    /// the next [`wait_signal`](WorkflowContext::wait_signal) for that name
+    /// returns any signal that arrives.
     ///
     /// If a member is already decided when the selection begins, because its
     /// signal has arrived or its condition holds, it wins at once, the first one
     /// in the list, and the selection starts nothing. Awaiting the handle of
-    /// another member then starts it, and cancelling it does nothing. If a step
-    /// has to run in any case, call it after the selection.
+    /// another non-signal member then starts it, and cancelling it does nothing.
+    /// If a step has to run in any case, call it after the selection.
     pub fn select(&self, operations: Vec<ParallelOperation>) -> SelectCall {
         let operations = operations
             .into_iter()
@@ -19105,6 +19108,9 @@ pub struct DurableOperationHandle {
     unstarted: Option<decided_selection::UnstartedMember>,
     /// The member's conditions whose waits ended with the selection.
     lost: Option<decided_selection::LostConditions>,
+    /// Set for a losing signal member of a decided selection: it takes no more
+    /// signals, leaving them to later `wait_signal` calls.
+    lost_signal: bool,
 }
 
 impl std::fmt::Debug for DurableOperationHandle {
@@ -19125,8 +19131,9 @@ impl std::fmt::Debug for DurableOperationHandle {
 impl DurableOperationHandle {
     /// Await this member after another member has already won the selection.
     ///
-    /// The next [`wait_signal`](WorkflowContext::wait_signal) for its name also
-    /// returns a signal that arrives for this member then. Use only one of them.
+    /// A losing signal member takes no more signals and returns
+    /// [`Error::DurableOperationCancelled`]; read subsequent signals of that
+    /// name with [`wait_signal`](WorkflowContext::wait_signal).
     pub fn await_result(&self) -> DurableOperationAwaitCall {
         DurableOperationAwaitCall {
             handle: self.clone(),
@@ -19226,7 +19233,7 @@ impl SelectCall {
         };
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
         if let Some(index) = self.recorded_member(&descriptors, &members)? {
-            self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
+            self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
             return Ok(());
         }
         let group_id = format!("select-calls:{base_sequence}:{}", descriptors.len());
@@ -19263,7 +19270,7 @@ impl SelectCall {
         };
         if authoring {
             if let Some(index) = self.newly_decided_member(&descriptors, &members)? {
-                self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
+                self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
                 return Ok(());
             }
         }
@@ -19641,6 +19648,7 @@ impl SelectCall {
                 shape: member.shape.clone(),
                 unstarted: None,
                 lost: None,
+                lost_signal: false,
             })
             .collect()
     }
@@ -19654,17 +19662,27 @@ impl SelectCall {
     ) -> SelectionResult {
         let mut leaves = std::mem::take(&mut self.leaves).into_iter();
         for (position, handle) in handles.iter_mut().enumerate() {
-            let waits = (handle.base_sequence..)
-                .zip(leaves.by_ref().take(handle.size))
-                .filter_map(|(sequence, leaf)| match leaf {
+            let mut waits = Vec::new();
+            let mut lost_signal = false;
+            for (sequence, leaf) in (handle.base_sequence..).zip(leaves.by_ref().take(handle.size))
+            {
+                if position == winner {
+                    continue;
+                }
+                match leaf {
                     SelectionLeaf {
                         call: ParallelLeafCall::Condition(call),
                         outcome: None,
-                    } if position != winner => Some((sequence, call.anew())),
-                    _ => None,
-                })
-                .collect();
+                    } => waits.push((sequence, call.anew())),
+                    SelectionLeaf {
+                        call: ParallelLeafCall::Signal(_),
+                        ..
+                    } => lost_signal = true,
+                    _ => {}
+                }
+            }
             handle.lost = decided_selection::LostConditions::new(waits);
+            handle.lost_signal = lost_signal;
         }
         let winner = handles[winner].clone();
         SelectionResult {
@@ -20111,6 +20129,9 @@ impl Future for DurableOperationAwaitCall {
                     },
                 )));
             }
+        }
+        if self.handle.lost_signal {
+            return Poll::Ready(Err(decided_selection::cancelled(&self.handle)));
         }
         let outcome = recorded_selection_member_outcome(&state, &self.handle, &BTreeMap::new());
         if let (Ok(None), Some(lost)) = (&outcome, &self.handle.lost) {
