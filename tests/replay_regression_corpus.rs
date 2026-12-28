@@ -744,6 +744,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.activity-result-marker-type-mismatch"
             | typed_children::WORKFLOW
             | "corpus.wait-signal"
+            | "corpus.next-signal-indexed"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1420,6 +1421,35 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 ctx.activity("corpus.wait-signal.work", json!([])).await?;
                 ctx.sleep(Duration::from_secs(1)).await?;
                 Ok(signal[0]["v"].clone())
+            });
+        }
+        "corpus.next-signal-indexed" => {
+            // sdk-rust#717: indexed condition wait replay and O(log N) signal_count/signal_at.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let first = ctx.next_signal("go").await?;
+                let second = ctx.next_signal("go").await?;
+                let predicate_ctx = ctx.clone();
+                let timed = ctx
+                    .wait_condition(
+                        ConditionWaitOptions::new("done", "sha256:corpus-done-v1")
+                            .timeout(Duration::from_secs(30)),
+                        move || Ok(predicate_ctx.signal_count("go")? >= 3),
+                    )
+                    .await?;
+                let count = ctx.signal_count("go")?;
+                let at_first = ctx.signal_at("go", 0)?;
+                let at_second = ctx.signal_at("go", 1)?;
+                if at_first.as_ref() != Some(&first) || at_second.as_ref() != Some(&second) {
+                    return Err(Error::WorkerLoop(
+                        "signal_at did not match next_signal values".to_string(),
+                    ));
+                }
+                Ok(json!({
+                    "count": count,
+                    "first": first[0],
+                    "second": second[0],
+                    "timed_out": timed.is_timed_out(),
+                }))
             });
         }
         "corpus.condition-search" => {

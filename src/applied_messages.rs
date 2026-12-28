@@ -50,6 +50,8 @@ struct MessagesOfOneName {
     unread: usize,
     /// The arguments of the first messages, as far as the workflow read them.
     decoded: Vec<Option<SignalArguments>>,
+    /// Positions in `decoded` whose entry is `Some(_)` (non-refused updates).
+    valid: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -339,9 +341,56 @@ impl WorkflowState {
                     &messages.settled_updates,
                 ),
             };
-            named.decoded.push(arguments?);
+            let arguments = arguments?;
+            if arguments.is_some() {
+                named.valid.push(named.decoded.len());
+            }
+            named.decoded.push(arguments);
         }
         Ok(&named.decoded[..visible])
+    }
+
+    /// How many signals or non-refused updates of this name are visible here.
+    pub(super) fn visible_count(&mut self, kind: MessageKind, name: &str) -> Result<usize> {
+        let next = self.next_step().filter(|_| !self.messages.live);
+        let (list, names) = match kind {
+            MessageKind::Signal => (&self.messages.signals, &self.messages.by_name),
+            MessageKind::Update => (&self.messages.updates, &self.messages.updates_by_name),
+        };
+        let Some(named) = names.get(name) else {
+            return Ok(0);
+        };
+        let visible = named
+            .all
+            .partition_point(|position| next.is_none_or(|next| list[*position].applied < next));
+        if matches!(kind, MessageKind::Signal) {
+            return Ok(visible);
+        }
+        let _ = self.visible_arguments(kind, name)?;
+        let named = &self.messages.updates_by_name[name];
+        Ok(named.valid.partition_point(|&index| index < visible))
+    }
+
+    /// The `index`-th visible signal or non-refused update of this name.
+    pub(super) fn visible_argument_at(
+        &mut self,
+        kind: MessageKind,
+        name: &str,
+        index: usize,
+    ) -> Result<Option<SignalArguments>> {
+        let visible = self.visible_arguments(kind, name)?.len();
+        let names = match kind {
+            MessageKind::Signal => &self.messages.by_name,
+            MessageKind::Update => &self.messages.updates_by_name,
+        };
+        let Some(named) = names.get(name) else {
+            return Ok(None);
+        };
+        let position = match kind {
+            MessageKind::Signal => (index < visible).then_some(index),
+            MessageKind::Update => named.valid.get(index).copied().filter(|&pos| pos < visible),
+        };
+        Ok(position.and_then(|pos| named.decoded[pos].clone()))
     }
 
     /// Whether the wait that took this signal still counted for the workflow.
