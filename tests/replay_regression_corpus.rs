@@ -745,6 +745,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | typed_children::WORKFLOW
             | "corpus.wait-signal"
             | "corpus.next-signal-indexed"
+            | "corpus.activity-timeout-boundary"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1421,6 +1422,13 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 ctx.activity("corpus.wait-signal.work", json!([])).await?;
                 ctx.sleep(Duration::from_secs(1)).await?;
                 Ok(signal[0]["v"].clone())
+            });
+        }
+        "corpus.activity-timeout-boundary" => {
+            // sdk-rust#633: fail_workflow carries failed_step_sequence and
+            // failed_activity_execution_id when an activity times out.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.activity("corpus.timeout.work", json!([])).await
             });
         }
         "corpus.next-signal-indexed" => {

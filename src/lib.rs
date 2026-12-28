@@ -24049,14 +24049,23 @@ fn began_before_server_3_77_1(history: &[HistoryEvent]) -> bool {
     })
 }
 
+fn unwrapped_activity_failure(error: &Error) -> Option<&ActivityFailure> {
+    match error {
+        Error::ActivityFailed(failure) => Some(failure),
+        Error::ParallelFailed(failure) => unwrapped_activity_failure(&failure.cause),
+        _ => None,
+    }
+}
+
 fn recorded_activity_failure_boundary(
     ctx: &WorkflowContext,
     error: &Error,
 ) -> Option<(u64, String)> {
-    let Error::ActivityFailed(failure) = error else {
-        return None;
-    };
-    if failure.kind != ActivityFailureKind::Failed {
+    let failure = unwrapped_activity_failure(error)?;
+    if !matches!(
+        failure.kind,
+        ActivityFailureKind::Failed | ActivityFailureKind::TimedOut
+    ) {
         return None;
     }
     let activity_execution_id = failure
@@ -24073,7 +24082,7 @@ fn recorded_activity_failure_boundary(
         else {
             return None;
         };
-        (*sequence > 0 && recorded_failure == failure)
+        (*sequence > 0 && recorded_failure.as_ref() == failure)
             .then_some((*sequence, activity_execution_id.to_string()))
     });
     let boundary = matches.next()?;
@@ -32065,8 +32074,78 @@ mod tests {
                 )],
                 DEFAULT_CODEC,
             ))
-            .expect("timeout still fails the workflow");
-        assert!(timed_out[0].get("failed_step_sequence").is_none());
+            .expect("timeout fails the workflow with its boundary");
+        assert_eq!(timed_out[0]["type"], "fail_workflow");
+        assert_eq!(timed_out[0]["failed_step_sequence"], 1);
+        assert_eq!(
+            timed_out[0]["failed_activity_execution_id"],
+            "activity-timeout"
+        );
+
+        let cancelled = worker
+            .execute_workflow_task(workflow_task(
+                "rust.redrive",
+                vec![history_event(
+                    "ActivityCancelled",
+                    json!({
+                        "sequence": 1,
+                        "activity_type": "greet",
+                        "activity_execution_id": "activity-cancelled",
+                    }),
+                )],
+                DEFAULT_CODEC,
+            ))
+            .expect("cancelled activity still fails the workflow");
+        assert!(cancelled[0].get("failed_step_sequence").is_none());
+        assert!(cancelled[0].get("failed_activity_execution_id").is_none());
+
+        worker.register_workflow("rust.redrive-parallel", |ctx, _input| async move {
+            ctx.parallel(vec![
+                ParallelOperation::activity("greet", json!([])),
+                ParallelOperation::activity("other", json!([])),
+            ])
+            .await?;
+            Ok(json!("done"))
+        });
+        for (event_type, execution_id) in [
+            ("ActivityFailed", "parallel-activity-failed"),
+            ("ActivityTimedOut", "parallel-activity-timeout"),
+        ] {
+            let path0 = vec![parallel_group_entry(1, 2, 0, "activity")];
+            let path1 = vec![parallel_group_entry(1, 2, 1, "activity")];
+            let mut scheduled0 = parallel_history_event(
+                "ActivityScheduled",
+                1,
+                "activity_type",
+                "greet",
+                path0.clone(),
+                None,
+            );
+            scheduled0.payload["activity_execution_id"] = json!(execution_id);
+            let mut scheduled1 = parallel_history_event(
+                "ActivityScheduled",
+                2,
+                "activity_type",
+                "other",
+                path1,
+                None,
+            );
+            scheduled1.payload["activity_execution_id"] = json!("parallel-activity-other");
+            let mut terminal =
+                parallel_history_event(event_type, 1, "activity_type", "greet", path0, None);
+            terminal.payload["activity_execution_id"] = json!(execution_id);
+            terminal.payload["message"] = json!("failed");
+            let parallel = worker
+                .execute_workflow_task(workflow_task(
+                    "rust.redrive-parallel",
+                    vec![scheduled0, scheduled1, terminal],
+                    DEFAULT_CODEC,
+                ))
+                .expect("parallel failure names the failed activity boundary");
+            assert_eq!(parallel[0]["type"], "fail_workflow");
+            assert_eq!(parallel[0]["failed_step_sequence"], 1);
+            assert_eq!(parallel[0]["failed_activity_execution_id"], execution_id);
+        }
     }
 
     #[test]
