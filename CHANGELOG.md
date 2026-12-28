@@ -4,6 +4,12 @@
 
 ### Fixed
 
+- **Unanswered workflow-task control requests are retried while the task lease lasts**
+  ([#663](https://github.com/durable-workflow/sdk-rust/issues/663)). If a connection to `cancellation-scopes/prepare`,
+  `cancellation-scopes/deliver`, `cancellation-scopes/open`, `deliver-cancellation`, or workflow-task `history` refresh
+  never answers (for example during a Server failover), a managed worker now bounds each attempt to 5 seconds and
+  retries on a fresh connection while its task lease lasts—matching `checkpoint`—instead of dropping the task until the
+  60-second lease expires and losing a cancelled scope's cleanup window.
 - **A losing signal handle of a decided selection takes no more signals**
   ([#716](https://github.com/durable-workflow/sdk-rust/issues/716)). Previously, awaiting a losing signal handle from
   `select()` could return a signal that the next `wait_signal()` for the same name also returned, or wait indefinitely

@@ -916,48 +916,70 @@ impl Client {
         );
         let body = json!({"lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
             "sequence":sequence, "parent_scope_id":parent_scope_id,"shield_parent":shield_parent});
-        tokio::time::timeout(OPEN_BUDGET, async {
-            let open_path = format!("{path}/cancellation-scopes/open");
-            let request = || self.request_json::<Value, _>(reqwest::Method::POST,
-                &open_path, RequestProtocol::Worker("1.20"), Some(&body));
-            let receipt = match request().await {
-                Err(error) if worker_operation_is_retryable(&error) => request().await?,
-                result => result?,
-            };
+        let managed = self.has_workflow_task_lease();
+        let open_path = format!("{path}/cancellation-scopes/open");
+        let history_path = format!("{path}/history");
+        let work = async {
+            let receipt = self
+                .workflow_task_or_direct_post(&open_path, "1.20", &body, true)
+                .await?;
             let first = CancellationScopeOpenReceipt::acknowledge(&receipt, &expected)?;
             if let Some(claim) = tracked {
-                let history = self.refresh_tracked_workflow_task_history(claim, first).await?;
-                let events = history.events.iter().map(serde_json::to_value)
+                let history = self
+                    .refresh_tracked_workflow_task_history(claim, first)
+                    .await?;
+                let events = history
+                    .events
+                    .iter()
+                    .map(serde_json::to_value)
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                let proved = CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)?;
+                let proved =
+                    CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)?;
                 return Ok((proved, Some(history)));
             }
             let mut token = Some(first.to_owned());
             let mut seen = BTreeSet::new();
             let mut events = Vec::new();
             while let Some(current) = token.take() {
-                if seen.len() >= MAX_HISTORY_PAGES || !seen.insert(current.clone()) { return Err(invalid()); }
-                let page: Value = self.request_json(reqwest::Method::POST, &format!("{path}/history"),
-                    RequestProtocol::Worker("1.20"), Some(&json!({"lease_owner":owner,
-                        "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
-                        "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE}))).await?;
+                if seen.len() >= MAX_HISTORY_PAGES || !seen.insert(current.clone()) {
+                    return Err(invalid());
+                }
+                let page_body = json!({"lease_owner":owner,
+                    "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
+                    "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
+                let page: Value = self
+                    .workflow_task_or_direct_post(&history_path, "1.20", &page_body, false)
+                    .await?;
                 if page["task_id"].as_str() != Some(task.task_id.as_str())
                     || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
-                { return Err(invalid()); }
+                {
+                    return Err(invalid());
+                }
                 let batch = page["history_events"].as_array().ok_or_else(invalid)?;
-                if batch.len() > WORKFLOW_HISTORY_PAGE_SIZE || batch.iter().any(|event| !event.is_object()) {
+                if batch.len() > WORKFLOW_HISTORY_PAGE_SIZE
+                    || batch.iter().any(|event| !event.is_object())
+                {
                     return Err(invalid());
                 }
                 token = match page.get("next_history_page_token") {
                     Some(Value::Null) => None,
-                    Some(Value::String(next)) if !next.trim().is_empty() && !batch.is_empty() => Some(next.clone()),
+                    Some(Value::String(next)) if !next.trim().is_empty() && !batch.is_empty() => {
+                        Some(next.clone())
+                    }
                     _ => return Err(invalid()),
                 };
                 events.extend(batch.iter().cloned());
             }
             CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)
                 .map(|proved| (proved, None))
-        }).await.map_err(|_| Error::Timeout)?
+        };
+        if managed {
+            work.await
+        } else {
+            tokio::time::timeout(OPEN_BUDGET, work)
+                .await
+                .map_err(|_| Error::Timeout)?
+        }
     }
 }
 

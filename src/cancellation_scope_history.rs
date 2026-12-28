@@ -1901,7 +1901,9 @@ impl Client {
         CancellationScopeDeliveryReceipt,
         Option<tracked_history::TrackedWorkflowTaskHistory>,
     )> {
-        budget.remaining()?;
+        if !self.has_workflow_task_lease() {
+            budget.remaining()?;
+        }
         let run = task.run_id.as_deref().unwrap_or_default();
         let committed = CommittedCancellationScopeHistory::read(
             &task.history_events,
@@ -2018,7 +2020,10 @@ impl Client {
                 "scope boundary requires its original claim and supported durable call",
             ));
         }
-        budget.remaining()?;
+        let managed = self.has_workflow_task_lease();
+        if !managed {
+            budget.remaining()?;
+        }
         let mut body = json!({"scope_id":context.scope_id(), "request_id":context.request_id(),
             "sequence":boundary.sequence, "call_kind":boundary.call_kind, "sequence_span":boundary.sequence_span,
             "operation_sequence":boundary.operation_sequence, "operation_sequence_span":boundary.operation_sequence_span,
@@ -2037,69 +2042,125 @@ impl Client {
             percent_encode_path_segment(&task.task_id)
         );
         let delivering = original.is_some();
-        tokio::time::timeout_at(budget.expires_at, async {
-            let boundary_path = format!("{path}/cancellation-scopes/{}", if delivering { "deliver" } else { "prepare" });
-            let request = || self.request_json::<Value, _>(reqwest::Method::POST, &boundary_path,
-                RequestProtocol::Worker("1.20"), Some(&body));
-            budget.remaining()?;
-            let mut receipt = match request().await {
-                Err(error) if worker_operation_is_retryable(&error) => request().await?,
-                result => result?,
-            };
+        let boundary_path = format!(
+            "{path}/cancellation-scopes/{}",
+            if delivering { "deliver" } else { "prepare" }
+        );
+        let history_path = format!("{path}/history");
+        let work = async {
+            if !managed {
+                budget.remaining()?;
+            }
+            let mut receipt = self
+                .workflow_task_or_direct_post(&boundary_path, "1.20", &body, true)
+                .await?;
             if let Some(original) = original.filter(|_| {
-                receipt["reason"].as_str() == Some(cooperative_cancellation::SCOPE_ACTIVITY_STOP_PENDING)
+                receipt["reason"].as_str()
+                    == Some(cooperative_cancellation::SCOPE_ACTIVITY_STOP_PENDING)
             }) {
                 if receipt.get("history_event_id").is_some() {
-                    return Err(invalid("pending scope stop cannot claim a committed delivery"));
+                    return Err(invalid(
+                        "pending scope stop cannot claim a committed delivery",
+                    ));
                 }
                 // This answer proves only the original preparation.
                 receipt["reason"] = Value::Null;
                 receipt["history_event_id"] = json!(original.preparation_history_event_id());
                 CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, false)?;
                 if receipt["preparation_history_event_id"] != receipt["history_event_id"]
-                    || timestamp(&receipt["authority_deadline_at"])? != original.preparation.authority_deadline
+                    || timestamp(&receipt["authority_deadline_at"])?
+                        != original.preparation.authority_deadline
                 {
-                    return Err(invalid("pending scope stop changes its original preparation"));
+                    return Err(invalid(
+                        "pending scope stop changes its original preparation",
+                    ));
                 }
                 return Ok(None);
             }
-            let first = CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, delivering)?;
+            let first =
+                CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, delivering)?;
             if let Some(claim) = tracked {
-                let history = self.refresh_tracked_workflow_task_history(claim, first).await?;
-                let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history.events.clone(), &expected, delivering)?;
-                if let Some(original) = original { proved.assert_original_preparation(original)?; }
-                budget.remaining()?;
+                let history = self
+                    .refresh_tracked_workflow_task_history(claim, first)
+                    .await?;
+                let proved = CancellationScopeDeliveryReceipt::from_history(
+                    &receipt,
+                    history.events.clone(),
+                    &expected,
+                    delivering,
+                )?;
+                if let Some(original) = original {
+                    proved.assert_original_preparation(original)?;
+                }
+                if !managed {
+                    budget.remaining()?;
+                }
                 return Ok(Some((proved, Some(history))));
             }
             let mut token = Some(first.to_owned());
             let mut seen = BTreeSet::new();
             let mut history = Vec::new();
             while let Some(current) = token.take() {
-                budget.remaining()?;
-                if seen.len() >= 128 || !seen.insert(current.clone()) { return Err(invalid("scope history repeated or exceeded its opaque cursors")); }
-                let page: Value = self.request_json(reqwest::Method::POST, &format!("{path}/history"),
-                    RequestProtocol::Worker("1.20"), Some(&json!({"lease_owner":owner,
-                        "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
-                        "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE}))).await?;
+                if !managed {
+                    budget.remaining()?;
+                }
+                if seen.len() >= 128 || !seen.insert(current.clone()) {
+                    return Err(invalid(
+                        "scope history repeated or exceeded its opaque cursors",
+                    ));
+                }
+                let page_body = json!({"lease_owner":owner,
+                    "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
+                    "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
+                let page: Value = self
+                    .workflow_task_or_direct_post(&history_path, "1.20", &page_body, false)
+                    .await?;
                 if page["task_id"].as_str() != Some(task.task_id.as_str())
-                    || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt) {
+                    || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
+                {
                     return Err(invalid("scope history page changes its original claim"));
                 }
-                let batch = page["history_events"].as_array().ok_or_else(|| invalid("scope history page lacks canonical events"))?;
-                if batch.len() > WORKFLOW_HISTORY_PAGE_SIZE || batch.iter().any(|event| !event.is_object()) {
-                    return Err(invalid("scope history page exceeds its bounded complete shape"));
+                let batch = page["history_events"]
+                    .as_array()
+                    .ok_or_else(|| invalid("scope history page lacks canonical events"))?;
+                if batch.len() > WORKFLOW_HISTORY_PAGE_SIZE
+                    || batch.iter().any(|event| !event.is_object())
+                {
+                    return Err(invalid(
+                        "scope history page exceeds its bounded complete shape",
+                    ));
                 }
                 token = match page.get("next_history_page_token") {
                     Some(Value::Null) => None,
-                    Some(Value::String(next)) if !next.trim().is_empty() && !batch.is_empty() => Some(next.clone()),
+                    Some(Value::String(next)) if !next.trim().is_empty() && !batch.is_empty() => {
+                        Some(next.clone())
+                    }
                     _ => return Err(invalid("scope history page omits its terminal cursor")),
                 };
-                for event in batch { history.push(serde_json::from_value(event.clone()).map_err(|_| invalid("scope history event is malformed"))?); }
+                for event in batch {
+                    history.push(
+                        serde_json::from_value(event.clone())
+                            .map_err(|_| invalid("scope history event is malformed"))?,
+                    );
+                }
             }
-            let proved = CancellationScopeDeliveryReceipt::from_history(&receipt, history, &expected, delivering)?;
-            if let Some(original) = original { proved.assert_original_preparation(original)?; }
-            budget.remaining()?;
+            let proved = CancellationScopeDeliveryReceipt::from_history(
+                &receipt, history, &expected, delivering,
+            )?;
+            if let Some(original) = original {
+                proved.assert_original_preparation(original)?;
+            }
+            if !managed {
+                budget.remaining()?;
+            }
             Ok(Some((proved, None)))
-        }).await.map_err(|_| Error::Timeout)?
+        };
+        if managed {
+            work.await
+        } else {
+            tokio::time::timeout_at(budget.expires_at, work)
+                .await
+                .map_err(|_| Error::Timeout)?
+        }
     }
 }

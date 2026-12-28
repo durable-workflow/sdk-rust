@@ -1,6 +1,6 @@
 //! A protocol 1.24 claim's pinned events, logical turns, and input applications.
 
-use crate::{path_segment, Client, Error, HistoryEvent, RequestProtocol, Result};
+use crate::{path_segment, Client, Error, HistoryEvent, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
@@ -305,12 +305,7 @@ impl Client {
                 "next_history_page_token": cursor,
             });
             let response: Value = self
-                .request_json(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker(WORKER_PROTOCOL),
-                    Some(&body),
-                )
+                .workflow_task_or_direct_post(&path, WORKER_PROTOCOL, &body, false)
                 .await?;
             let page = Page::deserialize(&response)
                 .map_err(|_| invalid("invalid workflow turn continuation projection"))?;

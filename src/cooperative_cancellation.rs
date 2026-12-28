@@ -14,7 +14,7 @@ enum CooperativePollMode {
 }
 
 /// Native's 409 while a scoped child's close is not yet resolved (Server #1800).
-fn scope_child_completion_pending(error: &Error) -> bool {
+pub(super) fn scope_child_completion_pending(error: &Error) -> bool {
     matches!(error, Error::Http { status, body }
         if *status == reqwest::StatusCode::CONFLICT
             && body.contains("cancellation_scope_child_completion_not_established"))
@@ -329,7 +329,7 @@ impl<'a> StagedScopePrefix<'a> {
         let receipt = client
             .checkpoint_turn(&path, tracked_history::WORKER_PROTOCOL, &body)
             .await?;
-        tokio::time::timeout(CONTROL_BUDGET, async {
+        let verify = async {
             if receipt["checkpointed"] != true
                 || receipt["duplicate"].as_bool().is_none()
                 || receipt.get("reason") != Some(&Value::Null)
@@ -371,9 +371,14 @@ impl<'a> StagedScopePrefix<'a> {
                 }
             }
             Ok(history)
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
+        };
+        if client.has_workflow_task_lease() {
+            verify.await
+        } else {
+            tokio::time::timeout(CONTROL_BUDGET, verify)
+                .await
+                .map_err(|_| Error::Timeout)?
+        }
     }
 }
 
@@ -2117,18 +2122,14 @@ impl Client {
                 "delivery must name a valid authored operation range",
             ));
         }
-        tokio::time::timeout(CONTROL_BUDGET, async {
-            let path = format!(
-                "/worker/workflow-tasks/{}/deliver-cancellation",
-                percent_encode_path_segment(&task.task_id)
-            );
+        let managed = self.has_workflow_task_lease();
+        let path = format!(
+            "/worker/workflow-tasks/{}/deliver-cancellation",
+            percent_encode_path_segment(&task.task_id)
+        );
+        let work = async {
             let response: Value = self
-                .request_json(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker("1.20"),
-                    Some(&body),
-                )
+                .workflow_task_or_direct_post(&path, "1.20", &body, false)
                 .await?;
             if response["delivered"].as_bool() == Some(false)
                 && match response["reason"].as_str() {
@@ -2199,9 +2200,14 @@ impl Client {
                     delivery: delivery.clone(),
                 },
             ))
-        })
-        .await
-        .map_err(|_| Error::Timeout)?
+        };
+        if managed {
+            work.await
+        } else {
+            tokio::time::timeout(CONTROL_BUDGET, work)
+                .await
+                .map_err(|_| Error::Timeout)?
+        }
     }
 
     /// Reload canonical history with the Server-issued token and exact claim.
@@ -2835,13 +2841,19 @@ impl Worker {
                 .history_refresh_page_token
                 .as_deref()
                 .ok_or_else(|| invalid("cooperative observation is missing its history cursor"))?;
-            let history = tokio::time::timeout(
-                CONTROL_BUDGET,
+            let history = if self.client.has_workflow_task_lease() {
                 self.client
-                    .refresh_tracked_workflow_task_history(&tracked.snapshot, token),
-            )
-            .await
-            .map_err(|_| Error::Timeout)??;
+                    .refresh_tracked_workflow_task_history(&tracked.snapshot, token)
+                    .await?
+            } else {
+                tokio::time::timeout(
+                    CONTROL_BUDGET,
+                    self.client
+                        .refresh_tracked_workflow_task_history(&tracked.snapshot, token),
+                )
+                .await
+                .map_err(|_| Error::Timeout)??
+            };
             CancellationHistory::from_events(&history.events, run_id, Some(observation))?;
             self.apply_cooperative_refresh(
                 task,
