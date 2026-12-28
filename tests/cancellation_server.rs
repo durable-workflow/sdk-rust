@@ -322,6 +322,207 @@ async fn an_activity_runs_on_until_it_looks_at_its_heartbeat() {
     }
 }
 
+struct ScopeCallbackDrop(Count);
+
+impl Drop for ScopeCallbackDrop {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, Ordering::SeqCst);
+    }
+}
+
+fn scoped_drop_worker(
+    client: Client,
+    queue: &str,
+    label: &'static str,
+    grouped: bool,
+    policy: CancellationPolicy,
+    entered: Count,
+    dropped: Count,
+    check_dropped: bool,
+) -> Worker {
+    const NAME: &str = "scoped-dropped-remote";
+    let cleanup_dropped = Arc::clone(&dropped);
+    let mut worker = Worker::new(client, queue)
+        .drop_cancelled_activities(true)
+        .poll_timeout(Duration::from_millis(500));
+    worker.register_workflow(NAME, move |root, _| {
+        let dropped = Arc::clone(&cleanup_dropped);
+        async move {
+            let result = root
+                .cancellation_scope(false, move |scope| async move {
+                    let options = ActivityOptions::new().cancellation_policy(policy);
+                    let pending = if grouped {
+                        scope
+                            .parallel(vec![
+                                ParallelOperation::activity_with_options(
+                                    "blocked",
+                                    options,
+                                    json!([]),
+                                ),
+                                ParallelOperation::group(vec![ParallelOperation::timer(DAY)]),
+                            ])
+                            .await
+                            .map(|_| ())
+                    } else {
+                        scope
+                            .activity_with_options("blocked", options, json!([]))
+                            .await
+                            .map(|_| ())
+                    };
+                    let cancelled = match pending {
+                        Err(Error::CancellationScopeRequested(cancelled)) => cancelled,
+                        Err(error) => return Err(error),
+                        Ok(()) => panic!("{label}: blocked remote callback completed"),
+                    };
+                    if check_dropped && policy == CancellationPolicy::WaitCancellationCompleted {
+                        assert_eq!(
+                            dropped.load(Ordering::SeqCst),
+                            1,
+                            "{label}: cleanup ran before callback drop"
+                        );
+                    }
+                    let _shield = scope.cancellation_shield()?;
+                    let cleanup = if policy == CancellationPolicy::TryCancel {
+                        5
+                    } else {
+                        1
+                    };
+                    scope.sleep(Duration::from_secs(cleanup)).await?;
+                    Ok(cancelled.context.to_value())
+                })
+                .await?;
+            assert!(!root.is_cancellation_requested()?, "{label}");
+            root.sleep(Duration::from_secs(1)).await?;
+            Ok(result)
+        }
+    });
+    worker.register_update(NAME, "stop", |ctx, _| async move {
+        let opened = ctx
+            .history_events()
+            .iter()
+            .find(|event| event.event_type == "CancellationScopeOpened")
+            .expect("CancellationScopeOpened");
+        let scope = opened.payload["scope_id"].as_str().unwrap();
+        ctx.request_scope_cancellation(scope, Some("stop scope"))?;
+        Ok(Value::Null)
+    });
+    worker.register_activity("blocked", move |_, _| {
+        let entered = Arc::clone(&entered);
+        let dropped = Arc::clone(&dropped);
+        async move {
+            let _drop = ScopeCallbackDrop(dropped);
+            entered.fetch_add(1, Ordering::SeqCst);
+            std::future::pending::<durable_workflow::Result<Value>>().await
+        }
+    });
+    worker
+}
+
+/// A cancelled scope drops an activity callback with `drop_cancelled_activities(true)`
+/// while the run itself stays uncancelled: before cleanup for `WaitCancellationCompleted`
+/// (single or grouped), and without user heartbeats for `TryCancel` (sdk-rust#714).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cancelled_scope_drops_a_remote_callback_before_cleanup() {
+    const NAME: &str = "scoped-dropped-remote";
+    for (label, grouped, policy) in [
+        ("try", false, CancellationPolicy::TryCancel),
+        ("wait", false, CancellationPolicy::WaitCancellationCompleted),
+        (
+            "group-wait",
+            true,
+            CancellationPolicy::WaitCancellationCompleted,
+        ),
+    ] {
+        let client = client();
+        let queue = format!("scope-drop-{label}-{}", durable_workflow::Uuid::new_v4());
+        let dropped = Count::default();
+        let entered = Count::default();
+        let worker = scoped_drop_worker(
+            client.clone(),
+            &queue,
+            label,
+            grouped,
+            policy,
+            Arc::clone(&entered),
+            Arc::clone(&dropped),
+            true,
+        );
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running =
+            tokio::spawn(async move { worker.run_until(async { drop(stopped.await) }).await });
+        sleep(Duration::from_secs(1)).await;
+        let handle = client
+            .start_workflow(NAME, &queue, &queue, json!([]))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+        while entered.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "{label}: blocked callback never started"
+            );
+            sleep(Duration::from_millis(50)).await;
+        }
+        handle.update("stop", json!([]), None).await.unwrap();
+        handle
+            .result_selected_run(
+                WorkflowResultOptions::new()
+                    .timeout(Duration::from_secs(30))
+                    .poll_interval(Duration::from_millis(50)),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dropped.load(Ordering::SeqCst), 1, "{label}");
+        let _ = stop.send(());
+        running.await.unwrap().unwrap();
+        let run = handle.describe().await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&queue, &run).await.unwrap();
+        let events = export["history_events"].as_array().unwrap().clone();
+        let stopped_at = first(&events, "ActivityCancellationAcknowledged")
+            .unwrap_or_else(|| panic!("{label}: missing ActivityCancellationAcknowledged"));
+        let delivered_at = first(&events, "CancellationScopeDelivered")
+            .unwrap_or_else(|| panic!("{label}: missing CancellationScopeDelivered"));
+        if policy == CancellationPolicy::WaitCancellationCompleted {
+            assert!(
+                stopped_at < delivered_at,
+                "{label}: stop ack {stopped_at} must precede scope delivery {delivered_at}"
+            );
+        }
+        assert!(
+            first(&events, "WorkflowCompleted").is_some(),
+            "{label}: run must complete"
+        );
+        for unexpected in [
+            "CooperativeCancellationRequested",
+            "CooperativeCancellationDelivered",
+            "WorkflowCancelled",
+            "WorkflowFailed",
+            "ActivityHeartbeatRecorded",
+            "ActivityCompleted",
+        ] {
+            assert!(
+                first(&events, unexpected).is_none(),
+                "{label}: unexpected {unexpected}"
+            );
+        }
+        let replay_worker = scoped_drop_worker(
+            Client::new("http://127.0.0.1:9").unwrap(),
+            "queue",
+            label,
+            grouped,
+            policy,
+            Count::default(),
+            Count::default(),
+            false,
+        );
+        let report = WorkflowEnvironment::from_worker(replay_worker)
+            .replay(&WorkflowHistory::from_export(export).unwrap())
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        assert!(report.completed, "{label}: {report:?}");
+    }
+}
+
 /// What a local activity did stays in the history, and the next step gets the
 /// cancellation. One that stops for the cancellation records nothing.
 #[tokio::test(flavor = "multi_thread")]
