@@ -2128,17 +2128,9 @@ impl Client {
             percent_encode_path_segment(&task.task_id)
         );
         let work = async {
-            let response: Value = if managed {
-                self.workflow_task_post(&path, "1.20", &body).await?
-            } else {
-                self.request_json(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker("1.20"),
-                    Some(&body),
-                )
-                .await?
-            };
+            let response: Value = self
+                .workflow_task_or_direct_post(&path, "1.20", &body, false)
+                .await?;
             if response["delivered"].as_bool() == Some(false)
                 && match response["reason"].as_str() {
                     Some("cancellation_waiting_for_service_operation") => {

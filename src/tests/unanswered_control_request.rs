@@ -72,6 +72,8 @@ impl HangingServer {
                     }
                     let (status, response_body) = if path.ends_with("/cluster/info") {
                         ("200 OK", "{}".to_owned())
+                    } else if path.ends_with("/complete") {
+                        ("200 OK", "{}".to_owned())
                     } else {
                         handler(&path, &body, number)
                             .unwrap_or_else(|| ("404 Not Found", json!({"path": path}).to_string()))
@@ -136,16 +138,87 @@ fn future_lease() -> (String, String) {
     )
 }
 
+fn poll_reply(now: &str, lease_end: &str, mut task: Value) -> (&'static str, String) {
+    task["lease_owner"] = json!("original");
+    task["lease_expires_at"] = json!(lease_end);
+    task["payload_codec"] = json!(DEFAULT_CODEC);
+    (
+        "200 OK",
+        json!({"protocol_version": "1.20", "server_time": now, "task": task}).to_string(),
+    )
+}
+
+fn history_reply(task_id: &str, attempt: u64, events: Vec<Value>) -> (&'static str, String) {
+    (
+        "200 OK",
+        json!({
+            "task_id": task_id,
+            "workflow_task_attempt": attempt,
+            "history_events": events,
+            "next_history_page_token": Value::Null,
+        })
+        .to_string(),
+    )
+}
+
+fn started_event() -> Value {
+    json!({"id": "evt-start", "sequence": 1, "namespace": "tenant", "event_type": "WorkflowStarted", "payload": {}})
+}
+
+fn scope_opened_event(run_id: &str, event_seq: u64, step_seq: u64, scope_id: &str) -> Value {
+    json!({
+        "id": format!("evt-{scope_id}"),
+        "sequence": event_seq,
+        "namespace": "tenant",
+        "event_type": "CancellationScopeOpened",
+        "payload": {
+            "schema": "durable-workflow.cancellation-scope/v1",
+            "workflow_run_id": run_id,
+            "sequence": step_seq,
+            "scope_id": scope_id,
+            "parent_scope_id": "root",
+            "shield_parent": false,
+        },
+    })
+}
+
+fn scope_open_reply(
+    task_id: &str,
+    run_id: &str,
+    step_seq: u64,
+    scope_id: &str,
+) -> (&'static str, String) {
+    (
+        "200 OK",
+        json!({
+            "task_id": task_id,
+            "workflow_run_id": run_id,
+            "lease_owner": "original",
+            "workflow_task_attempt": 1,
+            "sequence": step_seq,
+            "scope_id": scope_id,
+            "parent_scope_id": "root",
+            "shield_parent": false,
+            "opened": true,
+            "duplicate": false,
+            "claim_released": false,
+            "created_task_ids": [],
+            "reason": Value::Null,
+            "history_event_id": format!("evt-{scope_id}"),
+            "history_refresh_page_token": "open-token",
+        })
+        .to_string(),
+    )
+}
+
 fn scope_fixture_handler() -> Handler {
     let raw = include_str!("../../tests/fixtures/committed-scope-delivery.json");
     let all: Value =
         serde_json::from_str(&raw.replace("2026-10-04", "2029-10-04")).expect("scope fixture");
     let mut source = all["unshielded"].clone();
-    if let Some(events) = source["history"].as_array_mut() {
-        for event in events {
-            if event["event_type"] == "CancellationScopeDelivered" {
-                event["payload"]["wait_cancellations"] = json!([]);
-            }
+    for event in source["history"].as_array_mut().unwrap() {
+        if event["event_type"] == "CancellationScopeDelivered" {
+            event["payload"]["wait_cancellations"] = json!([]);
         }
     }
     Arc::new(move |path: &str, body: &str, _number: usize| {
@@ -155,35 +228,24 @@ fn scope_fixture_handler() -> Handler {
             .iter()
             .position(|row| row["event_type"] == "CancellationScopeDeliveryPrepared")
             .unwrap();
-        let prepared = events[prep_pos].clone();
+        let prepared = &events[prep_pos];
         let delivered = events
             .iter()
             .find(|row| row["event_type"] == "CancellationScopeDelivered")
-            .unwrap()
-            .clone();
+            .unwrap();
         if path.ends_with("/poll") {
-            return Some((
-                "200 OK",
+            return Some(poll_reply(
+                &now,
+                &lease_end,
                 json!({
-                    "protocol_version": "1.20",
-                    "server_time": now,
-                    "task": {
-                        "task_id": "task/one",
-                        "run_id": source["task"]["run_id"],
-                        "workflow_id": source["task"]["workflow_id"],
-                        "workflow_type": "scope",
-                        "lease_owner": "original",
-                        "lease_expires_at": lease_end,
-                        "workflow_task_attempt": 4,
-                        "payload_codec": DEFAULT_CODEC,
-                        "history_events": events[..prep_pos].to_vec(),
-                    }
-                })
-                .to_string(),
+                    "task_id": "task/one",
+                    "run_id": source["task"]["run_id"],
+                    "workflow_id": source["task"]["workflow_id"],
+                    "workflow_type": "scope",
+                    "workflow_task_attempt": 4,
+                    "history_events": events[..prep_pos].to_vec(),
+                }),
             ));
-        }
-        if path.ends_with("/complete") {
-            return Some(("200 OK", "{}".into()));
         }
         let delivering =
             path.ends_with("/deliver") || (path.ends_with("/history") && body.contains("deliver-"));
@@ -218,16 +280,7 @@ fn scope_fixture_handler() -> Handler {
             if !delivering {
                 slice.pop();
             }
-            return Some((
-                "200 OK",
-                json!({
-                    "task_id": "task/one",
-                    "workflow_task_attempt": 4,
-                    "history_events": slice,
-                    "next_history_page_token": Value::Null,
-                })
-                .to_string(),
-            ));
+            return Some(history_reply("task/one", 4, slice));
         }
         None
     })
@@ -284,85 +337,27 @@ async fn unanswered_scope_deliver_is_retried_and_runs_cleanup() {
 async fn unanswered_scope_open_is_retried_and_completes_task() {
     let handler: Handler = Arc::new(|path: &str, _body: &str, _number: usize| {
         let (now, lease_end) = future_lease();
-        let started = json!({
-            "id": "evt-start",
-            "sequence": 1,
-            "namespace": "tenant",
-            "event_type": "WorkflowStarted",
-            "payload": {},
-        });
-        let opened = json!({
-            "id": "evt-scope-1",
-            "sequence": 2,
-            "namespace": "tenant",
-            "event_type": "CancellationScopeOpened",
-            "payload": {
-                "schema": "durable-workflow.cancellation-scope/v1",
-                "workflow_run_id": "run-open",
-                "sequence": 1,
-                "scope_id": "scope-one",
-                "parent_scope_id": "root",
-                "shield_parent": false,
-            },
-        });
+        let started = started_event();
+        let opened = scope_opened_event("run-open", 2, 1, "scope-one");
         if path.ends_with("/poll") {
-            return Some((
-                "200 OK",
+            return Some(poll_reply(
+                &now,
+                &lease_end,
                 json!({
-                    "protocol_version": "1.20",
-                    "server_time": now,
-                    "task": {
-                        "task_id": "task-open",
-                        "run_id": "run-open",
-                        "workflow_id": "wf-open",
-                        "workflow_type": "open-scope",
-                        "lease_owner": "original",
-                        "lease_expires_at": lease_end,
-                        "workflow_task_attempt": 1,
-                        "payload_codec": DEFAULT_CODEC,
-                        "history_events": [started],
-                    }
-                })
-                .to_string(),
+                    "task_id": "task-open",
+                    "run_id": "run-open",
+                    "workflow_id": "wf-open",
+                    "workflow_type": "open-scope",
+                    "workflow_task_attempt": 1,
+                    "history_events": [started],
+                }),
             ));
         }
         if path.ends_with("/cancellation-scopes/open") {
-            return Some((
-                "200 OK",
-                json!({
-                    "task_id": "task-open",
-                    "workflow_run_id": "run-open",
-                    "lease_owner": "original",
-                    "workflow_task_attempt": 1,
-                    "sequence": 1,
-                    "scope_id": "scope-one",
-                    "parent_scope_id": "root",
-                    "shield_parent": false,
-                    "opened": true,
-                    "duplicate": false,
-                    "claim_released": false,
-                    "created_task_ids": [],
-                    "reason": Value::Null,
-                    "history_event_id": "evt-scope-1",
-                    "history_refresh_page_token": "open-token",
-                })
-                .to_string(),
-            ));
+            return Some(scope_open_reply("task-open", "run-open", 1, "scope-one"));
         }
         if path.ends_with("/history") {
-            return Some((
-                "200 OK",
-                json!({
-                    "task_id": "task-open",
-                    "workflow_task_attempt": 1,
-                    "history_events": [started, opened],
-                    "next_history_page_token": Value::Null,
-                })
-                .to_string(),
-            ));
-        }
-        if path.ends_with("/complete") {
-            return Some(("200 OK", "{}".into()));
+            return Some(history_reply("task-open", 1, vec![started, opened]));
         }
         None
     });
@@ -441,40 +436,27 @@ async fn unanswered_deliver_cancellation_is_retried_and_runs_cleanup() {
                 "cancellation": context,
             },
         });
-        let started = json!({
-            "id": "evt-start",
-            "sequence": 1,
-            "namespace": "tenant",
-            "event_type": "WorkflowStarted",
-            "payload": {},
-        });
+        let started = started_event();
         if path.ends_with("/poll") {
-            return Some((
-                "200 OK",
+            return Some(poll_reply(
+                &now,
+                &lease_end,
                 json!({
-                    "protocol_version": "1.20",
-                    "server_time": now,
-                    "task": {
-                        "task_id": "task-cancel",
-                        "run_id": "run-cancel",
-                        "workflow_id": "wf-cancel",
-                        "workflow_type": "cancel-run",
-                        "lease_owner": "original",
-                        "lease_expires_at": lease_end,
-                        "workflow_task_attempt": 1,
-                        "payload_codec": DEFAULT_CODEC,
-                        "history_events": [started, request_event],
-                        "cancel_requested": true,
-                        "cancellation_request": {
-                            "request_id": "req-1",
-                            "reason": "stop",
-                            "requested_at": now,
-                            "cleanup_deadline_at": cleanup_deadline,
-                            "history_refresh_page_token": "cancel-token",
-                        },
+                    "task_id": "task-cancel",
+                    "run_id": "run-cancel",
+                    "workflow_id": "wf-cancel",
+                    "workflow_type": "cancel-run",
+                    "workflow_task_attempt": 1,
+                    "history_events": [started, request_event],
+                    "cancel_requested": true,
+                    "cancellation_request": {
+                        "request_id": "req-1",
+                        "reason": "stop",
+                        "requested_at": now,
+                        "cleanup_deadline_at": cleanup_deadline,
+                        "history_refresh_page_token": "cancel-token",
                     },
-                })
-                .to_string(),
+                }),
             ));
         }
         if path.ends_with("/deliver-cancellation") {
@@ -501,19 +483,7 @@ async fn unanswered_deliver_cancellation_is_retried_and_runs_cleanup() {
             if delivered_flag_handler.load(Ordering::SeqCst) {
                 events.push(delivery_event);
             }
-            return Some((
-                "200 OK",
-                json!({
-                    "task_id": "task-cancel",
-                    "workflow_task_attempt": 1,
-                    "history_events": events,
-                    "next_history_page_token": Value::Null,
-                })
-                .to_string(),
-            ));
-        }
-        if path.ends_with("/complete") {
-            return Some(("200 OK", "{}".into()));
+            return Some(history_reply("task-cancel", 1, events));
         }
         None
     });
@@ -552,56 +522,27 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
     let opened_handler = Arc::clone(&opened_flag);
     let handler: Handler = Arc::new(move |path: &str, _body: &str, _number: usize| {
         let (now, lease_end) = future_lease();
-        let started = json!({
-            "id": "evt-start",
-            "sequence": 1,
-            "namespace": "tenant",
-            "event_type": "WorkflowStarted",
-            "payload": {},
-        });
+        let started = started_event();
         let side_effect = json!({
             "id": "evt-se-1",
             "sequence": 2,
             "namespace": "tenant",
             "event_type": "SideEffectRecorded",
-            "payload": {
-                "sequence": 1,
-                "result": fixture_envelope(json!("ok")),
-            },
+            "payload": {"sequence": 1, "result": fixture_envelope(json!("ok"))},
         });
-        let scope_opened = json!({
-            "id": "evt-scope-2",
-            "sequence": 3,
-            "namespace": "tenant",
-            "event_type": "CancellationScopeOpened",
-            "payload": {
-                "schema": "durable-workflow.cancellation-scope/v1",
-                "workflow_run_id": "run-ckpt",
-                "sequence": 2,
-                "scope_id": "scope-two",
-                "parent_scope_id": "root",
-                "shield_parent": false,
-            },
-        });
+        let scope_opened = scope_opened_event("run-ckpt", 3, 2, "scope-two");
         if path.ends_with("/poll") {
-            return Some((
-                "200 OK",
+            return Some(poll_reply(
+                &now,
+                &lease_end,
                 json!({
-                    "protocol_version": "1.20",
-                    "server_time": now,
-                    "task": {
-                        "task_id": "task-ckpt",
-                        "run_id": "run-ckpt",
-                        "workflow_id": "wf-ckpt",
-                        "workflow_type": "ckpt-scope",
-                        "lease_owner": "original",
-                        "lease_expires_at": lease_end,
-                        "workflow_task_attempt": 1,
-                        "payload_codec": DEFAULT_CODEC,
-                        "history_events": [started],
-                    }
-                })
-                .to_string(),
+                    "task_id": "task-ckpt",
+                    "run_id": "run-ckpt",
+                    "workflow_id": "wf-ckpt",
+                    "workflow_type": "ckpt-scope",
+                    "workflow_task_attempt": 1,
+                    "history_events": [started],
+                }),
             ));
         }
         if path.ends_with("/cancellation-scopes/checkpoint") {
@@ -628,27 +569,7 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
         }
         if path.ends_with("/cancellation-scopes/open") {
             opened_handler.store(true, Ordering::SeqCst);
-            return Some((
-                "200 OK",
-                json!({
-                    "task_id": "task-ckpt",
-                    "workflow_run_id": "run-ckpt",
-                    "lease_owner": "original",
-                    "workflow_task_attempt": 1,
-                    "sequence": 2,
-                    "scope_id": "scope-two",
-                    "parent_scope_id": "root",
-                    "shield_parent": false,
-                    "opened": true,
-                    "duplicate": false,
-                    "claim_released": false,
-                    "created_task_ids": [],
-                    "reason": Value::Null,
-                    "history_event_id": "evt-scope-2",
-                    "history_refresh_page_token": "open-token",
-                })
-                .to_string(),
-            ));
+            return Some(scope_open_reply("task-ckpt", "run-ckpt", 2, "scope-two"));
         }
         if path.ends_with("/history") {
             let mut events = vec![started];
@@ -658,19 +579,7 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
             if opened_handler.load(Ordering::SeqCst) {
                 events.push(scope_opened);
             }
-            return Some((
-                "200 OK",
-                json!({
-                    "task_id": "task-ckpt",
-                    "workflow_task_attempt": 1,
-                    "history_events": events,
-                    "next_history_page_token": Value::Null,
-                })
-                .to_string(),
-            ));
-        }
-        if path.ends_with("/complete") {
-            return Some(("200 OK", "{}".into()));
+            return Some(history_reply("task-ckpt", 1, events));
         }
         None
     });

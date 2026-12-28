@@ -920,22 +920,9 @@ impl Client {
         let open_path = format!("{path}/cancellation-scopes/open");
         let history_path = format!("{path}/history");
         let work = async {
-            let receipt = if managed {
-                self.workflow_task_post(&open_path, "1.20", &body).await?
-            } else {
-                let request = || {
-                    self.request_json::<Value, _>(
-                        reqwest::Method::POST,
-                        &open_path,
-                        RequestProtocol::Worker("1.20"),
-                        Some(&body),
-                    )
-                };
-                match request().await {
-                    Err(error) if worker_operation_is_retryable(&error) => request().await?,
-                    result => result?,
-                }
-            };
+            let receipt = self
+                .workflow_task_or_direct_post(&open_path, "1.20", &body, true)
+                .await?;
             let first = CancellationScopeOpenReceipt::acknowledge(&receipt, &expected)?;
             if let Some(claim) = tracked {
                 let history = self
@@ -960,18 +947,9 @@ impl Client {
                 let page_body = json!({"lease_owner":owner,
                     "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
                     "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
-                let page: Value = if managed {
-                    self.workflow_task_post(&history_path, "1.20", &page_body)
-                        .await?
-                } else {
-                    self.request_json(
-                        reqwest::Method::POST,
-                        &history_path,
-                        RequestProtocol::Worker("1.20"),
-                        Some(&page_body),
-                    )
-                    .await?
-                };
+                let page: Value = self
+                    .workflow_task_or_direct_post(&history_path, "1.20", &page_body, false)
+                    .await?;
                 if page["task_id"].as_str() != Some(task.task_id.as_str())
                     || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
                 {

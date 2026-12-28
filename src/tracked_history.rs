@@ -304,18 +304,9 @@ impl Client {
                 "workflow_task_attempt": attempt,
                 "next_history_page_token": cursor,
             });
-            let response: Value = if self.has_workflow_task_lease() {
-                self.workflow_task_post(&path, WORKER_PROTOCOL, &body)
-                    .await?
-            } else {
-                self.request_json(
-                    reqwest::Method::POST,
-                    &path,
-                    RequestProtocol::Worker(WORKER_PROTOCOL),
-                    Some(&body),
-                )
-                .await?
-            };
+            let response: Value = self
+                .workflow_task_or_direct_post(&path, WORKER_PROTOCOL, &body, false)
+                .await?;
             let page = Page::deserialize(&response)
                 .map_err(|_| invalid("invalid workflow turn continuation projection"))?;
             if first_refresh {

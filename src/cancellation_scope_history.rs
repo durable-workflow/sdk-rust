@@ -2048,24 +2048,12 @@ impl Client {
         );
         let history_path = format!("{path}/history");
         let work = async {
-            let mut receipt = if managed {
-                self.workflow_task_post(&boundary_path, "1.20", &body)
-                    .await?
-            } else {
-                let request = || {
-                    self.request_json::<Value, _>(
-                        reqwest::Method::POST,
-                        &boundary_path,
-                        RequestProtocol::Worker("1.20"),
-                        Some(&body),
-                    )
-                };
+            if !managed {
                 budget.remaining()?;
-                match request().await {
-                    Err(error) if worker_operation_is_retryable(&error) => request().await?,
-                    result => result?,
-                }
-            };
+            }
+            let mut receipt = self
+                .workflow_task_or_direct_post(&boundary_path, "1.20", &body, true)
+                .await?;
             if let Some(original) = original.filter(|_| {
                 receipt["reason"].as_str()
                     == Some(cooperative_cancellation::SCOPE_ACTIVITY_STOP_PENDING)
@@ -2124,18 +2112,9 @@ impl Client {
                 let page_body = json!({"lease_owner":owner,
                     "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
                     "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
-                let page: Value = if managed {
-                    self.workflow_task_post(&history_path, "1.20", &page_body)
-                        .await?
-                } else {
-                    self.request_json(
-                        reqwest::Method::POST,
-                        &history_path,
-                        RequestProtocol::Worker("1.20"),
-                        Some(&page_body),
-                    )
-                    .await?
-                };
+                let page: Value = self
+                    .workflow_task_or_direct_post(&history_path, "1.20", &page_body, false)
+                    .await?;
                 if page["task_id"].as_str() != Some(task.task_id.as_str())
                     || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
                 {

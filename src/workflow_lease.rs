@@ -85,6 +85,35 @@ impl Client {
         }
     }
 
+    /// Sends a workflow-task control request: through `workflow_task_post` when
+    /// holding a leased task, or once with a single retryable resend for direct
+    /// `Client` calls under their caller-supplied timeout budget.
+    pub(super) async fn workflow_task_or_direct_post(
+        &self,
+        path: &str,
+        protocol: &'static str,
+        body: &Value,
+        retry_direct_once: bool,
+    ) -> Result<Value> {
+        if self.has_workflow_task_lease() {
+            return self.workflow_task_post(path, protocol, body).await;
+        }
+        let send = || {
+            self.request_json::<Value, _>(
+                reqwest::Method::POST,
+                path,
+                RequestProtocol::Worker(protocol),
+                Some(body),
+            )
+        };
+        match send().await {
+            Err(error) if retry_direct_once && worker_operation_is_retryable(&error) => {
+                send().await
+            }
+            result => result,
+        }
+    }
+
     /// Records commands of a turn before its end. The Server knows a repeated
     /// request by its `checkpoint_id`.
     pub(super) async fn checkpoint_turn(
