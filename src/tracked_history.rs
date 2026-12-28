@@ -1,6 +1,6 @@
 //! A protocol 1.24 claim's pinned events, logical turns, and input applications.
 
-use crate::{path_segment, Client, Error, HistoryEvent, RequestProtocol, Result};
+use crate::{path_segment, Client, Error, HistoryEvent, Result};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
