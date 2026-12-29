@@ -21631,6 +21631,20 @@ impl ChildWorkflowCall {
                     {
                         return Poll::Ready(Err(error));
                     }
+                    if let (Some(mut check), Some(Ok(args))) =
+                        (state.argument_check.take(), &self.args)
+                    {
+                        let compared = check.child(
+                            &state.history_events,
+                            (state.workflow_id.as_deref(), state.run_id.as_deref()),
+                            (&self.workflow_type, sequence),
+                            &normalize_avro_arguments(args.clone()),
+                        );
+                        state.argument_check = Some(check);
+                        if let Err(error) = compared {
+                            return Poll::Ready(Err(error));
+                        }
+                    }
                     if let Err(error) =
                         state.replay_cancellation_at(cursor, CancellationCallKind::Child)
                     {

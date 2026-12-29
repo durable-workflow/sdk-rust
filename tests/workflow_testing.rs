@@ -638,3 +638,84 @@ async fn replay_names_the_steps_whose_arguments_it_cannot_read() {
         ["local activity \"charge\" (step 1)"]
     );
 }
+
+fn spawn_child(amount: durable_workflow::Value) -> WorkflowEnvironment {
+    let mut env = WorkflowEnvironment::new().unwrap();
+    env.register_workflow("parent", move |ctx, _| {
+        let args = json!([{"amount": amount}]);
+        async move {
+            let child = ctx
+                .start_child_workflow(
+                    "child",
+                    durable_workflow::ChildWorkflowOptions::new("default"),
+                    args,
+                )
+                .await?;
+            Ok(child.result)
+        }
+    });
+    env.mock_child_workflow("child", |_| async { Ok(json!("ok")) });
+    env
+}
+
+// durable-workflow/server#2042
+#[tokio::test]
+async fn replay_reports_changed_child_workflow_arguments_unless_accepted() {
+    let mut original = spawn_child(json!(4200));
+    original.run_workflow("parent", ()).await.unwrap();
+    let history = original.last_history().unwrap();
+
+    for same in [json!(4200), json!(4200.0)] {
+        let report = spawn_child(same).replay(history).unwrap();
+        assert!(report.completed);
+        assert!(report.arguments_not_compared.is_empty());
+    }
+
+    let Error::NonDeterministicReplay(failure) =
+        spawn_child(json!(null)).replay(history).unwrap_err()
+    else {
+        panic!("a changed child workflow argument must be reported as a divergence");
+    };
+    assert_eq!(failure.reason, "activity_identity_mismatch");
+    assert_eq!(failure.sequence, Some(1));
+    for text in [
+        "The arguments of child workflow \"child\" (step 1) differ",
+        "\n  [0].amount: 4200 -> null\n",
+        "accept_changed_arguments([\"child\"])",
+    ] {
+        assert!(failure.message.contains(text), "{}", failure.message);
+    }
+
+    let report = spawn_child(json!(null))
+        .accept_changed_arguments(["child"])
+        .replay(history)
+        .unwrap();
+    assert!(report.completed);
+    assert!(report.arguments_not_compared.is_empty());
+
+    assert!(spawn_child(json!(null))
+        .accept_changed_arguments(["other"])
+        .replay(history)
+        .is_err());
+
+    // Histories from older Server versions lack `ChildWorkflowScheduled.payload.arguments`:
+    // replay stays valid and reports the child step in `arguments_not_compared`.
+    let mut export = history.export();
+    for event in export["history_events"].as_array_mut().unwrap() {
+        if event["event_type"] == "ChildWorkflowScheduled"
+            || event["type"] == "ChildWorkflowScheduled"
+        {
+            event["payload"]
+                .as_object_mut()
+                .unwrap()
+                .remove("arguments");
+        }
+    }
+    let older = WorkflowHistory::from_export(export).unwrap();
+    let report = spawn_child(json!(1)).replay(&older).unwrap();
+    assert!(report.completed);
+    assert_eq!(
+        report.arguments_not_compared,
+        ["child workflow \"child\" (step 1)"]
+    );
+}
