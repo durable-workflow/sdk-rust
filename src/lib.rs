@@ -21322,20 +21322,17 @@ impl NextSignalCall {
                 drop(state);
                 self.position = Some(position);
                 if !waited {
-                    match self.signal_at(position) {
+                    let received = self.signal_at(position);
+                    let Ok(mut state) = self.ctx.state.lock() else {
+                        return Poll::Ready(Err(Error::WorkflowStatePoisoned));
+                    };
+                    let declared = match received {
                         Ok(Some(arguments)) => return Poll::Ready(Ok(Some(arguments))),
-                        Ok(None) => {
-                            let declared = self
-                                .ctx
-                                .state
-                                .lock()
-                                .map_err(|_| Error::WorkflowStatePoisoned)
-                                .and_then(|state| state.ensure_signal_declared(&self.signal_name));
-                            if let Err(error) = declared {
-                                return Poll::Ready(Err(error));
-                            }
-                        }
-                        Err(error) => return Poll::Ready(Err(error)),
+                        Ok(None) => state.ensure_signal_declared(&self.signal_name),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = declared {
+                        return state.end_step(error);
                     }
                 }
                 let reads = self.ctx.clone();
@@ -22092,7 +22089,7 @@ impl SignalCall {
         if !self.opened_wait {
             if !self.runtime_reserved_allowed {
                 if let Err(error) = state.ensure_signal_declared(&self.signal_name) {
-                    return Poll::Ready(Err(error));
+                    return state.end_step(error);
                 }
             }
             let mut command = serde_json::Map::from_iter([

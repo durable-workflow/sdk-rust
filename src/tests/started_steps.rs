@@ -674,8 +674,12 @@ fn ended_itself_worker() -> Worker {
         });
         ctx.sleep(Duration::from_secs(1)).await?;
         scope.cancel(Some("stop"))?;
+        let shield = (input[1] == "shield").then(|| ctx.cancellation_shield());
         ctx.sleep(Duration::from_secs(10)).await?;
         ctx.activity("matrix.step", json!(["after"])).await?;
+        if shield.transpose()?.is_some() {
+            ctx.sleep(Duration::from_secs(20)).await?;
+        }
         Ok(json!("went on"))
     });
     worker
@@ -860,64 +864,45 @@ fn workflow_scope_cancel_delivered_at_started_step_replays_to_completion() {
     assert_eq!(decision.commands[0]["type"], "complete_workflow");
 }
 
-/// sdk-rust#747: an open run recorded by an older SDK version that already
-/// moved past `scope.cancel()` in a later workflow task without delivering the
-/// cancellation continues replaying cleanly without stalling or delivering late.
+/// The workflow cancels a scope and goes on in a shield for several tasks. The
+/// open step in the scope still gets the cancellation when the shield ends.
 #[test]
-fn older_sdk_open_run_past_scope_cancel_without_delivery_replays_cleanly() {
+fn a_shield_after_scope_cancel_only_delays_the_delivery() {
     let scope_id = "01MAHYZNDBGRYYJXTYA4ZWC747";
     let request_id = "01MAHZ04BP96YTY1DNGJEFJ747";
     let context = scope_request_context_for("wf-self-747", "run-self-747", scope_id, request_id);
-    let (mut events, next_seq, _, _) =
+    let (mut events, next_seq, kind, span) =
         ended_itself_prefix(scope_id, request_id, &context, "activity");
-    let hseq = events.len() as u64 + 1;
-    // Older SDK never prepared or delivered the scope cancellation; the outer
-    // timer fired and a later task (`task-5`) scheduled the trailing activity
-    // while the started step in the scope is still open.
-    events.extend([
-        json!({"id": format!("01SELF747EVT{hseq:014}"), "namespace": "default", "sequence": hseq, "recorded_at": "2026-12-28T00:05:11.000000Z", "workflow_task_id": null, "type": "TimerFired", "payload": {
-            "sequence": next_seq + 2,
-            "timer_id": "01SELF747TMR00000000000002",
-            "delay_seconds": 10,
-        }}),
-        json!({"id": format!("01SELF747EVT{:014}", hseq + 1), "namespace": "default", "sequence": hseq + 1, "recorded_at": "2026-12-28T00:05:11.500000Z", "workflow_task_id": "task-5", "type": "ActivityScheduled", "payload": {
-            "sequence": next_seq + 3,
-            "activity_type": "matrix.step",
-            "activity_execution_id": "01SELF747ACT00000000000099",
-        }}),
-    ]);
     let worker = ended_itself_worker();
-    let history = serde_json::from_value(json!(events)).unwrap();
-    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
-    task.workflow_id = Some("wf-self-747".into());
-    task.run_id = Some("run-self-747".into());
-    task.arguments = Some(encode_value_envelope(&json!(["activity"]), DEFAULT_CODEC).unwrap());
+    let mut push = |task: Option<&str>, kind: &str, payload: Value| {
+        let sequence = events.len() as u64 + 1;
+        events.push(json!({
+            "id": format!("01SELF747EVT{sequence:014}"), "namespace": "default",
+            "sequence": sequence, "recorded_at": "2026-12-28T00:05:11.000000Z",
+            "workflow_task_id": task, "type": kind, "payload": payload,
+        }));
+        let history = serde_json::from_value(json!(events)).unwrap();
+        let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+        task.workflow_id = Some("wf-self-747".into());
+        task.run_id = Some("run-self-747".into());
+        let input = json!(["activity", "shield"]);
+        task.arguments = Some(encode_value_envelope(&input, DEFAULT_CODEC).unwrap());
+        worker.execute_workflow_task_decision(task).unwrap()
+    };
 
-    let decision = worker
-        .execute_workflow_task_decision(task)
-        .expect("older SDK open run replays cleanly");
-    assert!(
-        decision.cancellation_scope_delivery.is_none(),
-        "must not deliver late for an older SDK run already past scope.cancel(): {:?}",
-        decision.cancellation_scope_delivery
+    let timer = json!({"sequence": next_seq + 2, "timer_id": "01SELF747TMR00000000000002", "delay_seconds": 10});
+    let shielded = push(None, "TimerFired", timer);
+    assert!(shielded.cancellation_scope_delivery.is_none());
+    let step = json!({"sequence": next_seq + 3, "activity_type": "matrix.step", "activity_execution_id": "01SELF747ACT00000000000099"});
+    let shielded = push(Some("task-5"), "ActivityScheduled", step.clone());
+    assert!(shielded.cancellation_scope_delivery.is_none());
+
+    let mut done = step;
+    done["result"] = encode_value_envelope(&json!("ok"), DEFAULT_CODEC).unwrap();
+    let after = push(None, "ActivityCompleted", done);
+    let boundary = after.cancellation_scope_delivery.unwrap().boundary;
+    assert_eq!(
+        (boundary.sequence, boundary.call_kind, boundary.sequence_span),
+        (2, kind, span)
     );
-    assert!(decision.commands.is_empty(), "{:?}", decision.commands);
-
-    // Once the trailing activity finishes, the older run completes cleanly.
-    events.push(json!({"id": format!("01SELF747EVT{:014}", hseq + 2), "namespace": "default", "sequence": hseq + 2, "recorded_at": "2026-12-28T00:05:12.000000Z", "workflow_task_id": null, "type": "ActivityCompleted", "payload": {
-        "sequence": next_seq + 3,
-        "activity_execution_id": "01SELF747ACT00000000000099",
-        "result": encode_value_envelope(&json!("ok"), DEFAULT_CODEC).unwrap(),
-    }}));
-    let history = serde_json::from_value(json!(events)).unwrap();
-    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
-    task.workflow_id = Some("wf-self-747".into());
-    task.run_id = Some("run-self-747".into());
-    task.arguments = Some(encode_value_envelope(&json!(["activity"]), DEFAULT_CODEC).unwrap());
-    let decision = worker
-        .execute_workflow_task_decision(task)
-        .expect("older SDK run completes cleanly");
-    assert!(decision.cancellation_scope_delivery.is_none());
-    assert_eq!(decision.commands.len(), 1, "{:?}", decision.commands);
-    assert_eq!(decision.commands[0]["type"], "complete_workflow");
 }

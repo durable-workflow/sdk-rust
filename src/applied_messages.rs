@@ -307,9 +307,10 @@ impl WorkflowState {
             .find_map(|command| self.messages.steps.get(&command.sequence()).copied())
     }
 
-    /// Fails the task when opening a new wait or read for a signal the worker
-    /// did not declare via `worker.declare_workflow_signals(...)`.
-    pub(super) fn ensure_signal_declared(&self, signal_name: &str) -> Result<()> {
+    /// Fails the task at a new wait or read for a signal that the worker didn't
+    /// declare with `worker.declare_workflow_signals(...)`, also if the
+    /// workflow's code handles the error.
+    pub(super) fn ensure_signal_declared(&mut self, signal_name: &str) -> Result<()> {
         if signal_name == crate::MESSAGE_STREAM_SIGNAL {
             return Ok(());
         }
@@ -319,13 +320,16 @@ impl WorkflowState {
         if declared.iter().any(|name| name == signal_name) {
             return Ok(());
         }
-        Err(Error::UndeclaredSignal {
+        let error = || Error::UndeclaredSignal {
             workflow_type: workflow_type.clone(),
             signal_name: signal_name.to_string(),
-        })
+        };
+        let (fault, error) = (error(), error());
+        self.refuse_step(fault);
+        Err(error)
     }
 
-    fn check_signal_read_declared(&self, kind: MessageKind, name: &str) -> Result<()> {
+    fn check_signal_read_declared(&mut self, kind: MessageKind, name: &str) -> Result<()> {
         if matches!(kind, MessageKind::Signal)
             && !self.evaluating_recorded_wait
             && self.command_cursor >= self.recorded_commands.len()

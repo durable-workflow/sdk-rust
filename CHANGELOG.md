@@ -4,6 +4,15 @@
 
 ### Fixed
 
+- **A workflow that waits for a signal its worker doesn't declare says so**
+  ([.github#986](https://github.com/durable-workflow/.github/issues/986)). Nobody can send such a signal, so the run used
+  to wait for ever without a word. Now the workflow task fails with `Error::UndeclaredSignal`, which names the signal,
+  also if the workflow's code handles the error. The run goes on once a worker declares the signal with
+  `declare_workflow_signals`. A wait that is already open isn't affected.
+- **A replay compares the arguments of a child workflow too**, as it does for an activity. If they differ from the
+  recorded ones, `Worker::changed_arguments` decides what happens.
+- **A run that failed because an activity timed out or a group's activity failed can be redriven from that step.** Before,
+  the failure named no step.
 - **Replaying workflows with many condition waits or `next_signal` calls now scales linearly**
   ([#717](https://github.com/durable-workflow/sdk-rust/issues/717)). `recorded_condition_wait` previously scanned the
   entire history for every recorded condition wait (O(N²)). Condition-wait outcomes are now indexed in a single pass,

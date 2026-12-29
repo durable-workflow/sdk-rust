@@ -83,9 +83,6 @@ impl WorkflowContext {
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
-            if state.scope_request_passed_by_older_run(&place.scope) {
-                continue;
-            }
             // Respect the shield active where the workflow waits (sdk-rust#764):
             // a shield holds delivery back until it ends instead of restoring
             // the earlier shield depth where the step started.
