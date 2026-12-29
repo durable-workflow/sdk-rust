@@ -572,6 +572,10 @@ pub enum Error {
     InvalidParallelGroup(ParallelGroupError),
     #[error(transparent)]
     DurableOperationCancelled(DurableOperationCancelled),
+    /// [`DurableOperationHandle::cancel`] was called for a child workflow, a group
+    /// or a signal.
+    #[error("cancel() can't cancel the {kind} of a selection, only an activity or a timer. To cancel child workflows, start the selection in a cancellation_scope, cancel the scope and await this handle")]
+    SelectionMemberNotCancellable { kind: String },
     /// The run was cancelled without time for cleanup. Only
     /// [`WorkflowContext::throw_if_cancellation_requested`] returns it. Match all
     /// cancellations with [`Error::is_cancellation`].
@@ -19240,6 +19244,13 @@ impl DurableOperationHandle {
     /// Request cancellation without affecting siblings. The future resolves
     /// to unit; only `SelectionOperationCancelled` history proves cancellation
     /// beat a concurrently committed terminal result.
+    ///
+    /// Only an activity and a timer can be cancelled like this. For a child
+    /// workflow, a group or a signal it resolves to
+    /// [`Error::SelectionMemberNotCancellable`], also when the member has ended.
+    /// To cancel child workflows, start the selection in a
+    /// [`cancellation_scope`](WorkflowContext::cancellation_scope), cancel the
+    /// scope and await the member's handle. A condition has no wait left to cancel.
     pub fn cancel(&self) -> CancelDurableOperationCall {
         CancelDurableOperationCall {
             handle: self.clone(),
@@ -20381,6 +20392,15 @@ impl Future for CancelDurableOperationCall {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // The answer mustn't depend on when the member ends.
+        if !matches!(
+            self.handle.kind.as_str(),
+            "activity" | "timer" | "condition"
+        ) {
+            return Poll::Ready(Err(Error::SelectionMemberNotCancellable {
+                kind: self.handle.kind.clone(),
+            }));
+        }
         if let Some(member) = &self.handle.unstarted {
             return Poll::Ready(member.cancel());
         }
@@ -26637,7 +26657,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_nested_later_failure_before_cancel_remains_the_awaited_failure() {
+    fn a_group_that_failed_after_the_race_refuses_cancel_and_keeps_its_failure() {
         let nested_member = SelectionMemberMetadata {
             key: SelectionKey::Name("nested".to_string()),
             index: 0,
@@ -26751,7 +26771,7 @@ mod tests {
         let mut cancel = Box::pin(nested.cancel());
         assert!(matches!(
             cancel.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(()))
+            Poll::Ready(Err(Error::SelectionMemberNotCancellable { .. }))
         ));
         let mut await_nested = Box::pin(nested.await_result());
 

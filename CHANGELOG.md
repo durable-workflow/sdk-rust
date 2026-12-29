@@ -18,6 +18,16 @@ workers. This version needs that Server to clean up after a cancellation scope.
 
 ### Fixed
 
+- **`cancel()` on a child workflow, a group or a signal of a `select()` returns an error.** Before, the Server refused the
+  request, and the run stood still. The new `Error::SelectionMemberNotCancellable` comes also if the member has ended. Only
+  activities and timers can be cancelled like this. To cancel child workflows, start the `select()` in a
+  `cancellation_scope`, cancel the scope and await the member's handle.
+- **A run no longer stands still if it's cancelled while a worker opens a cancellation scope.** The worker had taken the task
+  before the cancellation, and learned of it only in the scope. It started the cleanup without the run's cancellation, and
+  no later replay fitted the history.
+- **A worker that stood still doesn't start a local activity after its lease.** If it was frozen right after it had renewed
+  the lease, another worker may have had the task by then, and the activity ran twice. Now it looks at its clock and asks
+  the Server again.
 - **A cancellation during a local activity no longer loses its result beside an open group.** If the workflow had started
   a group of activities or children and not awaited it, the worker left the group and the result out when it ended the
   task, so history never said that the local activity had run. Now it records both.

@@ -74,6 +74,23 @@ fn serve(run: Value, refuse_opening: bool) -> (String, Arc<Mutex<Vec<String>>>) 
                     }
                     ("200 OK", answer)
                 }
+                "heartbeat" => {
+                    let mut answer = body.clone();
+                    let mut request = events[2]["payload"]["cancellation"].clone();
+                    request["history_refresh_page_token"] = json!("page");
+                    for (key, value) in [
+                        ("task_id", json!(TASK)),
+                        ("renewed", json!(true)),
+                        ("reason", Value::Null),
+                        ("task_status", json!("leased")),
+                        ("run_status", json!("running")),
+                        ("lease_expires_at", json!("2099-01-01T00:00:00Z")),
+                        ("cancellation_request", request),
+                    ] {
+                        answer[key] = value;
+                    }
+                    ("200 OK", answer)
+                }
                 _ => (
                     "409 Conflict",
                     json!({"opened":false, "reason":"cancellation_scope_run_not_active"}),
@@ -113,6 +130,15 @@ async fn replay(
     name: &str,
     refuse_opening: bool,
 ) -> (Result<Option<WorkflowTaskDecision>>, Vec<String>) {
+    replay_claimed(name, refuse_opening, true).await
+}
+
+/// `known`: the task was claimed after the run's cancellation was requested.
+async fn replay_claimed(
+    name: &str,
+    refuse_opening: bool,
+    known: bool,
+) -> (Result<Option<WorkflowTaskDecision>>, Vec<String>) {
     let run = recorded(name);
     let shielded = name == "shielded";
     let (base, seen) = serve(run.clone(), refuse_opening);
@@ -126,7 +152,7 @@ async fn replay(
     let task: WorkflowTask = serde_json::from_value(json!({
         "task_id":TASK, "workflow_id":run["workflow_id"], "run_id":run["run_id"],
         "workflow_type":"late-scope", "lease_owner":worker.worker_id, "workflow_task_attempt":1,
-        "payload_codec":crate::DEFAULT_CODEC, "history_events":run["history"].as_array().unwrap()[..3],
+        "payload_codec":crate::DEFAULT_CODEC, "history_events":run["history"].as_array().unwrap()[..if known { 3 } else { 2 }],
     }))
     .unwrap();
     let mut observation = run["history"][2]["payload"]["cancellation"].clone();
@@ -135,7 +161,8 @@ async fn replay(
         lease: None,
         task,
         times: Default::default(),
-        cancellation_request: Some(CancellationRequest::from_observation(&observation).unwrap()),
+        cancellation_request: known
+            .then(|| CancellationRequest::from_observation(&observation).unwrap()),
         sticky_snapshot: None,
         verified_payloads: Default::default(),
         tracked: None,
@@ -162,6 +189,15 @@ async fn a_shielded_scope_opens_and_its_work_starts() {
 async fn another_scope_opens_and_takes_the_cancellation_at_its_first_wait() {
     let (_, routes) = replay("plain", false).await;
     assert_eq!(routes, ["history", "open", "history", "prepare"]);
+}
+
+#[tokio::test]
+async fn a_request_that_came_after_the_claim_is_known_once_a_scope_shows_it() {
+    let (_, routes) = replay_claimed("plain", false, false).await;
+    assert_eq!(
+        routes,
+        ["open", "history", "heartbeat", "history", "prepare"]
+    );
 }
 
 #[tokio::test]

@@ -2627,6 +2627,24 @@ impl Worker {
         }
 
         for _ in 0..1000 {
+            if observation.is_none() && task.history_events.iter().any(requests_cancellation) {
+                // The run was cancelled after the claim, and a scope that opened
+                // since then has shown it.
+                let renewed = self.client.heartbeat_workflow_task(&task, None).await?;
+                let request = renewed.cancellation_request.ok_or_else(|| {
+                    invalid("workflow heartbeat omitted the request that history records")
+                })?;
+                worker
+                    .refresh_cooperative_history(
+                        &mut task,
+                        &request,
+                        &mut tracked,
+                        registration,
+                        &mut verified_payloads,
+                    )
+                    .await?;
+                observation = Some(request);
+            }
             let turn = worker
                 .execute_workflow_turn(task.clone(), observation.as_ref(), failure_details_limit)
                 .await
@@ -2913,6 +2931,10 @@ impl Worker {
         task.history_size_bytes = None;
         Ok(())
     }
+}
+
+fn requests_cancellation(event: &HistoryEvent) -> bool {
+    event.event_type == REQUEST_EVENT
 }
 
 pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {

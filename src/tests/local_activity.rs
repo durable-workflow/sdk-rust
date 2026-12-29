@@ -46,6 +46,14 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             return Some(("200 OK", json!({"renewed":true}).to_string()));
         }
         let request: Value = serde_json::from_str(body).unwrap();
+        // The lease that `frozen` begins with, so by the worker's clock it's over.
+        let over =
+            path.starts_with("/frozen/") && number == 1 || path.starts_with("/frozen-again/");
+        let expires = if over {
+            LEASE_START
+        } else {
+            "2099-01-01T00:00:00Z"
+        };
         // The cancellation arrives while the first local activity runs.
         let cancellation = (path.starts_with("/cancelled/") && number > 1).then(|| {
             json!({"request_id":"request-one", "requested_at":"2098-12-31T23:59:00Z",
@@ -56,12 +64,14 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             json!({"cancellation_request":cancellation, "task_id":"local-task", "lease_owner":request["lease_owner"],
             "workflow_task_attempt":request["workflow_task_attempt"], "renewed":true,
             "reason":null,"task_status":"leased","run_status":"running",
-            "lease_expires_at":"2099-01-01T00:00:00Z"})
+            "lease_expires_at":expires})
             .to_string(),
         ));
     }
     None
 }
+
+const LEASE_START: &str = "2098-12-31T23:59:00Z";
 
 pub(super) fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
@@ -740,6 +750,33 @@ async fn a_running_local_activity_renews_its_claim_once_a_second() {
     assert_eq!(decision.commands[0]["type"], "record_local_activity");
     // One before it starts, one a second, and one before its outcome counts.
     assert_eq!(heartbeats(&server), 5);
+}
+
+#[tokio::test]
+async fn a_local_activity_starts_only_while_the_lease_lasts_by_the_workers_clock() {
+    // A worker that stood still after the renewal's answer asks once more.
+    for (case, renewals, runs) in [("frozen", 3, 1), ("frozen-again", 2, 0)] {
+        let (server, mut worker, task) = setup(case);
+        worker.client.workflow_lease = workflow_lease::WorkflowLease::read(
+            &json!({"server_time": LEASE_START, "task": {"lease_expires_at": LEASE_START}}),
+        );
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&ran);
+        worker.register_workflow("local.workflow", |ctx, _| async move {
+            ctx.local_activity("count", json!([])).await
+        });
+        worker.register_activity("count", move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!("done")) }
+        });
+        let decision = worker
+            .execute_workflow_with_local_activities(task, None)
+            .await
+            .unwrap();
+        assert_eq!(decision.is_some(), runs == 1, "{case}");
+        assert_eq!(ran.load(Ordering::SeqCst), runs, "{case}");
+        assert_eq!(heartbeats(&server), renewals, "{case}");
+    }
 }
 
 #[tokio::test]

@@ -346,17 +346,25 @@ impl LocalClaim<'_> {
     /// Whether the claim still counts, by the Server's word. Without an answer
     /// it asks again until the lease is over.
     async fn is_active(&self) -> bool {
-        let mut tries = 0;
-        while let Err(error) = self.renew().await {
-            let client = &self.worker.client;
-            if !client
-                .try_workflow_task_again(&error, "heartbeat", &mut tries)
-                .await
-            {
-                return false;
+        let client = &self.worker.client;
+        let (mut tries, mut late) = (0, false);
+        loop {
+            match self.renew().await {
+                Ok(()) if !client.workflow_lease_is_over() => return true,
+                // The worker stood still after the answer, and another one may
+                // have the task by now.
+                Ok(()) if late => return false,
+                Ok(()) => late = true,
+                Err(error) => {
+                    if !client
+                        .try_workflow_task_again(&error, "heartbeat", &mut tries)
+                        .await
+                    {
+                        return false;
+                    }
+                }
             }
         }
-        true
     }
 
     /// Renews the claim while a local activity runs. Without an answer the
