@@ -361,6 +361,7 @@ impl TrackedWorkflowTaskHistory {
         )?;
         if let Some(pending) = self.pending_input {
             let event = &self.events[(pending.history_sequence - 1) as usize];
+            let last_turn = self.turns.len().saturating_sub(1);
             let signal = match event.event_type.as_str() {
                 "SignalReceived" => {
                     Some(signal_id(event).ok_or_else(|| {
@@ -368,6 +369,15 @@ impl TrackedWorkflowTaskHistory {
                     })?)
                 }
                 "TimerFired" | "ActivityCompleted" | "ActivityFailed" | "ActivityTimedOut" => None,
+                _ if accepts_command_outcome_input(
+                    event,
+                    pending.history_sequence,
+                    &self.turns,
+                    last_turn,
+                ) =>
+                {
+                    None
+                }
                 _ => {
                     return Err(invalid(
                         "a pending input must name a resume outcome or receipt",
@@ -477,11 +487,13 @@ fn validate_projection(
     }
     let mut previous_application = 0;
     for input in applications {
-        let turn = input
+        let turn_index = input
             .turn_sequence
             .checked_sub(1)
             .and_then(|index| usize::try_from(index).ok())
-            .and_then(|index| turns.get(index))
+            .ok_or_else(|| invalid("an input names an absent turn"))?;
+        let turn = turns
+            .get(turn_index)
             .ok_or_else(|| invalid("an input names an absent turn"))?;
         if input.history_sequence <= previous_application
             || input.history_sequence > turn.history_end_sequence.unwrap_or(head)
@@ -490,7 +502,10 @@ fn validate_projection(
                 "an input is out of order or beyond its applying turn",
             ));
         }
-        if !is_application_event(&events[(input.history_sequence - 1) as usize]) {
+        let event = &events[(input.history_sequence - 1) as usize];
+        if !is_application_event(event)
+            && !accepts_command_outcome_input(event, input.history_sequence, turns, turn_index)
+        {
             return Err(invalid(
                 "an applied input references a non-application event",
             ));
@@ -513,6 +528,56 @@ pub(super) fn is_application_event(event: &HistoryEvent) -> bool {
             | "UpdateApplied"
             | "UpdateCompleted"
     ) || (event.event_type == "ChildRunCancelled" && wake_group(event).is_some())
+}
+
+pub(super) fn is_command_outcome_event(event: &HistoryEvent) -> bool {
+    matches!(
+        event.event_type.as_str(),
+        "ServiceCallStarted"
+            | "ServiceCallCompleted"
+            | "ServiceCallFailed"
+            | "ServiceCallCancelled"
+            | "ExternalSignalDelivered"
+            | "ExternalSignalFailed"
+    )
+}
+
+fn resolves_command_outcome(event: &HistoryEvent) -> bool {
+    if event.event_type == "ServiceCallStarted" {
+        let mode = event
+            .payload
+            .get("operation_mode")
+            .or_else(|| event.payload["service_call"].get("operation_mode"))
+            .and_then(Value::as_str)
+            .unwrap_or("sync");
+        let wait_for = event
+            .payload
+            .get("wait_for")
+            .or_else(|| event.payload["service_call"].get("wait_for"))
+            .and_then(Value::as_str)
+            .unwrap_or("completed");
+        return !(mode == "sync" && wait_for == "completed");
+    }
+    is_command_outcome_event(event)
+}
+
+/// Native 3.65.0+ (server#1906/#1907) records a service call's or external
+/// signal's outcome as the input of the turn it resumes only when the outcome
+/// lies after the previous turn's start and no later than the applying turn's
+/// start. That is the first turn starting at or after the outcome, matching
+/// turn inference when the input is absent.
+pub(super) fn accepts_command_outcome_input(
+    event: &HistoryEvent,
+    history_sequence: u64,
+    turns: &[WorkflowTaskTurn],
+    turn_index: usize,
+) -> bool {
+    resolves_command_outcome(event)
+        && turn_index >= 1
+        && turn_index < turns.len()
+        && history_sequence > turns[turn_index - 1].history_start_sequence
+        && history_sequence <= turns[turn_index].history_start_sequence
+        && crate::durable_event_sequence(event).is_some_and(|sequence| sequence >= 1)
 }
 
 pub(super) fn signal_id(event: &HistoryEvent) -> Option<&str> {
