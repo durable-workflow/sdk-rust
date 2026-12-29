@@ -850,3 +850,50 @@ async fn a_local_activity_that_stops_for_the_cancellation_records_nothing() {
         assert_eq!((ran, second), (1, 0), "{first}");
     }
 }
+
+#[tokio::test]
+async fn an_outcome_is_kept_beside_a_group_that_is_still_open() {
+    let (_server, mut worker, task) = setup("cancelled");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        let child = || {
+            ParallelOperation::child_workflow("child", ChildWorkflowOptions::new("q"), json!([]))
+        };
+        let _group = ctx.start(ctx.parallel(vec![child(), child()]));
+        ctx.local_activity("ends", json!([])).await
+    });
+    worker.register_activity("ends", |_, _| async { Ok(json!("done")) });
+    let turn = worker
+        .execute_workflow_turn(task, None, None)
+        .await
+        .unwrap();
+    let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
+        panic!("the outcome was dropped");
+    };
+    let kinds: Vec<_> = decision.commands.iter().map(|one| &one["type"]).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start_child_workflow",
+            "start_child_workflow",
+            "record_local_activity"
+        ]
+    );
+}
+
+#[test]
+fn only_a_group_after_the_last_outcome_is_dropped() {
+    let member = json!({"type": "start_child_workflow", "parallel_group_path": []});
+    let outcome = json!({"type": "record_local_activity"});
+    let timer = json!({"type": "start_timer"});
+    let mut commands = vec![member.clone(), outcome, timer, member.clone(), member];
+    crate::local_activity::drop_refused_group(&mut commands);
+    let kinds: Vec<_> = commands.iter().map(|one| &one["type"]).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start_child_workflow",
+            "record_local_activity",
+            "start_timer"
+        ]
+    );
+}

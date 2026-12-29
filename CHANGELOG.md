@@ -18,6 +18,9 @@ workers. This version needs that Server to clean up after a cancellation scope.
 
 ### Fixed
 
+- **A cancellation during a local activity no longer loses its result beside an open group.** If the workflow had started
+  a group of activities or children and not awaited it, the worker left the group and the result out when it ended the
+  task, so history never said that the local activity had run. Now it records both.
 - **`scope.cancel()` stops the open steps of a scope that the workflow no longer waits in**
   ([#747](https://github.com/durable-workflow/sdk-rust/issues/747)). Before, an activity, a timer or a child that was
   started in the scope ran on until the workflow awaited it. One case is left: if another open step of the scope was

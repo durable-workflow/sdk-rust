@@ -385,13 +385,7 @@ impl LocalClaim<'_> {
     fn end_turn(self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
         let mut commands = context.take_commands()?;
         commands.truncate(kept);
-        // The Server takes no member of a group under a cancellation request.
-        if let Some(group) = commands
-            .iter()
-            .position(|command| command.get("parallel_group_path").is_some())
-        {
-            commands.truncate(group);
-        }
+        drop_refused_group(&mut commands);
         if commands.is_empty() {
             let request = self
                 .request
@@ -405,6 +399,21 @@ impl LocalClaim<'_> {
             message_stream_waits,
             ..WorkflowTaskDecision::without_message_streams(commands)
         }))
+    }
+}
+
+/// Under a cancellation request the Server records everything up to the last
+/// outcome of a local activity. It takes no member of a group after that.
+pub(super) fn drop_refused_group(commands: &mut Vec<Value>) {
+    let recorded = commands
+        .iter()
+        .rposition(|command| command["type"] == "record_local_activity")
+        .map_or(0, |last| last + 1);
+    if let Some(group) = commands[recorded..]
+        .iter()
+        .position(|command| command.get("parallel_group_path").is_some())
+    {
+        commands.truncate(recorded + group);
     }
 }
 
