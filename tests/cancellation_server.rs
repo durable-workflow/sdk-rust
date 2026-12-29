@@ -1287,6 +1287,94 @@ async fn a_signal_that_comes_while_a_worker_is_lost_in_the_cleanup_is_seen() {
     assert_eq!(wrong, Vec::<String>::new());
 }
 
+/// Cancels a scope while its step runs, goes on in a shield, and then writes
+/// commands in the task that delivers the scope's cancellation to that step.
+async fn goes_on_after_scope_cancel(
+    ctx: WorkflowContext,
+    input: Value,
+) -> durable_workflow::Result<Value> {
+    let scope = ctx
+        .cancellation_scope(false, |ctx| async move {
+            Ok(ctx.current_cancellation_scope().unwrap())
+        })
+        .await?;
+    let at = scope.context();
+    let open = at.start(at.sleep(DAY));
+    ctx.sleep(Duration::from_secs(1)).await?;
+    scope.cancel(Some("stop"))?;
+    {
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(Duration::from_secs(1)).await?;
+    }
+    if input[0] == "local" {
+        ctx.local_activity("tidy", json!([input[1]])).await?;
+    }
+    let _other = ctx.start(ctx.sleep(Duration::from_secs(1)));
+    if input[1] == "await" {
+        assert!(open.await.is_err());
+    }
+    ctx.activity("release", json!([])).await
+}
+
+/// The Server refused that task again and again (sdk-rust#747). A local
+/// activity that ran in it must not run again after the delivery.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn commands_after_a_scope_cancel_neither_block_the_run_nor_run_twice() {
+    let mut wrong = Vec::new();
+    for case in [
+        ["plain", "wait"],
+        ["plain", "await"],
+        ["local", "wait"],
+        ["local", "await"],
+    ] {
+        let client = client();
+        let queue = format!(
+            "after-{}-{}",
+            case.concat(),
+            durable_workflow::Uuid::new_v4()
+        );
+        let ran = Count::default();
+        let worker = |client: Client| {
+            let ran = ran.clone();
+            let mut worker = Worker::new(client, &queue)
+                .local_activities(true)
+                .poll_timeout(Duration::from_millis(500));
+            worker.register_workflow("after-scope-cancel", goes_on_after_scope_cancel);
+            worker.register_activity("tidy", move |_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async { Ok(Value::Null) }
+            });
+            worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+            worker
+        };
+        let running = worker(client.clone());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running =
+            tokio::spawn(async move { running.run_until(async { drop(stopped.await) }).await });
+        let handle = client
+            .start_workflow("after-scope-cancel", &queue, &queue, json!(case))
+            .await
+            .unwrap();
+        let options = WorkflowResultOptions::new().timeout(Duration::from_secs(30));
+        let ended = handle.result(options).await;
+        stop.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        let run = handle.describe().await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&queue, &run).await.unwrap();
+        let ran = ran.load(Ordering::SeqCst);
+        let offline = worker(Client::new("http://127.0.0.1:9").unwrap());
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap());
+        println!("{case:?}: {ended:?}, tidy ran {ran} times, replay {report:?}");
+        let replays = report.is_ok_and(|report| report.completed);
+        if ended.is_err() || !replays || ran != usize::from(case[0] == "local") {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
 /// See `shielded` in `continued_runs/mod.rs`.
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated Server"]

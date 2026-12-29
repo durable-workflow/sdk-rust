@@ -100,7 +100,10 @@ impl ScopePrefix {
                 decision
                     .cancellation_scope_delivery
                     .as_ref()
-                    .map(|delivery| delivery.boundary.sequence)
+                    .map(|delivery| {
+                        let end = delivery.commands_end;
+                        end.unwrap_or(delivery.boundary.sequence)
+                    })
             })?;
         let opens = decision.cancellation_scope_opening.is_some();
         // The step of a delivery can be in history already. An answer to an

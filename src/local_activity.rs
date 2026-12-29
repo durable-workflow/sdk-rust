@@ -291,6 +291,7 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// How the workflow code ran in a workflow task.
+#[allow(clippy::large_enum_variant)] // One per turn, and it's taken apart at once.
 pub(super) enum WorkflowTurn {
     Decided(WorkflowTaskDecision),
     /// The claim is lost or uncertain. Another claim runs the workflow again.

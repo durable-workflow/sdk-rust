@@ -26,6 +26,8 @@ pub(super) struct ScopeDeliveryIntent {
     pub context: ScopedCancellationContext,
     pub boundary: CancellationDelivery,
     pub command_count: usize,
+    /// The sequence after the commands, if they come after the boundary.
+    pub commands_end: Option<u64>,
 }
 
 #[derive(Debug)]
@@ -558,6 +560,7 @@ impl WorkflowState {
             context: request.context,
             boundary,
             command_count: self.commands.len(),
+            commands_end: None,
         });
         self.matched_recorded_pending = true;
         self.command_cursor = scoped_group_end(
@@ -798,6 +801,7 @@ impl WorkflowState {
             context: request.context.clone(),
             boundary,
             command_count: self.commands.len(),
+            commands_end: None,
         };
         self.scope_delivery.as_mut().unwrap().intent = Some(intent);
         self.matched_recorded_pending = true;
@@ -952,6 +956,7 @@ impl WorkflowState {
             context: request.context,
             boundary,
             command_count: self.commands.len(),
+            commands_end: None,
         });
         self.matched_recorded_pending = true;
         Ok(true)
@@ -1050,6 +1055,7 @@ impl WorkflowState {
                         context: request.context,
                         boundary,
                         command_count: self.commands.len(),
+                        commands_end: None,
                     });
                     self.matched_recorded_pending = true;
                     return Ok(true);

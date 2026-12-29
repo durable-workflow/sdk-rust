@@ -83,6 +83,7 @@ impl WorkflowContext {
                 .local_activity_requests
                 .retain(|request| request.command_index < sent);
         }
+        state.drop_commands_after_delivery();
         if !state.local_activity_requests.is_empty() {
             return Ok(());
         }
@@ -105,6 +106,7 @@ impl WorkflowContext {
                 place.span,
             )?;
         }
+        state.drop_commands_after_delivery();
         Ok(())
     }
 }
@@ -158,6 +160,39 @@ impl WorkflowState {
     fn scope_delivers(&self) -> bool {
         let delivery = self.scope_delivery.as_ref();
         delivery.is_some_and(|replay| replay.intent.is_some())
+    }
+
+    /// History can have the step that takes a scope's cancellation. Then what
+    /// this task has written comes after the delivery, and the workflow writes
+    /// it again after it (sdk-rust#747). Only a local activity that ran must not
+    /// run again, so the commands up to it go out before the delivery.
+    fn drop_commands_after_delivery(&mut self) {
+        let replay = self.scope_delivery.as_ref();
+        let Some(intent) = replay.and_then(|replay| replay.intent.as_ref()) else {
+            return;
+        };
+        let at = Some(intent.boundary.sequence);
+        let mut events = self.history_events.iter();
+        if !events.any(|event| event.payload["sequence"].as_u64() == at) {
+            return;
+        }
+        let waits = |index| {
+            let mut requests = self.local_activity_requests.iter();
+            requests.any(|request| request.command_index == index)
+        };
+        let ran = (0..self.commands.len()).rfind(|&index| {
+            self.commands[index]["type"] == "record_local_activity" && !waits(index)
+        });
+        let kept = ran.map_or(0, |index| index + 1);
+        self.commands.truncate(kept);
+        self.local_activity_requests
+            .retain(|request| request.command_index < kept);
+        let next = self.next_sequence();
+        let replay = self.scope_delivery.as_mut();
+        if let Some(intent) = replay.and_then(|replay| replay.intent.as_mut()) {
+            intent.command_count = kept;
+            intent.commands_end = next;
+        }
     }
 
     /// How many commands go out if a step took a cancellation when it started.

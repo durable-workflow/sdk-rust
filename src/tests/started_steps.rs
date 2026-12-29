@@ -687,8 +687,13 @@ fn ended_itself_worker() -> Worker {
         });
         ctx.sleep(Duration::from_secs(1)).await?;
         scope.cancel(Some("stop"))?;
-        let shield = (input[1] == "shield").then(|| ctx.cancellation_shield());
+        let shield = (input[1] != Value::Null).then(|| ctx.cancellation_shield());
         ctx.sleep(Duration::from_secs(10)).await?;
+        if input[1] == "await" {
+            drop(shield);
+            let _other = ctx.start(ctx.sleep(Duration::from_secs(20)));
+            return _started.unwrap().await;
+        }
         ctx.activity("matrix.step", json!(["after"])).await?;
         if shield.transpose()?.is_some() {
             ctx.sleep(Duration::from_secs(20)).await?;
@@ -877,6 +882,40 @@ fn workflow_scope_cancel_delivered_at_started_step_replays_to_completion() {
     assert_eq!(decision.commands[0]["type"], "complete_workflow");
 }
 
+/// The workflow starts another step, then awaits the open step of a cancelled
+/// scope. The other step starts only after the delivery.
+#[test]
+fn a_step_started_before_an_await_waits_for_the_delivery() {
+    let scope_id = "01MAHYZNDBGRYYJXTYA4ZWC747";
+    let request_id = "01MAHZ04BP96YTY1DNGJEFJ747";
+    let context = scope_request_context_for("wf-self-747", "run-self-747", scope_id, request_id);
+    let (mut events, next_seq, kind, span) =
+        ended_itself_prefix(scope_id, request_id, &context, "activity");
+    let sequence = events.len() as u64 + 1;
+    events.push(json!({
+        "id": format!("01SELF747EVT{sequence:014}"), "namespace": "default",
+        "sequence": sequence, "recorded_at": "2026-12-28T00:05:11.000000Z",
+        "workflow_task_id": null, "type": "TimerFired",
+        "payload": {"sequence": next_seq + 2, "timer_id": "01SELF747TMR00000000000002", "delay_seconds": 10},
+    }));
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    let input = json!(["activity", "await"]);
+    task.arguments = Some(encode_value_envelope(&input, DEFAULT_CODEC).unwrap());
+    let worker = ended_itself_worker();
+    let decision = worker.execute_workflow_task_decision(task).unwrap();
+    assert!(decision.commands.is_empty(), "{:?}", decision.commands);
+    let intent = decision.cancellation_scope_delivery.unwrap();
+    assert_eq!(intent.commands_end, Some(next_seq + 3));
+    let at = intent.boundary;
+    assert_eq!(
+        (at.sequence, at.call_kind, at.sequence_span),
+        (2, kind, span)
+    );
+}
+
 /// The workflow cancels a scope and goes on in a shield for several tasks. The
 /// open step in the scope still gets the cancellation when the shield ends.
 #[test]
@@ -913,6 +952,8 @@ fn a_shield_after_scope_cancel_only_delays_the_delivery() {
     let mut done = step;
     done["result"] = encode_value_envelope(&json!("ok"), DEFAULT_CODEC).unwrap();
     let after = push(None, "ActivityCompleted", done);
+    // The workflow starts its next timer only after the delivery.
+    assert!(after.commands.is_empty(), "{:?}", after.commands);
     let boundary = after.cancellation_scope_delivery.unwrap().boundary;
     assert_eq!(
         (
