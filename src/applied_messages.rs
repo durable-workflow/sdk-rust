@@ -307,6 +307,35 @@ impl WorkflowState {
             .find_map(|command| self.messages.steps.get(&command.sequence()).copied())
     }
 
+    /// Fails the task when opening a new wait or read for a signal the worker
+    /// did not declare via `worker.declare_workflow_signals(...)`.
+    pub(super) fn ensure_signal_declared(&self, signal_name: &str) -> Result<()> {
+        if signal_name == crate::MESSAGE_STREAM_SIGNAL {
+            return Ok(());
+        }
+        let Some((workflow_type, declared)) = &self.declared_signals else {
+            return Ok(());
+        };
+        if declared.iter().any(|name| name == signal_name) {
+            return Ok(());
+        }
+        Err(Error::UndeclaredSignal {
+            workflow_type: workflow_type.clone(),
+            signal_name: signal_name.to_string(),
+        })
+    }
+
+    fn check_signal_read_declared(&self, kind: MessageKind, name: &str) -> Result<()> {
+        if matches!(kind, MessageKind::Signal)
+            && !self.evaluating_recorded_wait
+            && self.command_cursor >= self.recorded_commands.len()
+            && !self.messages.by_name.contains_key(name)
+        {
+            self.ensure_signal_declared(name)?;
+        }
+        Ok(())
+    }
+
     /// The arguments of the visible signals or updates of this name. Each one is
     /// decoded once in a replay. `None` stands for an update that was refused.
     pub(super) fn visible_arguments(
@@ -314,6 +343,7 @@ impl WorkflowState {
         kind: MessageKind,
         name: &str,
     ) -> Result<&[Option<SignalArguments>]> {
+        self.check_signal_read_declared(kind, name)?;
         let next = self.next_step().filter(|_| !self.messages.live);
         let messages = &mut self.messages;
         let (list, names) = match kind {
@@ -352,6 +382,7 @@ impl WorkflowState {
 
     /// How many signals or non-refused updates of this name are visible here.
     pub(super) fn visible_count(&mut self, kind: MessageKind, name: &str) -> Result<usize> {
+        self.check_signal_read_declared(kind, name)?;
         let next = self.next_step().filter(|_| !self.messages.live);
         let (list, names) = match kind {
             MessageKind::Signal => (&self.messages.signals, &self.messages.by_name),
