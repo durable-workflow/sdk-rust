@@ -46,9 +46,17 @@ impl WorkflowLease {
 }
 
 impl Client {
-    /// Records commands of a turn before its end. The Server knows a repeated
-    /// request by its `checkpoint_id`.
-    pub(super) async fn checkpoint_turn(
+    /// Whether this client is executing a leased workflow task (either inside
+    /// a managed worker loop or a single-poll claim with a task lease).
+    pub(super) fn has_workflow_task_lease(&self) -> bool {
+        self.worker_storage_admission.is_some() || self.workflow_lease.is_some()
+    }
+
+    /// Sends an idempotent workflow-task control request (`checkpoint`,
+    /// `cancellation-scopes/{open,prepare,deliver}`, `deliver-cancellation`, or
+    /// `history`). Each attempt is bounded by `REQUEST_BUDGET` so a connection
+    /// that never answers is dropped and retried while the task lease lasts.
+    pub(super) async fn workflow_task_post(
         &self,
         path: &str,
         protocol: &'static str,
@@ -64,13 +72,57 @@ impl Client {
                 Ok(receipt) => return Ok(receipt),
                 Err(error) => error,
             };
-            let again = std::mem::take(&mut once) && worker_operation_is_retryable(&error)
+            if cooperative_cancellation::scope_child_completion_pending(&error) {
+                return Err(error);
+            }
+            let again = std::mem::take(&mut once)
+                && (matches!(error, Error::Timeout) || worker_operation_is_retryable(&error))
                 || self.try_workflow_task_again(&error, path, &mut tries).await;
             if !again {
                 return Err(after_report_resends(error, first));
             }
             first.get_or_insert(error);
         }
+    }
+
+    /// Sends a workflow-task control request: through `workflow_task_post` when
+    /// holding a leased task, or once with a single retryable resend for direct
+    /// `Client` calls under their caller-supplied timeout budget.
+    pub(super) async fn workflow_task_or_direct_post(
+        &self,
+        path: &str,
+        protocol: &'static str,
+        body: &Value,
+        retry_direct_once: bool,
+    ) -> Result<Value> {
+        if self.has_workflow_task_lease() {
+            return self.workflow_task_post(path, protocol, body).await;
+        }
+        let send = || {
+            self.request_json::<Value, _>(
+                reqwest::Method::POST,
+                path,
+                RequestProtocol::Worker(protocol),
+                Some(body),
+            )
+        };
+        match send().await {
+            Err(error) if retry_direct_once && worker_operation_is_retryable(&error) => {
+                send().await
+            }
+            result => result,
+        }
+    }
+
+    /// Records commands of a turn before its end. The Server knows a repeated
+    /// request by its `checkpoint_id`.
+    pub(super) async fn checkpoint_turn(
+        &self,
+        path: &str,
+        protocol: &'static str,
+        body: &Value,
+    ) -> Result<Value> {
+        self.workflow_task_post(path, protocol, body).await
     }
 
     /// When the lease of this client's workflow task ends, if it still runs.

@@ -1,0 +1,221 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "scope-cancel-started-step-outside-scope-older-run",
+  "description": "Regression fixture for sdk-rust#747: an open run recorded by an older SDK version that moved past workflow-authored scope.cancel() in a later workflow task without delivering to a started step replays cleanly to completion without stalling.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.scope-cancel-started-step-outside-scope",
+    "task_queue": "rust-workers",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "id": "01SELF747EVT00000000000001",
+      "namespace": "default",
+      "sequence": 1,
+      "recorded_at": "2026-12-28T00:05:00.000000Z",
+      "workflow_task_id": null,
+      "type": "WorkflowStarted",
+      "payload": {
+        "workflow_instance_id": "regression-corpus-scope-cancel-started-step-outside-scope-older-run",
+        "workflow_run_id": "regression-corpus-run",
+        "workflow_type": "corpus.scope-cancel-started-step-outside-scope"
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000002",
+      "namespace": "default",
+      "sequence": 2,
+      "recorded_at": "2026-12-28T00:05:00.100000Z",
+      "workflow_task_id": "task-1",
+      "type": "CancellationScopeOpened",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC747",
+        "parent_scope_id": "root",
+        "shield_parent": false,
+        "sequence": 1
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000003",
+      "namespace": "default",
+      "sequence": 3,
+      "recorded_at": "2026-12-28T00:05:00.200000Z",
+      "workflow_task_id": "task-2",
+      "type": "ActivityScheduled",
+      "payload": {
+        "sequence": 2,
+        "cancellation_scope_id": "01MAHYZNDBGRYYJXTYA4ZWC747",
+        "activity_type": "matrix.refund",
+        "activity_execution_id": "01SELF747ACT00000000000001",
+        "cancellation_policy": "try_cancel",
+        "activity": {
+          "id": "01SELF747ACT00000000000001",
+          "cancellation_scope_id": "01MAHYZNDBGRYYJXTYA4ZWC747",
+          "cancellation_policy": "try_cancel"
+        }
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000004",
+      "namespace": "default",
+      "sequence": 4,
+      "recorded_at": "2026-12-28T00:05:00.200000Z",
+      "workflow_task_id": "task-2",
+      "type": "TimerScheduled",
+      "payload": {
+        "sequence": 3,
+        "timer_id": "01SELF747TMR00000000000001",
+        "delay_seconds": 1,
+        "fire_at": "2026-12-28T00:05:01.200000Z"
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000005",
+      "namespace": "default",
+      "sequence": 5,
+      "recorded_at": "2026-12-28T00:05:01.200000Z",
+      "workflow_task_id": null,
+      "type": "TimerFired",
+      "payload": {
+        "sequence": 3,
+        "timer_id": "01SELF747TMR00000000000001",
+        "delay_seconds": 1
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000006",
+      "namespace": "default",
+      "sequence": 6,
+      "recorded_at": "2026-12-28T00:05:01.300000Z",
+      "workflow_task_id": "task-3",
+      "type": "CancellationScopeRequested",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope-request/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC747",
+        "parent_scope_id": null,
+        "request_id": "01MAHZ04BP96YTY1DNGJEFJ747",
+        "cancellation": {
+          "schema": "durable-workflow.scoped-cancellation-context/v1",
+          "lineage": [
+            {
+              "workflow_instance_id": "regression-corpus-scope-cancel-started-step-outside-scope-older-run",
+              "workflow_run_id": "regression-corpus-run",
+              "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC747",
+              "request_id": "01MAHZ04BP96YTY1DNGJEFJ747",
+              "cleanup_deadline_at": "2026-12-28T00:05:31.000000Z"
+            }
+          ],
+          "root_context": {
+            "schema": "durable-workflow.cancellation-context/v1",
+            "request_id": "01MAHZ04BP96YTY1DNGJEFJ747",
+            "root_request_id": "01MAHZ04BP96YTY1DNGJEFJ747",
+            "parent_request_id": null,
+            "root_workflow_instance_id": "regression-corpus-scope-cancel-started-step-outside-scope-older-run",
+            "root_workflow_run_id": "regression-corpus-run",
+            "source": "workflow",
+            "reason": "stop",
+            "requested_at": "2026-12-28T00:05:01.000000Z",
+            "cleanup_deadline_at": "2026-12-28T00:05:31.000000Z",
+            "requester": {
+              "type": "workflow",
+              "id": "regression-corpus-scope-cancel-started-step-outside-scope-older-run",
+              "label": "Workflow"
+            },
+            "lineage": [
+              {
+                "request_id": "01MAHZ04BP96YTY1DNGJEFJ747",
+                "workflow_instance_id": "regression-corpus-scope-cancel-started-step-outside-scope-older-run",
+                "workflow_run_id": "regression-corpus-run"
+              }
+            ]
+          }
+        }
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000007",
+      "namespace": "default",
+      "sequence": 7,
+      "recorded_at": "2026-12-28T00:05:01.300000Z",
+      "workflow_task_id": "task-3",
+      "type": "ScopeCancellationRequested",
+      "payload": {
+        "schema": "durable-workflow.scope-cancellation-request/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "scope_id": "01MAHYZNDBGRYYJXTYA4ZWC747",
+        "request_id": "01MAHZ04BP96YTY1DNGJEFJ747",
+        "sequence": 4,
+        "request_outcome": "accepted"
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000008",
+      "namespace": "default",
+      "sequence": 8,
+      "recorded_at": "2026-12-28T00:05:01.300000Z",
+      "workflow_task_id": "task-3",
+      "type": "TimerScheduled",
+      "payload": {
+        "sequence": 5,
+        "timer_id": "01SELF747TMR00000000000002",
+        "delay_seconds": 10,
+        "fire_at": "2026-12-28T00:05:11.300000Z"
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000009",
+      "namespace": "default",
+      "sequence": 9,
+      "recorded_at": "2026-12-28T00:05:11.300000Z",
+      "workflow_task_id": null,
+      "type": "TimerFired",
+      "payload": {
+        "sequence": 5,
+        "timer_id": "01SELF747TMR00000000000002",
+        "delay_seconds": 10
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000010",
+      "namespace": "default",
+      "sequence": 10,
+      "recorded_at": "2026-12-28T00:05:11.400000Z",
+      "workflow_task_id": "task-5",
+      "type": "ActivityScheduled",
+      "payload": {
+        "sequence": 6,
+        "activity_type": "matrix.step",
+        "activity_execution_id": "01SELF747ACT00000000000099"
+      }
+    },
+    {
+      "id": "01SELF747EVT00000000000011",
+      "namespace": "default",
+      "sequence": 11,
+      "recorded_at": "2026-12-28T00:05:11.600000Z",
+      "workflow_task_id": null,
+      "type": "ActivityCompleted",
+      "payload": {
+        "sequence": 6,
+        "activity_execution_id": "01SELF747ACT00000000000099",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoEb2s="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": "went on"
+  }
+}

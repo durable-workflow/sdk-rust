@@ -50,6 +50,8 @@ struct MessagesOfOneName {
     unread: usize,
     /// The arguments of the first messages, as far as the workflow read them.
     decoded: Vec<Option<SignalArguments>>,
+    /// Positions in `decoded` whose entry is `Some(_)` (non-refused updates).
+    valid: Vec<usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -192,8 +194,9 @@ impl Messages {
 #[derive(Default)]
 struct LeftWaits {
     cancelled: HashSet<u64>,
-    /// The event that decided each race, by the race's first step.
-    decided: HashMap<u64, usize>,
+    /// The event that decided each race and its winning member's step range, by
+    /// the race's first step.
+    decided: HashMap<u64, (usize, Option<(u64, u64)>)>,
 }
 
 impl LeftWaits {
@@ -206,7 +209,11 @@ impl LeftWaits {
                 }
                 "SelectionResolved" => {
                     if let Some(race) = event.payload["selection_group_base_sequence"].as_u64() {
-                        left.decided.entry(race).or_insert(index);
+                        let winner = event.payload["member_base_sequence"].as_u64().map(|base| {
+                            let size = event.payload["member_size"].as_u64().unwrap_or(1);
+                            (base, base.saturating_add(size))
+                        });
+                        left.decided.entry(race).or_insert((index, winner));
                     }
                 }
                 _ => {}
@@ -222,7 +229,12 @@ impl LeftWaits {
         steps.any(|step| self.cancelled.contains(&step))
             || race
                 .and_then(|race| self.decided.get(&race))
-                .is_some_and(|decided| *decided < index)
+                .is_some_and(|(decided, winner)| {
+                    *decided < index
+                        || field("sequence").is_some_and(|sequence| {
+                            winner.is_some_and(|(start, end)| sequence < start || sequence >= end)
+                        })
+                })
     }
 }
 
@@ -295,6 +307,39 @@ impl WorkflowState {
             .find_map(|command| self.messages.steps.get(&command.sequence()).copied())
     }
 
+    /// Fails the task at a new wait or read for a signal that the worker didn't
+    /// declare with `worker.declare_workflow_signals(...)`, also if the
+    /// workflow's code handles the error.
+    pub(super) fn ensure_signal_declared(&mut self, signal_name: &str) -> Result<()> {
+        if signal_name == crate::MESSAGE_STREAM_SIGNAL {
+            return Ok(());
+        }
+        let Some((workflow_type, declared)) = &self.declared_signals else {
+            return Ok(());
+        };
+        if declared.iter().any(|name| name == signal_name) {
+            return Ok(());
+        }
+        let error = || Error::UndeclaredSignal {
+            workflow_type: workflow_type.clone(),
+            signal_name: signal_name.to_string(),
+        };
+        let (fault, error) = (error(), error());
+        self.refuse_step(fault);
+        Err(error)
+    }
+
+    fn check_signal_read_declared(&mut self, kind: MessageKind, name: &str) -> Result<()> {
+        if matches!(kind, MessageKind::Signal)
+            && !self.evaluating_recorded_wait
+            && self.command_cursor >= self.recorded_commands.len()
+            && !self.messages.by_name.contains_key(name)
+        {
+            self.ensure_signal_declared(name)?;
+        }
+        Ok(())
+    }
+
     /// The arguments of the visible signals or updates of this name. Each one is
     /// decoded once in a replay. `None` stands for an update that was refused.
     pub(super) fn visible_arguments(
@@ -302,6 +347,7 @@ impl WorkflowState {
         kind: MessageKind,
         name: &str,
     ) -> Result<&[Option<SignalArguments>]> {
+        self.check_signal_read_declared(kind, name)?;
         let next = self.next_step().filter(|_| !self.messages.live);
         let messages = &mut self.messages;
         let (list, names) = match kind {
@@ -329,9 +375,57 @@ impl WorkflowState {
                     &messages.settled_updates,
                 ),
             };
-            named.decoded.push(arguments?);
+            let arguments = arguments?;
+            if arguments.is_some() {
+                named.valid.push(named.decoded.len());
+            }
+            named.decoded.push(arguments);
         }
         Ok(&named.decoded[..visible])
+    }
+
+    /// How many signals or non-refused updates of this name are visible here.
+    pub(super) fn visible_count(&mut self, kind: MessageKind, name: &str) -> Result<usize> {
+        self.check_signal_read_declared(kind, name)?;
+        let next = self.next_step().filter(|_| !self.messages.live);
+        let (list, names) = match kind {
+            MessageKind::Signal => (&self.messages.signals, &self.messages.by_name),
+            MessageKind::Update => (&self.messages.updates, &self.messages.updates_by_name),
+        };
+        let Some(named) = names.get(name) else {
+            return Ok(0);
+        };
+        let visible = named
+            .all
+            .partition_point(|position| next.is_none_or(|next| list[*position].applied < next));
+        if matches!(kind, MessageKind::Signal) {
+            return Ok(visible);
+        }
+        let _ = self.visible_arguments(kind, name)?;
+        let named = &self.messages.updates_by_name[name];
+        Ok(named.valid.partition_point(|&index| index < visible))
+    }
+
+    /// The `index`-th visible signal or non-refused update of this name.
+    pub(super) fn visible_argument_at(
+        &mut self,
+        kind: MessageKind,
+        name: &str,
+        index: usize,
+    ) -> Result<Option<SignalArguments>> {
+        let visible = self.visible_arguments(kind, name)?.len();
+        let names = match kind {
+            MessageKind::Signal => &self.messages.by_name,
+            MessageKind::Update => &self.messages.updates_by_name,
+        };
+        let Some(named) = names.get(name) else {
+            return Ok(None);
+        };
+        let position = match kind {
+            MessageKind::Signal => (index < visible).then_some(index),
+            MessageKind::Update => named.valid.get(index).copied().filter(|&pos| pos < visible),
+        };
+        Ok(position.and_then(|pos| named.decoded[pos].clone()))
     }
 
     /// Whether the wait that took this signal still counted for the workflow.

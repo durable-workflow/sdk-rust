@@ -689,6 +689,14 @@ pub enum Error {
     /// not handle.
     #[error("update validation unavailable: {0}")]
     UpdateValidationUnavailable(String),
+    /// Workflow code waited for or read a signal that its worker did not declare.
+    #[error(
+        "signal {signal_name:?} is not declared for workflow {workflow_type:?}; declare it with worker.declare_workflow_signals({workflow_type:?}, &[...])"
+    )]
+    UndeclaredSignal {
+        workflow_type: String,
+        signal_name: String,
+    },
     #[error("{primary}; worker deregistration also failed: {deregistration}")]
     WorkerShutdown {
         primary: Box<Error>,
@@ -10332,6 +10340,7 @@ pub struct Worker {
     activities: HashMap<String, ActivityHandler>,
     queries: HashMap<String, HashMap<String, RegisteredQuery>>,
     signals: HashMap<String, Vec<String>>,
+    enforce_declared_signals: bool,
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
     requested_parallel_policies: parallel_policy::Policies,
@@ -10393,6 +10402,7 @@ impl Worker {
             activities: HashMap::new(),
             queries: HashMap::new(),
             signals: HashMap::new(),
+            enforce_declared_signals: true,
             updates: HashMap::new(),
             update_validators: HashMap::new(),
             requested_parallel_policies: parallel_policy::Policies::default(),
@@ -13962,6 +13972,15 @@ impl Worker {
         workflow_state
             .staged_patch_ids
             .clone_from(&self.staged_patch_ids);
+        if self.enforce_declared_signals {
+            workflow_state.declared_signals = Some((
+                task.workflow_type.clone(),
+                self.signals
+                    .get(&task.workflow_type)
+                    .cloned()
+                    .unwrap_or_default(),
+            ));
+        }
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -15337,13 +15356,16 @@ impl WorkflowContext {
     /// Start several steps and return the first one that ends.
     ///
     /// The others keep running. Await or cancel them through
-    /// [`SelectionResult::handles`].
+    /// [`SelectionResult::handles`]. A losing signal handle takes no more
+    /// signals: awaiting it returns [`Error::DurableOperationCancelled`], and
+    /// the next [`wait_signal`](WorkflowContext::wait_signal) for that name
+    /// returns any signal that arrives.
     ///
     /// If a member is already decided when the selection begins, because its
     /// signal has arrived or its condition holds, it wins at once, the first one
     /// in the list, and the selection starts nothing. Awaiting the handle of
-    /// another member then starts it, and cancelling it does nothing. If a step
-    /// has to run in any case, call it after the selection.
+    /// another non-signal member then starts it, and cancelling it does nothing.
+    /// If a step has to run in any case, call it after the selection.
     pub fn select(&self, operations: Vec<ParallelOperation>) -> SelectCall {
         let operations = operations
             .into_iter()
@@ -15501,6 +15523,32 @@ impl WorkflowContext {
         arguments.bind(self)
     }
 
+    /// How many signals with this name arrived before the workflow's next
+    /// recorded step. Matches [`signals`](Self::signals)`.len()` without
+    /// cloning or converting all prior signal payloads.
+    pub fn signal_count(&self, signal_name: &str) -> Result<usize> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        state.visible_count(applied_messages::MessageKind::Signal, signal_name)
+    }
+
+    /// The `index`-th signal with this name that arrived before the workflow's
+    /// next recorded step, or `None` if fewer than `index + 1` have arrived.
+    pub fn signal_at(&self, signal_name: &str, index: usize) -> Result<Option<Vec<Value>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let Some(signal) =
+            state.visible_argument_at(applied_messages::MessageKind::Signal, signal_name, index)?
+        else {
+            return Ok(None);
+        };
+        arguments_into_json(signal.values).map(Some)
+    }
+
     /// The arguments of every signal with this name that arrived before the
     /// workflow's next recorded step, in order. A replay returns the same.
     ///
@@ -15548,19 +15596,15 @@ impl WorkflowContext {
         Ok(visible.iter().flatten().cloned().collect())
     }
 
-    /// The visible signal at this position, and how many there are.
-    fn visible_signal(
-        &self,
-        name: &str,
-        position: usize,
-    ) -> Result<(Option<Vec<AvroValue>>, usize)> {
+    /// The visible signal at this position.
+    fn visible_signal_at(&self, name: &str, position: usize) -> Result<Option<Vec<AvroValue>>> {
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let signals = state.visible_arguments(applied_messages::MessageKind::Signal, name)?;
-        let signal = signals.get(position).and_then(Option::as_ref);
-        Ok((signal.map(|signal| signal.values.clone()), signals.len()))
+        Ok(state
+            .visible_argument_at(applied_messages::MessageKind::Signal, name, position)?
+            .map(|signal| signal.values))
     }
 
     /// Return the earliest signal named `signal_name` that no earlier
@@ -15614,6 +15658,33 @@ impl WorkflowContext {
         std::future::poll_fn(|cx| call.poll_avro_value(cx))
             .await?
             .ok_or_else(|| Error::WorkerLoop("an untimed next_signal timed out".to_string()))
+    }
+
+    /// How many non-refused updates with this name arrived before the
+    /// workflow's next recorded step. Matches [`updates`](Self::updates)`.len()`
+    /// without cloning or converting all prior update payloads.
+    pub fn update_count(&self, update_name: &str) -> Result<usize> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        state.visible_count(applied_messages::MessageKind::Update, update_name)
+    }
+
+    /// The `index`-th non-refused update with this name that arrived before
+    /// the workflow's next recorded step, or `None` if fewer than `index + 1`
+    /// have arrived.
+    pub fn update_at(&self, update_name: &str, index: usize) -> Result<Option<Vec<Value>>> {
+        let mut state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let Some(update) =
+            state.visible_argument_at(applied_messages::MessageKind::Update, update_name, index)?
+        else {
+            return Ok(None);
+        };
+        arguments_into_json(update.values).map(Some)
     }
 
     /// The arguments of every update with this name that arrived before the
@@ -16682,6 +16753,11 @@ struct WorkflowState {
     /// The first recorded payload that failed to bind to its declared type.
     /// It fails the task however the workflow handled the error.
     payload_binding_fault: Option<PayloadBindingFault>,
+    /// The workflow type and signal names declared on the worker running this
+    /// task, if enforced (`Worker::declare_workflow_signals`).
+    declared_signals: Option<(String, Vec<String>)>,
+    /// True while re-evaluating a previously recorded pending condition wait.
+    evaluating_recorded_wait: bool,
 }
 
 #[derive(Debug)]
@@ -17080,6 +17156,8 @@ impl WorkflowState {
             authored_parallel_policies: HashMap::new(),
             observation_frontier: false,
             payload_binding_fault: None,
+            declared_signals: None,
+            evaluating_recorded_wait: false,
         })
     }
 }
@@ -19114,6 +19192,9 @@ pub struct DurableOperationHandle {
     unstarted: Option<decided_selection::UnstartedMember>,
     /// The member's conditions whose waits ended with the selection.
     lost: Option<decided_selection::LostConditions>,
+    /// Set for a losing signal member of a decided selection: it takes no more
+    /// signals, leaving them to later `wait_signal` calls.
+    lost_signal: bool,
 }
 
 impl std::fmt::Debug for DurableOperationHandle {
@@ -19134,8 +19215,9 @@ impl std::fmt::Debug for DurableOperationHandle {
 impl DurableOperationHandle {
     /// Await this member after another member has already won the selection.
     ///
-    /// The next [`wait_signal`](WorkflowContext::wait_signal) for its name also
-    /// returns a signal that arrives for this member then. Use only one of them.
+    /// A losing signal member takes no more signals and returns
+    /// [`Error::DurableOperationCancelled`]; read subsequent signals of that
+    /// name with [`wait_signal`](WorkflowContext::wait_signal).
     pub fn await_result(&self) -> DurableOperationAwaitCall {
         DurableOperationAwaitCall {
             handle: self.clone(),
@@ -19235,7 +19317,7 @@ impl SelectCall {
         };
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
         if let Some(index) = self.recorded_member(&descriptors, &members)? {
-            self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
+            self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
             return Ok(());
         }
         let group_id = format!("select-calls:{base_sequence}:{}", descriptors.len());
@@ -19272,7 +19354,7 @@ impl SelectCall {
         };
         if authoring {
             if let Some(index) = self.newly_decided_member(&descriptors, &members)? {
-                self.decided = Some((index, self.unstarted_handles(descriptors, &members)));
+                self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
                 return Ok(());
             }
         }
@@ -19661,6 +19743,7 @@ impl SelectCall {
                 shape: member.shape.clone(),
                 unstarted: None,
                 lost: None,
+                lost_signal: false,
             })
             .collect()
     }
@@ -19674,17 +19757,27 @@ impl SelectCall {
     ) -> SelectionResult {
         let mut leaves = std::mem::take(&mut self.leaves).into_iter();
         for (position, handle) in handles.iter_mut().enumerate() {
-            let waits = (handle.base_sequence..)
-                .zip(leaves.by_ref().take(handle.size))
-                .filter_map(|(sequence, leaf)| match leaf {
+            let mut waits = Vec::new();
+            let mut lost_signal = false;
+            for (sequence, leaf) in (handle.base_sequence..).zip(leaves.by_ref().take(handle.size))
+            {
+                if position == winner {
+                    continue;
+                }
+                match leaf {
                     SelectionLeaf {
                         call: ParallelLeafCall::Condition(call),
                         outcome: None,
-                    } if position != winner => Some((sequence, call.anew())),
-                    _ => None,
-                })
-                .collect();
+                    } => waits.push((sequence, call.anew())),
+                    SelectionLeaf {
+                        call: ParallelLeafCall::Signal(_),
+                        ..
+                    } => lost_signal = true,
+                    _ => {}
+                }
+            }
             handle.lost = decided_selection::LostConditions::new(waits);
+            handle.lost_signal = lost_signal;
         }
         let winner = handles[winner].clone();
         SelectionResult {
@@ -20139,6 +20232,9 @@ impl DurableOperationAwaitCall {
                     },
                 )));
             }
+        }
+        if self.handle.lost_signal {
+            return Poll::Ready(Err(decided_selection::cancelled(&self.handle)));
         }
         let outcome = recorded_selection_member_outcome(&state, &self.handle, &BTreeMap::new());
         if let (Ok(None), Some(lost)) = (&outcome, &self.handle.lost) {
@@ -21153,7 +21249,16 @@ impl ConditionWaitCall {
             return Poll::Pending;
         }
         drop(state);
-        if !applied_messages::evaluate(&ctx, self.predicate.as_ref(), true)? {
+        let prev_evaluating = ctx
+            .state
+            .lock()
+            .map(|mut state| std::mem::replace(&mut state.evaluating_recorded_wait, true))
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let evaluated = applied_messages::evaluate(&ctx, self.predicate.as_ref(), true);
+        if let Ok(mut state) = ctx.state.lock() {
+            state.evaluating_recorded_wait = prev_evaluating;
+        }
+        if !evaluated? {
             return Poll::Pending;
         }
         ctx.state
@@ -21252,8 +21357,7 @@ impl NextSignalCall {
     }
 
     fn signal_at(&self, position: usize) -> Result<Option<Vec<AvroValue>>> {
-        let (signal, _) = self.ctx.visible_signal(&self.signal_name, position)?;
-        Ok(signal)
+        self.ctx.visible_signal_at(&self.signal_name, position)
     }
 
     fn poll_avro_value(
@@ -21281,16 +21385,23 @@ impl NextSignalCall {
                 drop(state);
                 self.position = Some(position);
                 if !waited {
-                    match self.signal_at(position) {
+                    let received = self.signal_at(position);
+                    let Ok(mut state) = self.ctx.state.lock() else {
+                        return Poll::Ready(Err(Error::WorkflowStatePoisoned));
+                    };
+                    let declared = match received {
                         Ok(Some(arguments)) => return Poll::Ready(Ok(Some(arguments))),
-                        Ok(None) => {}
-                        Err(error) => return Poll::Ready(Err(error)),
+                        Ok(None) => state.ensure_signal_declared(&self.signal_name),
+                        Err(error) => Err(error),
+                    };
+                    if let Err(error) = declared {
+                        return state.end_step(error);
                     }
                 }
                 let reads = self.ctx.clone();
                 let signal_name = self.signal_name.clone();
                 self.wait = Some(Box::pin(self.ctx.wait_condition(options, move || {
-                    Ok(reads.visible_signal(&signal_name, position)?.1 > position)
+                    Ok(reads.signal_count(&signal_name)? > position)
                 })));
                 position
             }
@@ -21636,6 +21747,20 @@ impl ChildWorkflowCall {
                         ensure_child_id_matches(sequence, &requested_child_id, &self.options)
                     {
                         return Poll::Ready(Err(error));
+                    }
+                    if let (Some(mut check), Some(Ok(args))) =
+                        (state.argument_check.take(), &self.args)
+                    {
+                        let compared = check.child(
+                            &state.history_events,
+                            (state.workflow_id.as_deref(), state.run_id.as_deref()),
+                            (&self.workflow_type, sequence),
+                            &normalize_avro_arguments(args.clone()),
+                        );
+                        state.argument_check = Some(check);
+                        if let Err(error) = compared {
+                            return Poll::Ready(Err(error));
+                        }
                     }
                     if let Err(error) =
                         state.replay_cancellation_at(cursor, CancellationCallKind::Child)
@@ -22049,6 +22174,11 @@ impl SignalCall {
         }
 
         if !self.opened_wait {
+            if !self.runtime_reserved_allowed {
+                if let Err(error) = state.ensure_signal_declared(&self.signal_name) {
+                    return state.end_step(error);
+                }
+            }
             let mut command = serde_json::Map::from_iter([
                 ("type".to_string(), json!("open_signal_wait")),
                 ("signal_name".to_string(), json!(self.signal_name)),
@@ -22786,11 +22916,21 @@ fn recorded_commands(
 ) -> Result<Vec<RecordedCommand>> {
     let mut events_by_sequence: BTreeMap<u64, Vec<&HistoryEvent>> = BTreeMap::new();
     let mut received_signals = HashMap::new();
+    let mut condition_wait_results: HashMap<&str, ConditionWaitResult> = HashMap::new();
     let mut last_new_sequence = None;
 
     for event in events {
         if let Some(id) = received_signal_id(event) {
             received_signals.entry(id).or_insert(event);
+        }
+        if let Some(outcome) = match event.event_type.as_str() {
+            "ConditionWaitSatisfied" => Some(ConditionWaitResult::Satisfied),
+            "TimerFired" | "ConditionWaitTimedOut" => Some(ConditionWaitResult::TimedOut),
+            _ => None,
+        } {
+            if let Some(wait_id) = event.payload["condition_wait_id"].as_str() {
+                condition_wait_results.entry(wait_id).or_insert(outcome);
+            }
         }
         let is_activity = matches!(
             event.event_type.as_str(),
@@ -23233,7 +23373,7 @@ fn recorded_commands(
                 return recorded_condition_wait(
                     sequence,
                     &condition_wait_events,
-                    events,
+                    &condition_wait_results,
                 );
             }
 
@@ -23614,7 +23754,7 @@ fn is_recorded_condition_wait_event(event: &HistoryEvent) -> bool {
 fn recorded_condition_wait(
     sequence: u64,
     condition_events: &[&HistoryEvent],
-    all_events: &[HistoryEvent],
+    condition_wait_results: &HashMap<&str, ConditionWaitResult>,
 ) -> Result<RecordedCommand> {
     let opened = condition_events
         .iter()
@@ -23643,16 +23783,9 @@ fn recorded_condition_wait(
                 )
             },
         )?;
-    let result = all_events
-        .iter()
-        .filter(|event| {
-            event.payload["condition_wait_id"].as_str() == Some(condition_wait_id.as_str())
-        })
-        .find_map(|event| match event.event_type.as_str() {
-            "ConditionWaitSatisfied" => Some(ConditionWaitResult::Satisfied),
-            "TimerFired" | "ConditionWaitTimedOut" => Some(ConditionWaitResult::TimedOut),
-            _ => None,
-        });
+    let result = condition_wait_results
+        .get(condition_wait_id.as_str())
+        .copied();
     Ok(RecordedCommand::ConditionWait {
         sequence,
         condition_key: optional_non_empty_history_string(opened, "condition_key"),
@@ -24064,14 +24197,23 @@ fn began_before_server_3_77_1(history: &[HistoryEvent]) -> bool {
     })
 }
 
+fn unwrapped_activity_failure(error: &Error) -> Option<&ActivityFailure> {
+    match error {
+        Error::ActivityFailed(failure) => Some(failure),
+        Error::ParallelFailed(failure) => unwrapped_activity_failure(&failure.cause),
+        _ => None,
+    }
+}
+
 fn recorded_activity_failure_boundary(
     ctx: &WorkflowContext,
     error: &Error,
 ) -> Option<(u64, String)> {
-    let Error::ActivityFailed(failure) = error else {
-        return None;
-    };
-    if failure.kind != ActivityFailureKind::Failed {
+    let failure = unwrapped_activity_failure(error)?;
+    if !matches!(
+        failure.kind,
+        ActivityFailureKind::Failed | ActivityFailureKind::TimedOut
+    ) {
         return None;
     }
     let activity_execution_id = failure
@@ -24088,7 +24230,7 @@ fn recorded_activity_failure_boundary(
         else {
             return None;
         };
-        (*sequence > 0 && recorded_failure == failure)
+        (*sequence > 0 && recorded_failure.as_ref() == failure)
             .then_some((*sequence, activity_execution_id.to_string()))
     });
     let boundary = matches.next()?;
@@ -24316,6 +24458,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::ParallelGroupPolicyUnavailable(_)
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
+            | Error::UndeclaredSignal { .. }
     )
 }
 
@@ -24801,6 +24944,8 @@ mod tests {
     mod timeout_cleanup_start;
     mod typed_activity_arguments;
     mod typed_signal_readers;
+    mod unanswered_control_request;
+    mod undeclared_signal;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;
@@ -32085,8 +32230,78 @@ mod tests {
                 )],
                 DEFAULT_CODEC,
             ))
-            .expect("timeout still fails the workflow");
-        assert!(timed_out[0].get("failed_step_sequence").is_none());
+            .expect("timeout fails the workflow with its boundary");
+        assert_eq!(timed_out[0]["type"], "fail_workflow");
+        assert_eq!(timed_out[0]["failed_step_sequence"], 1);
+        assert_eq!(
+            timed_out[0]["failed_activity_execution_id"],
+            "activity-timeout"
+        );
+
+        let cancelled = worker
+            .execute_workflow_task(workflow_task(
+                "rust.redrive",
+                vec![history_event(
+                    "ActivityCancelled",
+                    json!({
+                        "sequence": 1,
+                        "activity_type": "greet",
+                        "activity_execution_id": "activity-cancelled",
+                    }),
+                )],
+                DEFAULT_CODEC,
+            ))
+            .expect("cancelled activity still fails the workflow");
+        assert!(cancelled[0].get("failed_step_sequence").is_none());
+        assert!(cancelled[0].get("failed_activity_execution_id").is_none());
+
+        worker.register_workflow("rust.redrive-parallel", |ctx, _input| async move {
+            ctx.parallel(vec![
+                ParallelOperation::activity("greet", json!([])),
+                ParallelOperation::activity("other", json!([])),
+            ])
+            .await?;
+            Ok(json!("done"))
+        });
+        for (event_type, execution_id) in [
+            ("ActivityFailed", "parallel-activity-failed"),
+            ("ActivityTimedOut", "parallel-activity-timeout"),
+        ] {
+            let path0 = vec![parallel_group_entry(1, 2, 0, "activity")];
+            let path1 = vec![parallel_group_entry(1, 2, 1, "activity")];
+            let mut scheduled0 = parallel_history_event(
+                "ActivityScheduled",
+                1,
+                "activity_type",
+                "greet",
+                path0.clone(),
+                None,
+            );
+            scheduled0.payload["activity_execution_id"] = json!(execution_id);
+            let mut scheduled1 = parallel_history_event(
+                "ActivityScheduled",
+                2,
+                "activity_type",
+                "other",
+                path1,
+                None,
+            );
+            scheduled1.payload["activity_execution_id"] = json!("parallel-activity-other");
+            let mut terminal =
+                parallel_history_event(event_type, 1, "activity_type", "greet", path0, None);
+            terminal.payload["activity_execution_id"] = json!(execution_id);
+            terminal.payload["message"] = json!("failed");
+            let parallel = worker
+                .execute_workflow_task(workflow_task(
+                    "rust.redrive-parallel",
+                    vec![scheduled0, scheduled1, terminal],
+                    DEFAULT_CODEC,
+                ))
+                .expect("parallel failure names the failed activity boundary");
+            assert_eq!(parallel[0]["type"], "fail_workflow");
+            assert_eq!(parallel[0]["failed_step_sequence"], 1);
+            assert_eq!(parallel[0]["failed_activity_execution_id"], execution_id);
+        }
     }
 
     #[test]

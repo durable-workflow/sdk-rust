@@ -171,6 +171,9 @@ async fn main() {
                 Ok(Value::Null)
             },
         );
+        worker
+            .declare_workflow_signals("tests.published-condition-reopen", &["vote", "never"])
+            .unwrap();
         worker.register().await.unwrap();
         if child {
             if let Err(error) = worker.run_once().await {

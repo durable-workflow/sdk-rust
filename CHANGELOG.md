@@ -18,8 +18,6 @@ workers. This version needs that Server to clean up after a cancellation scope.
 
 ### Fixed
 
-- **A lost request no longer delays a cancelled run.** If the request that delivers the run's cancellation is lost, the
-  worker sends it once more right away. Before, the run waited until its workflow task ran out.
 - **`scope.cancel()` stops the open steps of a scope that the workflow no longer waits in**
   ([#747](https://github.com/durable-workflow/sdk-rust/issues/747)). Before, an activity, a timer or a child that was
   started in the scope ran on until the workflow awaited it. One case is left: if another open step of the scope was
@@ -29,6 +27,31 @@ workers. This version needs that Server to clean up after a cancellation scope.
   ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
   of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. It needs
   Server 3.79.0 or later.
+- **A workflow that waits for a signal its worker doesn't declare says so**
+  ([.github#986](https://github.com/durable-workflow/.github/issues/986)). Nobody can send such a signal, so the run used
+  to wait for ever without a word. Now the workflow task fails with `Error::UndeclaredSignal`, which names the signal,
+  also if the workflow's code handles the error. The run goes on once a worker declares the signal with
+  `declare_workflow_signals`. A wait that is already open isn't affected.
+- **A replay compares the arguments of a child workflow too**, as it does for an activity. If they differ from the
+  recorded ones, `Worker::changed_arguments` decides what happens.
+- **A run that failed because an activity timed out or a group's activity failed can be redriven from that step.** Before,
+  the failure named no step.
+- **Replaying workflows with many condition waits or `next_signal` calls now scales linearly**
+  ([#717](https://github.com/durable-workflow/sdk-rust/issues/717)). `recorded_condition_wait` previously scanned the
+  entire history for every recorded condition wait (O(N²)). Condition-wait outcomes are now indexed in a single pass,
+  and `WorkflowContext::signal_count`, `signal_at`, `update_count`, and `update_at` let condition predicates read the
+  count or a single entry without cloning every prior signal or update.
+- **Unanswered workflow-task control requests are retried while the task lease lasts**
+  ([#663](https://github.com/durable-workflow/sdk-rust/issues/663)). If a connection to `cancellation-scopes/prepare`,
+  `cancellation-scopes/deliver`, `cancellation-scopes/open`, `deliver-cancellation`, or workflow-task `history` refresh
+  never answers (for example during a Server failover), a managed worker now bounds each attempt to 5 seconds and
+  retries on a fresh connection while its task lease lasts—matching `checkpoint`—instead of dropping the task until the
+  60-second lease expires and losing a cancelled scope's cleanup window.
+- **A losing signal handle of a decided selection takes no more signals**
+  ([#716](https://github.com/durable-workflow/sdk-rust/issues/716)). Previously, awaiting a losing signal handle from
+  `select()` could return a signal that the next `wait_signal()` for the same name also returned, or wait indefinitely
+  if the signal's `SignalApplied` event named no wait. Awaiting a losing signal handle now returns
+  `Error::DurableOperationCancelled`, leaving subsequent signals of that name to `wait_signal()`.
 - **A stopping worker runs an activity that the Server has started already**
   ([#765](https://github.com/durable-workflow/sdk-rust/issues/765)). If the answer to a poll arrived while the worker was
   finishing its other work, it gave up such an activity, which cost an attempt. With one attempt, the activity failed

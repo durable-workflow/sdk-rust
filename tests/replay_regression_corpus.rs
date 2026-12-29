@@ -749,6 +749,10 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.activity-result-marker-type-mismatch"
             | typed_children::WORKFLOW
             | "corpus.wait-signal"
+            | "corpus.next-signal-indexed"
+            | "corpus.activity-timeout-boundary"
+            | "corpus.shielded-step-in-cancelled-scope"
+            | "corpus.scope-cancel-started-step-outside-scope"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1425,6 +1429,82 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 ctx.activity("corpus.wait-signal.work", json!([])).await?;
                 ctx.sleep(Duration::from_secs(1)).await?;
                 Ok(signal[0]["v"].clone())
+            });
+        }
+        "corpus.activity-timeout-boundary" => {
+            // sdk-rust#633: fail_workflow carries failed_step_sequence and
+            // failed_activity_execution_id when an activity times out.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.activity("corpus.timeout.work", json!([])).await
+            });
+        }
+        "corpus.shielded-step-in-cancelled-scope" => {
+            // sdk-rust#764: a step started under cancellation_shield() beside an earlier
+            // open step in a cancelled scope keeps its recorded scope membership on replay.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let (one, two) = ctx
+                    .cancellation_scope(false, |scope| async move {
+                        let one = scope.start(scope.sleep(Duration::from_secs(600)));
+                        let _shield = scope.cancellation_shield()?;
+                        let two = scope.start(scope.activity("shielded-work", json!([])));
+                        Ok((one, two))
+                    })
+                    .await?;
+                let first_cancelled =
+                    matches!(one.await, Err(Error::CancellationScopeRequested(_)));
+                let second_cancelled = matches!(
+                    two.await,
+                    Err(Error::ActivityFailed(ref failure))
+                        if failure.kind == durable_workflow::ActivityFailureKind::Cancelled
+                );
+                Ok(json!({
+                    "first_cancelled": first_cancelled,
+                    "second_cancelled": second_cancelled,
+                }))
+            });
+        }
+        #[allow(deprecated)]
+        "corpus.scope-cancel-started-step-outside-scope" => {
+            // sdk-rust#747: a workflow starts a step inside a scope, cancels the
+            // scope itself, and waits outside the scope.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let scope = ctx.open_cancellation_scope(false).await?;
+                let at = scope.context();
+                let _started = at.start(at.activity("matrix.refund", json!(["1", 5])));
+                ctx.sleep(Duration::from_secs(1)).await?;
+                scope.cancel(Some("stop"))?;
+                ctx.sleep(Duration::from_secs(10)).await?;
+                ctx.activity("matrix.step", json!(["after"])).await?;
+                Ok(json!("went on"))
+            });
+        }
+        "corpus.next-signal-indexed" => {
+            // sdk-rust#717: indexed condition wait replay and O(log N) signal_count/signal_at.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let first = ctx.next_signal("go").await?;
+                let second = ctx.next_signal("go").await?;
+                let predicate_ctx = ctx.clone();
+                let timed = ctx
+                    .wait_condition(
+                        ConditionWaitOptions::new("done", "sha256:corpus-done-v1")
+                            .timeout(Duration::from_secs(30)),
+                        move || Ok(predicate_ctx.signal_count("go")? >= 3),
+                    )
+                    .await?;
+                let count = ctx.signal_count("go")?;
+                let at_first = ctx.signal_at("go", 0)?;
+                let at_second = ctx.signal_at("go", 1)?;
+                if at_first.as_ref() != Some(&first) || at_second.as_ref() != Some(&second) {
+                    return Err(Error::WorkerLoop(
+                        "signal_at did not match next_signal values".to_string(),
+                    ));
+                }
+                Ok(json!({
+                    "count": count,
+                    "first": first[0],
+                    "second": second[0],
+                    "timed_out": timed.is_timed_out(),
+                }))
             });
         }
         "corpus.condition-search" => {

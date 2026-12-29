@@ -10,7 +10,6 @@ struct Place {
     sequence: u64,
     kind: CancellationCallKind,
     span: u64,
-    shield_depth: u64,
 }
 
 /// The step that `start` polls for the first time.
@@ -98,16 +97,13 @@ impl WorkflowContext {
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
-            let shields =
-                std::mem::replace(&mut state.cancellation_shield_depth, place.shield_depth);
-            let delivers = state.prepare_started_cancellation(
+            // A shield around the wait holds the delivery back until it ends.
+            state.prepare_started_cancellation(
                 &place.scope,
                 place.sequence,
                 place.kind,
                 place.span,
-            );
-            state.cancellation_shield_depth = shields;
-            delivers?;
+            )?;
         }
         Ok(())
     }
@@ -190,7 +186,6 @@ impl WorkflowState {
             sequence: delivery.sequence,
             kind: delivery.call_kind,
             span: delivery.sequence_span,
-            shield_depth: self.cancellation_shield_depth,
         };
         self.note_started(place, None);
         true
@@ -222,7 +217,6 @@ impl WorkflowState {
             sequence,
             kind,
             span,
-            shield_depth: self.cancellation_shield_depth,
         };
         let id = request.context.request_id().to_owned();
         self.note_started(place, Some((id, shielded)));

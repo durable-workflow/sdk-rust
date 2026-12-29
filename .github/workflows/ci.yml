@@ -7,32 +7,8 @@ on:
     branches: [main]
   workflow_dispatch:
     inputs:
-      local_qualification:
-        description: Qualify ordinary local activities against the exact published Server image
-        type: boolean
-        default: false
       local_sdk_version:
         description: Optional exact crates.io SDK version for published Server qualification
-        type: string
-        default: ""
-      session_qualification:
-        description: Qualify worker sessions, using a Server candidate when server_commit is set
-        type: boolean
-        default: false
-      sticky_qualification:
-        description: Qualify bounded sticky history against the exact published Server image
-        type: boolean
-        default: false
-      cooperative_qualification:
-        description: Run cooperative protocol 1.20 cases against an isolated Server candidate
-        type: boolean
-        default: false
-      server_commit:
-        description: Exact historical Laravel Server SHA for source qualification
-        type: string
-        default: ""
-      native_commit:
-        description: Optional exact public Native candidate SHA for readonly source qualification
         type: string
         default: ""
 
@@ -408,263 +384,6 @@ jobs:
           python scripts/ci/test-example-base-urls.py
           python -m unittest discover -s scripts/acceptance/cross-release-replay -p 'test_*.py'
 
-  cooperative-server:
-    name: Worker Server source qualification
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.cooperative_qualification || (inputs.session_qualification && inputs.server_commit != '')) }}
-    needs: [action-policy, test]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.workflow }}-cooperative-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 25
-    env:
-      COMPOSE_PROJECT_NAME: rust-cooperative-${{ github.run_id }}-${{ github.run_attempt }}
-      SERVER_CANDIDATE_SHA: ${{ inputs.server_commit }}
-      NATIVE_CANDIDATE_SHA: ${{ inputs.native_commit }}
-      LOCAL_SDK_VERSION: ${{ inputs.local_sdk_version }}
-      DURABLE_WORKFLOW_SERVER_SOURCE: ${{ github.workspace }}/.cooperative-server-source
-      DURABLE_WORKFLOW_NATIVE_SOURCE: ${{ github.workspace }}/.cooperative-native-source
-      DURABLE_WORKFLOW_AUTH_TOKEN: test-token
-      COMPOSE_FILE: docker-compose.cooperative.yml
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-        with:
-          persist-credentials: false
-      - name: Require an exact Server candidate
-        run: |
-          [[ "$SERVER_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]
-          test -z "$LOCAL_SDK_VERSION"
-      - name: Check out the public Server candidate
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-        with:
-          repository: durable-workflow/server
-          ref: ${{ inputs.server_commit }}
-          path: .cooperative-server-source
-          persist-credentials: false
-      - name: Verify the historical Laravel Server source
-        run: |
-          test "$(git -C "$DURABLE_WORKFLOW_SERVER_SOURCE" rev-parse HEAD)" = "$SERVER_CANDIDATE_SHA"
-          for source_file in Dockerfile composer.json composer.lock artisan; do
-            if ! git -C "$DURABLE_WORKFLOW_SERVER_SOURCE" cat-file -e "$SERVER_CANDIDATE_SHA:$source_file"; then
-              echo '::error::This lane builds historical Laravel Server source. Select an exact Laravel revision, such as e52fea43a70b490598732e27fabaf275bc823e24.'
-              exit 1
-            fi
-          done
-      - name: Require an exact optional Native candidate
-        if: ${{ inputs.native_commit != '' }}
-        run: '[[ "$NATIVE_CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]'
-      - name: Check out the public Native candidate
-        if: ${{ inputs.native_commit != '' }}
-        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-        with:
-          repository: durable-workflow/workflow
-          ref: ${{ inputs.native_commit }}
-          path: .cooperative-native-source
-          persist-credentials: false
-      - name: Verify Native identity and select its readonly source overlay
-        if: ${{ inputs.native_commit != '' }}
-        run: |
-          test "$(git -C .cooperative-native-source rev-parse HEAD)" = "$NATIVE_CANDIDATE_SHA"
-          printf 'COMPOSE_FILE=docker-compose.cooperative.yml:docker-compose.native-cancellation.yml\n' >> "$GITHUB_ENV"
-          printf 'DURABLE_WORKFLOW_NATIVE_SOURCE_QUALIFICATION=1\n' >> "$GITHUB_ENV"
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
-        with:
-          python-version: "3.12"
-      - name: Bootstrap verified dependency trust
-        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
-        with:
-          clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.89
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
-        with:
-          toolchain: 1.89.0
-      - name: Start isolated Server stack
-        run: |
-          docker compose up -d --build --wait --wait-timeout 300 server worker
-          docker compose up -d repair
-          test "$(docker inspect --format '{{.State.Running}}' "$(docker compose ps -q repair)")" = true
-      - name: Retain runtime identity and select endpoint
-        run: |
-          docker compose exec -T server cat /app/.package-provenance > cooperative-package-provenance.txt
-          docker compose images --format json > cooperative-images.json
-          jq --null-input --arg sdk "$GITHUB_SHA" --arg server "$SERVER_CANDIDATE_SHA" --arg native "$NATIVE_CANDIDATE_SHA" \
-            '{qualification:"source",sdk_commit:$sdk,server_commit:$server,native_source_overlay:($native | if length > 0 then . else null end)}' \
-            > cooperative-source-provenance.json
-          endpoint="$(docker compose port server 8080)"
-          echo "DURABLE_WORKFLOW_SERVER_URL=http://$endpoint" >> "$GITHUB_ENV"
-      - name: Run actual Worker cooperative scenarios
-        if: ${{ inputs.cooperative_qualification }}
-        shell: bash
-        run: |
-          arguments=(--ignored --nocapture --test-threads=1)
-          if [ -z "$NATIVE_CANDIDATE_SHA" ]; then
-            arguments+=(--skip server_scope_opening_proves_real_native_tree_on_original_claim)
-            arguments+=(--skip server_scope_authoring_replays_nested_tree_and_deferred_membership_on_replacement)
-            arguments+=(--skip server_scope_cleanup_preserves_original_delivery_and_budget_after_replacement)
-            arguments+=(--skip server_scope_group_cleanup_preserves_original_delivery_and_budget_after_replacement)
-            arguments+=(--skip server_sigkill_scoped_cleanup_replays_before_root_with_original_30_second_deadline)
-            arguments+=(--skip server_scope_try_stops_actual_remote_callback_without_application_heartbeats)
-            arguments+=(--skip server_scope_wait_stops_actual_remote_callback_before_cleanup)
-            arguments+=(--skip server_scope_group_wait_stops_actual_remote_callback_before_cleanup)
-          fi
-          cargo test --test cooperative_server -- "${arguments[@]}" 2>&1 | tee cooperative-results.log
-      - name: Run actual Worker session scenarios
-        if: ${{ inputs.session_qualification }}
-        env:
-          DURABLE_WORKFLOW_SESSION_ISOLATED: '1'
-        run: |
-          set -euo pipefail
-          cargo test --test worker_session_server -- --ignored --nocapture --test-threads=1 2>&1 | tee session-results.log
-      - name: Retain bounded scenario evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
-        with:
-          name: cooperative-server-${{ github.sha }}
-          path: |
-            cooperative-results.log
-            session-results.log
-            cooperative-package-provenance.txt
-            cooperative-images.json
-            cooperative-source-provenance.json
-          retention-days: 90
-          if-no-files-found: warn
-      - name: Emit failure diagnostics
-        if: ${{ failure() }}
-        run: docker compose logs --no-color --tail 100 bootstrap server worker repair
-      - name: Remove task runtime resources
-        if: ${{ always() }}
-        run: |
-          docker compose down -v
-          docker image rm "dw-rust-cooperative-server:$SERVER_CANDIDATE_SHA"
-
-  local-server:
-    name: Published Server worker qualification
-    if: ${{ github.event_name == 'workflow_dispatch' && (inputs.local_qualification || inputs.sticky_qualification || (inputs.session_qualification && inputs.server_commit == '')) }}
-    needs: [action-policy, test]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.workflow }}-local-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 20
-    env:
-      COMPOSE_PROJECT_NAME: rust-local-${{ github.run_id }}-${{ github.run_attempt }}
-      COMPOSE_FILE: docker-compose.local-activities.yml
-      DURABLE_WORKFLOW_AUTH_TOKEN: test-token
-      DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
-      DURABLE_WORKFLOW_STICKY_ISOLATED: '1'
-      DURABLE_WORKFLOW_STICKY_CACHE_QUALIFICATION: ${{ inputs.sticky_qualification && '1' || '0' }}
-      LOCAL_SDK_VERSION: ${{ inputs.local_sdk_version }}
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
-        with:
-          python-version: "3.12"
-      - name: Bootstrap verified dependency trust
-        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
-        with:
-          clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.89
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
-        with:
-          toolchain: 1.89.0
-      - name: Start the exact published runtime
-        run: |
-          docker compose up -d --wait --wait-timeout 300 server worker ack-proxy
-          docker compose up -d repair
-          docker compose exec -T server curl -fsS http://localhost:8080/api/ready
-          docker compose exec -T server cat /app/.package-provenance > local-package-provenance.txt
-          docker compose images --format json > local-images.json
-          printf 'DURABLE_WORKFLOW_SERVER_URL=http://%s\n' "$(docker compose port server 8080)" >> "$GITHUB_ENV"
-          printf 'DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL=http://%s\n' "$(docker compose port ack-proxy 3000)" >> "$GITHUB_ENV"
-      - name: Prepare an exact published SDK consumer when requested
-        if: ${{ inputs.local_sdk_version != '' }}
-        run: |
-          [[ "$LOCAL_SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
-          mkdir -p .local-consumer/tests .local-consumer/src
-          printf '[package]\nname = "local-activity-consumer"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\ndurable-workflow = "=%s"\nreqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }\nserde_json = "1"\ntokio = { version = "1", features = ["full"] }\n' "$LOCAL_SDK_VERSION" > .local-consumer/Cargo.toml
-          printf 'fn main() {}\n' > .local-consumer/src/main.rs
-          cp tests/local_activity_server.rs .local-consumer/tests/
-          cp tests/activity_failure_server.rs .local-consumer/tests/
-          cp tests/worker_session_server.rs .local-consumer/tests/
-          cp tests/sticky_server.rs .local-consumer/tests/
-          mkdir -p .local-consumer/examples
-          cp examples/sticky_execution.rs .local-consumer/examples/
-          cargo metadata --manifest-path .local-consumer/Cargo.toml --format-version 1 > local-consumer-metadata.json
-          jq --arg version "$LOCAL_SDK_VERSION" -e '[.packages[] | select(.name == "durable-workflow" and .version == $version and (.source | startswith("registry+https://github.com/rust-lang/crates.io-index")))] | length == 1' local-consumer-metadata.json
-      - name: Run actual Worker local activity scenarios
-        if: ${{ inputs.local_qualification }}
-        run: |
-          set -euo pipefail
-          arguments=()
-          if [ -n "$LOCAL_SDK_VERSION" ]; then arguments+=(--manifest-path .local-consumer/Cargo.toml); fi
-          cargo test "${arguments[@]}" --test local_activity_server --test activity_failure_server -- --ignored --nocapture --test-threads=1 2>&1 | tee local-results.log
-          jq --null-input --arg sdk "$GITHUB_SHA" --arg version "$LOCAL_SDK_VERSION" \
-            '{runner_commit:$sdk,sdk_commit:(if $version == "" then $sdk else null end),published_sdk_version:($version | if length > 0 then . else null end)}' > local-qualification.json
-          if [ -n "$LOCAL_SDK_VERSION" ]; then
-            find "$HOME/.cargo/registry/cache" -name "durable-workflow-$LOCAL_SDK_VERSION.crate" -exec sha256sum '{}' \; > local-crate-sha256.txt
-            test -s local-crate-sha256.txt
-          fi
-      - name: Run actual Worker session scenarios
-        if: ${{ inputs.session_qualification }}
-        env:
-          DURABLE_WORKFLOW_SESSION_ISOLATED: '1'
-        run: |
-          set -euo pipefail
-          arguments=()
-          if [ -n "$LOCAL_SDK_VERSION" ]; then arguments+=(--manifest-path .local-consumer/Cargo.toml); fi
-          cargo test "${arguments[@]}" --test worker_session_server -- --ignored --nocapture --test-threads=1 2>&1 | tee session-results.log
-          jq --null-input --arg sdk "$GITHUB_SHA" --arg version "$LOCAL_SDK_VERSION" \
-            '{runner_commit:$sdk,sdk_commit:(if $version == "" then $sdk else null end),published_sdk_version:($version | if length > 0 then . else null end)}' > session-qualification.json
-          if [ -n "$LOCAL_SDK_VERSION" ]; then
-            find "$HOME/.cargo/registry/cache" -name "durable-workflow-$LOCAL_SDK_VERSION.crate" -exec sha256sum '{}' \; > session-crate-sha256.txt
-            test -s session-crate-sha256.txt
-          fi
-      - name: Run actual Worker sticky history scenarios and runnable example
-        if: ${{ inputs.sticky_qualification }}
-        env:
-          DURABLE_WORKFLOW_TOKEN: test-token
-        run: |
-          set -euo pipefail
-          arguments=()
-          if [ -n "$LOCAL_SDK_VERSION" ]; then arguments+=(--manifest-path .local-consumer/Cargo.toml); fi
-          cargo test "${arguments[@]}" --test sticky_server -- --ignored --nocapture --test-threads=1 2>&1 | tee sticky-results.log
-          cargo run "${arguments[@]}" --example sticky_execution 2>&1 | tee sticky-example.log
-          jq --null-input --arg sdk "$GITHUB_SHA" --arg version "$LOCAL_SDK_VERSION" \
-            '{runner_commit:$sdk,sdk_commit:(if $version == "" then $sdk else null end),published_sdk_version:($version | if length > 0 then . else null end)}' > sticky-qualification.json
-          if [ -n "$LOCAL_SDK_VERSION" ]; then
-            find "$HOME/.cargo/registry/cache" -name "durable-workflow-$LOCAL_SDK_VERSION.crate" -exec sha256sum '{}' \; > sticky-crate-sha256.txt
-            test -s sticky-crate-sha256.txt
-          fi
-      - name: Retain bounded scenario evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
-        with:
-          name: local-activities-${{ github.sha }}
-          path: |
-            local-results.log
-            session-results.log
-            sticky-results.log
-            sticky-example.log
-            sticky-qualification.json
-            sticky-crate-sha256.txt
-            session-qualification.json
-            session-crate-sha256.txt
-            local-package-provenance.txt
-            local-images.json
-            local-qualification.json
-            local-crate-sha256.txt
-            local-consumer-metadata.json
-          retention-days: 90
-          if-no-files-found: warn
-      - name: Emit failure diagnostics
-        if: ${{ failure() }}
-        run: docker compose logs --no-color --tail 100 bootstrap server worker repair ack-proxy
-      - name: Remove task runtime resources
-        if: ${{ always() }}
-        run: docker compose down -v
-
   history-limit-server:
     name: Published native Server history-limit qualification
     needs: [action-policy]
@@ -821,6 +540,30 @@ jobs:
         run: cargo test --locked --test retry_by_default_server -- --ignored --nocapture --test-threads=1
       - name: Keep what payload protection doesn't cover inside the worker
         run: cargo test --locked --features payload-protection --test payload_protection_server -- --ignored --nocapture --test-threads=1
+      - name: Run local activity and activity failure scenarios with lost-ack proxy
+        env:
+          DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8081
+          DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL: http://127.0.0.1:3000
+        run: |
+          set -euo pipefail
+          proxy_pid=""
+          cleanup() {
+            if [ -n "$proxy_pid" ]; then kill "$proxy_pid" 2>/dev/null || true; fi
+            docker rm --force sdk-rust-local-runtime || true
+          }
+          trap cleanup EXIT
+          docker run --detach --init --name sdk-rust-local-runtime \
+            --cpus 1 --memory 512m --pids-limit 256 \
+            --publish 127.0.0.1:8081:8080 \
+            --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
+            --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
+            --env DW_WORKFLOW_TASK_TIMEOUT=10 \
+            "$SERVER_IMAGE"
+          curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
+          DURABLE_WORKFLOW_ACK_UPSTREAM="$DURABLE_WORKFLOW_SERVER_URL" PORT=3000 node scripts/ci/local-activity-ack-proxy.mjs &
+          proxy_pid=$!
+          curl --fail --silent --retry 15 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL/__qualification/lost-ack" > /dev/null
+          cargo test --locked --test local_activity_server --test activity_failure_server -- --ignored --nocapture --test-threads=1
       - name: Apply staged patches after every kind of step
         env:
           DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8081
@@ -982,7 +725,7 @@ jobs:
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, cooperative-server, local-server, history-limit-server, activity-identity-server, laravel, quickstart]
+    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, history-limit-server, activity-identity-server, laravel, quickstart]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -1003,13 +746,6 @@ jobs:
           ACTIVITY_IDENTITY_RESULT: ${{ needs.activity-identity-server.result }}
           LARAVEL_RESULT: ${{ needs.laravel.result }}
           QUICKSTART_RESULT: ${{ needs.quickstart.result }}
-          COOPERATIVE_REQUESTED: ${{ inputs.cooperative_qualification }}
-          COOPERATIVE_RESULT: ${{ needs.cooperative-server.result }}
-          LOCAL_REQUESTED: ${{ inputs.local_qualification }}
-          LOCAL_RESULT: ${{ needs.local-server.result }}
-          SESSION_REQUESTED: ${{ inputs.session_qualification }}
-          STICKY_REQUESTED: ${{ inputs.sticky_qualification }}
-          SESSION_SERVER_SOURCE: ${{ inputs.server_commit }}
         run: |
           test "$CORPUS_RESULT" = success
           test "$ACK_FIXTURE_RESULT" = success
@@ -1021,19 +757,3 @@ jobs:
           test "$ACTIVITY_IDENTITY_RESULT" = success
           test "$QUICKSTART_RESULT" = success
           test "$LARAVEL_RESULT" = success
-          if [ "$COOPERATIVE_REQUESTED" = true ]; then
-            test "$COOPERATIVE_RESULT" = success
-          fi
-          if [ "$LOCAL_REQUESTED" = true ]; then
-            test "$LOCAL_RESULT" = success
-          fi
-          if [ "$STICKY_REQUESTED" = true ]; then
-            test "$LOCAL_RESULT" = success
-          fi
-          if [ "$SESSION_REQUESTED" = true ]; then
-            if [ -n "$SESSION_SERVER_SOURCE" ]; then
-              test "$COOPERATIVE_RESULT" = success
-            else
-              test "$LOCAL_RESULT" = success
-            fi
-          fi

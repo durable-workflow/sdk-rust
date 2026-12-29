@@ -2,9 +2,9 @@
 
 use crate::sdk_behavior_flags::{self, Activation};
 use crate::tracked_history::{
-    is_application_event, signal_id, valid_change_id, Observation, StagedPatchReadiness,
-    StagedWorkflowPatchState, TrackedWorkflowTaskHistory, WorkflowTaskInput, WorkflowTaskTurn,
-    WORKER_PROTOCOL,
+    accepts_command_outcome_input, is_application_event, is_command_outcome_event, signal_id,
+    valid_change_id, Observation, StagedPatchReadiness, StagedWorkflowPatchState,
+    TrackedWorkflowTaskHistory, WorkflowTaskInput, WorkflowTaskTurn, WORKER_PROTOCOL,
 };
 use crate::{
     durable_event_sequence, is_internal_timer_event, path_segment, Client, Error, HistoryEvent,
@@ -16,6 +16,7 @@ use std::sync::Arc;
 
 const CAPABILITIES: [&str; 2] = ["workflow_task_turns", "staged_workflow_patches"];
 const GROUPED_INPUTS: &str = "grouped_workflow_turn_inputs";
+const COMMAND_OUTCOME_INPUTS: &str = "command_outcome_turn_inputs";
 /// Marks a run in which the Server records which turn applies each result of a
 /// group. It does so only with its setting for that, and not for older runs.
 const GROUPED_INPUTS_RECORDED: &str = "grouped_workflow_turn_inputs_required";
@@ -44,7 +45,10 @@ pub(super) fn observed_replay(
 
 /// Offer the tracked-turn profile and the reader of SDK behavior flags.
 pub(super) fn add_registration_offer(body: &mut Value, change_ids: &BTreeSet<String>) {
-    for name in CAPABILITIES.into_iter().chain([GROUPED_INPUTS]) {
+    for name in CAPABILITIES
+        .into_iter()
+        .chain([GROUPED_INPUTS, COMMAND_OUTCOME_INPUTS])
+    {
         body["capability_manifest"][name] = serde_json::json!({
             "supported": true,
             "minimum_protocol_version": WORKER_PROTOCOL,
@@ -403,13 +407,16 @@ impl Replay {
         let mut signal_applications = BTreeMap::new();
         let mut update_applications = BTreeMap::new();
         for input in applications {
+            let turn_index = (input.turn_sequence - 1) as usize;
             let event = input
                 .history_sequence
                 .checked_sub(1)
                 .and_then(|index| usize::try_from(index).ok())
                 .and_then(|index| events.get(index))
                 .ok_or_else(|| fault(Some(input.history_sequence), "applied input has no event"))?;
-            if !is_application_event(event) {
+            if !is_application_event(event)
+                && !accepts_command_outcome_input(event, input.history_sequence, turns, turn_index)
+            {
                 return Err(fault(
                     Some(input.history_sequence),
                     "an applied input references a non-application event",
@@ -452,7 +459,28 @@ impl Replay {
             input_turns.insert(input.history_sequence, (input.turn_sequence - 1) as usize);
         }
         for input in pending {
-            input_turns.insert(input.history_sequence, (input.turn_sequence - 1) as usize);
+            let turn_index = (input.turn_sequence - 1) as usize;
+            if let Some(event) = input
+                .history_sequence
+                .checked_sub(1)
+                .and_then(|index| usize::try_from(index).ok())
+                .and_then(|index| events.get(index))
+            {
+                if is_command_outcome_event(event)
+                    && !accepts_command_outcome_input(
+                        event,
+                        input.history_sequence,
+                        turns,
+                        turn_index,
+                    )
+                {
+                    return Err(fault(
+                        Some(input.history_sequence),
+                        "a pending command outcome input lies outside its turn window",
+                    ));
+                }
+            }
+            input_turns.insert(input.history_sequence, turn_index);
         }
         let mut patches: BTreeMap<_, _> = declared
             .iter()
@@ -855,5 +883,170 @@ mod tests {
         assert_eq!(replay.patch_decision("pricing-v2"), (-1, false));
         replay.consume_condition(None);
         assert_eq!(replay.patch_decision("pricing-v2"), (1, true));
+    }
+
+    #[test]
+    fn command_outcome_turn_inputs_accept_valid_window_match_inference_and_refuse_invalid_cases() {
+        let valid_outcomes = [
+            (
+                "ServiceCallStarted",
+                json!({"sequence": 1, "operation_mode": "sync", "wait_for": "accepted"}),
+            ),
+            (
+                "ServiceCallStarted",
+                json!({"sequence": 1, "operation_mode": "async", "wait_for": "completed"}),
+            ),
+            ("ServiceCallCompleted", json!({"sequence": 1})),
+            ("ServiceCallFailed", json!({"sequence": 1})),
+            ("ServiceCallCancelled", json!({"sequence": 1})),
+            ("ExternalSignalDelivered", json!({"sequence": 1})),
+            ("ExternalSignalFailed", json!({"sequence": 1})),
+        ];
+
+        let turns_json = json!([
+            {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 2},
+            {"turn_sequence": 2, "history_start_sequence": 3, "history_end_sequence": 4},
+            {"turn_sequence": 3, "history_start_sequence": 5, "history_end_sequence": null},
+        ]);
+
+        for (kind, payload) in valid_outcomes {
+            let events: Vec<HistoryEvent> = vec![
+                serde_json::from_value(json!({"sequence": 1, "event_type": "WorkflowStarted"}))
+                    .unwrap(),
+                serde_json::from_value(json!({
+                    "sequence": 2,
+                    "event_type": "ExternalSignalRequested",
+                    "payload": {"sequence": 1}
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "sequence": 3,
+                    "event_type": kind,
+                    "payload": payload
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "sequence": 4,
+                    "event_type": "SideEffectRecorded",
+                    "payload": {"sequence": 2}
+                }))
+                .unwrap(),
+                serde_json::from_value(json!({
+                    "sequence": 5,
+                    "event_type": "TimerFired",
+                    "payload": {"sequence": 3}
+                }))
+                .unwrap(),
+            ];
+
+            // Committed input in (turns[0].start=1, turns[1].start=3] is accepted on turn 2
+            // and reaches the same turn as inference when the input is absent.
+            let committed_wire = json!({
+                "last_history_sequence": 5,
+                "workflow_task_turns": turns_json,
+                "workflow_task_turn_inputs": [{"history_sequence": 3, "turn_sequence": 2}],
+            });
+            let observation = Observation::read(&committed_wire, &events)
+                .unwrap_or_else(|e| panic!("{kind} committed observation failed: {e}"))
+                .unwrap();
+            let mut with_input =
+                Replay::from_observation(&events, &observation, &BTreeSet::new()).unwrap();
+            with_input.reach(Some(3));
+
+            let inferred_wire = json!({
+                "last_history_sequence": 5,
+                "workflow_task_turns": turns_json,
+                "workflow_task_turn_inputs": [],
+            });
+            let inferred_obs = Observation::read(&inferred_wire, &events).unwrap().unwrap();
+            let mut without_input =
+                Replay::from_observation(&events, &inferred_obs, &BTreeSet::new()).unwrap();
+            without_input.reach(Some(3));
+            assert_eq!(with_input.current, 1, "{kind}");
+            assert_eq!(with_input.current, without_input.current, "{kind}");
+
+            // Pending input on current turn 2 is accepted when history_sequence=3 is in (1, 3].
+            let pending_turns = vec![
+                WorkflowTaskTurn {
+                    turn_sequence: 1,
+                    history_start_sequence: 1,
+                    history_end_sequence: Some(2),
+                },
+                WorkflowTaskTurn {
+                    turn_sequence: 2,
+                    history_start_sequence: 3,
+                    history_end_sequence: None,
+                },
+            ];
+            let pending_claim = TrackedWorkflowTaskHistory {
+                task_id: "task".into(),
+                workflow_task_attempt: 1,
+                last_history_sequence: 3,
+                current_turn: pending_turns[1],
+                events: events[..3].to_vec(),
+                turns: pending_turns,
+                applications: Vec::new(),
+                pending_input: Some(WorkflowTaskInput {
+                    history_sequence: 3,
+                    turn_sequence: 2,
+                }),
+                pending_group_inputs: Vec::new(),
+                staged_patch_state: Some(StagedWorkflowPatchState {
+                    turn_sequence: 2,
+                    states: BTreeMap::new(),
+                }),
+                effective_sdk_behavior_flags: Vec::new(),
+            };
+            let mut pending_replay = Replay::from_claim(&pending_claim, &BTreeSet::new()).unwrap();
+            pending_replay.reach(Some(3));
+            assert_eq!(pending_replay.current, 1, "{kind} pending");
+
+            // One turn later (turn 3, window (3, 5]) must be refused.
+            let late_wire = json!({
+                "last_history_sequence": 5,
+                "workflow_task_turns": turns_json,
+                "workflow_task_turn_inputs": [{"history_sequence": 3, "turn_sequence": 3}],
+            });
+            assert!(
+                Observation::read(&late_wire, &events).is_err(),
+                "{kind} on later turn must be refused"
+            );
+        }
+
+        // ServiceCallStarted for a sync call waiting for completion does not resolve the call.
+        let non_resolving_events: Vec<HistoryEvent> = vec![
+            serde_json::from_value(json!({"sequence": 1, "event_type": "WorkflowStarted"}))
+                .unwrap(),
+            serde_json::from_value(json!({
+                "sequence": 2,
+                "event_type": "ServiceCallStarted",
+                "payload": {"sequence": 1, "operation_mode": "sync", "wait_for": "completed"}
+            }))
+            .unwrap(),
+            serde_json::from_value(json!({
+                "sequence": 3,
+                "event_type": "ServiceCallCompleted",
+                "payload": {"sequence": 1}
+            }))
+            .unwrap(),
+        ];
+        let two_turns_json = json!([
+            {"turn_sequence": 1, "history_start_sequence": 1, "history_end_sequence": 1},
+            {"turn_sequence": 2, "history_start_sequence": 2, "history_end_sequence": 3},
+        ]);
+        let bad_admission = json!({
+            "last_history_sequence": 3,
+            "workflow_task_turns": two_turns_json,
+            "workflow_task_turn_inputs": [{"history_sequence": 2, "turn_sequence": 2}],
+        });
+        assert!(Observation::read(&bad_admission, &non_resolving_events).is_err());
+
+        // Registration offer advertises command_outcome_turn_inputs at protocol 1.24.
+        let mut offer = json!({"capability_manifest": {}});
+        add_registration_offer(&mut offer, &BTreeSet::new());
+        assert_eq!(
+            offer["capability_manifest"]["command_outcome_turn_inputs"],
+            json!({"supported": true, "minimum_protocol_version": WORKER_PROTOCOL})
+        );
     }
 }

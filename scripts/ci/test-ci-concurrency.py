@@ -20,7 +20,7 @@ import yaml
 
 GATE = 'target-branch-qualification'
 GATE_NAME = 'Target branch qualification'
-OPTIONAL = {'cooperative-server', 'local-server'}
+OPTIONAL = set()
 EXPRESSION = re.compile(r'^\$\{\{\s*(needs\.([a-z-]+)\.result|inputs\.([a-z_]+)|github\.server_url == \'https://github\.com\')\s*\}\}$')
 
 
@@ -229,21 +229,6 @@ class GateTest(unittest.TestCase):
         results = self.ordinary_results() | {'action-policy': 'skipped'}
         self.assertTrue(self.run_gate(results, server_url='https://ghes.example'))
         self.assertFalse(self.run_gate(results))
-
-    def test_requested_server_qualification_must_succeed(self):
-        cases = [
-            ({'cooperative_qualification': True}, 'cooperative-server'),
-            ({'local_qualification': True}, 'local-server'),
-            ({'sticky_qualification': True}, 'local-server'),
-            ({'session_qualification': True, 'server_commit': 'f' * 40}, 'cooperative-server'),
-            ({'session_qualification': True, 'server_commit': ''}, 'local-server'),
-        ]
-        for inputs, job in cases:
-            for result in ('failure', 'cancelled', 'skipped', ''):
-                with self.subTest(inputs=inputs, result=result or 'missing'):
-                    self.assertFalse(self.run_gate(self.ordinary_results() | {job: result}, inputs))
-            with self.subTest(inputs=inputs, result='success'):
-                self.assertTrue(self.run_gate(self.ordinary_results() | {job: 'success'}, inputs))
 
 
 if __name__ == '__main__':

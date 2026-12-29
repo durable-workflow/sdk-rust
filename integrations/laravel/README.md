@@ -209,7 +209,7 @@ The PHP and Rust integrations share the `default` task queue. If your existing
 workers and runs use the previous Rust default, set
 `DURABLE_WORKFLOW_TASK_QUEUE=rust-workers` before upgrading to keep using it.
 
-`runtime_url` is the Server origin or the complete Cloud namespace runtime URL, without `/api`.
+`runtime_url` is the Server origin, without `/api`.
 The application's client uses `token` or `control_token` and never receives `worker_token`, so a
 web process can run without the worker credential. The worker uses `worker_token` (or `token`) for
 task polling and `control_token` (or `token`) for control-plane requests.

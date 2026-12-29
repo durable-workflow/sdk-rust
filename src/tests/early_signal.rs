@@ -194,3 +194,149 @@ fn two_workers_of_one_process_have_different_ids() {
     let ids: BTreeSet<_> = (0..100).map(|_| default_worker_id()).collect();
     assert_eq!(ids.len(), 100);
 }
+
+#[test]
+fn signal_and_update_count_and_at_match_full_lists_and_skip_refused_updates() {
+    let accepted = |pos: u64, id: &str, arg: &str| {
+        event(
+            pos,
+            "UpdateAccepted",
+            "",
+            json!({
+                "update_id": id,
+                "update_name": "set",
+                "arguments": fixture_envelope(json!([arg])),
+            }),
+        )
+    };
+    let applied_update = |pos: u64, id: &str| {
+        event(
+            pos,
+            "UpdateApplied",
+            "t1",
+            json!({"update_id": id, "update_name": "set"}),
+        )
+    };
+    let decode_refused = |pos: u64, id: &str| {
+        event(
+            pos,
+            "UpdateCompleted",
+            "",
+            json!({
+                "update_id": id,
+                "update_name": "set",
+                "failure_id": "f1",
+                "exception_type": "update_argument_decode_failed",
+            }),
+        )
+    };
+    let ctx = workflow_context(vec![
+        received(1, "a"),
+        applied(2, "a", "t1"),
+        received(3, "b"),
+        applied(4, "b", "t1"),
+        accepted(5, "u1", "first"),
+        applied_update(6, "u1"),
+        accepted(7, "u2", "bad"),
+        applied_update(8, "u2"),
+        decode_refused(9, "u2"),
+        accepted(10, "u3", "second"),
+        applied_update(11, "u3"),
+    ]);
+
+    assert_eq!(
+        ctx.signal_count("go").unwrap(),
+        ctx.signals("go").unwrap().len()
+    );
+    assert_eq!(ctx.signal_count("go").unwrap(), 2);
+    assert_eq!(ctx.signal_count("other").unwrap(), 0);
+    assert_eq!(ctx.signal_at("go", 0).unwrap(), Some(vec![json!("a")]));
+    assert_eq!(ctx.signal_at("go", 1).unwrap(), Some(vec![json!("b")]));
+    assert_eq!(ctx.signal_at("go", 2).unwrap(), None);
+    assert_eq!(ctx.signal_at("other", 0).unwrap(), None);
+
+    assert_eq!(
+        ctx.update_count("set").unwrap(),
+        ctx.updates("set").unwrap().len()
+    );
+    assert_eq!(ctx.update_count("set").unwrap(), 2);
+    assert_eq!(ctx.update_count("other").unwrap(), 0);
+    assert_eq!(ctx.update_at("set", 0).unwrap(), Some(vec![json!("first")]));
+    assert_eq!(
+        ctx.update_at("set", 1).unwrap(),
+        Some(vec![json!("second")])
+    );
+    assert_eq!(ctx.update_at("set", 2).unwrap(), None);
+    assert_eq!(ctx.update_at("other", 0).unwrap(), None);
+}
+
+fn next_signal_history(count: usize) -> Vec<HistoryEvent> {
+    let mut history = Vec::with_capacity(count * 4);
+    let mut pos = 1_u64;
+    for i in 0..count {
+        let seq = (i + 1) as u64;
+        let wait_id = format!("cw-{seq}");
+        let mut digest = Sha256::new();
+        digest.update(b"durable-workflow-rust.next-signal.v1\0");
+        digest.update(b"go\0");
+        digest.update(i.to_string().as_bytes());
+        let fp = format!("sha256:{:x}", digest.finalize());
+        history.push(event(
+            pos,
+            "ConditionWaitOpened",
+            "",
+            json!({
+                "sequence": seq,
+                "condition_wait_id": wait_id,
+                "condition_key": "next_signal:go",
+                "condition_definition_fingerprint": fp,
+            }),
+        ));
+        pos += 1;
+        let id = format!("sig-{seq}");
+        history.push(received(pos, &id));
+        pos += 1;
+        history.push(applied(pos, &id, "t"));
+        pos += 1;
+        history.push(event(
+            pos,
+            "ConditionWaitSatisfied",
+            "",
+            json!({
+                "sequence": seq,
+                "condition_wait_id": wait_id,
+                "condition_key": "next_signal:go",
+                "resolved_at": "2026-12-28T00:00:00Z",
+            }),
+        ));
+        pos += 1;
+    }
+    history
+}
+
+#[test]
+fn replaying_many_condition_waits_with_next_signal_scales_linearly() {
+    let run = |count: usize| {
+        let history = next_signal_history(count);
+        let started = Instant::now();
+        let ctx = workflow_context(history);
+        let mut waker = TaskContext::from_waker(noop_waker_ref());
+        for i in 0..count {
+            let mut call = Box::pin(ctx.next_signal("go"));
+            match call.as_mut().poll(&mut waker) {
+                Poll::Ready(Ok(values)) => {
+                    assert_eq!(values, vec![json!(format!("sig-{}", i + 1))])
+                }
+                other => panic!("step {i}: {other:?}"),
+            }
+        }
+        started.elapsed()
+    };
+    let small = run(400);
+    let large = run(1_600);
+    // 4x the messages used to take 14-16x (O(N^2)); linear replay stays well under 10x.
+    assert!(
+        large <= small.saturating_mul(10) + Duration::from_millis(50),
+        "expected linear scaling for 4x condition waits, got 400={small:?}, 1600={large:?}"
+    );
+}
