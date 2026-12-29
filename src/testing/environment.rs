@@ -63,7 +63,8 @@ impl WorkflowEnvironment {
 
     /// Reuse an application's complete registered workflow/activity set.
     /// Execution methods on this environment do not use the Worker's transport.
-    pub fn from_worker(worker: Worker) -> Self {
+    pub fn from_worker(mut worker: Worker) -> Self {
+        worker.enforce_declared_signals = false;
         Self {
             worker,
             last_history: None,

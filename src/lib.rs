@@ -688,6 +688,14 @@ pub enum Error {
     /// not handle.
     #[error("update validation unavailable: {0}")]
     UpdateValidationUnavailable(String),
+    /// Workflow code waited for or read a signal that its worker did not declare.
+    #[error(
+        "signal {signal_name:?} is not declared for workflow {workflow_type:?}; declare it with worker.declare_workflow_signals({workflow_type:?}, &[...])"
+    )]
+    UndeclaredSignal {
+        workflow_type: String,
+        signal_name: String,
+    },
     #[error("{primary}; worker deregistration also failed: {deregistration}")]
     WorkerShutdown {
         primary: Box<Error>,
@@ -10331,6 +10339,7 @@ pub struct Worker {
     activities: HashMap<String, ActivityHandler>,
     queries: HashMap<String, HashMap<String, RegisteredQuery>>,
     signals: HashMap<String, Vec<String>>,
+    enforce_declared_signals: bool,
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
     requested_parallel_policies: parallel_policy::Policies,
@@ -10392,6 +10401,7 @@ impl Worker {
             activities: HashMap::new(),
             queries: HashMap::new(),
             signals: HashMap::new(),
+            enforce_declared_signals: true,
             updates: HashMap::new(),
             update_validators: HashMap::new(),
             requested_parallel_policies: parallel_policy::Policies::default(),
@@ -13961,6 +13971,15 @@ impl Worker {
         workflow_state
             .staged_patch_ids
             .clone_from(&self.staged_patch_ids);
+        if self.enforce_declared_signals {
+            workflow_state.declared_signals = Some((
+                task.workflow_type.clone(),
+                self.signals
+                    .get(&task.workflow_type)
+                    .cloned()
+                    .unwrap_or_default(),
+            ));
+        }
         workflow_state.history_budget = history_budget;
         workflow_state.workflow_command_identity = workflow_command_identity;
         if let Some(canonical) = cancellation_history {
@@ -16732,6 +16751,11 @@ struct WorkflowState {
     /// The first recorded payload that failed to bind to its declared type.
     /// It fails the task however the workflow handled the error.
     payload_binding_fault: Option<PayloadBindingFault>,
+    /// The workflow type and signal names declared on the worker running this
+    /// task, if enforced (`Worker::declare_workflow_signals`).
+    declared_signals: Option<(String, Vec<String>)>,
+    /// True while re-evaluating a previously recorded pending condition wait.
+    evaluating_recorded_wait: bool,
 }
 
 #[derive(Debug)]
@@ -17129,6 +17153,8 @@ impl WorkflowState {
             authored_parallel_policies: HashMap::new(),
             observation_frontier: false,
             payload_binding_fault: None,
+            declared_signals: None,
+            evaluating_recorded_wait: false,
         })
     }
 }
@@ -21160,7 +21186,16 @@ impl Future for ConditionWaitCall {
             return Poll::Pending;
         }
         drop(state);
-        if !applied_messages::evaluate(&ctx, self.predicate.as_ref(), true)? {
+        let prev_evaluating = ctx
+            .state
+            .lock()
+            .map(|mut state| std::mem::replace(&mut state.evaluating_recorded_wait, true))
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        let evaluated = applied_messages::evaluate(&ctx, self.predicate.as_ref(), true);
+        if let Ok(mut state) = ctx.state.lock() {
+            state.evaluating_recorded_wait = prev_evaluating;
+        }
+        if !evaluated? {
             return Poll::Pending;
         }
         ctx.state
@@ -21289,7 +21324,17 @@ impl NextSignalCall {
                 if !waited {
                     match self.signal_at(position) {
                         Ok(Some(arguments)) => return Poll::Ready(Ok(Some(arguments))),
-                        Ok(None) => {}
+                        Ok(None) => {
+                            let declared = self
+                                .ctx
+                                .state
+                                .lock()
+                                .map_err(|_| Error::WorkflowStatePoisoned)
+                                .and_then(|state| state.ensure_signal_declared(&self.signal_name));
+                            if let Err(error) = declared {
+                                return Poll::Ready(Err(error));
+                            }
+                        }
                         Err(error) => return Poll::Ready(Err(error)),
                     }
                 }
@@ -22045,6 +22090,11 @@ impl SignalCall {
         }
 
         if !self.opened_wait {
+            if !self.runtime_reserved_allowed {
+                if let Err(error) = state.ensure_signal_declared(&self.signal_name) {
+                    return Poll::Ready(Err(error));
+                }
+            }
             let mut command = serde_json::Map::from_iter([
                 ("type".to_string(), json!("open_signal_wait")),
                 ("signal_name".to_string(), json!(self.signal_name)),
@@ -24324,6 +24374,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::ParallelGroupPolicyUnavailable(_)
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
+            | Error::UndeclaredSignal { .. }
     )
 }
 
@@ -24804,6 +24855,7 @@ mod tests {
     mod typed_activity_arguments;
     mod typed_signal_readers;
     mod unanswered_control_request;
+    mod undeclared_signal;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;

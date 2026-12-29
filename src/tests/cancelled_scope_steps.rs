@@ -62,6 +62,7 @@ where
             Ok(json!("done"))
         }
     });
+    worker.declare_workflow_signals("late", &["go"]).unwrap();
     worker
 }
 
