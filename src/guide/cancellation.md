@@ -143,6 +143,14 @@ the next step outside the scope gets the run's cancellation.
 To clean up inside the scope, hold the guard that
 [`ctx.cancellation_shield()`](crate::WorkflowContext::cancellation_shield) returns meanwhile.
 
+- While the workflow is in a shield, the cancellation of the run and of the scopes around the
+  shield waits.
+- If the workflow has left a scope, that scope's own `cancel` reaches its steps, also when you
+  await them in a shield, and also when the run was cancelled before.
+- After the shield, a waiting cancellation arrives at the next wait and stops all open steps that
+  it covers, including those that were started in the shield. A step that must go on belongs in a
+  scope that you open with `cancellation_scope(true, …)`.
+
 ### Wait for a signal or a condition in a scope
 
 These waits belong to a scope as well:

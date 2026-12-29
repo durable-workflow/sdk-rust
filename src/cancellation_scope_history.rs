@@ -1623,6 +1623,27 @@ impl CommittedCancellationScopeHistory {
         Ok(committed)
     }
 
+    /// Whether `context` is a pending request for `scope` or for a scope around
+    /// it without a shield between them. If a shield holds the outer one back,
+    /// the workflow's own cancel of the inner one arrives first.
+    pub(super) fn pending_request_reaches(
+        &self,
+        context: &ScopedCancellationContext,
+        scope: &str,
+        scopes: &cancellation_scope::CancellationScopeHistory,
+    ) -> bool {
+        let mut scope = scope;
+        while scope != context.scope_id() {
+            let mut openings = scopes.openings.values();
+            match openings.find(|opening| opening.scope_id == scope) {
+                Some(opening) if !opening.shield_parent => scope = &opening.parent_scope_id,
+                _ => return false,
+            }
+        }
+        let pending = self.pending_requests.get(scope);
+        pending.is_some_and(|request| &request.context == context)
+    }
+
     /// The request a call in `scope` delivers: the outermost undelivered
     /// request of `scope` or an ancestor it is not shielded from. Native
     /// prepares that request, and a descendant scope that already holds a
@@ -1916,10 +1937,7 @@ impl Client {
             .get(&boundary.operation_sequence.unwrap_or(boundary.sequence))
             .map(String::as_str)
             .unwrap_or(context.scope_id());
-        if committed
-            .pending_request_for_scope(operation_scope, &scopes)?
-            .is_none_or(|request| &request.context != context)
-        {
+        if !committed.pending_request_reaches(context, operation_scope, &scopes) {
             return Err(invalid(
                 "scope preparation lacks its original pending request on this claim",
             ));

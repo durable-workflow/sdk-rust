@@ -100,7 +100,7 @@ impl WorkflowContext {
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
-            // A shield around the wait holds the delivery back until it ends.
+            // A shield in the scope holds the delivery back until it ends.
             state.prepare_started_cancellation(
                 &place.scope,
                 place.sequence,
@@ -198,28 +198,47 @@ impl WorkflowState {
         }
     }
 
-    /// Whether the run's cancellation was delivered at the recorded step at
-    /// `index`, which the workflow starts in a shield. It arrives where the
-    /// workflow awaits the step after the shield.
+    /// Whether a cancellation was delivered at the recorded step at `index`,
+    /// which the workflow starts in a shield. It arrives where the workflow
+    /// awaits the step after the shield.
     pub(super) fn delivered_after_the_shield(&self, index: usize) -> bool {
-        self.starting.now
-            && self.cancellation_shield_depth > 0
+        let Some(command) = self.recorded_commands.get(index) else {
+            return false;
+        };
+        if !self.starting.now {
+            return false;
+        }
+        if let Some(context) = self.scope_delivery_at(command.sequence()) {
+            return self.shield_holds(context);
+        }
+        self.cancellation_shield_depth > 0
             && matches!(
-                self.recorded_commands.get(index),
-                Some(
-                    RecordedCommand::CancellationBoundary { .. }
-                        | RecordedCommand::CancellationGroup { .. }
-                )
+                command,
+                RecordedCommand::CancellationBoundary { .. }
+                    | RecordedCommand::CancellationGroup { .. }
             )
     }
 
-    /// The run's cancellation, if history has its delivery at this step, which
-    /// the workflow started in a shield and awaits now.
+    /// The cancellation, if history has its delivery at this step of `scope`,
+    /// which the workflow started in a shield and awaits now.
     pub(super) fn delivered_to_started(
         &mut self,
+        scope: &str,
         sequence: u64,
         kind: CancellationCallKind,
     ) -> Option<Error> {
+        if let Some(context) = self.scope_delivery_at(sequence) {
+            let own = self.request_of_the_workflow(context.scope_id());
+            if self.shield_holds(context) && own.is_none()
+                || !self.scope_request_authored(context.request_id())
+            {
+                return None;
+            }
+            self.scope_delivery.as_mut()?.active_scope = scope.to_owned();
+            return self
+                .consume_scope_delivery(sequence, kind)
+                .unwrap_or_else(Some);
+        }
         let delivery = self.cancellation_history.delivery.as_ref()?;
         let passed = self.recorded_commands[..self.command_cursor]
             .iter()
@@ -234,6 +253,55 @@ impl WorkflowState {
         self.cancellation_consumed = true;
         self.cancel_requested = true;
         Some(self.cancellation_error())
+    }
+
+    /// Where in history the workflow cancelled `scope` itself, if it has left it.
+    fn request_of_the_workflow(&self, scope: &str) -> Option<usize> {
+        let mut events = self.history_events.iter();
+        let asked = events.position(|event| {
+            event.event_type == "ScopeCancellationRequested" && event.payload["scope_id"] == scope
+        });
+        asked.filter(|_| self.has_left(scope))
+    }
+
+    /// The cancellation that arrives where the workflow waits for a step of
+    /// `scope`, which it started before. A shield around the wait holds it back.
+    /// But if the workflow has left a scope and cancels it, that reaches its
+    /// steps in a shield, too. The run can have been cancelled before: then the
+    /// request counts from the workflow's own on.
+    pub(super) fn request_at_started(
+        &self,
+        scope: &str,
+    ) -> Result<Option<cancellation_scope_history::ScopeRequest>> {
+        let Some(replay) = &self.scope_delivery else {
+            return Ok(None);
+        };
+        let pending = replay
+            .canonical
+            .pending_request_for_scope(scope, &replay.tree)?;
+        if pending.is_none_or(|request| !self.shield_holds(&request.context)) {
+            return Ok(pending.cloned());
+        }
+        let mut found = None;
+        let mut scope = scope;
+        while let Some(opening) = replay
+            .tree
+            .openings
+            .values()
+            .find(|opening| opening.scope_id == scope)
+        {
+            let request = replay.canonical.pending_requests.get(scope);
+            if let (Some(asked), Some(request)) = (self.request_of_the_workflow(scope), request) {
+                let mut request = request.clone();
+                request.history_index = asked;
+                found = Some(request);
+            }
+            if opening.shield_parent {
+                break;
+            }
+            scope = &opening.parent_scope_id;
+        }
+        Ok(found)
     }
 
     /// Where the commands after the last local activity that ran begin, but not

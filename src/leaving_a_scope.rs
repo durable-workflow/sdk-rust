@@ -14,9 +14,15 @@ pub(super) struct ScopeBodies {
     /// How many bodies are around the code that runs now.
     depth: usize,
     opened: BTreeSet<String>,
+    ended: BTreeSet<String>,
 }
 
 impl WorkflowState {
+    /// Whether the body of `scope` has returned.
+    pub(super) fn has_left(&self, scope: &str) -> bool {
+        self.scope_bodies.ended.contains(scope)
+    }
+
     /// Whether `error` is the cancellation that this replay raised in a scope
     /// for the run's request. In a child, the parent's request comes first in
     /// the lineage, so every entry counts.
@@ -137,6 +143,7 @@ impl WorkflowContext {
             outcome
         })
         .await;
+        state()?.scope_bodies.ended.insert(scope.to_owned());
         if let Err(error) = &outcome {
             std::future::poll_fn(|_| {
                 let mut state = state()?;

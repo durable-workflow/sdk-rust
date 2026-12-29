@@ -18644,7 +18644,11 @@ impl ParallelCall {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
-            .delivered_to_started(base, CancellationCallKind::Parallel);
+            .delivered_to_started(
+                &ctx.cancellation_scope_id,
+                base,
+                CancellationCallKind::Parallel,
+            );
         if let Some(error) = delivered {
             return Poll::Ready(Err(error));
         }
@@ -24947,6 +24951,7 @@ mod tests {
     mod sdk_behavior_flags;
     pub(crate) mod server_fields;
     mod server_history_events;
+    mod shielded_await;
     mod signal_clock;
     mod started_steps;
     mod static_credentials;

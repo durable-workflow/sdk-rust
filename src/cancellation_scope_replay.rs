@@ -440,9 +440,10 @@ impl WorkflowState {
         let sequence = descriptors[0].group_path[0].parallel_group_base_sequence;
         if let Some(delivered) = replay.canonical.deliveries.get(&sequence) {
             let delivered = delivered.clone();
+            let held = self.delivered_after_the_shield(index);
             if !replay.boundary_states[delivered.context.scope_id()]
                 .contains_key(&replay.active_scope)
-                || self.shield_holds(&delivered.context)
+                || self.shield_holds(&delivered.context) && !held
                 || delivered.boundary.call_kind != CancellationCallKind::Parallel
             {
                 return Err(invalid(
@@ -474,6 +475,9 @@ impl WorkflowState {
                 original
             };
             self.recorded_commands.splice(index..=index, original);
+            if held {
+                return Ok(false);
+            }
             return self
                 .replay_scope_cancellation_at(index, CancellationCallKind::Parallel)
                 .map(|()| false);
@@ -705,6 +709,22 @@ impl WorkflowState {
             .scope_delivery
             .as_ref()
             .and_then(|replay| replay.cleanup_timers.get(&sequence));
+        // The delivery can be at a step that the workflow started before the
+        // timer. Then the timer isn't part of the cleanup.
+        let row = |matches: &dyn Fn(&HistoryEvent) -> bool| {
+            self.history_events.iter().position(|event| matches(event))
+        };
+        let scheduled = row(&|event| {
+            event.event_type == "TimerScheduled" && durable_event_sequence(event) == Some(sequence)
+        });
+        let delivered = self
+            .scope_delivery
+            .as_ref()
+            .and_then(|replay| replay.consumed_delivery_for_scope(scope))
+            .and_then(|delivered| row(&|event| event.raw["id"] == delivered.event.raw["id"]));
+        if original.is_none() && delivered > scheduled && scheduled.is_some() {
+            return Ok(());
+        }
         if original != self.scope_cleanup_timer_proof(scope)?.as_ref() {
             return Err(invalid(
                 sequence,
@@ -902,15 +922,10 @@ impl WorkflowState {
             self.matched_recorded_pending = true;
             return Ok(true);
         }
-        let Some(request) = replay
-            .canonical
-            .pending_request_for_scope(&scope, &replay.tree)?
-            .cloned()
-        else {
+        let Some(request) = self.request_at_started(&scope)? else {
             return Ok(false);
         };
         if replay.contexts.contains_key(request.context.scope_id())
-            || self.shield_holds(&request.context)
             || !self.scope_request_authored(request.context.request_id())
         {
             return Ok(false);
@@ -1017,13 +1032,9 @@ impl WorkflowState {
                 self.matched_recorded_pending = true;
                 return Ok(true);
             }
-            if let Some(request) = replay
-                .canonical
-                .pending_request_for_scope(scope, &replay.tree)?
-                .cloned()
-            {
+            if let Some(request) = self.request_at_started(scope)? {
+                let replay = self.scope_delivery.as_ref().unwrap();
                 if !replay.contexts.contains_key(request.context.scope_id())
-                    && !self.shield_holds(&request.context)
                     && self.scope_request_authored(request.context.request_id())
                     && !(sequence..sequence + span)
                         .all(|sequence| self.ended_before(sequence, &request))
@@ -1212,40 +1223,32 @@ impl WorkflowState {
         else {
             return Ok(None);
         };
-        let Some(replay) = &self.scope_delivery else {
+        if self.delivered_after_the_shield(index) {
             return Ok(None);
-        };
-        let Some(delivered) = replay.canonical.deliveries.get(&sequence).cloned() else {
-            return Ok(None);
-        };
-        if replay.consumed.contains(&sequence)
-            || delivered.boundary.call_kind != kind
-            || !replay.boundary_states[delivered.context.scope_id()]
-                .contains_key(&replay.active_scope)
-            || self.shield_holds(&delivered.context)
-        {
+        }
+        let own = self.scope_delivery_at(sequence);
+        if own.is_some_and(|context| self.shield_holds(context)) {
             return Err(invalid(
                 sequence,
-                "committed scope delivery changed its original call, membership or shielding",
+                "committed scope delivery changed its original shielding",
             ));
         }
-        self.observe_cancellation_delivery(Some(&delivered.event));
-        let replay = self.scope_delivery.as_mut().unwrap();
-        replay.consumed.insert(sequence);
-        let states = replay.boundary_states[delivered.context.scope_id()].clone();
-        replay
-            .contexts
-            .extend(states.into_iter().map(|(scope, (context, authority))| {
-                match delivered.cleanup_ends {
-                    Some(end) => (scope, (context.ending_at(end), end)),
-                    None => (scope, (context, authority)),
-                }
-            }));
-        let active_context = replay.contexts[&replay.active_scope].0.clone();
+        let error = self.consume_scope_delivery(sequence, kind)?;
+        if error.is_none() {
+            return Ok(None);
+        }
+        let span = match kind {
+            CancellationCallKind::Parallel => {
+                let replay = self.scope_delivery.as_ref().expect("consumed above");
+                replay.canonical.deliveries[&sequence]
+                    .boundary
+                    .sequence_span
+            }
+            _ => 1,
+        };
         self.command_cursor = if kind == CancellationCallKind::Parallel {
             // A condition that a signal left false was opened again. Those
             // openings follow the group's original members (sdk-rust#701).
-            let span = delivered.boundary.sequence_span;
             let group_id = self
                 .recorded_commands
                 .iter()
@@ -1265,6 +1268,54 @@ impl WorkflowState {
         } else {
             index + 1
         };
+        Ok(error)
+    }
+
+    /// The scope's cancellation of the task that still has to see its delivery
+    /// at `sequence`, or at the group that this step belongs to.
+    pub(super) fn scope_delivery_at(&self, sequence: u64) -> Option<&ScopedCancellationContext> {
+        let replay = self.scope_delivery.as_ref()?;
+        let (first, delivered) = replay.canonical.deliveries.range(..=sequence).next_back()?;
+        let covers = delivered.boundary.call_kind != CancellationCallKind::SelectionHandle
+            && sequence < first + delivered.boundary.sequence_span
+            && !replay.consumed.contains(first);
+        covers.then_some(&delivered.context)
+    }
+
+    pub(super) fn consume_scope_delivery(
+        &mut self,
+        sequence: u64,
+        kind: CancellationCallKind,
+    ) -> Result<Option<Error>> {
+        let Some(replay) = &self.scope_delivery else {
+            return Ok(None);
+        };
+        let Some(delivered) = replay.canonical.deliveries.get(&sequence).cloned() else {
+            return Ok(None);
+        };
+        if replay.consumed.contains(&sequence)
+            || delivered.boundary.call_kind != kind
+            || !replay.boundary_states[delivered.context.scope_id()]
+                .contains_key(&replay.active_scope)
+        {
+            return Err(invalid(
+                sequence,
+                "committed scope delivery changed its original call or membership",
+            ));
+        }
+        self.observe_cancellation_delivery(Some(&delivered.event));
+        let replay = self.scope_delivery.as_mut().unwrap();
+        replay.consumed.insert(sequence);
+        let states = replay.boundary_states[delivered.context.scope_id()].clone();
+        replay
+            .contexts
+            .extend(states.into_iter().map(|(scope, (context, authority))| {
+                match delivered.cleanup_ends {
+                    Some(end) => (scope, (context.ending_at(end), end)),
+                    None => (scope, (context, authority)),
+                }
+            }));
+        let active_context = replay.contexts[&replay.active_scope].0.clone();
         Ok(Some(Error::CancellationScopeRequested(Box::new(
             CancellationScopeRequested {
                 context: active_context.with_replay(replay_clock::active_binding()),
@@ -1337,7 +1388,8 @@ impl WorkflowContext {
                 ))
             }));
         }
-        if let Some(error) = state.delivered_to_started(sequence, kind) {
+        if let Some(error) = state.delivered_to_started(&self.cancellation_scope_id, sequence, kind)
+        {
             return Poll::Ready(Err(error));
         }
         match state.prepare_started_cancellation(&self.cancellation_scope_id, sequence, kind, 1) {

@@ -921,43 +921,30 @@ fn a_step_started_before_an_await_waits_for_the_delivery() {
     );
 }
 
-/// The workflow cancels a scope and goes on in a shield for several tasks. The
-/// open step in the scope still gets the cancellation when the shield ends.
+/// The workflow cancels a scope and goes on in a shield, which isn't around the
+/// scope. The open step in the scope gets the cancellation at once.
 #[test]
-fn a_shield_after_scope_cancel_only_delays_the_delivery() {
+fn a_shield_after_the_scope_does_not_delay_the_delivery() {
     let scope_id = "01MAHYZNDBGRYYJXTYA4ZWC747";
     let request_id = "01MAHZ04BP96YTY1DNGJEFJ747";
     let context = scope_request_context_for("wf-self-747", "run-self-747", scope_id, request_id);
     let (mut events, next_seq, kind, span) =
         ended_itself_prefix(scope_id, request_id, &context, "activity");
     let worker = ended_itself_worker();
-    let mut push = |task: Option<&str>, kind: &str, payload: Value| {
-        let sequence = events.len() as u64 + 1;
-        events.push(json!({
-            "id": format!("01SELF747EVT{sequence:014}"), "namespace": "default",
-            "sequence": sequence, "recorded_at": "2026-12-28T00:05:11.000000Z",
-            "workflow_task_id": task, "type": kind, "payload": payload,
-        }));
-        let history = serde_json::from_value(json!(events)).unwrap();
-        let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
-        task.workflow_id = Some("wf-self-747".into());
-        task.run_id = Some("run-self-747".into());
-        let input = json!(["activity", "shield"]);
-        task.arguments = Some(encode_value_envelope(&input, DEFAULT_CODEC).unwrap());
-        worker.execute_workflow_task_decision(task).unwrap()
-    };
-
+    let sequence = events.len() as u64 + 1;
     let timer = json!({"sequence": next_seq + 2, "timer_id": "01SELF747TMR00000000000002", "delay_seconds": 10});
-    let shielded = push(None, "TimerFired", timer);
-    assert!(shielded.cancellation_scope_delivery.is_none());
-    let step = json!({"sequence": next_seq + 3, "activity_type": "matrix.step", "activity_execution_id": "01SELF747ACT00000000000099"});
-    let shielded = push(Some("task-5"), "ActivityScheduled", step.clone());
-    assert!(shielded.cancellation_scope_delivery.is_none());
-
-    let mut done = step;
-    done["result"] = encode_value_envelope(&json!("ok"), DEFAULT_CODEC).unwrap();
-    let after = push(None, "ActivityCompleted", done);
-    // The workflow starts its next timer only after the delivery.
+    events.push(json!({
+        "id": format!("01SELF747EVT{sequence:014}"), "namespace": "default", "sequence": sequence,
+        "recorded_at": "2026-12-28T00:05:11.000000Z", "type": "TimerFired", "payload": timer,
+    }));
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    task.arguments =
+        Some(encode_value_envelope(&json!(["activity", "shield"]), DEFAULT_CODEC).unwrap());
+    let after = worker.execute_workflow_task_decision(task).unwrap();
+    // The workflow starts its next step only after the delivery.
     assert!(after.commands.is_empty(), "{:?}", after.commands);
     let boundary = after.cancellation_scope_delivery.unwrap().boundary;
     assert_eq!(

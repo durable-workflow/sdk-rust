@@ -1651,8 +1651,8 @@ impl WorkflowContext {
 
     /// Hold back every cancellation that comes from outside the shield: of the
     /// run, or of a scope around it. The first step after the shield gets it.
-    /// A scope opened in the shield can still be cancelled by itself, with
-    /// [`CancellationScope::cancel`].
+    /// A scope opened in the shield, or one that the workflow has left, can
+    /// still be cancelled by itself, with [`CancellationScope::cancel`].
     ///
     /// Keep the returned guard alive across cleanup awaits. Scopes can nest.
     /// The Server retains and enforces the original immutable cleanup deadline.

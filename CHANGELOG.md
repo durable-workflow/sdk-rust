@@ -24,6 +24,13 @@ workers. This version needs that Server to clean up after a cancellation scope.
 - **A step that was started in a shield no longer blocks a cancelled run.** If the run was cancelled in the shield, and
   the workflow awaited the step after it, every replay failed, so the cleanup never ran. If a local activity ran between
   the two, its result was lost too.
+- **`scope.cancel()` reaches the steps of a scope that the workflow has left, also if it awaits them in a shield.** Before,
+  the shield held the cancellation back until the step ended by itself. If the run had been cancelled too, its cleanup
+  time ran out meanwhile, and the cleanup never ran.
+- **A run goes on if a scope's cancellation arrives at a step that was started in a shield.** Every replay failed, so the
+  cleanup never ran.
+- **A timer in a shield no longer blocks a run that's cancelled in an outer scope**, if the workflow then awaits a step of
+  an inner scope. Every replay failed, so the cleanup never ran.
 - **A workflow can return while a local activity that it started is open.** The worker runs the activity first. Before,
   the workflow task failed on every attempt.
 - **`scope.cancel()` stops the open steps of a scope that the workflow no longer waits in**
