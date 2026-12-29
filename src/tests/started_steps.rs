@@ -246,12 +246,17 @@ fn runs_that_6_17_0_left_standing_replay_as_recorded() {
     }
 }
 
-fn scope_request_context(scope_id: &str, request_id: &str) -> Value {
+fn scope_request_context_for(
+    workflow_id: &str,
+    run_id: &str,
+    scope_id: &str,
+    request_id: &str,
+) -> Value {
     json!({
         "schema": "durable-workflow.scoped-cancellation-context/v1",
         "lineage": [{
-            "workflow_instance_id": "wf-shield-764",
-            "workflow_run_id": "run-shield-764",
+            "workflow_instance_id": workflow_id,
+            "workflow_run_id": run_id,
             "scope_id": scope_id,
             "request_id": request_id,
             "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
@@ -261,20 +266,24 @@ fn scope_request_context(scope_id: &str, request_id: &str) -> Value {
             "request_id": request_id,
             "root_request_id": request_id,
             "parent_request_id": null,
-            "root_workflow_instance_id": "wf-shield-764",
-            "root_workflow_run_id": "run-shield-764",
+            "root_workflow_instance_id": workflow_id,
+            "root_workflow_run_id": run_id,
             "source": "workflow",
             "reason": "stop",
             "requested_at": "2026-12-28T00:05:00.000000Z",
             "cleanup_deadline_at": "2026-12-28T00:05:30.000000Z",
-            "requester": {"type": "workflow", "id": "wf-shield-764", "label": "Workflow"},
+            "requester": {"type": "workflow", "id": workflow_id, "label": "Workflow"},
             "lineage": [{
                 "request_id": request_id,
-                "workflow_instance_id": "wf-shield-764",
-                "workflow_run_id": "run-shield-764",
+                "workflow_instance_id": workflow_id,
+                "workflow_run_id": run_id,
             }],
         },
     })
+}
+
+fn scope_request_context(scope_id: &str, request_id: &str) -> Value {
+    scope_request_context_for("wf-shield-764", "run-shield-764", scope_id, request_id)
 }
 
 fn shield_764_prefix(scope_id: &str, request_id: &str, context: &Value) -> Vec<Value> {
@@ -483,4 +492,432 @@ fn recorded_shielded_step_keeps_scope_membership_after_delivery() {
     assert_eq!(decision.commands[0]["type"], "schedule_activity");
     assert_eq!(decision.commands[0]["activity_type"], "cleanup");
     assert!(decision.commands[0].get("cancellation_scope_id").is_none());
+}
+
+fn ended_itself_prefix(
+    scope_id: &str,
+    request_id: &str,
+    context: &Value,
+    step: &str,
+) -> (Vec<Value>, u64, CancellationCallKind, u64) {
+    let mut events = vec![
+        json!({"id": "01SELF747EVT00000000000001", "namespace": "default", "sequence": 1, "recorded_at": "2026-12-28T00:05:00.000000Z", "workflow_task_id": null, "type": "WorkflowStarted", "payload": {
+            "workflow_instance_id": "wf-self-747", "workflow_run_id": "run-self-747",
+            "workflow_type": "ended-itself-747",
+        }}),
+        json!({"id": "01SELF747EVT00000000000002", "namespace": "default", "sequence": 2, "recorded_at": "2026-12-28T00:05:00.100000Z", "workflow_task_id": "task-1", "type": "CancellationScopeOpened", "payload": {
+            "schema": "durable-workflow.cancellation-scope/v1",
+            "workflow_run_id": "run-self-747",
+            "scope_id": scope_id,
+            "parent_scope_id": "root",
+            "shield_parent": false,
+            "sequence": 1,
+        }}),
+    ];
+    let (next_seq, kind, span) = match step {
+        "activity" | "shielded_activity" => {
+            events.push(json!({"id": "01SELF747EVT00000000000003", "namespace": "default", "sequence": 3, "recorded_at": "2026-12-28T00:05:00.200000Z", "workflow_task_id": "task-2", "type": "ActivityScheduled", "payload": {
+                "sequence": 2,
+                "cancellation_scope_id": scope_id,
+                "activity_type": "matrix.refund",
+                "activity_execution_id": "01SELF747ACT00000000000001",
+                "cancellation_policy": "try_cancel",
+                "activity": {
+                    "id": "01SELF747ACT00000000000001",
+                    "cancellation_scope_id": scope_id,
+                    "cancellation_policy": "try_cancel",
+                },
+            }}));
+            (3, CancellationCallKind::Activity, 1)
+        }
+        "activities" => {
+            let group_id = "parallel-activities:2:2";
+            for (offset, seq, act_id) in [
+                (0u64, 2u64, "01SELF747ACT00000000000001"),
+                (1u64, 3u64, "01SELF747ACT00000000000002"),
+            ] {
+                events.push(json!({"id": format!("01SELF747EVT0000000000000{}", 3 + offset), "namespace": "default", "sequence": 3 + offset, "recorded_at": "2026-12-28T00:05:00.200000Z", "workflow_task_id": "task-2", "type": "ActivityScheduled", "payload": {
+                    "sequence": seq,
+                    "cancellation_scope_id": scope_id,
+                    "activity_type": "matrix.refund",
+                    "activity_execution_id": act_id,
+                    "cancellation_policy": "try_cancel",
+                    "parallel_group_id": group_id,
+                    "parallel_group_kind": "activity",
+                    "parallel_group_base_sequence": 2,
+                    "parallel_group_size": 2,
+                    "parallel_group_index": offset,
+                    "parallel_group_path": [{
+                        "parallel_group_id": group_id,
+                        "parallel_group_kind": "activity",
+                        "parallel_group_base_sequence": 2,
+                        "parallel_group_size": 2,
+                        "parallel_group_index": offset,
+                    }],
+                    "activity": {
+                        "id": act_id,
+                        "cancellation_scope_id": scope_id,
+                        "cancellation_policy": "try_cancel",
+                    },
+                }}));
+            }
+            (4, CancellationCallKind::Parallel, 2)
+        }
+        "child" => {
+            events.push(json!({"id": "01SELF747EVT00000000000003", "namespace": "default", "sequence": 3, "recorded_at": "2026-12-28T00:05:00.200000Z", "workflow_task_id": "task-2", "type": "ChildWorkflowScheduled", "payload": {
+                "sequence": 2,
+                "cancellation_scope_id": scope_id,
+                "child_workflow_type": "matrix.sleeper",
+                "child_workflow_instance_id": "wf-self-747-child",
+                "child_workflow_run_id": "run-self-747-child",
+                "child_call_id": "01SELF747CHD00000000000001",
+                "parent_close_policy": "abandon",
+                "cancellation_policy": "try_cancel",
+            }}));
+            (3, CancellationCallKind::Child, 1)
+        }
+        other => panic!("unexpected step {other}"),
+    };
+    let mut hseq = events.len() as u64 + 1;
+    let mut push = |task_id: Option<&str>, kind: &str, payload: Value| {
+        events.push(json!({
+            "id": format!("01SELF747EVT{hseq:014}"),
+            "namespace": "default",
+            "sequence": hseq,
+            "recorded_at": "2026-12-28T00:05:01.000000Z",
+            "workflow_task_id": task_id,
+            "type": kind,
+            "payload": payload,
+        }));
+        hseq += 1;
+    };
+    push(
+        Some("task-2"),
+        "TimerScheduled",
+        json!({
+            "sequence": next_seq,
+            "timer_id": "01SELF747TMR00000000000001",
+            "delay_seconds": 1,
+            "fire_at": "2026-12-28T00:05:02.000000Z",
+        }),
+    );
+    push(
+        None,
+        "TimerFired",
+        json!({
+            "sequence": next_seq,
+            "timer_id": "01SELF747TMR00000000000001",
+            "delay_seconds": 1,
+        }),
+    );
+    push(
+        Some("task-3"),
+        "CancellationScopeRequested",
+        json!({
+            "schema": "durable-workflow.cancellation-scope-request/v1",
+            "workflow_run_id": "run-self-747",
+            "scope_id": scope_id,
+            "parent_scope_id": null,
+            "request_id": request_id,
+            "cancellation": context,
+        }),
+    );
+    push(
+        Some("task-3"),
+        "ScopeCancellationRequested",
+        json!({
+            "schema": "durable-workflow.scope-cancellation-request/v1",
+            "workflow_run_id": "run-self-747",
+            "scope_id": scope_id,
+            "request_id": request_id,
+            "sequence": next_seq + 1,
+            "request_outcome": "accepted",
+        }),
+    );
+    push(
+        Some("task-3"),
+        "TimerScheduled",
+        json!({
+            "sequence": next_seq + 2,
+            "timer_id": "01SELF747TMR00000000000002",
+            "delay_seconds": 10,
+            "fire_at": "2026-12-28T00:05:11.000000Z",
+        }),
+    );
+    (events, next_seq, kind, span)
+}
+
+fn ended_itself_worker() -> Worker {
+    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "begun");
+    worker.register_workflow("ended-itself-747", |ctx, input: Value| async move {
+        let step = input[0].as_str().unwrap().to_owned();
+        let scope = ctx.open_cancellation_scope(false).await?;
+        let at = scope.context();
+        let _started = match step.as_str() {
+            "activity" => Some(at.start(at.activity("matrix.refund", json!(["1", 5])))),
+            "shielded_activity" => {
+                let _shield = at.cancellation_shield()?;
+                Some(at.start(at.activity("matrix.refund", json!(["1", 5]))))
+            }
+            _ => None,
+        };
+        let _group = (step == "activities").then(|| {
+            at.start(at.parallel(vec![
+                ParallelOperation::activity("matrix.refund", json!(["1", 5])),
+                ParallelOperation::activity("matrix.refund", json!(["2", 5])),
+            ]))
+        });
+        let _child = (step == "child").then(|| {
+            let options = ChildWorkflowOptions::new("begun")
+                .cancellation_policy(CancellationPolicy::TryCancel);
+            at.start(at.start_child_workflow("matrix.sleeper", options, json!([])))
+        });
+        ctx.sleep(Duration::from_secs(1)).await?;
+        scope.cancel(Some("stop"))?;
+        ctx.sleep(Duration::from_secs(10)).await?;
+        ctx.activity("matrix.step", json!(["after"])).await?;
+        Ok(json!("went on"))
+    });
+    worker
+}
+
+/// sdk-rust#747: workflow-authored `scope.cancel()` delivers cancellation to
+/// started activities, parallel groups, and child workflows even when the
+/// workflow waits outside the scope; a step started inside a shield runs on.
+#[test]
+fn workflow_scope_cancel_delivers_to_started_steps_when_waiting_outside() {
+    let scope_id = "01MAHYZNDBGRYYJXTYA4ZWC747";
+    let request_id = "01MAHZ04BP96YTY1DNGJEFJ747";
+    let context = scope_request_context_for("wf-self-747", "run-self-747", scope_id, request_id);
+    let worker = ended_itself_worker();
+
+    for step in ["activity", "activities", "child"] {
+        let (events, _, kind, span) = ended_itself_prefix(scope_id, request_id, &context, step);
+        let history = serde_json::from_value(json!(events)).unwrap();
+        let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+        task.workflow_id = Some("wf-self-747".into());
+        task.run_id = Some("run-self-747".into());
+        task.arguments = Some(encode_value_envelope(&json!([step]), DEFAULT_CODEC).unwrap());
+
+        let decision = worker
+            .execute_workflow_task_decision(task)
+            .unwrap_or_else(|error| panic!("{step}: {error}"));
+        let intent = decision
+            .cancellation_scope_delivery
+            .unwrap_or_else(|| panic!("{step}: expected scope delivery"));
+        assert_eq!(
+            (
+                intent.boundary.sequence,
+                intent.boundary.call_kind,
+                intent.boundary.sequence_span
+            ),
+            (2, kind, span),
+            "{step}"
+        );
+        assert!(
+            decision.commands.is_empty(),
+            "{step}: {:?}",
+            decision.commands
+        );
+    }
+
+    // A step started inside a cancellation shield runs on.
+    let (events, _, _, _) =
+        ended_itself_prefix(scope_id, request_id, &context, "shielded_activity");
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    task.arguments =
+        Some(encode_value_envelope(&json!(["shielded_activity"]), DEFAULT_CODEC).unwrap());
+    let decision = worker
+        .execute_workflow_task_decision(task)
+        .expect("shielded started step replays cleanly");
+    assert!(
+        decision.cancellation_scope_delivery.is_none(),
+        "shielded step must not receive scope delivery"
+    );
+    assert!(decision.commands.is_empty(), "{:?}", decision.commands);
+}
+
+/// sdk-rust#747: once `scope.cancel()` is delivered at the started step,
+/// replaying past the outer timer completes the workflow cleanly without
+/// cancelling the outer wait.
+#[test]
+fn workflow_scope_cancel_delivered_at_started_step_replays_to_completion() {
+    let scope_id = "01MAHYZNDBGRYYJXTYA4ZWC747";
+    let request_id = "01MAHZ04BP96YTY1DNGJEFJ747";
+    let context = scope_request_context_for("wf-self-747", "run-self-747", scope_id, request_id);
+    let (mut events, next_seq, _, _) =
+        ended_itself_prefix(scope_id, request_id, &context, "activity");
+    let prefix_events: Vec<HistoryEvent> = serde_json::from_value(json!(events)).unwrap();
+    let activity_members = crate::cancellation_scope_history::members_from_prefix(
+        "activity_members",
+        &prefix_events,
+        scope_id,
+        "run-self-747",
+    )
+    .unwrap();
+    let req_event_id = events
+        .iter()
+        .find(|event| event["type"] == "CancellationScopeRequested")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut hseq = events.len() as u64 + 1;
+    let prep_id = format!("01SELF747EVT{hseq:014}");
+    events.extend([
+        json!({"id": prep_id.clone(), "namespace": "default", "sequence": hseq, "recorded_at": "2026-12-28T00:05:01.200000Z", "workflow_task_id": "task-4", "type": "CancellationScopeDeliveryPrepared", "payload": {
+            "schema": "durable-workflow.cancellation-scope-preparation/v5",
+            "workflow_run_id": "run-self-747",
+            "scope_id": scope_id,
+            "request_id": request_id,
+            "sequence": 2,
+            "call_kind": "activity",
+            "sequence_span": 1,
+            "operation_sequence": null,
+            "operation_sequence_span": 1,
+            "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+            "cancellation": context.clone(),
+            "activity_members": activity_members,
+            "child_members": [],
+            "descendant_members": [],
+            "timer_members": [],
+            "wait_members": [],
+        }}),
+        json!({"id": format!("01SELF747EVT{:014}", hseq + 1), "namespace": "default", "sequence": hseq + 1, "recorded_at": "2026-12-28T00:05:01.300000Z", "workflow_task_id": "task-4", "type": "ActivityCancelled", "payload": {
+            "sequence": 2,
+            "activity_execution_id": "01SELF747ACT00000000000001",
+            "cancellation_scope": {
+                "schema": "durable-workflow.scoped-activity-cancellation/v1",
+                "workflow_run_id": "run-self-747",
+                "scope_id": scope_id,
+                "request_id": request_id,
+                "request_history_event_id": req_event_id,
+                "preparation_history_event_id": prep_id.clone(),
+                "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+                "cancellation": context.clone(),
+            },
+        }}),
+        json!({"id": format!("01SELF747EVT{:014}", hseq + 2), "namespace": "default", "sequence": hseq + 2, "recorded_at": "2026-12-28T00:05:01.400000Z", "workflow_task_id": "task-4", "type": "CancellationScopeDelivered", "payload": {
+            "schema": "durable-workflow.cancellation-scope-delivery/v1",
+            "workflow_run_id": "run-self-747",
+            "scope_id": scope_id,
+            "request_id": request_id,
+            "preparation_history_event_id": prep_id,
+            "sequence": 2,
+            "call_kind": "activity",
+            "sequence_span": 1,
+            "operation_sequence": null,
+            "operation_sequence_span": 1,
+            "authority_deadline_at": "2026-12-28T00:05:30.000000Z",
+            "cancellation": context,
+        }}),
+        json!({"id": format!("01SELF747EVT{:014}", hseq + 3), "namespace": "default", "sequence": hseq + 3, "recorded_at": "2026-12-28T00:05:11.000000Z", "workflow_task_id": null, "type": "TimerFired", "payload": {
+            "sequence": next_seq + 2,
+            "timer_id": "01SELF747TMR00000000000002",
+            "delay_seconds": 10,
+        }}),
+    ]);
+    hseq += 4;
+    let worker = ended_itself_worker();
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    task.arguments = Some(encode_value_envelope(&json!(["activity"]), DEFAULT_CODEC).unwrap());
+    let decision = worker
+        .execute_workflow_task_decision(task)
+        .expect("replays cleanly past outer timer");
+    assert!(decision.cancellation_scope_delivery.is_none());
+    assert_eq!(decision.commands.len(), 1, "{:?}", decision.commands);
+    assert_eq!(decision.commands[0]["type"], "schedule_activity");
+    assert_eq!(decision.commands[0]["activity_type"], "matrix.step");
+
+    // Once the trailing activity completes, the workflow completes cleanly.
+    events.extend([
+        json!({"id": format!("01SELF747EVT{hseq:014}"), "namespace": "default", "sequence": hseq, "recorded_at": "2026-12-28T00:05:12.000000Z", "workflow_task_id": "task-5", "type": "ActivityScheduled", "payload": {
+            "sequence": next_seq + 3,
+            "activity_type": "matrix.step",
+            "activity_execution_id": "01SELF747ACT00000000000099",
+        }}),
+        json!({"id": format!("01SELF747EVT{:014}", hseq + 1), "namespace": "default", "sequence": hseq + 1, "recorded_at": "2026-12-28T00:05:12.500000Z", "workflow_task_id": null, "type": "ActivityCompleted", "payload": {
+            "sequence": next_seq + 3,
+            "activity_execution_id": "01SELF747ACT00000000000099",
+            "result": encode_value_envelope(&json!("ok"), DEFAULT_CODEC).unwrap(),
+        }}),
+    ]);
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    task.arguments = Some(encode_value_envelope(&json!(["activity"]), DEFAULT_CODEC).unwrap());
+    let decision = worker
+        .execute_workflow_task_decision(task)
+        .expect("completes cleanly");
+    assert_eq!(decision.commands.len(), 1, "{:?}", decision.commands);
+    assert_eq!(decision.commands[0]["type"], "complete_workflow");
+}
+
+/// sdk-rust#747: an open run recorded by an older SDK version that already
+/// moved past `scope.cancel()` in a later workflow task without delivering the
+/// cancellation continues replaying cleanly without stalling or delivering late.
+#[test]
+fn older_sdk_open_run_past_scope_cancel_without_delivery_replays_cleanly() {
+    let scope_id = "01MAHYZNDBGRYYJXTYA4ZWC747";
+    let request_id = "01MAHZ04BP96YTY1DNGJEFJ747";
+    let context = scope_request_context_for("wf-self-747", "run-self-747", scope_id, request_id);
+    let (mut events, next_seq, _, _) =
+        ended_itself_prefix(scope_id, request_id, &context, "activity");
+    let hseq = events.len() as u64 + 1;
+    // Older SDK never prepared or delivered the scope cancellation; the outer
+    // timer fired and a later task (`task-5`) scheduled the trailing activity
+    // while the started step in the scope is still open.
+    events.extend([
+        json!({"id": format!("01SELF747EVT{hseq:014}"), "namespace": "default", "sequence": hseq, "recorded_at": "2026-12-28T00:05:11.000000Z", "workflow_task_id": null, "type": "TimerFired", "payload": {
+            "sequence": next_seq + 2,
+            "timer_id": "01SELF747TMR00000000000002",
+            "delay_seconds": 10,
+        }}),
+        json!({"id": format!("01SELF747EVT{:014}", hseq + 1), "namespace": "default", "sequence": hseq + 1, "recorded_at": "2026-12-28T00:05:11.500000Z", "workflow_task_id": "task-5", "type": "ActivityScheduled", "payload": {
+            "sequence": next_seq + 3,
+            "activity_type": "matrix.step",
+            "activity_execution_id": "01SELF747ACT00000000000099",
+        }}),
+    ]);
+    let worker = ended_itself_worker();
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    task.arguments = Some(encode_value_envelope(&json!(["activity"]), DEFAULT_CODEC).unwrap());
+
+    let decision = worker
+        .execute_workflow_task_decision(task)
+        .expect("older SDK open run replays cleanly");
+    assert!(
+        decision.cancellation_scope_delivery.is_none(),
+        "must not deliver late for an older SDK run already past scope.cancel(): {:?}",
+        decision.cancellation_scope_delivery
+    );
+    assert!(decision.commands.is_empty(), "{:?}", decision.commands);
+
+    // Once the trailing activity finishes, the older run completes cleanly.
+    events.push(json!({"id": format!("01SELF747EVT{:014}", hseq + 2), "namespace": "default", "sequence": hseq + 2, "recorded_at": "2026-12-28T00:05:12.000000Z", "workflow_task_id": null, "type": "ActivityCompleted", "payload": {
+        "sequence": next_seq + 3,
+        "activity_execution_id": "01SELF747ACT00000000000099",
+        "result": encode_value_envelope(&json!("ok"), DEFAULT_CODEC).unwrap(),
+    }}));
+    let history = serde_json::from_value(json!(events)).unwrap();
+    let mut task = workflow_task("ended-itself-747", history, DEFAULT_CODEC);
+    task.workflow_id = Some("wf-self-747".into());
+    task.run_id = Some("run-self-747".into());
+    task.arguments = Some(encode_value_envelope(&json!(["activity"]), DEFAULT_CODEC).unwrap());
+    let decision = worker
+        .execute_workflow_task_decision(task)
+        .expect("older SDK run completes cleanly");
+    assert!(decision.cancellation_scope_delivery.is_none());
+    assert_eq!(decision.commands.len(), 1, "{:?}", decision.commands);
+    assert_eq!(decision.commands[0]["type"], "complete_workflow");
 }

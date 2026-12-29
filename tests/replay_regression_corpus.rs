@@ -747,6 +747,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.next-signal-indexed"
             | "corpus.activity-timeout-boundary"
             | "corpus.shielded-step-in-cancelled-scope"
+            | "corpus.scope-cancel-started-step-outside-scope"
             | "corpus.condition-immediate"
     ) {
         return Err(format!(
@@ -1455,6 +1456,20 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     "first_cancelled": first_cancelled,
                     "second_cancelled": second_cancelled,
                 }))
+            });
+        }
+        "corpus.scope-cancel-started-step-outside-scope" => {
+            // sdk-rust#747: a workflow starts a step inside a scope, cancels the
+            // scope itself, and waits outside the scope.
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let scope = ctx.open_cancellation_scope(false).await?;
+                let at = scope.context();
+                let _started = at.start(at.activity("matrix.refund", json!(["1", 5])));
+                ctx.sleep(Duration::from_secs(1)).await?;
+                scope.cancel(Some("stop"))?;
+                ctx.sleep(Duration::from_secs(10)).await?;
+                ctx.activity("matrix.step", json!(["after"])).await?;
+                Ok(json!("went on"))
             });
         }
         "corpus.next-signal-indexed" => {

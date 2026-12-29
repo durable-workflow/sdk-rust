@@ -83,15 +83,30 @@ impl WorkflowContext {
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
+            if state.scope_request_passed_by_older_run(&place.scope) {
+                continue;
+            }
             // Respect the shield active where the workflow waits (sdk-rust#764):
             // a shield holds delivery back until it ends instead of restoring
             // the earlier shield depth where the step started.
-            state.prepare_started_cancellation(
+            if state.prepare_started_cancellation(
                 &place.scope,
                 place.sequence,
                 place.kind,
                 place.span,
-            )?;
+            )? {
+                // `place` is already recorded in history, so any newly authored
+                // commands in this task come after it and will be re-emitted
+                // after the scope cancellation is delivered (sdk-rust#747).
+                state.commands.clear();
+                if let Some(intent) = state
+                    .scope_delivery
+                    .as_mut()
+                    .and_then(|replay| replay.intent.as_mut())
+                {
+                    intent.command_count = 0;
+                }
+            }
         }
         Ok(())
     }
@@ -194,7 +209,6 @@ impl WorkflowState {
             return false;
         }
         let prepared = self.scope_prepared_at(request, sequence, kind, span);
-        let authored = self.scope_request_authored(request.context.request_id());
         let shielded = self.shield_holds(&request.context);
         let scope = self
             .scope_delivery
@@ -207,7 +221,10 @@ impl WorkflowState {
             kind,
             span,
         };
-        self.note_started(place, authored && !shielded);
+        // Keep the open unshielded step even when `scope.cancel()` is authored
+        // later in the same replay pass (sdk-rust#747); `prepare_started_cancellation`
+        // verifies `scope_request_authored` once replay suspends.
+        self.note_started(place, !shielded);
         !prepared
     }
 
