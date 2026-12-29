@@ -42,9 +42,6 @@ pub(super) struct ScopeReplay {
     /// `request_outcome: accepted`), by request id, at their step sequence.
     /// Replay delivers such a request only after it has replayed the step.
     pub authored: BTreeMap<String, u64>,
-    /// Authored scope requests that a later workflow task already moved past
-    /// without preparing or delivering them (older SDK open runs, sdk-rust#747).
-    pub authored_passed: BTreeSet<String>,
     /// Sequences that update handlers took to request a cancellation.
     update_requests: BTreeSet<u64>,
     /// Signal and condition waits a scope's delivery cancelled
@@ -91,104 +88,6 @@ pub(super) fn scope_operation_terminal(kind: &str) -> bool {
             | "ChildRunCancelled"
             | "ChildRunTerminated"
     )
-}
-
-fn event_workflow_task_id(row: &HistoryEvent) -> Option<&str> {
-    row.raw
-        .get("workflow_task_id")
-        .and_then(Value::as_str)
-        .or_else(|| row.payload["task"]["id"].as_str())
-}
-
-fn is_workflow_authored_command_event(row: &HistoryEvent, updates: &BTreeSet<u64>) -> bool {
-    match row.event_type.as_str() {
-        "ActivityScheduled"
-        | "TimerScheduled"
-        | "ChildWorkflowScheduled"
-        | "ConditionWaitOpened"
-        | "SignalWaitOpened"
-        | "SideEffectRecorded"
-        | "VersionMarkerRecorded"
-        | "CancellationScopeOpened"
-        | "ExternalSignalScheduled"
-        | "NexusOperationScheduled"
-        | "SearchAttributesUpserted"
-        | "MemoUpserted"
-        | "WorkflowStreamOpened"
-        | "WorkflowStreamAppended"
-        | "WorkflowStreamCompleted"
-        | "WorkflowStreamFailed"
-        | "LocalActivityRecorded"
-        | "WorkflowCompleted"
-        | "WorkflowFailed"
-        | "WorkflowContinuedAsNew" => true,
-        "ScopeCancellationRequested" => !row.payload["sequence"]
-            .as_u64()
-            .is_some_and(|sequence| updates.contains(&sequence)),
-        _ => false,
-    }
-}
-
-/// Authored `scope.cancel()` requests that history shows an older SDK already
-/// moved past in a subsequent workflow task without preparing or delivering
-/// them (sdk-rust#747).
-fn authored_requests_passed_by_older_run(
-    history: &[HistoryEvent],
-    canonical: &CommittedCancellationScopeHistory,
-    updates: &BTreeSet<u64>,
-) -> BTreeSet<String> {
-    let mut passed = BTreeSet::new();
-    for (req_idx, row) in history.iter().enumerate() {
-        if row.event_type != "ScopeCancellationRequested"
-            || row.payload["request_outcome"] != "accepted"
-        {
-            continue;
-        }
-        let (Some(request_id), Some(scope_id), Some(seq_req)) = (
-            row.payload["request_id"].as_str(),
-            row.payload["scope_id"].as_str(),
-            row.payload["sequence"].as_u64(),
-        ) else {
-            continue;
-        };
-        if updates.contains(&seq_req)
-            || canonical.preparations.contains_key(scope_id)
-            || canonical
-                .deliveries
-                .values()
-                .any(|delivery| delivery.context.request_id() == request_id)
-        {
-            continue;
-        }
-        let req_task = event_workflow_task_id(row);
-        let mut resolved_later_step = false;
-        for later in &history[req_idx + 1..] {
-            if is_workflow_authored_command_event(later, updates) {
-                let after_req = later.payload["sequence"]
-                    .as_u64()
-                    .is_none_or(|seq| seq > seq_req);
-                if after_req {
-                    let later_task = event_workflow_task_id(later);
-                    let from_later_task = match (req_task, later_task) {
-                        (Some(t_req), Some(t_later)) => t_later != t_req,
-                        (None, _) => resolved_later_step,
-                        (Some(_), None) => resolved_later_step,
-                    };
-                    if from_later_task {
-                        passed.insert(request_id.to_owned());
-                        break;
-                    }
-                }
-            } else if scope_operation_terminal(later.event_type.as_str())
-                && later.payload["sequence"]
-                    .as_u64()
-                    .is_some_and(|seq| seq > seq_req)
-            {
-                resolved_later_step = true;
-            }
-        }
-    }
-    passed
 }
 
 fn validate_scoped_group_definition(
@@ -400,7 +299,6 @@ impl ScopeReplay {
             }
         }
         let updates = crate::update_scope::update_request_sequences(history);
-        let authored_passed = authored_requests_passed_by_older_run(history, &canonical, &updates);
         Ok(Self {
             canonical,
             tree: tree.clone(),
@@ -430,7 +328,6 @@ impl ScopeReplay {
                     ))
                 })
                 .collect(),
-            authored_passed,
             cancelled_waits: history
                 .iter()
                 .filter(|row| {
@@ -1096,25 +993,6 @@ impl WorkflowState {
             .any(|command| {
                 matches!(command, RecordedCommand::ScopeCancellationRequest { sequence, .. }
                     if sequence == step)
-            })
-    }
-
-    /// Whether the pending scope request for `scope` was authored by workflow
-    /// code and already passed by a later workflow task in an older SDK version
-    /// without being prepared or delivered (sdk-rust#747).
-    pub(super) fn scope_request_passed_by_older_run(&self, scope: &str) -> bool {
-        let Some(replay) = &self.scope_delivery else {
-            return false;
-        };
-        replay
-            .canonical
-            .pending_request_for_scope(scope, &replay.tree)
-            .ok()
-            .flatten()
-            .is_some_and(|request| {
-                replay
-                    .authored_passed
-                    .contains(request.context.request_id())
             })
     }
 

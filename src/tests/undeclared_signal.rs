@@ -227,3 +227,45 @@ fn message_stream_receive_works_without_signal_declaration() {
     assert_eq!(commands[0]["type"], "open_signal_wait");
     assert_eq!(commands[0]["signal_name"], MESSAGE_STREAM_SIGNAL);
 }
+
+/// Code that handles every error would compensate although nothing failed.
+#[test]
+fn handling_the_error_does_not_let_the_run_go_on() {
+    for how in [
+        "wait_signal",
+        "next_signal",
+        "signals",
+        "condition",
+        "select",
+    ] {
+        let mut worker = new_worker();
+        worker.register_workflow("orders", move |ctx, _| async move {
+            let reads = ctx.clone();
+            let approved = match how {
+                "wait_signal" => ctx.wait_signal("approve").await.is_ok(),
+                "next_signal" => ctx.next_signal("approve").await.is_ok(),
+                "signals" => ctx.signals("approve").is_ok(),
+                "condition" => ctx
+                    .wait_condition(
+                        ConditionWaitOptions::new("approved", "sha256:v1"),
+                        move || Ok(!reads.signals("approve")?.is_empty()),
+                    )
+                    .await
+                    .is_ok(),
+                _ => {
+                    let race = vec![ParallelOperation::signal("approve")];
+                    ctx.select(race).await.is_ok()
+                }
+            };
+            assert!(!approved);
+            ctx.activity("refund", json!([])).await
+        });
+        let error = worker
+            .execute_workflow_task(fresh_task("orders"))
+            .expect_err(how);
+        assert!(
+            matches!(error, Error::UndeclaredSignal { .. }),
+            "{how}: {error}"
+        );
+    }
+}
