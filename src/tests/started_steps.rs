@@ -902,7 +902,11 @@ fn a_shield_after_scope_cancel_only_delays_the_delivery() {
     let after = push(None, "ActivityCompleted", done);
     let boundary = after.cancellation_scope_delivery.unwrap().boundary;
     assert_eq!(
-        (boundary.sequence, boundary.call_kind, boundary.sequence_span),
+        (
+            boundary.sequence,
+            boundary.call_kind,
+            boundary.sequence_span
+        ),
         (2, kind, span)
     );
 }

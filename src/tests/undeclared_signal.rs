@@ -231,7 +231,13 @@ fn message_stream_receive_works_without_signal_declaration() {
 /// Code that handles every error would compensate although nothing failed.
 #[test]
 fn handling_the_error_does_not_let_the_run_go_on() {
-    for how in ["wait_signal", "next_signal", "signals", "condition", "select"] {
+    for how in [
+        "wait_signal",
+        "next_signal",
+        "signals",
+        "condition",
+        "select",
+    ] {
         let mut worker = new_worker();
         worker.register_workflow("orders", move |ctx, _| async move {
             let reads = ctx.clone();
@@ -240,9 +246,10 @@ fn handling_the_error_does_not_let_the_run_go_on() {
                 "next_signal" => ctx.next_signal("approve").await.is_ok(),
                 "signals" => ctx.signals("approve").is_ok(),
                 "condition" => ctx
-                    .wait_condition(ConditionWaitOptions::new("approved", "sha256:v1"), move || {
-                        Ok(!reads.signals("approve")?.is_empty())
-                    })
+                    .wait_condition(
+                        ConditionWaitOptions::new("approved", "sha256:v1"),
+                        move || Ok(!reads.signals("approve")?.is_empty()),
+                    )
                     .await
                     .is_ok(),
                 _ => {
