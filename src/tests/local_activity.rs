@@ -63,7 +63,7 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
     None
 }
 
-fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
+pub(super) fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
         request_override: Some(responses),
         ..MockWorkerBehavior::default()

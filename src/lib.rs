@@ -18639,6 +18639,15 @@ impl ParallelCall {
         let mut failures = Vec::new();
         let mut pending = false;
         let ctx = self.ctx.clone();
+        let base = self.leaves[0].sequence;
+        let delivered = ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .delivered_to_started(base, CancellationCallKind::Parallel);
+        if let Some(error) = delivered {
+            return Poll::Ready(Err(error));
+        }
         for (index, leaf) in self.leaves.iter_mut().enumerate() {
             if leaf.result.is_some() || leaf.failure.is_some() {
                 continue;
@@ -24914,6 +24923,7 @@ mod tests {
     mod nexus;
     mod observation_side_effect;
     mod older_runs;
+    mod open_local_activity;
     mod outer_after_inner;
     mod passed_before_a_cancellation;
     mod path_segments;

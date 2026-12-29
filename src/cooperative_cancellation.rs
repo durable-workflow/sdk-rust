@@ -1286,6 +1286,11 @@ impl WorkflowState {
         if self.prepare_scalar_scope_cancellation(index, kind, group_path)? {
             return Ok(true);
         }
+        if self.delivered_after_the_shield(index) {
+            self.matched_recorded_pending = true;
+            self.command_cursor = index + 1;
+            return Ok(true);
+        }
         if !self.cancellation_delivery_enabled
             || self.cancellation_shield_depth > 0 && !self.starting.now()
         {
@@ -1388,11 +1393,13 @@ impl WorkflowState {
         else {
             return Ok(());
         };
-        self.validate_cancellation_call(
-            sequence,
-            CancellationCallKind::Parallel,
-            CancellationCallKind::Parallel,
-        )?;
+        if !self.delivered_after_the_shield(self.command_cursor) {
+            self.validate_cancellation_call(
+                sequence,
+                CancellationCallKind::Parallel,
+                CancellationCallKind::Parallel,
+            )?;
+        }
         if descriptors.len() as u64 != span {
             return Err(invalid_recorded_history(
                 "cooperative_cancellation_call_mismatch",
@@ -1525,6 +1532,9 @@ impl WorkflowState {
         kind: CancellationCallKind,
     ) -> Result<()> {
         self.replay_scope_cancellation_at(index, kind)?;
+        if self.delivered_after_the_shield(index) {
+            return Ok(());
+        }
         if let Some(RecordedCommand::CancellationBoundary {
             sequence,
             call_kind,

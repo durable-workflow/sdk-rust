@@ -88,7 +88,7 @@ async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
     }
 }
 
-fn recorded(name: &str) -> Vec<Value> {
+pub(super) fn recorded(name: &str) -> Vec<Value> {
     let histories: Value =
         serde_json::from_str(include_str!("../../tests/fixtures/started-steps.json")).unwrap();
     let mut events = histories[name].as_array().unwrap().clone();
@@ -98,7 +98,8 @@ fn recorded(name: &str) -> Vec<Value> {
     events
 }
 
-fn decide(name: &str, events: &[Value]) -> WorkflowTaskDecision {
+/// A task with these events, and the cancellation that the Server shows beside it.
+pub(super) fn task(name: &str, events: &[Value]) -> (WorkflowTask, Option<CancellationRequest>) {
     let start = &events[0]["payload"];
     let (instance, run) = (&start["workflow_instance_id"], &start["workflow_run_id"]);
     let history = serde_json::from_value(json!(events)).unwrap();
@@ -109,13 +110,6 @@ fn decide(name: &str, events: &[Value]) -> WorkflowTaskDecision {
     let input: Vec<&str> = case.split('-').collect();
     task.arguments = Some(encode_value_envelope(&json!(input), DEFAULT_CODEC).unwrap());
 
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "begun");
-    worker.register_workflow("flow", flow);
-    worker.register_update("flow", "stop", |ctx, _| async move {
-        let _ = ctx;
-        Ok(json!("asked"))
-    });
-    // The Server shows the run's cancellation beside the task.
     let asked = events
         .iter()
         .find(|event| event["type"] == "CooperativeCancellationRequested")
@@ -129,6 +123,17 @@ fn decide(name: &str, events: &[Value]) -> WorkflowTaskDecision {
                 context: None,
             }
         });
+    (task, asked)
+}
+
+fn decide(name: &str, events: &[Value]) -> WorkflowTaskDecision {
+    let (task, asked) = task(name, events);
+    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "begun");
+    worker.register_workflow("flow", flow);
+    worker.register_update("flow", "stop", |ctx, _| async move {
+        let _ = ctx;
+        Ok(json!("asked"))
+    });
     worker
         .execute_workflow_task_decision_with_cancellation(task, asked.as_ref())
         .unwrap_or_else(|error| panic!("{name}: {error}"))

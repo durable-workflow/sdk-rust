@@ -39,6 +39,7 @@ pub(super) struct StartedStep {
     place: Place,
     /// Where its commands begin, if this task sends them.
     unsent_from: Option<usize>,
+    shielded: bool,
 }
 
 impl WorkflowContext {
@@ -67,6 +68,7 @@ impl WorkflowContext {
             state: Arc::downgrade(&self.state),
             place,
             unsent_from: (state.commands.len() > before).then_some(before),
+            shielded: state.cancellation_shield_depth > 0,
         })
     }
 
@@ -139,12 +141,20 @@ impl StartedStep {
         )?;
         if let Some(from) = self.unsent_from.filter(|_| delivers) {
             // The Server doesn't know the step yet, so it never starts. Steps
-            // started after it get their commands from the next task.
-            state.commands.truncate(from);
-            state.cancellation_delivery_command_count = from;
+            // started after it get their commands from the next task. But a
+            // local activity after it that ran must not run again: then the
+            // commands up to that one go out, and the next task delivers. So
+            // does a step from a shield, where it starts in a cancelled run too.
+            let kept = if self.shielded {
+                state.commands.len()
+            } else {
+                state.after_local_activities(from)
+            };
+            state.commands.truncate(kept);
+            state.cancellation_delivery_command_count = kept;
             state
                 .local_activity_requests
-                .retain(|request| request.command_index < from);
+                .retain(|request| request.command_index < kept);
         }
         Ok(())
     }
@@ -176,14 +186,7 @@ impl WorkflowState {
         if !events.any(|event| event.payload["sequence"].as_u64() == at) {
             return;
         }
-        let waits = |index| {
-            let mut requests = self.local_activity_requests.iter();
-            requests.any(|request| request.command_index == index)
-        };
-        let ran = (0..self.commands.len()).rfind(|&index| {
-            self.commands[index]["type"] == "record_local_activity" && !waits(index)
-        });
-        let kept = ran.map_or(0, |index| index + 1);
+        let kept = self.after_local_activities(0);
         self.commands.truncate(kept);
         self.local_activity_requests
             .retain(|request| request.command_index < kept);
@@ -193,6 +196,57 @@ impl WorkflowState {
             intent.command_count = kept;
             intent.commands_end = next;
         }
+    }
+
+    /// Whether the run's cancellation was delivered at the recorded step at
+    /// `index`, which the workflow starts in a shield. It arrives where the
+    /// workflow awaits the step after the shield.
+    pub(super) fn delivered_after_the_shield(&self, index: usize) -> bool {
+        self.starting.now
+            && self.cancellation_shield_depth > 0
+            && matches!(
+                self.recorded_commands.get(index),
+                Some(
+                    RecordedCommand::CancellationBoundary { .. }
+                        | RecordedCommand::CancellationGroup { .. }
+                )
+            )
+    }
+
+    /// The run's cancellation, if history has its delivery at this step, which
+    /// the workflow started in a shield and awaits now.
+    pub(super) fn delivered_to_started(
+        &mut self,
+        sequence: u64,
+        kind: CancellationCallKind,
+    ) -> Option<Error> {
+        let delivery = self.cancellation_history.delivery.as_ref()?;
+        let passed = self.recorded_commands[..self.command_cursor]
+            .iter()
+            .any(|command| command.sequence() == sequence);
+        if self.cancellation_consumed
+            || self.cancellation_shield_depth > 0
+            || !passed
+            || (delivery.sequence, delivery.call_kind) != (sequence, kind)
+        {
+            return None;
+        }
+        self.cancellation_consumed = true;
+        self.cancel_requested = true;
+        Some(self.cancellation_error())
+    }
+
+    /// Where the commands after the last local activity that ran begin, but not
+    /// before `from`.
+    fn after_local_activities(&self, from: usize) -> usize {
+        let waits = |index| {
+            let mut requests = self.local_activity_requests.iter();
+            requests.any(|request| request.command_index == index)
+        };
+        let ran = (from..self.commands.len()).rfind(|&index| {
+            self.commands[index]["type"] == "record_local_activity" && !waits(index)
+        });
+        ran.map_or(from, |index| index + 1)
     }
 
     /// How many commands go out if a step took a cancellation when it started.

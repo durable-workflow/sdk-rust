@@ -449,8 +449,12 @@ impl Worker {
             listens,
             request: Mutex::new(None),
         };
+        let mut ended = None;
         loop {
-            let outcome = Self::poll_workflow_future(&context, &mut future)?;
+            let outcome = match ended.take() {
+                Some(ended) => ended,
+                None => Self::poll_workflow_future(&context, &mut future)?,
+            };
             // Do not run local work for a task that already must fail.
             if let Some(error) = context.take_payload_binding_fault()? {
                 return Err(error);
@@ -472,10 +476,10 @@ impl Worker {
             if !self.client.local_activities_enabled {
                 return Err(Error::WorkerLoop("local_activities_not_enabled: opt in with Worker::local_activities(true) before executing inline local work".into()));
             }
-            // A custom future cannot publish a terminal decision while ignoring
-            // an unresolved local call. Resolve only genuinely suspended work.
+            // The workflow ended without waiting for these. They still run, and
+            // it ends with their results in history.
             if !outcome.is_pending() {
-                return Err(Error::WorkflowYieldedWithoutCommand);
+                ended = Some(outcome);
             }
             for request in requests {
                 let ended = self

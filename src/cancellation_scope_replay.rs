@@ -1337,6 +1337,9 @@ impl WorkflowContext {
                 ))
             }));
         }
+        if let Some(error) = state.delivered_to_started(sequence, kind) {
+            return Poll::Ready(Err(error));
+        }
         match state.prepare_started_cancellation(&self.cancellation_scope_id, sequence, kind, 1) {
             Ok(_) => Poll::Pending,
             Err(error) => Poll::Ready(Err(error)),
