@@ -126,6 +126,7 @@ impl fmt::Debug for Error {
             InvalidContinueAsNewTarget;
             TaskPanicked(a);
             ContinueAsNew(a);
+            UndeclaredSignal { workflow_type, signal_name };
         }
     }
 }

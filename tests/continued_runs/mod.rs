@@ -289,9 +289,18 @@ pub fn register(worker: Worker, changed: bool) -> Worker {
     worker.register_workflow("rust.changed-waits", move |ctx, _| {
         changed_waits(ctx, changed)
     });
+    worker
+        .declare_workflow_signals("rust.changed-waits", &["go"])
+        .unwrap();
     worker.register_workflow("corpus.condition-cleanup", cancelled);
+    worker
+        .declare_workflow_signals("corpus.condition-cleanup", &["vote"])
+        .unwrap();
     worker.register_workflow("true-next", true_next);
     worker.register_workflow("shielded", shielded);
+    worker
+        .declare_workflow_signals("shielded", &["never"])
+        .unwrap();
     worker.register_workflow("started-receive", started_receive);
     worker.register_workflow("started-in-a-cancelled-scope", started_in_a_cancelled_scope);
     worker
