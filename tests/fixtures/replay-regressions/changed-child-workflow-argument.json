@@ -1,0 +1,55 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-changed-child-workflow-argument",
+  "description": "ChildWorkflowScheduled records the child workflow's arguments (durable-workflow/server#2042). When worker argument comparison is set to block and current workflow code passes different arguments to the child, replay must block with activity_identity_mismatch.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.child-policy-author",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "changed_arguments": "block",
+  "history": [
+    {
+      "event_type": "ChildWorkflowScheduled",
+      "payload": {
+        "sequence": 1,
+        "child_workflow_type": "child",
+        "child_workflow_instance_id": "child-1",
+        "parent_close_policy": "abandon",
+        "cancellation_policy": "abandon",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCBNBBAA=="
+        }
+      }
+    },
+    {
+      "event_type": "ChildRunCompleted",
+      "payload": {
+        "sequence": 1,
+        "child_workflow_type": "child",
+        "child_workflow_instance_id": "child-1",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwoIcGFpZA=="
+        }
+      }
+    }
+  ],
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": "unreachable"
+    }
+  ],
+  "expected": {
+    "type": "complete_workflow",
+    "result": "unreachable"
+  },
+  "expected_failure": "activity_identity_mismatch"
+}

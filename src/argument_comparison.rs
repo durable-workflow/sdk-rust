@@ -11,9 +11,9 @@ use crate::{
     ReplayFailure, Result,
 };
 
-/// What a running worker does when a replay gives a recorded activity or local
-/// activity other arguments than history has, for example because a field of
-/// the workflow's input was renamed. Set it with
+/// What a running worker does when a replay gives a recorded activity, local
+/// activity, or child workflow other arguments than history has, for example
+/// because a field of the workflow's input was renamed. Set it with
 /// [`crate::Worker::changed_arguments`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -71,6 +71,8 @@ pub(crate) struct Check {
     not_compared: Arc<Mutex<Vec<String>>>,
     /// The position of each recorded activity's schedule in the history.
     schedules: Option<HashMap<u64, usize>>,
+    /// The position of each recorded child workflow's schedule in the history.
+    child_schedules: Option<HashMap<u64, usize>>,
 }
 
 /// One place at which two values differ. `None` is an element that one of two
@@ -87,6 +89,7 @@ impl Check {
             mode,
             not_compared: Arc::default(),
             schedules: None,
+            child_schedules: None,
         }
     }
 
@@ -118,7 +121,7 @@ impl Check {
         step: (&str, &str, u64),
         current: &AvroValue,
     ) -> Result<()> {
-        let (kind, name, sequence) = step;
+        let (_, name, sequence) = step;
         if matches!(&self.mode, Mode::Test(accepted) if accepted.contains(name)) {
             return Ok(());
         }
@@ -137,6 +140,50 @@ impl Check {
         else {
             return Ok(());
         };
+        self.compare_envelope(run, step, envelope, current)
+    }
+
+    /// Compare a child workflow's arguments with its recorded ones.
+    pub(crate) fn child(
+        &mut self,
+        history: &[HistoryEvent],
+        run: (Option<&str>, Option<&str>),
+        step: (&str, u64),
+        current: &AvroValue,
+    ) -> Result<()> {
+        let (name, sequence) = step;
+        if matches!(&self.mode, Mode::Test(accepted) if accepted.contains(name)) {
+            return Ok(());
+        }
+        let schedules = self.child_schedules.get_or_insert_with(|| {
+            history
+                .iter()
+                .enumerate()
+                .filter(|(_, event)| event.event_type == "ChildWorkflowScheduled")
+                .filter_map(|(index, event)| Some((event.payload["sequence"].as_u64()?, index)))
+                .collect()
+        });
+        let Some(&index) = schedules.get(&sequence) else {
+            return Ok(());
+        };
+        let envelope = &history[index].payload["arguments"];
+        if envelope.is_null() {
+            if let Ok(mut steps) = self.not_compared.lock() {
+                steps.push(step_name("child workflow", name, sequence));
+            }
+            return Ok(());
+        }
+        self.compare_envelope(run, ("child workflow", name, sequence), envelope, current)
+    }
+
+    fn compare_envelope(
+        &self,
+        run: (Option<&str>, Option<&str>),
+        step: (&str, &str, u64),
+        envelope: &serde_json::Value,
+        current: &AvroValue,
+    ) -> Result<()> {
+        let (kind, name, sequence) = step;
         let Ok(recorded) = decode_wire_avro_value(envelope, crate::DEFAULT_CODEC) else {
             if let Ok(mut steps) = self.not_compared.lock() {
                 steps.push(step_name(kind, name, sequence));
