@@ -20,11 +20,14 @@ fn bounded_worker(client: Client) -> Worker {
 
         Ok(json!({"processed": stop}))
     });
+    worker.register_activity("process-item", |_ctx, item| async move { Ok(item) });
     worker
 }
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let client = Client::new("http://127.0.0.1:8080")?;
+    let client = Client::builder("http://127.0.0.1:8080")
+        .token(Some("dev-token".to_string()))
+        .build()?;
     bounded_worker(client).run().await
 }

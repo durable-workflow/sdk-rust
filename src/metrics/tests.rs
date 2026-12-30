@@ -144,7 +144,7 @@ impl Server {
                             json!({"worker_id":request["worker_id"],"registered":true}),
                         ))
                     }
-                    "/api/cluster/info" => Some((200, json!({"version":"3.77.1"}))),
+                    "/api/cluster/info" => Some((200, json!({"version":"3.82.0"}))),
                     _ => handler(path),
                 };
                 if let Some((status, body)) = answer {

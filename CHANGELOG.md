@@ -1,6 +1,13 @@
 # Changelog
 
-## [Unreleased]
+## [6.20.0] - 2026-12-30
+
+**This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
+workers with this release. A worker doesn't start with an older Server and says which version it found:
+
+```text
+This SDK needs Durable Workflow Server 3.82.0 or later. The Server at http://localhost:8080 is 3.81.0.
+```
 
 ### Removed
 
@@ -21,6 +28,10 @@
   handle answered at once with `DurableOperationCancelled`, and the workflow went on. The next task tried to deliver the
   scope's cancellation at that handle, and the Server refused it on every attempt. The handle's answer is now the same in
   every task.
+- **Every step before a local activity or a cancellation scope is recorded first.** Before, the
+  worker left out the cancellation of a scope or of a race's loser, a signal to another workflow and a child whose start
+  is awaited. A local activity behind one of them could run twice. And Server 3.81.0 refused a service call right before a
+  scope, so the run stood still.
 
 ## [6.19.0] - 2026-12-30
 

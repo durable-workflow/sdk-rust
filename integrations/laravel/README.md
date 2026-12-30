@@ -169,7 +169,7 @@ the integration names the credential setting for the client or worker.
 
 ### Run the workflow worker with Laravel dev
 
-The worker needs Durable Workflow Server 3.77.1 or later.
+The worker needs Durable Workflow Server 3.82.0 or later.
 
 In `package.json`, copy the scaffold's `dev:queue` script to a new
 `dev:durable-workflow` script. Keep its watch paths, delay and SIGTERM, and
