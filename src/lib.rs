@@ -13987,7 +13987,7 @@ impl Worker {
         let outcome = future.as_mut().poll(&mut cx);
         // An error of the replay fails the task.
         if !matches!(&outcome, Poll::Ready(Err(error)) if workflow_task_integrity_error(error)) {
-            ctx.deliver_to_started_steps()?;
+            ctx.deliver_to_started_steps(outcome.is_ready())?;
         }
         Ok(outcome)
     }

@@ -74,8 +74,9 @@ impl WorkflowContext {
 
     /// The workflow waits, and no call took a cancellation. If it waits outside
     /// a scope that was cancelled, a started step in the scope takes the
-    /// scope's cancellation, so that the Server cancels the scope's steps.
-    pub(super) fn deliver_to_started_steps(&self) -> Result<()> {
+    /// scope's cancellation, so that the Server cancels the scope's steps. The
+    /// same holds if it `ends` while an activity or a child workflow is open.
+    pub(super) fn deliver_to_started_steps(&self, ends: bool) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -94,7 +95,7 @@ impl WorkflowContext {
         // one in a shield. So a scope with such a step waits for the workflow.
         let shielded = |id: &str| steps.iter().any(|(_, of, shielded)| *shielded && of == id);
         for (place, request, _) in &steps {
-            if shielded(request) {
+            if shielded(request) || (ends && !state.request_stops_a_step(request)) {
                 continue;
             }
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
@@ -344,6 +345,17 @@ impl WorkflowState {
     pub(super) fn sent_before_a_start(&self) -> Option<usize> {
         let intent = self.scope_delivery.as_ref()?.intent.as_ref()?;
         self.starting.delivers.then_some(intent.command_count)
+    }
+
+    /// Whether the scope's cancellation with this ID would stop a step.
+    fn request_stops_a_step(&self, request: &str) -> bool {
+        let states = self
+            .scope_delivery
+            .iter()
+            .flat_map(|replay| replay.canonical.pending_requests.values());
+        states
+            .filter(|pending| pending.context.request_id() == request)
+            .any(|pending| self.has_open_steps(pending.context.scope_id()))
     }
 
     /// Whether cancelling `scope` would stop an activity or a child workflow.
