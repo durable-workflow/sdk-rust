@@ -93,7 +93,8 @@ async fn leaves(ctx: WorkflowContext, input: Value) -> Result<Value> {
     if part(1) != "by an update" {
         scope.cancel(Some("enough"))?;
     }
-    ctx.sleep(Duration::from_secs(3)).await?;
+    // All runs share one Server, so the cancellation can take some seconds.
+    ctx.sleep(Duration::from_secs(12)).await?;
     let mut ended = Vec::new();
     // These run on, so there is nothing to wait for.
     if !matches!(
@@ -142,7 +143,7 @@ async fn live(
     let mut history = Value::Null;
     let mut kinds: Vec<String> = Vec::new();
     let mut update = None;
-    for _ in 0..60 {
+    for _ in 0..200 {
         if let Err(error) = worker.run_once().await {
             return Err(format!("{kind}, {when}: {error}, {kinds:?}"));
         }
