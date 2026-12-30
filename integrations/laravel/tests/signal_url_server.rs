@@ -52,7 +52,7 @@ async fn posting_a_signal_url_twice_records_one_signal() {
     let mut worker = Worker::new(client.clone(), &queue);
     worker.register_workflow(WORKFLOW, |_ctx, _input| async move { Ok(json!(null)) });
     worker
-        .declare_workflow_signals(WORKFLOW, &["decide"])
+        .declare_workflow_signal::<Vec<Value>>(WORKFLOW, "decide")
         .unwrap();
     worker.register().await.unwrap();
 

@@ -3,9 +3,9 @@
 //! The worker opens each signal before the workflow runs. One that is new and
 //! that can't be opened, although the worker has the keys, has ended no wait,
 //! decided no race and run no handler: the Server withdraws it, and the run goes
-//! on as if it hadn't come. The same holds for the first typed read of a new
-//! signal. A signal that a recorded step follows stays, because the workflow may
-//! have acted on it.
+//! on as if it hadn't come. The same holds for one that doesn't fit its
+//! declaration, and for the first typed read of a new signal. A signal that a
+//! recorded step follows stays, because the workflow may have acted on it.
 
 use super::*;
 
@@ -99,7 +99,11 @@ pub(super) fn leave_out_withdrawn(history: &mut [HistoryEvent]) {
 impl Client {
     /// Opens the signals of a workflow task. Returns the first new one that
     /// doesn't fit.
-    pub(super) fn open_signals(&self, task: &mut WorkflowTask) -> Option<Box<UnfitSignal>> {
+    pub(super) fn open_signals(
+        &self,
+        task: &mut WorkflowTask,
+        declared: Option<&BTreeMap<String, signal_types::SignalDeclaration>>,
+    ) -> Option<Box<UnfitSignal>> {
         let mut unfit = HashMap::new();
         for event in &mut task.history_events {
             let reason =
@@ -108,18 +112,19 @@ impl Client {
                 unfit.insert(id.to_owned(), reason);
             }
         }
-        if unfit.is_empty() {
-            return None;
-        }
         let history = &task.history_events;
         let last = applied_messages::first_events_of_steps(history);
         let last = last.into_values().max().unwrap_or(0);
         history.iter().skip(last + 1).find_map(|applied| {
             let id = applied.payload["signal_id"].as_str();
             let id = id.filter(|_| applied.event_type == "SignalApplied")?;
-            let reason = unfit.get(id)?;
             let receipt = history.iter().find(|event| {
                 event.event_type == "SignalReceived" && event.payload["signal_id"] == id
+            })?;
+            let reason = unfit.get(id).copied().or_else(|| {
+                let declaration = declared?.get(receipt.payload["signal_name"].as_str()?)?;
+                let arguments = decode_signal_event_arguments(receipt, &task.payload_codec).ok()?;
+                (!declaration.takes(arguments)).then_some(WRONG_TYPE)
             })?;
             UnfitSignal::new(task.workflow_id.as_ref(), receipt, reason)
         })

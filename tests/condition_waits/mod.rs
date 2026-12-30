@@ -185,7 +185,7 @@ pub fn register(worker: &mut Worker) -> Differences {
             Ok(Value::Null)
         });
         worker
-            .declare_workflow_signals(workflow, &["vote"])
+            .declare_workflow_signal::<Vec<Value>>(workflow, "vote")
             .unwrap();
     }
     worker.register_activity("echo", |_, input| async move { Ok(input) });

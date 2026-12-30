@@ -265,18 +265,19 @@ fn check_recorded_payload_binding(fixture: &Value) {
         let error = environment
             .replay(&history)
             .expect_err("invalid recorded signal must fault");
-        let Error::SignalReplayFault {
-            sequence: observed_sequence,
-            ..
-        } = &error
-        else {
-            panic!("expected a recorded signal fault, got {error}");
-        };
-        assert_eq!(*observed_sequence, Some(sequence));
-        // The corpus also runs on older SDK code. Read the added classification
-        // from its native error representation without requiring the new field
-        // to compile there. The unit fixture pins the normalized wire code.
-        let classified = format!("{error:?}").contains("value_kind_mismatch: true");
+        // The corpus also runs on older SDK code, where these fields and the
+        // report of an unfit signal don't exist. So read the error's text.
+        let shown = format!("{error:?}");
+        let place = [
+            format!("sequence: {sequence}"),
+            format!("sequence: Some({sequence})"),
+        ];
+        assert!(
+            shown.contains("Signal") && place.iter().any(|place| shown.contains(place)),
+            "expected the fault of the recorded signal, got {shown}"
+        );
+        let classified =
+            shown.contains("value_kind_mismatch: true") || shown.contains("the wrong type");
         assert_eq!(
             classified.then_some("value_kind_mismatch"),
             expected.as_str(),

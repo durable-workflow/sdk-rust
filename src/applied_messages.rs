@@ -341,7 +341,7 @@ impl WorkflowState {
     }
 
     /// Fails the task at a new wait or read for a signal that the worker didn't
-    /// declare with `worker.declare_workflow_signals(...)`, also if the
+    /// declare with `worker.declare_workflow_signal(...)`, also if the
     /// workflow's code handles the error.
     pub(super) fn ensure_signal_declared(&mut self, signal_name: &str) -> Result<()> {
         if signal_name == crate::MESSAGE_STREAM_SIGNAL {

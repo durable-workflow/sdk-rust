@@ -46,10 +46,10 @@ fn wait_signal_fails_task_when_signal_is_undeclared() {
     assert!(workflow_task_integrity_error(&error));
     let message = error.to_string();
     assert!(message.contains("approve"), "{message}");
-    assert!(message.contains("declare_workflow_signals"), "{message}");
+    assert!(message.contains("declare_workflow_signal"), "{message}");
 
     worker
-        .declare_workflow_signals("orders", &["approve"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "approve")
         .unwrap();
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 1);
@@ -71,7 +71,7 @@ fn next_signal_fails_task_when_signal_is_undeclared() {
     assert!(error.to_string().contains("vote"));
 
     worker
-        .declare_workflow_signals("orders", &["vote"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "vote")
         .unwrap();
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 1);
@@ -97,7 +97,7 @@ fn signals_read_inside_new_condition_fails_task_when_signal_is_undeclared() {
     assert!(error.to_string().contains("approve"));
 
     worker
-        .declare_workflow_signals("orders", &["approve"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "approve")
         .unwrap();
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 1);
@@ -116,7 +116,7 @@ fn signal_in_select_fails_task_when_signal_is_undeclared() {
         Ok(json!("ok"))
     });
     worker
-        .declare_workflow_signals("orders", &["done"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "done")
         .unwrap();
     let error = worker
         .execute_workflow_task(fresh_task("orders"))
@@ -124,9 +124,11 @@ fn signal_in_select_fails_task_when_signal_is_undeclared() {
     assert!(matches!(error, Error::UndeclaredSignal { .. }), "{error}");
     assert!(error.to_string().contains("approve"));
 
-    worker
-        .declare_workflow_signals("orders", &["done", "approve"])
-        .unwrap();
+    for name in ["done", "approve"] {
+        worker
+            .declare_workflow_signal::<Vec<Value>>("orders", name)
+            .unwrap();
+    }
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 2);
 }

@@ -85,7 +85,7 @@ fn replay_worker(
         }
     });
     worker
-        .declare_workflow_signals("tests.bounded-failure", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.bounded-failure", "finish")
         .unwrap();
     worker
 }

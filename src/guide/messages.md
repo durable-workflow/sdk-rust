@@ -24,7 +24,7 @@ worker.register_workflow("expense", |ctx, _input| async move {
     }
     Ok(json!("approved"))
 });
-worker.declare_workflow_signals("expense", &["vote"])?;
+worker.declare_workflow_signal::<(bool,)>("expense", "vote")?;
 # let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
 # env.signal("vote", [true])?;
 # env.signal_after(Duration::from_secs(86_400), "vote", [true])?;

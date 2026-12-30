@@ -134,10 +134,10 @@ async fn repair_redispatches_an_abandoned_task_and_types_every_refusal() {
         Ok(json!({"released_by": args}))
     });
     worker
-        .declare_workflow_signals("repair.wait", &["release"])
+        .declare_workflow_signal::<Vec<Value>>("repair.wait", "release")
         .unwrap();
     worker
-        .declare_workflow_signals("repair.chain", &["release"])
+        .declare_workflow_signal::<Vec<Value>>("repair.chain", "release")
         .unwrap();
     worker.register().await.unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

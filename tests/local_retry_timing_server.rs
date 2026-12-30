@@ -43,7 +43,9 @@ fn worker(
             Ok(value)
         }
     });
-    worker.declare_workflow_signals(kind, &["finish"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>(kind, "finish")
+        .unwrap();
     worker.register_activity("retry-probe", move |ctx, _| {
         observations
             .lock()

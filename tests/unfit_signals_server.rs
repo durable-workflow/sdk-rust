@@ -39,6 +39,11 @@ async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
             ctx.sleep(Duration::from_secs(4)).await?;
             None
         }
+        "timers" => {
+            ctx.sleep(Duration::from_secs(4)).await?;
+            ctx.sleep(Duration::from_secs(1)).await?;
+            Some(read(ctx.clone()).await?)
+        }
         body => {
             if body != "local" {
                 ctx.sleep(Duration::from_secs(4)).await?;
@@ -96,7 +101,32 @@ async fn the_run_goes_on_without_a_signal_that_it_cannot_read() {
         ("local activity", "local", vec![wrong()], None, None, Read),
         // The first typed read comes behind a step that was recorded after the signal.
         ("read late", "late", vec![wrong()], None, None, Waits),
-        ("never read", "never", vec![wrong()], None, None, Unread(0)),
+        // The declaration doesn't wait for a read. The Server can't check an encrypted signal.
+        (
+            "declared, read late",
+            "timers",
+            vec![wrong(); 2],
+            ours(),
+            ours(),
+            Read,
+        ),
+        (
+            "declared, never read",
+            "asleep",
+            vec![wrong()],
+            ours(),
+            ours(),
+            Unread(1),
+        ),
+        (
+            "declared, too many",
+            "timers",
+            vec![json!([5, 6])],
+            ours(),
+            ours(),
+            Read,
+        ),
+        ("never read", "asleep", vec![wrong()], None, None, Unread(0)),
         ("encrypted", "wait", vec![wrong()], ours(), ours(), Read),
         ("plain", "wait", vec![json!([5])], ours(), None, Read),
         ("forged", "wait", vec![json!([5])], ours(), forged(), Read),
@@ -134,7 +164,12 @@ async fn the_run_goes_on_without_a_signal_that_it_cannot_read() {
         let charged = Arc::new(AtomicUsize::new(0));
         let mut worker = Worker::new(ours.clone(), &id).poll_timeout(Duration::from_millis(500));
         worker.register_workflow(FLOW, flow);
-        worker.declare_workflow_signals(FLOW, &["go"]).unwrap();
+        if name.starts_with("declared") {
+            worker.declare_workflow_signal::<(i64,)>(FLOW, "go")
+        } else {
+            worker.declare_workflow_signal::<Vec<Value>>(FLOW, "go")
+        }
+        .unwrap();
         let count = charged.clone();
         worker.register_activity("tests.charge", move |_, _| {
             count.fetch_add(1, Ordering::SeqCst);
@@ -205,4 +240,38 @@ async fn the_run_goes_on_without_a_signal_that_it_cannot_read() {
         }
     }
     assert!(faults.is_empty(), "{}", faults.join("\n"));
+}
+
+#[tokio::test]
+#[ignore = "requires an isolated Server"]
+async fn the_sender_learns_that_a_signal_does_not_fit_its_declaration() {
+    let id = format!("unfit-{}", durable_workflow::Uuid::new_v4());
+    let client = client(None);
+    let mut worker = Worker::new(client.clone(), &id).poll_timeout(Duration::from_millis(500));
+    worker.register_workflow(FLOW, flow);
+    worker
+        .declare_workflow_signal::<(i64,)>(FLOW, "go")
+        .unwrap();
+    worker.register().await.unwrap();
+    let run = client
+        .start_workflow(FLOW, &id, &id, json!(["wait"]))
+        .await
+        .unwrap();
+    for arguments in [
+        json!([SECRET]),
+        json!([]),
+        json!([5, 6]),
+        json!([null]),
+        json!([1.5]),
+    ] {
+        let refused = client.signal_workflow(&id, "go", arguments.clone()).await;
+        assert!(refused.is_err(), "{arguments}");
+    }
+    client.signal_workflow(&id, "go", json!([7])).await.unwrap();
+    let run = run.result(Default::default());
+    let result = tokio::select! {
+        result = run => result.unwrap(),
+        ended = worker.run_until(sleep(Duration::from_secs(20))) => panic!("{ended:?}"),
+    };
+    assert_eq!(result, json!(7));
 }

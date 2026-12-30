@@ -117,7 +117,9 @@ fn worker(client: Client, queue: &str) -> Worker {
     worker.register_activity("work", |_, _| async { Ok(json!(NAME)) });
     worker.register_workflow("uncovered", uncovered);
     worker.register_workflow("before", before);
-    worker.declare_workflow_signals("before", &["go"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>("before", "go")
+        .unwrap();
     worker.register_workflow("named", named);
     worker.register_query("named", "state", |_, input| async move {
         Ok(json!({"asked": input, "name": NAME}))

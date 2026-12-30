@@ -127,9 +127,11 @@ fn configured_worker(
             "signal-wait" => &["input", "resume"],
             _ => &["resume"],
         };
-        worker
-            .declare_workflow_signals(family, signals)
-            .expect("valid fixture signal declarations");
+        for signal in signals {
+            worker
+                .declare_workflow_signal::<Vec<Value>>(family, signal)
+                .expect("valid fixture signal declarations");
+        }
     }
     worker.register_update("update-wait", "record", |_, args| async move { Ok(args) });
     worker

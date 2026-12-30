@@ -241,7 +241,7 @@ fn workflow_worker(client: &Client, queue: &str, holder: &str) -> Worker {
         }
     });
     worker
-        .declare_workflow_signals("tests.rust-session-replay", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.rust-session-replay", "finish")
         .unwrap();
     worker
 }

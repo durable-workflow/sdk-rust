@@ -114,7 +114,9 @@ fn worker(client: Client, queue: &str, kind: &str, phase: &str) -> Worker {
         ctx.logger().info("complete");
         Ok(json!({"steps":3}))
     });
-    worker.declare_workflow_signals(kind, &["advance"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>(kind, "advance")
+        .unwrap();
     worker
 }
 
