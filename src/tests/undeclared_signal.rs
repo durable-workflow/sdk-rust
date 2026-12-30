@@ -269,3 +269,29 @@ fn handling_the_error_does_not_let_the_run_go_on() {
         );
     }
 }
+
+/// Otherwise each new try of the failed task would run the activity again.
+#[tokio::test]
+async fn a_local_activity_before_the_refused_wait_is_recorded_first() {
+    let (_server, mut worker, task) = local_activity::setup("slow");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        ctx.local_activity("charge", json!([])).await?;
+        ctx.wait_signal("approve").await?;
+        Ok(json!("ok"))
+    });
+    worker.register_activity("charge", |_, _| async { Ok(json!("done")) });
+    let turn = worker
+        .execute_workflow_turn(task.clone(), None, None)
+        .await
+        .unwrap();
+    let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
+        panic!("the outcome was dropped");
+    };
+    assert_eq!(decision.commands.len(), 1);
+    assert_eq!(decision.commands[0]["type"], "record_local_activity");
+
+    let mut next = task;
+    next.history_events = local_activity::committed_local_history(&decision.commands[0]);
+    let error = worker.execute_workflow_turn(next, None, None).await;
+    assert!(matches!(error, Err(Error::UndeclaredSignal { .. })));
+}

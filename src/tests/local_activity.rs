@@ -89,7 +89,7 @@ pub(super) fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
     (server, worker, task)
 }
 
-fn committed_local_history(command: &Value) -> Vec<HistoryEvent> {
+pub(super) fn committed_local_history(command: &Value) -> Vec<HistoryEvent> {
     vec![
         history_event(
             "ActivityScheduled",

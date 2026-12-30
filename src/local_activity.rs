@@ -461,13 +461,19 @@ impl Worker {
             request: Mutex::new(None),
         };
         let mut ended = None;
+        let mut recorded = 0;
         loop {
             let outcome = match ended.take() {
                 Some(ended) => ended,
                 None => Self::poll_workflow_future(&context, &mut future)?,
             };
-            // Do not run local work for a task that already must fail.
+            // Do not run local work for a task that already must fail. What ran
+            // before is recorded first, or each new try would run it again. The
+            // next task comes to the same fault.
             if let Some(error) = context.take_payload_binding_fault()? {
+                if recorded > 0 {
+                    return claim.end_turn(&context, recorded);
+                }
                 return Err(error);
             }
             let requests = {
@@ -521,6 +527,7 @@ impl Worker {
                         .lock()
                         .map_err(|_| Error::WorkflowStatePoisoned)? = Some(result);
                 }
+                recorded = request.command_index + 1;
                 if claim.cancellation_requested() {
                     return claim.end_turn(&context, request.command_index + 1);
                 }
