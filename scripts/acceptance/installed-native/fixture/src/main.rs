@@ -302,7 +302,7 @@ async fn run_worker() -> Outcome<()> {
             }
         }
     });
-    worker.declare_workflow_signals(WORKFLOW, &["approve"])?;
+    worker.declare_workflow_signal::<Vec<Value>>(WORKFLOW, "approve")?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
     worker.run_until(async move { terminate.recv().await; }).await?;
     Ok(())

@@ -612,7 +612,9 @@ fn late_scope_worker(client: Client, queue: &str) -> Worker {
         ctx.activity("release", json!([])).await?;
         Ok(json!("released"))
     });
-    worker.declare_workflow_signals(NAME, &["go"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>(NAME, "go")
+        .unwrap();
     worker.register_update(NAME, "stop", |ctx, _| async move {
         let mut events = ctx.history_events().iter();
         let opened = events.find(|event| event.event_type == "CancellationScopeOpened");
@@ -1220,7 +1222,7 @@ async fn a_signal_that_comes_while_a_worker_is_lost_in_the_cleanup_is_seen() {
             let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
             worker.register_workflow("lost-in-cleanup", lost_in_cleanup);
             worker
-                .declare_workflow_signals("lost-in-cleanup", &["go"])
+                .declare_workflow_signal::<Vec<Value>>("lost-in-cleanup", "go")
                 .unwrap();
             worker.register_activity("tidy", move |_, _| {
                 let begun = begun.clone();

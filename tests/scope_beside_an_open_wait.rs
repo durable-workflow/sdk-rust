@@ -67,7 +67,7 @@ fn worker(client: &Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(250));
     worker.register_workflow("beside", beside);
     worker
-        .declare_workflow_signals("beside", &["approve"])
+        .declare_workflow_signal::<Vec<Value>>("beside", "approve")
         .unwrap();
     worker.register_activity("step", |_, _| async { Ok(json!("done")) });
     worker

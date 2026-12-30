@@ -201,7 +201,7 @@ fn replay_refuses_the_activity_under_another_policy() {
             }
         });
         worker
-            .declare_workflow_signals(support::ABANDON, &["finish"])
+            .declare_workflow_signal::<Vec<Value>>(support::ABANDON, "finish")
             .unwrap();
         let error = replay(worker, export(&fixture)).unwrap_err().to_string();
         assert!(

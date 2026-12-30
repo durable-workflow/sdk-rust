@@ -117,7 +117,9 @@ fn worker(client: Client, queue: &str) -> Worker {
     worker.register_activity("work", |_, _| async { Ok(json!(NAME)) });
     worker.register_workflow("uncovered", uncovered);
     worker.register_workflow("before", before);
-    worker.declare_workflow_signals("before", &["go"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>("before", "go")
+        .unwrap();
     worker.register_workflow("named", named);
     worker.register_query("named", "state", |_, input| async move {
         Ok(json!({"asked": input, "name": NAME}))
@@ -253,21 +255,20 @@ async fn a_run_goes_on_when_protection_is_turned_on() {
     let recorded = kinds(&export).len();
 
     let client = client();
-    // Reads on in the stream, and is replaced while it waits there. The Server
-    // has a running worker check an encrypted signal.
-    let first = worker(client.clone(), &queue);
-    let first = tokio::spawn(async move { first.run_until(sleep(Duration::from_secs(6))).await });
-    sleep(Duration::from_secs(1)).await;
+    // Reads on in the stream, and is replaced while it waits there.
     client
         .signal_workflow(&id, "go", json!([NAME]))
         .await
         .unwrap();
-    first.await.unwrap().unwrap();
-    append("two").await.unwrap();
-    worker(client.clone(), &queue)
-        .run_until(sleep(Duration::from_secs(5)))
-        .await
-        .unwrap();
+    for message in [None, Some("two")] {
+        if let Some(message) = message {
+            append(message).await.unwrap();
+        }
+        worker(client.clone(), &queue)
+            .run_until(sleep(Duration::from_secs(5)))
+            .await
+            .unwrap();
+    }
     let export = plain.export_workflow_history(&id, &run).await.unwrap();
     println!("after: {}", json!(kinds(&export)));
     assert_eq!(kinds(&export).last().unwrap(), "WorkflowCompleted");

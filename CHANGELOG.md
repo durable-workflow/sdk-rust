@@ -2,6 +2,19 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **A workflow declares a signal with the types of its arguments** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  `Worker::declare_workflow_signal` takes the same tuple that `wait_signal_as` reads, and replaces
+  `Worker::declare_workflow_signals`, which took only names. The Server now refuses a signal of another type when it's sent, so
+  the sender learns of it. A worker also checks an encrypted signal before the workflow goes on.
+
+  ```rust
+  worker.declare_workflow_signal::<(bool, String)>("orders", "approve")?;
+  ```
+
+  Declare one signal per call, and use `()` for a signal without arguments. `Vec<Value>` takes any arguments.
+
 ### Fixed
 
 - **A run that waits for an activity to stop doesn't hold up other runs**
@@ -23,6 +36,10 @@
 - **An update that cancels a scope no longer makes tasks fail while the cancellation of another scope waits**
   ([server#2337](https://github.com/durable-workflow/server/pull/2337)) for a child or an activity to stop. The update is
   answered after that cancellation, and other updates at once. This needs Server 3.83.0.
+- **A signal that the workflow can't read doesn't stop its run** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  A signal with arguments of the wrong type, one that isn't encrypted although the worker requires it, or one that can't be
+  decrypted made every workflow task fail until a worker with other code came. Now the Server withdraws it, the worker logs a
+  warning with its name, its ID and the reason, and the run goes on as if it hadn't come. If a key or a stored payload is missing, the run waits, and only when it reads that signal.
 
 ## [6.20.0] - 2026-12-30
 

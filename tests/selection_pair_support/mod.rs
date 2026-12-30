@@ -89,7 +89,7 @@ pub fn pair_worker(client: &Client, queue: &str) -> Worker {
         }
     });
     worker
-        .declare_workflow_signals(PAIR, &["approve"])
+        .declare_workflow_signal::<Vec<Value>>(PAIR, "approve")
         .expect("declared signal");
     worker.register_workflow(CHILD, |ctx, input| async move {
         let seconds = input[0].as_u64().unwrap_or_default();

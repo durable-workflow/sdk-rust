@@ -90,7 +90,7 @@ fn worker(
         }
     });
     worker
-        .declare_workflow_signals(WORKFLOW, &["advance"])
+        .declare_workflow_signal::<Vec<Value>>(WORKFLOW, "advance")
         .unwrap();
     worker
 }

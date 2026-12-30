@@ -124,7 +124,7 @@ fn register(mut worker: Worker, app: &Application) -> durable_workflow::Result<W
             approval,
         })
     });
-    worker.declare_workflow_signals(ORDER_WORKFLOW, &["approve"])?;
+    worker.declare_workflow_signal::<Vec<Value>>(ORDER_WORKFLOW, "approve")?;
     worker.register_query(ORDER_WORKFLOW, "status", |ctx, _| async move {
         let approved = !ctx.signals("approve").is_empty();
         Ok(json!(if approved { "approved" } else { "waiting" }))

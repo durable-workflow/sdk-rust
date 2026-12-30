@@ -239,7 +239,7 @@ async fn a_start_records_the_memo_and_search_attributes_before_the_first_task() 
         Ok(json!({"released_by": args}))
     });
     worker
-        .declare_workflow_signals("start-metadata.wait", &["release"])
+        .declare_workflow_signal::<Vec<Value>>("start-metadata.wait", "release")
         .unwrap();
     worker.register().await.unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();

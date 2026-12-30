@@ -29,7 +29,6 @@ const PASSED_OVER: &[(&str, &str)] = &[
         "ParentCloseCancellationRequested",
         "recorded after the outcome",
     ),
-    ("SignalRejected", "recorded after the outcome"),
     ("ArchiveRequested", "recorded after the outcome"),
     ("WorkflowArchived", "recorded after the outcome"),
     // Recorded only for something that this SDK doesn't author.

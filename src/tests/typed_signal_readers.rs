@@ -49,9 +49,10 @@ fn a_typed_wait_names_the_received_signal_that_it_cannot_read() {
 
     let mut incompatible = reader();
     incompatible.register_workflow(WORKFLOW, |context, _| async move {
+        // The first typed read fits, so the signal stays.
+        context.wait_signal_as::<(i64,)>(SIGNAL).await?;
         let error = context
-            .wait_signal_as::<(String,)>(SIGNAL)
-            .await
+            .signals_as::<(String,)>(SIGNAL)
             .expect_err("the recorded value is an Avro long");
         assert!(matches!(error, Error::SignalReplayFault { .. }));
         Ok(json!("handled"))
@@ -98,6 +99,7 @@ fn typed_history_reader_preserves_the_condition_signal_view_on_replay() {
     let mut incompatible = reader();
     incompatible.register_workflow(WORKFLOW, |context, _| async move {
         let reads = context.clone();
+        reads.signals_as::<(Vec<i64>,)>(SIGNAL)?;
         let error = context
             .wait_condition(
                 ConditionWaitOptions::new("adjusted", "typed-signal-history-v1"),

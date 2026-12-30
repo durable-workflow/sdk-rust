@@ -144,7 +144,7 @@ fn replay_worker(
         }
     });
     worker
-        .declare_workflow_signals("tests.rust-local-replay", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.rust-local-replay", "finish")
         .unwrap();
     worker
 }
@@ -332,7 +332,7 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
         Ok(args)
     });
     worker
-        .declare_workflow_signals("tests.rust-local-external", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.rust-local-external", "finish")
         .unwrap();
     worker.register().await.unwrap();
     let handle = client
@@ -362,7 +362,7 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
         panic!("cold external replay cannot execute the local callback")
     });
     replacement
-        .declare_workflow_signals("tests.rust-local-external", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.rust-local-external", "finish")
         .unwrap();
     replacement.register().await.unwrap();
     handle.signal("finish", json!([])).await.unwrap();
@@ -410,7 +410,7 @@ fn mixed_worker(client: &Client, queue: &str, stage: usize, calls: Arc<AtomicUsi
         });
     }
     worker
-        .declare_workflow_signals("tests.rust-local-mixed", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.rust-local-mixed", "finish")
         .unwrap();
     worker
 }
@@ -535,7 +535,7 @@ fn failures_worker(client: &Client, queue: &str, replacement: bool) -> Worker {
         Err(Error::WorkerLoop("planned local failure".into()))
     });
     worker
-        .declare_workflow_signals("tests.rust-local-failures", &["finish"])
+        .declare_workflow_signal::<Vec<Value>>("tests.rust-local-failures", "finish")
         .unwrap();
     worker
 }

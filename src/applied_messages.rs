@@ -38,6 +38,8 @@ pub(super) struct Messages {
     /// The receipts by signal ID and by their place in the history.
     receipts: HashMap<String, usize>,
     received_at: HashMap<u64, usize>,
+    /// The places of the receipts that were read with a type.
+    pub(super) typed: HashSet<u64>,
     /// How far each stream was read, and the event that says so.
     pub(super) stream_cursors: HashMap<String, Vec<(usize, u64)>>,
 }
@@ -78,18 +80,25 @@ fn is_message(event: &HistoryEvent) -> bool {
             | "UpdateCompleted"
             | "UpdateRejected"
             | "MessageCursorAdvanced"
+            | "SignalRejected"
     )
+}
+
+/// The first event of each step.
+pub(super) fn first_events_of_steps(history: &[HistoryEvent]) -> HashMap<u64, usize> {
+    let mut steps = HashMap::new();
+    for (index, event) in history.iter().enumerate() {
+        let sequence = event.payload.get("sequence").and_then(value_as_u64);
+        if let Some(sequence) = sequence.filter(|_| !is_message(event)) {
+            steps.entry(sequence).or_insert(index);
+        }
+    }
+    steps
 }
 
 impl Messages {
     pub(super) fn read(history: &[HistoryEvent], commands: &[RecordedCommand]) -> Self {
-        let mut steps = HashMap::new();
-        for (index, event) in history.iter().enumerate() {
-            let sequence = event.payload.get("sequence").and_then(value_as_u64);
-            if let Some(sequence) = sequence.filter(|_| !is_message(event)) {
-                steps.entry(sequence).or_insert(index);
-            }
-        }
+        let steps = first_events_of_steps(history);
         let mut positions: Vec<usize> = commands
             .iter()
             .filter_map(|command| steps.get(&command.sequence()).copied())
@@ -306,6 +315,17 @@ impl WorkflowState {
         )
     }
 
+    /// The receipt at this place, if no recorded step follows its application
+    /// and no typed read has shown that its arguments fit.
+    pub(super) fn new_signal(&self, place: u64) -> Option<&HistoryEvent> {
+        let messages = &self.messages;
+        let mut signals = messages.signals.iter();
+        let signal = signals.find(|signal| signal.received == Some(place))?;
+        let last = messages.steps.values().max();
+        let new = last.is_none_or(|last| signal.applied > *last);
+        (new && !messages.typed.contains(&place)).then(|| &self.history_events[signal.event])
+    }
+
     /// The name of the received signal `id`.
     pub(super) fn received_signal_name(&self, id: &str) -> Option<&str> {
         let receipt = *self.messages.receipts.get(id)?;
@@ -321,7 +341,7 @@ impl WorkflowState {
     }
 
     /// Fails the task at a new wait or read for a signal that the worker didn't
-    /// declare with `worker.declare_workflow_signals(...)`, also if the
+    /// declare with `worker.declare_workflow_signal(...)`, also if the
     /// workflow's code handles the error.
     pub(super) fn ensure_signal_declared(&mut self, signal_name: &str) -> Result<()> {
         if signal_name == crate::MESSAGE_STREAM_SIGNAL {
@@ -380,7 +400,8 @@ impl WorkflowState {
             let arguments = match kind {
                 MessageKind::Signal => {
                     let place = message.received;
-                    SignalArguments::from_event(event, &self.payload_codec, place).map(Some)
+                    let codec = &self.payload_codec;
+                    Ok(Some(SignalArguments::from_event(event, codec, place)))
                 }
                 MessageKind::Update => update_replay::visible_arguments(
                     event,
@@ -475,7 +496,7 @@ impl WorkflowState {
                     &self.history_events[message.event],
                     &self.payload_codec,
                     message.received,
-                )?)
+                ))
             }
             _ => given,
         };
@@ -527,7 +548,7 @@ impl WorkflowState {
         }
         Ok(Some(EarlySignal {
             id: id.to_owned(),
-            arguments: SignalArguments::from_event(event, &self.payload_codec, sequence)?,
+            arguments: SignalArguments::from_event(event, &self.payload_codec, sequence),
         }))
     }
 

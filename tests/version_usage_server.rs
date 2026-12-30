@@ -39,7 +39,7 @@ fn versioned_worker(client: &Client, workflow_type: &str, queue: &str, max: i32)
         Ok(json!(version))
     });
     worker
-        .declare_workflow_signals(workflow_type, &["finish"])
+        .declare_workflow_signal::<Vec<durable_workflow::Value>>(workflow_type, "finish")
         .unwrap();
     worker
 }

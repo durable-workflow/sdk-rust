@@ -197,7 +197,11 @@ fn shared_signal_input_fault_and_compatible_replay() {
     let original = task(&case, SIGNAL_APPLIED);
     let mut incompatible = worker();
     incompatible.register_workflow(WORKFLOW, |context, _| async move {
-        let value = context.wait_signal_as::<(i64,)>(SIGNAL).await;
+        // The first typed read fits, so the signal stays.
+        context
+            .wait_signal_as::<(BTreeMap<String, String>,)>(SIGNAL)
+            .await?;
+        let value = context.signals_as::<(i64,)>(SIGNAL);
         assert!(matches!(value, Err(Error::SignalReplayFault { .. })));
         Ok(json!("caught"))
     });
@@ -247,8 +251,14 @@ fn codec_corpus_distinguishes_binding_refusal_from_a_truncated_frame() {
             .find(|event| event.event_type == "SignalReceived")
             .unwrap()
             .payload["arguments"] = envelope;
+        // A recorded step follows the signal, so it stays.
+        delivery.history_events.push(history_event(
+            "TimerScheduled",
+            json!({"sequence": 2, "timer_id": "timer-2", "delay_seconds": 1}),
+        ));
         let error = worker.execute_workflow_task(delivery).unwrap_err();
-        let failure = payload_replay_task_failure(&error, false).unwrap();
+        let failure = payload_replay_task_failure(&error, false);
+        let failure = failure.unwrap_or_else(|| panic!("{error}"));
         assert_eq!(failure["reason"], "payload_type_mismatch");
         assert_eq!(failure["sequence"], evidence["sequence"]);
         assert_eq!(&failure["codec_error"], expected);
