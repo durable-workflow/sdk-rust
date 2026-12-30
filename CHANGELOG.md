@@ -17,6 +17,9 @@
   that had lost a race, or whose group had failed ran on, even after the workflow had ended. Now it's cancelled when the
   workflow waits for its next step, or before the run ends. An awaited handle of such a step returns
   `Error::CancellationScopeRequested`.
+- **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
+  The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
+  the request names its update. This needs Server 3.83.0.
 
 ## [6.20.0] - 2026-12-30
 

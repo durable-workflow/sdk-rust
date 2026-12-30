@@ -739,6 +739,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.parallel-propagate"
             | "corpus.scope-cancel-reaches-the-loser"
             | "corpus.undeclared-signal"
+            | "corpus.cancels-its-scope"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
@@ -977,6 +978,20 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 let scope = ctx.cancellation_scope(false, race).await?;
                 scope.cancel(Some("stop"))?;
                 ctx.activity("after", json!([true])).await
+            });
+        }
+        "corpus.cancels-its-scope" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.sleep(Duration::from_secs(2)).await?;
+                let first = ctx.open_cancellation_scope(false).await?;
+                first.cancel(Some("stop"))?;
+                ctx.cancellation_scope(false, |at| async move {
+                    at.activity("step", json!(["after"])).await
+                })
+                .await
+            });
+            worker.register_update(workflow_type, "ask", |_ctx, _arguments| async move {
+                Ok(json!(1))
             });
         }
         "corpus.parallel-propagate" => {

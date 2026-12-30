@@ -1,15 +1,15 @@
 //! sdk-rust#551: an update handler requests a cancellation scope's
 //! cancellation. The request rides in the completion that carries the
 //! update's `complete_update`, ahead of it, so the Server records it at the
-//! next authored sequence. Replay tells it from workflow code's requests by
-//! the workflow task it shares with the update's outcome.
+//! next authored sequence. It names the update, and history keeps that, so
+//! replay can tell it from workflow code's requests.
 
 use crate::{
     cancellation_scope::{self, CancellationScopeHistory},
     json, Error, HistoryEvent, QueryContext, QueryTaskExecutionFailure, Result, Value,
 };
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -21,12 +21,18 @@ pub(crate) struct UpdateScopeRequests {
 }
 
 impl UpdateScopeRequests {
-    /// The handler's `request_scope_cancellation` commands, in call order.
-    pub(crate) fn take(&self) -> Vec<Value> {
-        self.commands
+    /// The `request_scope_cancellation` commands of this update's handler, in
+    /// call order.
+    pub(crate) fn take(&self, update_id: &str) -> Vec<Value> {
+        let mut commands = self
+            .commands
             .lock()
             .map(|mut commands| std::mem::take(&mut *commands))
-            .unwrap_or_default()
+            .unwrap_or_default();
+        for command in &mut commands {
+            command["update_id"] = json!(update_id);
+        }
+        commands
     }
 }
 
@@ -194,27 +200,16 @@ impl QueryContext {
     }
 }
 
-/// Sequences of `ScopeCancellationRequested` steps an update handler made: the
-/// answer to its update follows in the same workflow task. Workflow code never
-/// authors them, so replay leaves them out of its recorded commands.
+/// Sequences of the `ScopeCancellationRequested` steps that update handlers
+/// made: they name their update. Workflow code never authors them, so replay
+/// leaves them out of its recorded commands.
 pub(crate) fn update_request_sequences(events: &[HistoryEvent]) -> BTreeSet<u64> {
-    let mut requested: BTreeMap<&str, BTreeSet<u64>> = BTreeMap::new();
-    let mut sequences = BTreeSet::new();
-    for event in events {
-        let task = event.raw.get("workflow_task_id").and_then(Value::as_str);
-        let Some(task) = task.filter(|id| !id.is_empty()) else {
-            continue;
-        };
-        match event.event_type.as_str() {
-            "ScopeCancellationRequested" => requested
-                .entry(task)
-                .or_default()
-                .extend(event.payload["sequence"].as_u64()),
-            "UpdateCompleted" => sequences.extend(requested.remove(task).unwrap_or_default()),
-            _ => {}
-        }
-    }
-    sequences
+    events
+        .iter()
+        .filter(|event| event.event_type == "ScopeCancellationRequested")
+        .filter(|event| event.payload["update_id"].is_string())
+        .filter_map(|event| event.payload["sequence"].as_u64())
+        .collect()
 }
 
 #[cfg(test)]
@@ -299,7 +294,7 @@ mod tests {
             )
             .unwrap_err();
         assert!(error.to_string().contains("1 to 3600 seconds"), "{error}");
-        assert!(requests.take().is_empty());
+        assert!(requests.take("update-1").is_empty());
 
         ctx.request_scope_cancellation_with_cleanup_timeout(
             "scope-a",
@@ -308,10 +303,10 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            requests.take(),
+            requests.take("update-1"),
             vec![
                 json!({"type": "request_scope_cancellation", "scope_id": "scope-a",
-                "reason": "stop", "cleanup_timeout_seconds": 30})
+                "reason": "stop", "cleanup_timeout_seconds": 30, "update_id": "update-1"})
             ]
         );
     }
@@ -376,37 +371,29 @@ mod tests {
 
     #[test]
     fn replay_leaves_out_only_the_requests_an_update_made() {
+        // One task has both, and the update's answer behind them.
+        let task = Some("task-update");
         let mut history = scoped();
         history.extend([
             event(
                 4,
                 "ScopeCancellationRequested",
                 json!({"sequence": 3, "scope_id": "scope-a"}),
-                Some("task-body"),
+                task,
             ),
             event(
                 5,
                 "ScopeCancellationRequested",
-                json!({"sequence": 4, "scope_id": "scope-a"}),
-                Some("task-update"),
+                json!({"sequence": 4, "scope_id": "scope-a", "update_id": "update-1"}),
+                task,
             ),
             event(
                 6,
-                "UpdateApplied",
-                json!({"sequence": 5, "update_id": "update-1"}),
-                Some("task-update"),
-            ),
-            event(
-                7,
                 "UpdateCompleted",
                 json!({"sequence": 5, "update_id": "update-1"}),
-                Some("task-update"),
+                task,
             ),
         ]);
         assert_eq!(update_request_sequences(&history), BTreeSet::from([4]));
-        for event in &mut history {
-            event.raw.remove("workflow_task_id");
-        }
-        assert!(update_request_sequences(&history).is_empty());
     }
 }
