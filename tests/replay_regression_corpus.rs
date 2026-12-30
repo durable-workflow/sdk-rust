@@ -737,6 +737,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.session-activity-unrecorded-routing"
             | "corpus.replay-aware-logging"
             | "corpus.parallel-propagate"
+            | "corpus.undeclared-signal"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
@@ -950,6 +951,16 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     Err(error) => Err(error),
                     Ok(_) => Ok(json!({"unexpected": "parallel group did not fail"})),
                 }
+            });
+        }
+        "corpus.undeclared-signal" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.sleep(Duration::from_secs(3)).await?;
+                ctx.local_activity("tests.charge", json!([])).await?;
+                Ok(json!(ctx.wait_signal("release").await?))
+            });
+            worker.register_activity("tests.charge", |_ctx, _input| async {
+                Ok(json!("charged"))
             });
         }
         "corpus.parallel-propagate" => {

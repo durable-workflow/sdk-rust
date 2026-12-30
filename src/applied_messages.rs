@@ -293,6 +293,19 @@ pub(super) fn evaluate(
 }
 
 impl WorkflowState {
+    pub(super) fn stream_positions(&self) -> StreamPositions {
+        let list = |positions: &HashMap<String, u64>, field: &str| {
+            let mut positions: Vec<_> = positions.iter().collect();
+            positions.sort_by_key(|(name, _)| *name);
+            let entry = |(name, position)| json!({"stream_name": name, field: position});
+            positions.into_iter().map(entry).collect()
+        };
+        (
+            list(&self.message_stream_cursors, "through_position"),
+            list(&self.message_stream_waits, "after_position"),
+        )
+    }
+
     /// The name of the received signal `id`.
     pub(super) fn received_signal_name(&self, id: &str) -> Option<&str> {
         let receipt = *self.messages.receipts.get(id)?;

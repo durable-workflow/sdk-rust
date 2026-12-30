@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A local activity doesn't run again when its workflow task fails**
+  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
+  worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
+  everything before them, and the next try fails at the same place without running them.
+
 ## [6.20.0] - 2026-12-30
 
 **This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
