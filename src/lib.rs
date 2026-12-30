@@ -10937,8 +10937,6 @@ impl Worker {
     /// including lossless Avro values. This replaces the previous declaration;
     /// an empty slice declares no signals. Names are sorted and deduplicated.
     /// Existing runs retain the declarations captured when they started.
-    /// With payload protection, registration requires Server support for
-    /// validating protected signal arguments before admission.
     pub fn declare_workflow_signals(
         &mut self,
         workflow_type: &str,
