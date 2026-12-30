@@ -213,8 +213,8 @@ async fn an_answer_that_is_not_about_the_worker_does_not_stop_it() {
         }),
         ("a refused heartbeat", |path, body, number| {
             if path == "/api/worker/heartbeat" {
-                let refusal = json!({"reason":"validation_failed"});
-                return Some(("422 Unprocessable Entity", refusal.to_string()));
+                let refusal = json!({"reason":"heartbeat_conflict"});
+                return Some(("409 Conflict", refusal.to_string()));
             }
             then_a_task(path, body, number, ("200 OK", json!({"task":null})))
         }),

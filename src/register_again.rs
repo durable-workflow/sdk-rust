@@ -260,7 +260,7 @@ impl Worker {
                         self.worker_id
                     )));
                 }
-                Err(error) if unknown(&error) || !self.outlives(&error) => {
+                Err(error) if !self.outlasts_outage(&error) => {
                     self.registrations.refused.store(true, Ordering::SeqCst);
                     return Err(error);
                 }

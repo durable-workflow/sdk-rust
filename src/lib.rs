@@ -11607,12 +11607,14 @@ impl Worker {
     /// Server outages never stop it while [`Worker::recover_transient_outages`]
     /// is on (the default). A token that stays refused stops it after
     /// [`Worker::refused_token_timeout`]. A Server that refuses the worker's
-    /// registration, its protocol version or its SDK stops it, too.
+    /// registration, its protocol version, its SDK or its polls as such, for
+    /// example with HTTP 422, stops it, too.
     ///
     /// Nothing else does. An error or a panic in one workflow or activity task
     /// fails only that task. The worker logs the workflow, the run and the
-    /// error, and keeps polling. It also keeps running if the Server refuses a
-    /// poll or a heartbeat for another reason, and tries again after a pause.
+    /// error, and keeps polling. It also keeps running after a poll or a
+    /// heartbeat with an answer that it can't read or that conflicts with
+    /// something else (HTTP 409), and tries again after a pause.
     /// A build with `panic = "abort"` still ends at a panic.
     ///
     /// When the Server no longer accepts the worker's registration, for example
@@ -11868,6 +11870,13 @@ impl Worker {
                 Err(error) => {
                     // Shutdown during the wait still reports the refusal: the
                     // worker was never registered.
+                    if !self.outlasts_outage(&error) {
+                        self.log_fatal_failure(
+                            &error,
+                            "worker stopping: the Server refused to register it",
+                        );
+                        return Err(error);
+                    }
                     if !self.outlive_transient(&error, &mut outage, &stop).await {
                         return Err(error);
                     }
@@ -13164,9 +13173,19 @@ impl Worker {
             return true;
         }
         if self.client.outlasts(error) {
-            return self.recover_transient_outages && self.retry_policy.max_retries > 0;
+            return self.outlasts_outage(error);
         }
-        !task_containment::ends_worker(error)
+        !task_containment::ends_worker(error) && !task_containment::refused_for_good(error)
+    }
+
+    /// Whether a running worker waits for the Server to come back after
+    /// `error`. A registration ends with every other error, because a worker
+    /// can't do anything without it.
+    pub(crate) fn outlasts_outage(&self, error: &Error) -> bool {
+        self.run_stop.is_some()
+            && self.client.outlasts(error)
+            && self.recover_transient_outages
+            && self.retry_policy.max_retries > 0
     }
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {

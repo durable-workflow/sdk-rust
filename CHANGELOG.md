@@ -13,7 +13,7 @@
 - **One run can no longer stop the worker.** If the Server refused a workflow task because of a worker session,
   `Worker::run` ended with an error, and so did every worker that took the task next. An activity whose input couldn't be
   loaded, or an answer that the worker couldn't read, had the same effect. Now only the task fails, and the run shows the
-  reason. The worker ends only if the Server refuses its token, its registration, its protocol version or its SDK.
+  reason. The worker ends only if the Server refuses its token, its registration, its polls, its protocol version or its SDK.
 - **A run no longer stands still at `parallel_settled`, `parallel_cancel_remaining` or `parallel_propagate`** because its
   worker didn't name the policy. The worker kept such a task until its lease ended, again and again, and the run didn't show
   the reason.

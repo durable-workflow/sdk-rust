@@ -2,8 +2,9 @@
 //!
 //! Once a running worker has claimed a task, an error about that task, or a
 //! panic in its code, fails the task or leaves its claim to expire. Only the
-//! errors in [`ends_worker`] end [`Worker::run_until`]. After any other one, of
-//! a task, a poll or a heartbeat, the worker keeps running. A transient
+//! errors in [`ends_worker`] end [`Worker::run_until`], and a poll or a
+//! heartbeat that the Server refuses for good, see [`refused_for_good`]. After
+//! any other error the worker keeps running. A transient
 //! error keeps its outage backoff. [`Worker::run_once`] returns every error,
 //! as documented there.
 use crate::sticky_worker::StickySnapshot;
@@ -114,6 +115,13 @@ pub(super) fn ends_worker(error: &Error) -> bool {
                 | Error::WorkerTokenRefused { .. }
                 | Error::WorkerShutdown { .. }
         )
+}
+
+/// Whether the Server refused a request as such. A poll names no run, so the
+/// worker's next poll would get the same answer. A 409 can be about one task.
+pub(super) fn refused_for_good(error: &Error) -> bool {
+    matches!(error, Error::Http { status, .. }
+        if status.is_client_error() && !matches!(status.as_u16(), 408 | 409 | 429))
 }
 
 /// Whether the Server refused `error`'s request because the worker's
