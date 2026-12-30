@@ -18,6 +18,15 @@ workers. This version needs that Server to clean up after a cancellation scope.
 
 ### Fixed
 
+- **A local activity no longer runs twice if its condition had already lost.** The workflow saw its condition come true in a
+  race, a group or with a time limit, and ran the next local activity in the same task. If another member had ended first,
+  or the time was over, the Server refused the task, and it ran again. Now the end of such a condition is recorded before
+  the local activity runs.
+- **A run no longer stands still after a worker died between recording a task's steps and opening the next cancellation
+  scope.** If an update arrived meanwhile, the next worker recorded its answer under the same ID, and the Server refused
+  that on every attempt.
+- **A wait that an inner scope's cancellation has already ended no longer fails a workflow task.** The task ran again about a
+  second later.
 - **`cancel()` on a child workflow, a group or a signal of a `select()` returns an error.** Before, the Server refused the
   request, and the run stood still. The new `Error::SelectionMemberNotCancellable` comes also if the member has ended. Only
   activities and timers can be cancelled like this. To cancel child workflows, start the `select()` in a

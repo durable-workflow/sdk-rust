@@ -467,6 +467,20 @@ mod wait_receipts {
     }
 
     #[test]
+    fn a_wait_can_have_been_cancelled_by_the_delivery_to_an_inner_scope() {
+        let mut history = fixture("condition");
+        let prepared = preparation(&history);
+        let receipt = receipts(&history, &prepared);
+        let cancelled = history
+            .iter_mut()
+            .find(|event| scoped_wait_cancellation(event))
+            .unwrap();
+        cancelled.payload["cancellation_scope"]["preparation_history_event_id"] =
+            json!("01EARLIER");
+        assert_wait_receipts(&receipt, &prepared, &history).unwrap();
+    }
+
+    #[test]
     fn a_delivery_refuses_wait_receipts_its_history_does_not_prove() {
         let history = fixture("resolved");
         let prepared = preparation(&history);
@@ -1160,8 +1174,9 @@ fn assert_scoped_wait_cancellation(
 
 /// A committed delivery's `wait_cancellations` (Server #1808): one receipt
 /// per frozen wait, in the preparation's order, naming the wait's outcome in
-/// the refreshed history. A cancelled wait's outcome is this preparation's
-/// scope cancellation; a wait that kept its own outcome names that outcome.
+/// the refreshed history. A cancelled wait names its scope cancellation, which
+/// is an earlier delivery's if the wait's own scope was cancelled first. A wait
+/// that kept its own outcome names that outcome.
 fn assert_wait_receipts(
     receipt: &Value,
     preparation: &ScopeBoundary,
@@ -1178,7 +1193,6 @@ fn assert_wait_receipts(
             "scope delivery's wait receipts differ from its frozen waits",
         ));
     }
-    let preparation_id = event_id(&preparation.event)?;
     for (receipt, member) in receipts.iter().zip(frozen) {
         let cancelled = receipt["cancelled"].as_bool();
         let outcome = receipt["history_event_id"].as_str().and_then(|id| {
@@ -1192,10 +1206,7 @@ fn assert_wait_receipts(
         };
         let proved = match (cancelled, outcome) {
             (Some(true), Some(outcome)) => {
-                outcome.event_type == cancellation
-                    && outcome.payload[key] == member["wait_id"]
-                    && outcome.payload["cancellation_scope"]["preparation_history_event_id"]
-                        == preparation_id
+                outcome.event_type == cancellation && outcome.payload[key] == member["wait_id"]
             }
             (Some(false), Some(outcome)) => {
                 !scoped_wait_cancellation(outcome) && natural_wait_outcome(outcome, member)

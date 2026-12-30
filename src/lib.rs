@@ -16739,6 +16739,8 @@ struct WorkflowState {
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
     local_activity_requests: Vec<local_activity::Request>,
+    /// Where `commands` end a condition that something else can have ended.
+    contested_ends: Vec<usize>,
     message_stream_messages: HashMap<String, UnreadMessages>,
     message_stream_cursors: HashMap<String, u64>,
     /// The message streams that history names.
@@ -17148,6 +17150,7 @@ impl WorkflowState {
             staged_patch_ids: None,
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
+            contested_ends: Vec::new(),
             message_stream_messages: HashMap::new(),
             message_stream_cursors,
             message_stream_names,
@@ -21629,8 +21632,29 @@ impl WorkflowState {
             .then_some(read)
     }
 
+    /// The commands to record before a local activity runs, if one of them ends a
+    /// condition whose race, group or time limit can have ended meanwhile. If the
+    /// Server refused that only with the task's completion, the next task would
+    /// run the activity a second time.
+    fn ends_to_record(&self, before: usize) -> Option<cooperative_cancellation::ScopePrefix> {
+        let ends = &self.contested_ends;
+        let last = *ends.iter().rfind(|index| **index < before)?;
+        cooperative_cancellation::ScopePrefix::before_code(
+            self.max_recorded_sequence() + 1,
+            &self.commands[..=last],
+        )
+    }
+
     /// End the wait of a condition that is true, and go on with the workflow.
     fn resolve_condition(&mut self, sequence: u64, path: &[ParallelGroupMetadata]) {
+        let limited = self.history_events.iter().any(|event| {
+            event.event_type == "ConditionWaitOpened"
+                && event.payload["sequence"] == sequence
+                && !event.payload["timeout_seconds"].is_null()
+        });
+        if sequence <= self.max_recorded_sequence() && (limited || !path.is_empty()) {
+            self.contested_ends.push(self.commands.len());
+        }
         self.commands
             .push(json!({"type": "resolve_condition_wait", "sequence": sequence}));
         self.condition_became_true(sequence);
@@ -31110,6 +31134,36 @@ mod tests {
 
     fn resolved(sequence: u64) -> Value {
         json!({"type": "resolve_condition_wait", "sequence": sequence})
+    }
+
+    #[test]
+    fn the_end_of_a_condition_that_the_server_can_refuse_is_recorded_before_a_local_activity() {
+        for limit in [Some(5), None] {
+            let mut options = ConditionWaitOptions::new("ready", "v1");
+            if let Some(limit) = limit {
+                options = options.timeout(Duration::from_secs(limit));
+            }
+            let recorded = options.clone().validate().unwrap();
+            let opened = json!({
+                "sequence": 1, "condition_wait_id": "condition:1", "timeout_seconds": limit,
+                "condition_key": recorded.condition_key,
+                "condition_definition_fingerprint": recorded.predicate_identity,
+            });
+            let ctx = workflow_context(vec![history_event("ConditionWaitOpened", opened)]);
+            let mut workflow = Box::pin(async {
+                ctx.wait_condition(options, || Ok(true)).await?;
+                ctx.local_activity("charge", json!([])).await
+            });
+            let mut task_context = TaskContext::from_waker(noop_waker_ref());
+            assert!(workflow.as_mut().poll(&mut task_context).is_pending());
+            let state = ctx.state.lock().unwrap();
+            let before = state.local_activity_requests[0].command_index;
+            let prefix = state.ends_to_record(before);
+            assert_eq!(
+                prefix.map(|prefix| (prefix.start, prefix.boundary, prefix.commands)),
+                limit.map(|_| (2, 2, vec![resolved(1)])),
+            );
+        }
     }
 
     fn values(values: Vec<Result<Vec<Value>>>) -> Vec<Vec<Value>> {

@@ -299,6 +299,9 @@ pub(super) enum WorkflowTurn {
     /// A cancellation was requested before anything was decided. The workflow
     /// has to run again to take it.
     CancellationRequested(CancellationRequest),
+    /// The Server has to record these commands before a local activity runs, and
+    /// then the workflow runs again.
+    Record(cooperative_cancellation::ScopePrefix),
 }
 
 enum LocalOutcome {
@@ -490,6 +493,14 @@ impl Worker {
                 ended = Some(outcome);
             }
             for request in requests {
+                let contested = context
+                    .state
+                    .lock()
+                    .map_err(|_| Error::WorkflowStatePoisoned)?
+                    .ends_to_record(request.command_index);
+                if let Some(prefix) = contested {
+                    return Ok(WorkflowTurn::Record(prefix));
+                }
                 let ended = self
                     .execute_local_activity(&claim, &context, &request, failure_details_limit)
                     .await?;
@@ -564,7 +575,9 @@ impl Worker {
             {
                 WorkflowTurn::Decided(decision) => Ok(Some(decision)),
                 WorkflowTurn::ClaimLost => Ok(None),
-                WorkflowTurn::CancellationRequested(_) => panic!("the workflow has to run again"),
+                WorkflowTurn::CancellationRequested(_) | WorkflowTurn::Record(_) => {
+                    panic!("the workflow has to run again")
+                }
             }
         };
         self.observe_workflow_task(&task, core).await.0

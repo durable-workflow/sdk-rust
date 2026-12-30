@@ -20,6 +20,13 @@ pub(super) fn scope_child_completion_pending(error: &Error) -> bool {
             && body.contains("cancellation_scope_child_completion_not_established"))
 }
 
+/// Whether something else ended a condition wait first, so that the Server gives
+/// the task to the next claim.
+fn condition_wait_ended(error: &Error) -> bool {
+    matches!(error, Error::Http { status, body }
+        if *status == reqwest::StatusCode::CONFLICT && body.contains("condition_wait_ended"))
+}
+
 /// The Server's reason while an activity of the scope hasn't confirmed its stop.
 pub(super) const SCOPE_ACTIVITY_STOP_PENDING: &str =
     "cancellation_scope_activity_stop_not_acknowledged";
@@ -85,12 +92,35 @@ pub(super) struct CooperativeTrackedClaim {
 /// without the opening, and a prefix that wakes nothing (a side effect, a
 /// marker, a memo) would leave the run waiting.
 pub(super) struct ScopePrefix {
-    start: u64,
-    boundary: u64,
-    commands: Vec<Value>,
+    pub(super) start: u64,
+    pub(super) boundary: u64,
+    pub(super) commands: Vec<Value>,
+}
+
+/// Names a checkpoint after its content. A repeat has the same ID, and any
+/// other checkpoint another one. Its first step alone doesn't identify it: the
+/// answer to an update takes none, so the next checkpoint can start there too.
+pub(super) fn identified(mut body: Value) -> Value {
+    body["checkpoint_id"] = format!("{:x}", Sha256::digest(body.to_string())).into();
+    body
 }
 
 impl ScopePrefix {
+    /// The same before a local activity runs, from the first step that history
+    /// doesn't have.
+    pub(super) fn before_code(start: u64, commands: &[Value]) -> Option<Self> {
+        if !scope_prefix(commands) {
+            return None;
+        }
+        let mut commands = commands.to_vec();
+        let boundary = start + steps(first_checkpoint(&mut commands));
+        Some(Self {
+            start,
+            boundary,
+            commands,
+        })
+    }
+
     pub(super) fn before_boundary(decision: &WorkflowTaskDecision) -> Option<Self> {
         let boundary = decision
             .cancellation_scope_opening
@@ -139,14 +169,13 @@ impl ScopePrefix {
     ) -> Result<Option<tracked_history::TrackedWorkflowTaskHistory>> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
-        let checkpoint_id = format!("rust-scope-prefix-{}", self.start);
         let mut commands = self.commands.clone();
         client.seal_workflow_commands(&mut commands)?;
-        let body = json!({
-            "checkpoint_id":checkpoint_id, "start_sequence":self.start,
+        let body = identified(json!({
+            "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
             "commands":commands, "checkpoint_local_activities":true,
-        });
+        }));
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
@@ -159,7 +188,7 @@ impl ScopePrefix {
             || receipt["workflow_run_id"] != run_id
             || receipt["workflow_task_attempt"] != task.workflow_task_attempt
             || receipt["lease_owner"] != owner
-            || receipt["checkpoint_id"] != checkpoint_id
+            || receipt["checkpoint_id"] != body["checkpoint_id"]
             || receipt["start_sequence"] != self.start
             || receipt["next_sequence"] != self.boundary
             || !receipt["fingerprint"].is_string()
@@ -301,7 +330,6 @@ impl<'a> StagedScopePrefix<'a> {
         tracked: &CooperativeTrackedClaim,
     ) -> Result<tracked_history::TrackedWorkflowTaskHistory> {
         let (owner, run_id) = cancellation_claim(task)?;
-        let checkpoint_id = format!("rust-version-prefix-{}", self.start);
         let sorted: Vec<BTreeMap<&str, &Value>> = self
             .commands
             .iter()
@@ -315,11 +343,11 @@ impl<'a> StagedScopePrefix<'a> {
             })
             .collect();
         let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted)?));
-        let body = json!({
-            "checkpoint_id":checkpoint_id, "start_sequence":self.start,
+        let body = identified(json!({
+            "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
             "commands":self.commands,
-        });
+        }));
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
@@ -335,7 +363,7 @@ impl<'a> StagedScopePrefix<'a> {
                 || receipt["workflow_run_id"] != run_id
                 || receipt["workflow_task_attempt"] != task.workflow_task_attempt
                 || receipt["lease_owner"] != owner
-                || receipt["checkpoint_id"] != checkpoint_id
+                || receipt["checkpoint_id"] != body["checkpoint_id"]
                 || receipt["start_sequence"] != self.start
                 || receipt["next_sequence"] != self.boundary
                 || receipt["fingerprint"] != fingerprint
@@ -2652,6 +2680,35 @@ impl Worker {
             let mut decision = match turn {
                 WorkflowTurn::Decided(decision) => decision,
                 WorkflowTurn::ClaimLost => return Ok(None),
+                WorkflowTurn::Record(prefix) => {
+                    let checkpoint = prefix.checkpoint(&self.client, &mut task, tracked.as_ref());
+                    let history = match checkpoint.await {
+                        Ok(history) => history,
+                        // The Server has given the task to the next claim already.
+                        Err(error) if condition_wait_ended(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    let events = task.history_events.clone();
+                    worker.apply_cooperative_refresh(
+                        &mut task,
+                        tracked.as_mut(),
+                        registration,
+                        history,
+                        || events,
+                    )?;
+                    if let Some(observation) = &observation {
+                        worker
+                            .refresh_cooperative_history(
+                                &mut task,
+                                observation,
+                                &mut tracked,
+                                registration,
+                                &mut verified_payloads,
+                            )
+                            .await?;
+                    }
+                    continue;
+                }
                 WorkflowTurn::CancellationRequested(request) => {
                     worker
                         .refresh_cooperative_history(
