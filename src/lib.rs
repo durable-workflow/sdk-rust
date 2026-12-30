@@ -13894,16 +13894,24 @@ impl Worker {
             .get(&task.workflow_type)
             .ok_or_else(|| Error::WorkflowNotRegistered(task.workflow_type.clone()))?;
         let mut update_answers = Vec::new();
+        let mut cancels_a_scope = false;
         // A replayed export has nobody to answer.
         if matches!(scope_history, cancellation_scope::HistorySource::Worker) {
             for (applied, update_id) in applied_messages::unanswered(&task.history_events) {
-                update_answers.extend(self.answer_update(&task, applied, update_id)?);
+                let answer = self.answer_update(&task, applied, update_id)?;
+                let cancels = answer
+                    .iter()
+                    .any(|command| command["type"] == cancellation_scope::REQUEST_COMMAND);
+                // The Server can't record the request yet. The update stays open, and the
+                // task that brings the waiting delivery answers it.
+                if cancels && update_scope::delivery_waits_for_the_next_step(&task.history_events) {
+                    continue;
+                }
+                update_answers.extend(answer);
+                cancels_a_scope |= cancels;
             }
         }
-        if update_answers
-            .iter()
-            .any(|command| command["type"] == cancellation_scope::REQUEST_COMMAND)
-        {
+        if cancels_a_scope {
             // The next task brings the cancellation, and the workflow goes on there.
             return Ok(PreparedWorkflowTask::Decision(
                 WorkflowTaskDecision::without_message_streams(update_answers),
@@ -24970,6 +24978,7 @@ mod tests {
     mod typed_signal_readers;
     mod unanswered_control_request;
     mod undeclared_signal;
+    mod update_beside_a_waiting_delivery;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;

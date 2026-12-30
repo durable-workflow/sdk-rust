@@ -20,6 +20,9 @@
 - **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
   The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
   the request names its update. This needs Server 3.83.0.
+- **An update that cancels a scope no longer makes tasks fail while the cancellation of another scope waits**
+  ([server#2337](https://github.com/durable-workflow/server/pull/2337)) for a child or an activity to stop. The update is
+  answered after that cancellation, and other updates at once. This needs Server 3.83.0.
 
 ## [6.20.0] - 2026-12-30
 
