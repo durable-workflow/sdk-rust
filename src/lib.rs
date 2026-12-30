@@ -25715,13 +25715,13 @@ mod tests {
             (
                 ParallelFailurePolicy::CancelRemaining,
                 include_str!(
-                "../tests/fixtures/replay-regressions/parallel-cancel-remaining-cold-replay.json"
+                "../tests/fixtures/replay-regressions/parallel-cancel-remaining-with-every-ability-cold-replay.json"
             ),
             ),
             (
                 ParallelFailurePolicy::Settle,
                 include_str!(
-                    "../tests/fixtures/replay-regressions/parallel-settle-cold-replay.json"
+                    "../tests/fixtures/replay-regressions/parallel-settle-with-every-ability-cold-replay.json"
                 ),
             ),
         ];

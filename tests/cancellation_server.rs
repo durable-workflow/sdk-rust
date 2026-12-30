@@ -120,9 +120,6 @@ type Count = Arc<AtomicUsize>;
 fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Count) {
     let control = client.clone();
     let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
-    if case.starts_with("local-") {
-        worker = worker;
-    }
     if case.starts_with("dropped") {
         worker = worker.drop_cancelled_activities(true);
     }
