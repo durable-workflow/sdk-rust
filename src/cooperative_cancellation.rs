@@ -3088,7 +3088,10 @@ mod scope_prefix_tests {
     #[test]
     fn every_step_that_does_not_end_the_run_is_checkpointed() {
         for (command, steps) in [
-            (json!({"type":"request_scope_cancellation","scope_id":"s"}), 1),
+            (
+                json!({"type":"request_scope_cancellation","scope_id":"s"}),
+                1,
+            ),
             (json!({"type":"signal_external_workflow"}), 1),
             (json!({"type":"start_service_operation"}), 1),
             (json!({"type":"start_child_workflow","await":"started"}), 1),
