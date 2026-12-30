@@ -957,7 +957,11 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "corpus.undeclared-signal" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 ctx.sleep(Duration::from_secs(3)).await?;
+                ctx.local_activity("tests.charge", json!([])).await?;
                 Ok(json!(ctx.wait_signal("release").await?))
+            });
+            worker.register_activity("tests.charge", |_ctx, _input| async {
+                Ok(json!("charged"))
             });
         }
         "corpus.scope-cancel-reaches-the-loser" => {
