@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A local activity doesn't run again when its workflow task fails**
+  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
+  worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
+  everything before them, and the next try fails at the same place without running them.
+
 ## [6.20.0] - 2026-12-30
 
 **This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
@@ -21,10 +30,6 @@ This SDK needs Durable Workflow Server 3.82.0 or later. The Server at http://loc
   `Worker::run` ended with an error, and so did every worker that took the task next. An activity whose input couldn't be
   loaded, or an answer that the worker couldn't read, had the same effect. Now only the task fails, and the run shows the
   reason. The worker ends only if the Server refuses its token, its registration, its polls, its protocol version or its SDK.
-- **A local activity doesn't run again when its workflow task fails**
-  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
-  worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
-  everything before them, and the next try fails at the same place without running them.
 - **A run no longer stands still at `parallel_settled`, `parallel_cancel_remaining` or `parallel_propagate`** because its
   worker didn't name the policy. The worker kept such a task until its lease ended, again and again, and the run didn't show
   the reason.
