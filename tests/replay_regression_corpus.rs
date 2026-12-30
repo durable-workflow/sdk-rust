@@ -738,7 +738,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.replay-aware-logging"
             | "corpus.parallel-propagate"
             | "corpus.scope-cancel-reaches-the-loser"
-            | "corpus.messages-around-a-failed-task"
+            | "corpus.undeclared-signal"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
@@ -954,18 +954,10 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 }
             });
         }
-        "corpus.messages-around-a-failed-task" => {
+        "corpus.undeclared-signal" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
-                let inbox = ctx.message_stream("inbox")?;
                 ctx.sleep(Duration::from_secs(3)).await?;
-                let first = inbox.receive_one().await?;
-                ctx.local_activity("tests.charge", json!([])).await?;
-                let second = inbox.receive_one().await?;
-                let texts = [first, second].map(|message| match &message.arguments[..] {
-                    [AvroValue::String(text)] => text.clone(),
-                    other => format!("{other:?}"),
-                });
-                Ok(json!(texts))
+                Ok(json!(ctx.wait_signal("release").await?))
             });
         }
         "corpus.scope-cancel-reaches-the-loser" => {
