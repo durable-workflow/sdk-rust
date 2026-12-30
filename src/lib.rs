@@ -15024,25 +15024,12 @@ impl WorkflowContext {
         Ok(Some(batch))
     }
 
-    fn message_stream_metadata(&self) -> Result<(Vec<Value>, Vec<Value>)> {
+    fn message_stream_metadata(&self) -> Result<StreamPositions> {
         let state = self
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let mut cursors = state.message_stream_cursors.iter().collect::<Vec<_>>();
-        cursors.sort_by_key(|(name, _)| *name);
-        let mut waits = state.message_stream_waits.iter().collect::<Vec<_>>();
-        waits.sort_by_key(|(name, _)| *name);
-        Ok((
-            cursors
-                .into_iter()
-                .map(|(name, position)| json!({"stream_name": name, "through_position": position}))
-                .collect(),
-            waits
-                .into_iter()
-                .map(|(name, position)| json!({"stream_name": name, "after_position": position}))
-                .collect(),
-        ))
+        Ok(state.stream_positions())
     }
     /// The schedule fire that started this run, or `None` if no schedule did.
     ///
@@ -16656,6 +16643,10 @@ fn signal_event_json_arguments(event: &HistoryEvent, payload_codec: &str) -> Res
         .map(AvroValue::into_json)
         .collect()
 }
+
+/// How far the workflow has read each message stream, and where it waits in
+/// one, as a completion says it.
+type StreamPositions = (Vec<Value>, Vec<Value>);
 
 #[derive(Debug)]
 struct WorkflowState {
@@ -20931,12 +20922,14 @@ impl ActivityCall {
                 let result = Arc::new(Mutex::new(None));
                 let command_index = state.commands.len();
                 let shielded = state.cancellation_shield_depth > 0 || !state.outside_every_scope();
+                let read = state.stream_positions();
                 state.local_activity_requests.push(local_activity::Request {
                     command_index,
                     shielded,
                     options,
                     arguments,
                     result: result.clone(),
+                    read,
                 });
                 self.local_result = Some(result);
             }

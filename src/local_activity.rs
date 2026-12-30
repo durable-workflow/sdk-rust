@@ -210,6 +210,8 @@ pub(super) struct Request {
     pub options: ValidatedActivityOptions,
     pub arguments: AvroValue,
     pub result: Arc<Mutex<Option<ActivityOutcome>>>,
+    /// How far the workflow had read its message streams at this call.
+    pub read: StreamPositions,
 }
 
 #[derive(Debug)]
@@ -394,7 +396,15 @@ impl LocalClaim<'_> {
     /// brings the cancellation, and the workflow goes on from there. Going on now
     /// could lose an outcome: under a cancellation request the Server refuses
     /// most new steps, together with everything reported beside them.
-    fn end_turn(&self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
+    ///
+    /// `read` is how far the workflow had read its message streams by then. A
+    /// message that it read later doesn't count as read.
+    fn end_turn(
+        &self,
+        context: &WorkflowContext,
+        kept: usize,
+        read: StreamPositions,
+    ) -> Result<WorkflowTurn> {
         let mut commands = context.take_commands()?;
         commands.truncate(kept);
         drop_refused_group(&mut commands);
@@ -406,7 +416,7 @@ impl LocalClaim<'_> {
                 .take();
             return Ok(request.map_or(WorkflowTurn::ClaimLost, WorkflowTurn::CancellationRequested));
         }
-        let (message_stream_cursors, message_stream_waits) = context.message_stream_metadata()?;
+        let (message_stream_cursors, message_stream_waits) = read;
         Ok(WorkflowTurn::Decided(WorkflowTaskDecision {
             message_stream_cursors,
             message_stream_waits,
@@ -462,7 +472,7 @@ impl Worker {
             listens,
             request: Mutex::new(None),
         };
-        let mut ran = 0;
+        let mut ran = None;
         let turn = AssertUnwindSafe(self.run_workflow_turn(
             &claim,
             &context,
@@ -472,10 +482,10 @@ impl Worker {
         ))
         .catch_unwind()
         .await;
-        if ran > 0 && !matches!(turn, Ok(Ok(_))) {
+        if let Some((kept, read)) = ran.filter(|_| !matches!(turn, Ok(Ok(_)))) {
             // The task fails. What ran before that is recorded first, or each
             // new try would run it again. The next task comes to the same fault.
-            if let Ok(turn @ WorkflowTurn::Decided(_)) = claim.end_turn(&context, ran) {
+            if let Ok(turn @ WorkflowTurn::Decided(_)) = claim.end_turn(&context, kept, read) {
                 return Ok(turn);
             }
         }
@@ -483,14 +493,14 @@ impl Worker {
     }
 
     /// `ran` tells how many commands there are up to the last local activity
-    /// that ran.
+    /// that ran, and how far the streams were read there.
     async fn run_workflow_turn(
         &self,
         claim: &LocalClaim<'_>,
         context: &WorkflowContext,
         future: &mut WorkflowFuture,
         failure_details_limit: Option<usize>,
-        ran: &mut usize,
+        ran: &mut Option<(usize, StreamPositions)>,
     ) -> Result<WorkflowTurn> {
         let task = claim.task;
         let mut ended = None;
@@ -540,7 +550,7 @@ impl Worker {
                     // refused or uncertain lease. Reclaim owns subsequent work.
                     LocalOutcome::ClaimLost => return Ok(WorkflowTurn::ClaimLost),
                     LocalOutcome::Cancelled => {
-                        return claim.end_turn(context, request.command_index)
+                        return claim.end_turn(context, request.command_index, request.read)
                     }
                 };
                 {
@@ -554,9 +564,10 @@ impl Worker {
                         .lock()
                         .map_err(|_| Error::WorkflowStatePoisoned)? = Some(result);
                 }
-                *ran = request.command_index + 1;
+                let kept = request.command_index + 1;
+                *ran = Some((kept, request.read.clone()));
                 if claim.cancellation_requested() {
-                    return claim.end_turn(context, request.command_index + 1);
+                    return claim.end_turn(context, kept, request.read);
                 }
             }
         }
