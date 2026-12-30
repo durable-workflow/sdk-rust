@@ -1,10 +1,10 @@
 use std::time::Duration;
 
 use durable_workflow::{
-    json, ChildWorkflowOptions, Error, ParallelOperation, Result, Value, WorkflowContext,
+    json, ActivityOptions, ActivityRetryPolicy, ChildWorkflowOptions, Client, Error,
+    ParallelOperation, Result, Uuid, Value, Worker, WorkflowContext, WorkflowResultOptions,
 };
 
-#[allow(dead_code)]
 async fn nested_parallel(ctx: WorkflowContext) -> Result<Value> {
     let results = ctx
         .join(vec![
@@ -23,7 +23,6 @@ async fn nested_parallel(ctx: WorkflowContext) -> Result<Value> {
     Ok(json!({"top_level_members": results.len()}))
 }
 
-#[allow(dead_code)]
 async fn inspect_parallel_failure(ctx: WorkflowContext) -> Result<Value> {
     match nested_parallel(ctx).await {
         Ok(value) => Ok(value),
@@ -36,7 +35,6 @@ async fn inspect_parallel_failure(ctx: WorkflowContext) -> Result<Value> {
     }
 }
 
-#[allow(dead_code)]
 async fn trip_saga(ctx: WorkflowContext) -> Result<Value> {
     let mut saga = ctx.saga();
     let outcome = async {
@@ -47,7 +45,9 @@ async fn trip_saga(ctx: WorkflowContext) -> Result<Value> {
         saga.add_compensation("trip.cancel-hotel", json!([hotel]))?;
 
         ctx.throw_if_cancellation_requested()?;
-        ctx.activity("trip.charge", json!([])).await?;
+        let once = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
+        ctx.activity_with_options("trip.charge", once, json!([]))
+            .await?;
         Ok(json!({"status": "booked"}))
     }
     .await;
@@ -58,6 +58,52 @@ async fn trip_saga(ctx: WorkflowContext) -> Result<Value> {
     saga.finish(outcome).await
 }
 
-fn main() {
-    println!("register nested_parallel and trip_saga on a Durable Workflow worker");
+#[tokio::main]
+async fn main() -> Result<()> {
+    let client = Client::builder("http://localhost:8080")
+        .token(Some("dev-token".to_string()))
+        .build()?;
+    let mut worker = Worker::new(client.clone(), "trip-workers");
+    worker.register_workflow("trip.quote", |ctx, _| inspect_parallel_failure(ctx));
+    worker.register_workflow("trip.book", |ctx, _| trip_saga(ctx));
+    worker.register_workflow("trip.quote-hotel", |_, _| async { Ok(json!("hotel")) });
+    for name in [
+        "trip.quote-flight",
+        "trip.reserve-flight",
+        "trip.reserve-hotel",
+        "trip.cancel-hotel",
+        "trip.cancel-flight",
+    ] {
+        worker.register_activity(name, move |_, _| async move {
+            println!("{name}");
+            Ok(json!(name))
+        });
+    }
+    // The payment is refused, so the saga cancels the hotel and the flight.
+    worker.register_activity("trip.charge", |_, _| async {
+        Err(Error::WorkerLoop("card refused".into()))
+    });
+    worker.register().await?;
+
+    let run = async {
+        for workflow in ["trip.quote", "trip.book"] {
+            let id = format!("{workflow}-{}", Uuid::new_v4());
+            let handle = client
+                .start_workflow(workflow, "trip-workers", &id, json!([]))
+                .await?;
+            match handle.result(WorkflowResultOptions::new()).await {
+                Ok(result) => println!("{workflow}: {result}"),
+                Err(error) => println!("{workflow} failed: {error}"),
+            }
+        }
+        Ok::<_, Error>(())
+    };
+    let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
+    let working = worker.run_until(async { drop(stopped.await) });
+    let (worked, ran) = tokio::join!(working, async {
+        let ran = run.await;
+        let _ = stop.send(());
+        ran
+    });
+    worked.and(ran)
 }

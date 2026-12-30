@@ -507,7 +507,7 @@ jobs:
     concurrency:
       group: ${{ github.workflow }}-quickstart-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 20
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
@@ -534,6 +534,8 @@ jobs:
       # quickstart.yml follows the same text with the published crate.
       - name: Follow the README's first workflow literally, with this commit's SDK
         run: python3 scripts/ci/quickstart.py --checkout
+      - name: Run the examples against the pinned Server
+        run: scripts/ci/examples.sh 127.0.0.1:5000/durableworkflow/server:3
 
   target-branch-qualification:
     name: Target branch qualification
