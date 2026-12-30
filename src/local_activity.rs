@@ -484,9 +484,6 @@ impl Worker {
                 self.stamp_observability_commands(&mut decision.commands);
                 return Ok(WorkflowTurn::Decided(decision));
             }
-            if !self.client.local_activities_enabled {
-                return Err(Error::WorkerLoop("local_activities_not_enabled: opt in with Worker::local_activities(true) before executing inline local work".into()));
-            }
             // The workflow ended without waiting for these. They still run, and
             // it ends with their results in history.
             if !outcome.is_pending() {

@@ -365,13 +365,7 @@ impl SessionPollResponse {
 }
 
 impl crate::Worker {
-    /// Opt in to remote activity sessions. Sticky execution stays unsupported.
-    pub fn worker_sessions(mut self, enabled: bool) -> Self {
-        self.client.worker_sessions_enabled = enabled;
-        self.registered = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        self
-    }
-
+    /// The most worker sessions that this worker holds at once. The default is 10.
     pub fn max_concurrent_worker_sessions(mut self, count: usize) -> Self {
         self.client.max_concurrent_worker_sessions = count.max(1);
         self
@@ -438,11 +432,9 @@ impl crate::Worker {
     }
 
     pub(super) fn require_session_registration(&self) -> Result<()> {
-        if !self.client.worker_sessions_enabled
-            || !self.registered.load(std::sync::atomic::Ordering::SeqCst)
-        {
+        if !self.registered.load(std::sync::atomic::Ordering::SeqCst) {
             return Err(invalid(
-                "register a session-capable worker before acquiring session handles or tasks",
+                "register the worker before acquiring session handles or tasks",
             ));
         }
         Ok(())
@@ -696,7 +688,7 @@ pub(super) fn validate_resource_capability(value: &str) -> Result<()> {
         )
     {
         return Err(invalid(
-            "built-in execution capabilities must use their explicit worker opt-in",
+            "the worker announces its built-in capabilities itself",
         ));
     }
     Ok(())

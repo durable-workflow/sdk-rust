@@ -150,6 +150,128 @@ async fn a_panic_or_a_refused_command_fails_only_its_own_task() {
     }
 }
 
+/// Refusals whose reason starts with `worker_`, but which are about one task.
+#[tokio::test]
+async fn a_refusal_that_names_the_worker_fails_only_the_task() {
+    fn refused(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+        if path == FAULTY_COMPLETE {
+            let refusal = json!({"reason":"worker_capability_not_supported", "recorded":false,
+                "capability":"worker_sessions", "outcome":"rejected"});
+            return Some(("409 Conflict", refusal.to_string()));
+        }
+        faulty_then_next(path, body, number)
+    }
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(refused),
+        ..MockWorkerBehavior::default()
+    });
+    until_next_task(&server, &worker(&server, false))
+        .await
+        .expect("the refusal stays in its task");
+    let report = server.request_body(FAULTY_FAIL);
+    assert!(
+        report["failure"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("worker_capability_not_supported"),
+        "{report}"
+    );
+}
+
+/// The first answers to a poll or a heartbeat are no use, and the worker takes
+/// the task that comes after them.
+#[tokio::test]
+async fn an_answer_that_is_not_about_the_worker_does_not_stop_it() {
+    fn then_a_task(
+        path: &str,
+        body: &str,
+        number: usize,
+        first: (&'static str, Value),
+    ) -> Option<(&'static str, String)> {
+        match (path, number) {
+            (POLL, 1..=2) => Some((first.0, first.1.to_string())),
+            (POLL, 3) => workflow_task("next", json!([])),
+            (POLL, _) => None,
+            _ => faulty_then_next(path, body, number),
+        }
+    }
+    let answers: [(&str, RequestOverride); 5] = [
+        ("a refused poll", |path, body, number| {
+            let refusal = json!({"reason":"poll_request_task_kinds_conflict"});
+            then_a_task(path, body, number, ("409 Conflict", refusal))
+        }),
+        ("a failure that says not to retry", |path, body, number| {
+            let refusal = json!({"reason":"storage_unavailable", "retryable":false});
+            then_a_task(path, body, number, ("503 Service Unavailable", refusal))
+        }),
+        ("a task without an ID", |path, body, number| {
+            let task = json!({"task":{"workflow_type":"next"}});
+            then_a_task(path, body, number, ("200 OK", task))
+        }),
+        ("a task that isn't an object", |path, body, number| {
+            then_a_task(path, body, number, ("200 OK", json!({"task":[7]})))
+        }),
+        ("a refused heartbeat", |path, body, number| {
+            if path == "/api/worker/heartbeat" {
+                let refusal = json!({"reason":"validation_failed"});
+                return Some(("422 Unprocessable Entity", refusal.to_string()));
+            }
+            then_a_task(path, body, number, ("200 OK", json!({"task":null})))
+        }),
+    ];
+    for (name, answers) in answers {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            request_override: Some(answers),
+            ..MockWorkerBehavior::default()
+        });
+        let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
+        let worker = worker(&server, false);
+        let _log = tracing::subscriber::set_default(log.clone());
+        until_next_task(&server, &worker)
+            .await
+            .unwrap_or_else(|error| panic!("{name}: {error}"));
+        assert!(
+            log.fields().contains("the worker keeps running"),
+            "{name}: {}",
+            log.fields()
+        );
+    }
+}
+
+#[test]
+fn only_what_every_request_would_meet_ends_the_worker() {
+    let refusal = |status: u16, reason: &str| Error::Http {
+        status: reqwest::StatusCode::from_u16(status).unwrap(),
+        body: json!({"reason":reason}).to_string(),
+    };
+    for (status, reason) in [
+        (401, "unauthorized"),
+        (403, "forbidden"),
+        (409, "worker_registration_superseded"),
+        (409, "stale_worker_registration"),
+        (409, "lease_credential_mismatch"),
+        (409, "worker_sdk_too_old"),
+    ] {
+        assert!(
+            crate::task_containment::ends_worker(&refusal(status, reason)),
+            "{reason}"
+        );
+    }
+    for (status, reason) in [
+        (409, "worker_capability_not_supported"),
+        (409, "worker_session_unavailable"),
+        (409, "worker_session_limit_exceeded"),
+        (404, "worker_session_not_found"),
+        (422, "validation_failed"),
+        (500, "internal_error"),
+    ] {
+        assert!(
+            !crate::task_containment::ends_worker(&refusal(status, reason)),
+            "{reason}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn a_refused_failure_report_leaves_the_claim_to_expire() {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {

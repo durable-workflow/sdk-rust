@@ -2,8 +2,21 @@
 
 ## [Unreleased]
 
+### Removed
+
+- **`Worker::local_activities`, `Worker::worker_sessions` and `Worker::parallel_group_policies` are gone.** Every worker now
+  runs local activities, activities in a worker session and all three failure policies of a parallel group. Delete the calls.
+  `max_concurrent_worker_sessions` stays, and its default is 10. `Error::ParallelGroupPolicyUnavailable` is gone, too.
+
 ### Fixed
 
+- **One run can no longer stop the worker.** If the Server refused a workflow task because of a worker session,
+  `Worker::run` ended with an error, and so did every worker that took the task next. An activity whose input couldn't be
+  loaded, or an answer that the worker couldn't read, had the same effect. Now only the task fails, and the run shows the
+  reason. The worker ends only if the Server refuses its token, its registration, its protocol version or its SDK.
+- **A run no longer stands still at `parallel_settled`, `parallel_cancel_remaining` or `parallel_propagate`** because its
+  worker didn't name the policy. The worker kept such a task until its lease ended, again and again, and the run didn't show
+  the reason.
 - **A run no longer stands still after its workflow has awaited the losing signal of a race in a cancelled scope.** The
   handle answered at once with `DurableOperationCancelled`, and the workflow went on. The next task tried to deliver the
   scope's cancellation at that handle, and the Server refused it on every attempt. The handle's answer is now the same in

@@ -100,8 +100,7 @@ fn replay_worker(
                 "original"
             }
         ))
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(true);
+        .poll_timeout(Duration::from_millis(10));
     if std::env::var("DURABLE_WORKFLOW_STICKY_CACHE_QUALIFICATION").as_deref() == Ok("1") {
         worker = worker.sticky_cache(StickyCacheOptions::new(2)).unwrap();
     }
@@ -189,8 +188,7 @@ async fn published_server_renews_workflow_lease_through_long_local_callback() {
     let queue = queue();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(&queue)
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(true);
+        .poll_timeout(Duration::from_millis(10));
     worker.register_workflow("tests.rust-local-long", |ctx, _| async move {
         ctx.local_activity_with_options(
             "long",
@@ -238,8 +236,7 @@ async fn published_server_terminal_cancel_drops_local_callback_without_applicati
     let queue = queue();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(&queue)
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(true);
+        .poll_timeout(Duration::from_millis(10));
     worker.register_workflow("tests.rust-local-cancel", |ctx, _| async move {
         ctx.local_activity("wait", json!([])).await
     });
@@ -309,7 +306,6 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
     let input = value.clone();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-original"))
-        .local_activities(true)
         .poll_timeout(Duration::from_millis(10));
     worker.register_workflow_avro_value("tests.rust-local-external", move |ctx, _| {
         let input = input.clone();
@@ -342,7 +338,6 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
     let input = value.clone();
     let mut replacement = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-replacement"))
-        .local_activities(true)
         .poll_timeout(Duration::from_millis(10));
     replacement.register_workflow_avro_value("tests.rust-local-external", move |ctx, _| {
         let input = input.clone();
@@ -383,7 +378,6 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
 fn mixed_worker(client: &Client, queue: &str, stage: usize, calls: Arc<AtomicUsize>) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-stage-{stage}"))
-        .local_activities(true)
         .poll_timeout(Duration::from_millis(10));
     worker.register_workflow("tests.rust-local-mixed", |ctx, _| async move {
         let first = ctx.local_activity("first", json!([])).await?;
@@ -456,7 +450,6 @@ async fn published_server_mixed_local_remote_timer_commands_replay_on_cold_worke
 fn failures_worker(client: &Client, queue: &str, replacement: bool) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{replacement}"))
-        .local_activities(true)
         .poll_timeout(Duration::from_millis(10));
     worker.register_workflow("tests.rust-local-failures", |ctx, _| async move {
         let mut failures = Vec::new();
@@ -598,7 +591,6 @@ async fn child_file(child: &mut Process, path: &Path) {
 fn crash_worker(client: &Client, queue: &str, worker_id: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(worker_id)
-        .local_activities(true)
         .poll_timeout(Duration::from_millis(10));
     worker.register_workflow("tests.rust-local-crash", |ctx, _| async move {
         ctx.local_activity("effect", json!([])).await
@@ -795,9 +787,7 @@ async fn published_server_committed_local_completion_survives_lost_acknowledgeme
 async fn server_local_error_message_is_the_same_on_replay() {
     let client = client();
     let queue = queue();
-    let mut worker = Worker::new(client.clone(), &queue)
-        .poll_timeout(Duration::from_millis(100))
-        .local_activities(true);
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(100));
     worker.register_workflow("tests.rust-local-message", |ctx, input| async move {
         let result = ctx.local_activity("fail", input).await;
         let Err(Error::ActivityFailed(failure)) = result else {

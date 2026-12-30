@@ -150,7 +150,6 @@ fn setup(case: &str) -> (MockWorkerServer, Worker) {
     let client = Client::new(format!("{}/{case}", server.base_url())).unwrap();
     let worker = Worker::new(client, "gpu-workers")
         .worker_id("session-worker")
-        .worker_sessions(true)
         .capabilities(["gpu:l4"])
         .poll_timeout(Duration::from_millis(10));
     (server, worker)

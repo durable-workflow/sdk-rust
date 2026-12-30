@@ -155,7 +155,9 @@ impl Worker {
             }
         };
         worker.client.update_validation_slot = validation.clone();
-        let mut result = worker.poll_workflow_once_reserved().await;
+        let mut result = self
+            .catch_task_panic(Box::pin(worker.poll_workflow_once_reserved()))
+            .await;
         if let Some(task) = validation.and_then(|slot| slot.take()) {
             result = match result {
                 // The multiplexed poll leased an update-validation task in
@@ -184,7 +186,9 @@ impl Worker {
         };
         let mut worker = self.clone();
         worker.client.worker_task_slot = Some(slot.marker.clone());
-        let result = worker.poll_activity_once_reserved().await;
+        let result = self
+            .catch_task_panic(Box::pin(worker.poll_activity_once_reserved()))
+            .await;
         self.stop_on_terminal_poll(&result, seen);
         result
     }
@@ -195,7 +199,8 @@ impl Worker {
         };
         let mut worker = self.clone();
         worker.client.worker_task_slot = Some(slot.marker.clone());
-        worker.poll_query_once().await
+        self.catch_task_panic(Box::pin(worker.poll_query_once()))
+            .await
     }
 
     fn stop_on_terminal_poll(&self, result: &Result<ManagedPollOutcome>, seen: u64) {
@@ -281,9 +286,7 @@ impl Worker {
                             break;
                         }
                         Err(error) => {
-                            // A transient that escaped this tick (a poll past
-                            // its retries, or a settlement) does not stop a
-                            // running worker; anything else does.
+                            // Only an error about the worker itself stops it.
                             if !worker.outlive_transient(&error, &mut outage, &stop).await {
                                 stop.store(true, Ordering::SeqCst);
                                 return Err(outage.refused.take().unwrap_or(error));

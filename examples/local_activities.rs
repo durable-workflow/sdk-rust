@@ -17,7 +17,6 @@ async fn main() -> Result<()> {
     let queue = std::env::var("TASK_QUEUE").unwrap_or_else(|_| "rust-local-example".into());
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("rust-local-{}", durable_workflow::Uuid::new_v4()))
-        .local_activities(true)
         .poll_timeout(Duration::from_secs(1));
     worker.register_activity("example.local", |ctx, _| async move {
         ctx.heartbeat(json!({"stage":"transforming"})).await?;

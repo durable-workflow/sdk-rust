@@ -8,7 +8,7 @@ use std::sync::Mutex;
 pub(super) const WORKFLOW_TYPE: &str = "corpus.clock-beside-steps";
 
 pub(super) fn worker(client: Client, queue: &str) -> Worker {
-    let mut worker = Worker::new(client, queue).local_activities(true);
+    let mut worker = Worker::new(client, queue);
     worker.register_activity("work", |_, _| async { Ok(json!(1)) });
     worker.register_workflow(WORKFLOW_TYPE, |ctx, _| async move {
         let second = Duration::from_secs(1);

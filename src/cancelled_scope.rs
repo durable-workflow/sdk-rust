@@ -19,6 +19,7 @@ pub(super) struct StepsAfterDelivery {
 #[derive(Clone, Copy, Debug)]
 pub(super) enum UncoveredStep {
     LocalActivity,
+    WorkerSession,
     ExternalSignal,
     NexusOperation,
     WorkflowStream,
@@ -30,6 +31,7 @@ impl UncoveredStep {
     fn error(self) -> Error {
         Error::PayloadProtection(payload_protection::ProtectionError::NotCovered(match self {
             Self::LocalActivity => "Payload protection doesn't cover local activities, so this workflow can't run one while protection is on.",
+            Self::WorkerSession => "Payload protection doesn't cover worker sessions, so this workflow can't run an activity in one while protection is on.",
             Self::ExternalSignal => "Payload protection doesn't cover signals to other workflows, so this workflow can't send one while protection is on.",
             Self::NexusOperation => "Payload protection doesn't cover Nexus operations, so this workflow can't start one while protection is on.",
             Self::WorkflowStream => "Payload protection doesn't cover workflow streams, so this workflow can't write to one while protection is on.",

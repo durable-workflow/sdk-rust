@@ -347,8 +347,8 @@ const QUERY_TASK_FINAL_REJECTION_REASONS: &[&str] = &[
 
 /// Manifest for the default service-worker profile.
 ///
-/// Inline local execution is enabled separately by [`Worker::local_activities`].
-/// Local execution, sessions and caching require explicit Worker configuration.
+/// A [`Worker`] replaces these entries with what it can do. They stand only in a
+/// registration that you send yourself.
 pub fn portable_worker_affinity_capability_manifest() -> Value {
     json!({
         "local_activities": {
@@ -564,8 +564,6 @@ pub enum Error {
     NexusOperationFailed(Box<NexusOperationFailure>),
     #[error(transparent)]
     ParallelFailed(ParallelFailure),
-    #[error("parallel group policy {} is unavailable for this worker", .0.as_str())]
-    ParallelGroupPolicyUnavailable(ParallelFailurePolicy),
     #[error(transparent)]
     SagaCompensationFailed(SagaCompensationFailure),
     #[error(transparent)]
@@ -4537,8 +4535,6 @@ pub struct Client {
     /// Set on a validator worker's per-poll Client: the multiplexed workflow
     /// poll asks for update-validation tasks and parks a leased one here.
     update_validation_slot: Option<update_validation::Slot>,
-    local_activities_enabled: bool,
-    worker_sessions_enabled: bool,
     max_concurrent_worker_sessions: usize,
     worker_build_id: Option<String>,
     /// Registration tokens by worker ID, sent on that worker's lease requests
@@ -4629,8 +4625,6 @@ impl std::fmt::Debug for Client {
             )
             .field("max_response_bytes", &self.max_response_bytes)
             .field("worker_build_id", &self.worker_build_id)
-            .field("local_activities_enabled", &self.local_activities_enabled)
-            .field("worker_sessions_enabled", &self.worker_sessions_enabled)
             .field("avro_json", &self.avro_json.is_some());
         #[cfg(feature = "payload-protection")]
         debug.field("payload_protection", &self.payload_protection);
@@ -5910,7 +5904,6 @@ impl Client {
             capabilities,
             workflow_command_contracts,
             None,
-            parallel_policy::Policies::default(),
             None,
         )
         .await
@@ -5929,7 +5922,6 @@ impl Client {
         mut capabilities: Vec<String>,
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
-        group_policies: parallel_policy::Policies,
         staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
         // This worker proves its lease requests with its registration token.
@@ -6003,11 +5995,12 @@ impl Client {
                 "minimum_protocol_version":PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION,
                 "version":1});
         }
-        if self.local_activities_enabled {
+        let announces = |name: &str| capabilities.iter().any(|capability| capability == name);
+        if announces("local_activities") {
             body["capability_manifest"]["local_activities"] = json!({"supported":true,
                 "minimum_protocol_version":PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION});
         }
-        if self.worker_sessions_enabled {
+        if announces("worker_sessions") {
             body["capability_manifest"]["worker_sessions"] = json!({"supported":true,
                 "minimum_protocol_version":PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION});
             body["max_concurrent_worker_sessions"] = json!(self.max_concurrent_worker_sessions);
@@ -6021,8 +6014,9 @@ impl Client {
         if let Some(fingerprints) = workflow_definition_fingerprints {
             body["workflow_definition_fingerprints"] = json!(fingerprints);
         }
-        if !group_policies.is_empty() {
-            body["capability_manifest"][parallel_policy::CAPABILITY] = group_policies.descriptor();
+        if announces(parallel_policy::CAPABILITY) {
+            body["capability_manifest"][parallel_policy::CAPABILITY] =
+                parallel_policy::manifest_entry();
         }
 
         let register = async |body: &Value| -> Result<Value> {
@@ -8856,8 +8850,6 @@ impl ClientBuilder {
             refused_token: None,
             worker_task_slot: None,
             update_validation_slot: None,
-            local_activities_enabled: false,
-            worker_sessions_enabled: false,
             max_concurrent_worker_sessions: 10,
             worker_build_id: None,
             lease_registration_tokens: Arc::default(),
@@ -10347,7 +10339,6 @@ pub struct Worker {
     enforce_declared_signals: bool,
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
-    requested_parallel_policies: parallel_policy::Policies,
     registration_definitions:
         HashMap<(RegistrationKind, Option<String>, String), HandlerRegistration>,
     registration_error: Option<DuplicateRegistrationError>,
@@ -10409,7 +10400,6 @@ impl Worker {
             enforce_declared_signals: true,
             updates: HashMap::new(),
             update_validators: HashMap::new(),
-            requested_parallel_policies: parallel_policy::Policies::default(),
             registration_definitions: HashMap::new(),
             registration_error: None,
             max_concurrent_workflow_tasks: 10,
@@ -10505,16 +10495,6 @@ impl Worker {
         interceptors
             .into_iter()
             .fold(self, |worker, interceptor| worker.interceptor(interceptor))
-    }
-
-    /// Explicitly enable inline local activities in this workflow worker.
-    ///
-    /// The worker advertises the capability to Server only when enabled.
-    /// These callbacks must yield to Tokio and have idempotent side effects.
-    pub fn local_activities(mut self, enabled: bool) -> Self {
-        self.client.local_activities_enabled = enabled;
-        self.registered = Arc::new(AtomicBool::new(false));
-        self
     }
 
     /// Configure bounded retries for task-poll acquisition and worker heartbeats.
@@ -11408,19 +11388,6 @@ impl Worker {
         );
     }
 
-    /// Opt this worker into explicit parallel group failure policies.
-    ///
-    /// Each registration intersects the requested policies with the server's
-    /// version 1 offer. Workflow tasks that need an unavailable policy are
-    /// left for a compatible worker to claim.
-    pub fn parallel_group_policies(
-        mut self,
-        policies: impl IntoIterator<Item = ParallelFailurePolicy>,
-    ) -> Self {
-        self.requested_parallel_policies = parallel_policy::Policies::requested(policies);
-        self
-    }
-
     /// Namespace this worker uses for registration and polling.
     #[must_use]
     pub fn namespace(&self) -> &str {
@@ -11460,7 +11427,6 @@ impl Worker {
             .staged_patch_ids
             .clone()
             .filter(|_| !self.workflows.is_empty());
-        let group_policies = self.requested_parallel_policies;
         for capability in &self.resource_capabilities {
             worker_session::validate_resource_capability(capability)?;
         }
@@ -11558,12 +11524,10 @@ impl Worker {
                         .then(|| activity_checkpoint::CAPABILITY.to_string()),
                     (!self.activities.is_empty())
                         .then(|| activity_delivery::CAPABILITY.to_string()),
-                    self.client
-                        .local_activities_enabled
+                    // Payload protection covers neither of these two.
+                    (!self.workflows.is_empty() && !self.client.protection_enabled())
                         .then(|| "local_activities".to_string()),
-                    self.client
-                        .worker_sessions_enabled
-                        .then(|| "worker_sessions".to_string()),
+                    (!self.client.protection_enabled()).then(|| "worker_sessions".to_string()),
                     self.client
                         .sticky_cache
                         .is_some()
@@ -11587,7 +11551,7 @@ impl Worker {
                         .then(|| worker_payload::PROTECTED_UPDATE_TASKS.to_string()),
                     self.worker_uses_protected_signals()
                         .then(|| worker_payload::PROTECTED_SIGNAL_VALIDATION.to_string()),
-                    (!group_policies.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
+                    (!self.workflows.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
                     (!self.client.protection_enabled()
                         && worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION))
                     .then(|| MESSAGE_STREAMS_CAPABILITY.to_string()),
@@ -11609,7 +11573,6 @@ impl Worker {
                         })
                         .collect(),
                 ),
-                group_policies,
                 staged_patch_ids,
             )
             .await?;
@@ -11643,12 +11606,14 @@ impl Worker {
     /// heartbeat failures use [`WorkerRetryPolicy`] independently. Transient
     /// Server outages never stop it while [`Worker::recover_transient_outages`]
     /// is on (the default). A token that stays refused stops it after
-    /// [`Worker::refused_token_timeout`]. Protocol and other non-retryable
-    /// failures are logged and returned.
+    /// [`Worker::refused_token_timeout`]. A Server that refuses the worker's
+    /// registration, its protocol version or its SDK stops it, too.
     ///
-    /// An error or a panic in one workflow or activity task fails only that
-    /// task. The worker logs the workflow, the run and the error, and keeps
-    /// polling. A build with `panic = "abort"` still ends at a panic.
+    /// Nothing else does. An error or a panic in one workflow or activity task
+    /// fails only that task. The worker logs the workflow, the run and the
+    /// error, and keeps polling. It also keeps running if the Server refuses a
+    /// poll or a heartbeat for another reason, and tries again after a pause.
+    /// A build with `panic = "abort"` still ends at a panic.
     ///
     /// When the Server no longer accepts the worker's registration, for example
     /// because another process registered the same worker ID, the worker takes
@@ -12023,6 +11988,7 @@ impl Worker {
         // soon as that request completes.
         let heartbeat = tokio::time::sleep(Duration::ZERO);
         tokio::pin!(heartbeat);
+        let mut failed_heartbeats = 0_u32;
         // Poll responses may already have leased server-side work by the time
         // they become ready, so each poller owns its responses through
         // completion or failure instead of racing raw polls in this select.
@@ -12055,7 +12021,7 @@ impl Worker {
                             &self.worker_id,
                             self.workflow_capacity.available(),
                             self.activity_capacity.available(),
-                            self.client.worker_sessions_enabled.then(|| self.session_available()),
+                            (!self.client.protection_enabled()).then(|| self.session_available()),
                         )
                     }).await;
                     heartbeat
@@ -12063,6 +12029,7 @@ impl Worker {
                         .reset(tokio::time::Instant::now() + heartbeat_interval);
                     match result {
                         Ok(Some(acknowledgement)) => {
+                            failed_heartbeats = 0;
                             if let Some(observer) = &self.heartbeat_observer {
                                 observer(&WorkerHeartbeatObservation {
                                     worker_id: self.worker_id.clone(),
@@ -12087,6 +12054,10 @@ impl Worker {
                                     Ok(_) => continue,
                                     Err(refusal) => refusal,
                                 }
+                            } else if !stop.load(Ordering::SeqCst) && self.outlives(&error) {
+                                failed_heartbeats += 1;
+                                self.log_contained(&error, failed_heartbeats);
+                                continue;
                             } else {
                                 error
                             };
@@ -12313,10 +12284,6 @@ impl Worker {
                 let promoting = decision.commands.iter().any(|command| {
                     command["type"] == "continue_as_new" && command["target_build"] == "promoted"
                 });
-                let group_policies =
-                    parallel_policy::Policies::requested(decision.commands.iter().filter_map(
-                        |command| ParallelFailurePolicy::parse(&command[parallel_policy::FIELD]),
-                    ));
                 let sticky_claim = self.sticky_claim(snapshot.as_ref(), &decision.commands)?;
                 match self
                     .client
@@ -12332,16 +12299,6 @@ impl Worker {
                     )
                     .await
                 {
-                    Err(error)
-                        if parallel_policy::completion_refused(
-                            &error,
-                            lease_owner,
-                            group_policies,
-                        ) =>
-                    {
-                        self.discard_sticky_snapshot(snapshot.as_ref())?;
-                        return Ok(ManagedPollOutcome::Handled);
-                    }
                     Err(error) if is_child_workflow_id_conflict(&error) => {
                         // Fail the task rather than the worker: the run stays
                         // open and its retried task meets the same conflict
@@ -12398,10 +12355,6 @@ impl Worker {
                 if self.run_stop.is_none() =>
             {
                 return Err(error);
-            }
-            Err(Error::ParallelGroupPolicyUnavailable(_)) => {
-                self.discard_sticky_snapshot(snapshot.as_ref())?;
-                return Ok(ManagedPollOutcome::Handled);
             }
             Err(error @ Error::FailureReporting(_)) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
@@ -12483,9 +12436,6 @@ impl Worker {
     }
 
     async fn poll_activity_once_reserved(&self) -> Result<ManagedPollOutcome> {
-        if self.client.worker_sessions_enabled {
-            self.require_session_registration()?;
-        }
         let mut poll_metrics = self.metrics.worker(false, "activity", &self.task_queue);
         let poll_request_id = unique_request_id("rust-activity-poll");
         let response = self
@@ -13203,15 +13153,20 @@ impl Worker {
         Ok(())
     }
 
-    /// A running worker (not `run_once`) outlives transient failures unless
-    /// recovery or retries are disabled.
+    /// A running worker (not `run_once`) outlives every error that isn't about
+    /// the worker itself, and transient failures unless recovery or retries are
+    /// disabled.
     pub(crate) fn outlives(&self, error: &Error) -> bool {
-        self.run_stop.is_some()
-            && (register_again::unknown(error)
-                || register_again::task_expired(error)
-                || self.recover_transient_outages
-                    && self.retry_policy.max_retries > 0
-                    && self.client.outlasts(error))
+        if self.run_stop.is_none() {
+            return false;
+        }
+        if register_again::unknown(error) || register_again::task_expired(error) {
+            return true;
+        }
+        if self.client.outlasts(error) {
+            return self.recover_transient_outages && self.retry_policy.max_retries > 0;
+        }
+        !task_containment::ends_worker(error)
     }
 
     fn log_fatal_failure(&self, error: &Error, message: &'static str) {
@@ -13238,8 +13193,8 @@ impl Worker {
     }
 
     /// Whether a running worker keeps going after `error`, which escaped a
-    /// poll lane: a transient waits out the shared jittered backoff; anything
-    /// else is logged as fatal. Shutdown before or during the wait returns the
+    /// poll lane: it waits out the shared jittered backoff, or logs the error
+    /// as fatal. Shutdown before or during the wait returns the
     /// error as before, so a refused operation never looks acknowledged.
     pub(crate) async fn outlive_transient(
         &self,
@@ -13282,7 +13237,11 @@ impl Worker {
     /// `false` if the worker stops meanwhile.
     async fn wait_out(&self, error: &Error, outage: &mut Outage, stop: &AtomicBool) -> bool {
         outage.failures = outage.failures.saturating_add(1);
-        self.log_server_lost(error);
+        if self.client.outlasts(error) {
+            self.log_server_lost(error);
+        } else {
+            self.log_contained(error, outage.failures);
+        }
         let delay = self
             .client
             .retry_after
@@ -13639,15 +13598,6 @@ impl Worker {
                 replayed_state
                     .staged_patch_ids
                     .clone_from(&self.staged_patch_ids);
-                replayed_state
-                    .authorize_parallel_policies(self.requested_parallel_policies)
-                    .map_err(|error| {
-                        QueryTaskExecutionFailure::new(
-                            "query_workflow_state_unavailable",
-                            error.to_string(),
-                            "QueryWorkflowStateUnavailable",
-                        )
-                    })?;
                 // The workflow learns of its cancellation from the recorded
                 // delivery, so until then it waits at the call that takes it.
                 replayed_state.cancellation_delivery_enabled = true;
@@ -13963,7 +13913,6 @@ impl Worker {
             task.payload_codec.clone(),
             scope_history,
         )?;
-        workflow_state.authorize_parallel_policies(self.requested_parallel_policies)?;
         workflow_state.adopt_replay_entry(self.task_times.run_started_at);
         workflow_state.task_started_at = self.task_times.started_at;
         workflow_state.update_answers = update_answers;
@@ -16750,7 +16699,6 @@ struct WorkflowState {
     /// The steps of the signal waits that returned a signal.
     returned_waits: HashSet<u64>,
     argument_check: Option<argument_comparison::Check>,
-    parallel_policies: parallel_policy::Policies,
     recorded_parallel_policies: parallel_policy::Recorded,
     authored_parallel_policies: HashMap<String, ParallelFailurePolicy>,
     /// A query or update-validator replay reached a side effect past the
@@ -16875,12 +16823,6 @@ impl WorkflowState {
             "min_supported": min,
             "max_supported": max,
         }));
-    }
-
-    fn authorize_parallel_policies(&mut self, policies: parallel_policy::Policies) -> Result<()> {
-        self.recorded_parallel_policies.check_supported(policies)?;
-        self.parallel_policies = policies;
-        Ok(())
     }
 
     fn apply_parallel_group_path(
@@ -17158,7 +17100,6 @@ impl WorkflowState {
             stream_reads: HashMap::new(),
             returned_waits: HashSet::new(),
             argument_check: None,
-            parallel_policies: parallel_policy::Policies::default(),
             recorded_parallel_policies,
             authored_parallel_policies: HashMap::new(),
             observation_frontier: false,
@@ -18557,11 +18498,6 @@ impl ParallelCall {
             );
             let recorded = recorded_policy.is_some();
             self.failure_policy = recorded_policy.unwrap_or(self.failure_policy);
-            if let Some(policy) = self.failure_policy {
-                if !state.parallel_policies.contains(policy) {
-                    return Err(Error::ParallelGroupPolicyUnavailable(policy));
-                }
-            }
             for descriptor in &descriptors {
                 if let Some(policy) = self.failure_policy.filter(|_| !recorded) {
                     validate_explicit_parallel_member(descriptor, policy)?;
@@ -20950,6 +20886,11 @@ impl ActivityCall {
                 }
                 Ok(false) => {}
                 Err(error) => return Poll::Ready(Err(error)),
+            }
+            if self.worker_session.is_some()
+                && state.end_at_uncovered_step(cancelled_scope::UncoveredStep::WorkerSession)
+            {
+                return Poll::Pending;
             }
             if self.local {
                 if state.end_at_uncovered_step(cancelled_scope::UncoveredStep::LocalActivity) {
@@ -24514,7 +24455,6 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::RecordedExternalPayloadFault { .. }
             | Error::Protocol(_)
             | Error::CancellationScopeExecutionUnavailable
-            | Error::ParallelGroupPolicyUnavailable(_)
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
             | Error::UndeclaredSignal { .. }
@@ -25814,13 +25754,6 @@ mod tests {
                     .iter().map(|completion| &completion.member_path).collect::<Vec<_>>() }))
             });
 
-            let task = workflow_task(workflow_type, history.clone(), DEFAULT_CODEC);
-            assert!(matches!(
-                worker.execute_workflow_task(task),
-                Err(Error::ParallelGroupPolicyUnavailable(chosen)) if chosen == policy
-            ));
-            let worker = worker.parallel_group_policies([policy]);
-
             if policy == ParallelFailurePolicy::Settle {
                 let waiting = worker
                     .execute_workflow_task(workflow_task(
@@ -25854,26 +25787,9 @@ mod tests {
     }
 
     #[test]
-    fn explicit_parallel_authoring_uses_negotiated_policy_in_each_frame() {
+    fn a_groups_failure_policy_is_in_each_frame() {
         let ctx = workflow_context(Vec::new());
         let mut waker = TaskContext::from_waker(noop_waker_ref());
-        let mut unnegotiated =
-            Box::pin(ctx.parallel_cancel_remaining(explicit_parallel_fixture_operations()));
-        assert!(matches!(
-            unnegotiated.as_mut().poll(&mut waker),
-            Poll::Ready(Err(Error::ParallelGroupPolicyUnavailable(
-                ParallelFailurePolicy::CancelRemaining
-            )))
-        ));
-        assert!(ctx.take_commands().expect("commands").is_empty());
-
-        ctx.state
-            .lock()
-            .expect("state")
-            .authorize_parallel_policies(parallel_policy::Policies::requested([
-                ParallelFailurePolicy::CancelRemaining,
-            ]))
-            .expect("test negotiation");
         let mut call =
             Box::pin(ctx.parallel_cancel_remaining(explicit_parallel_fixture_operations()));
         assert!(call.as_mut().poll(&mut waker).is_pending());
@@ -39141,11 +39057,14 @@ mod tests {
                 TYPED_SEARCH_ATTRIBUTES_CAPABILITY,
                 failure_causes::READER_CAPABILITY,
                 activity_checkpoint::CAPABILITY,
+                "local_activities",
+                "worker_sessions",
                 "cooperative_cancellation",
                 "timeout_cleanup",
                 "nexus_cooperative_cancellation",
                 QUERY_TASKS_CAPABILITY,
                 WORKFLOW_UPDATES_CAPABILITY,
+                parallel_policy::CAPABILITY,
                 MESSAGE_STREAMS_CAPABILITY,
                 lease_credential::CAPABILITY
             ])

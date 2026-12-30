@@ -3178,6 +3178,8 @@ async fn cooperative_registration_uses_explicit_protocol_and_preserves_other_cli
         let mut manifest = portable_worker_affinity_capability_manifest();
         manifest[CONTINUE_AS_NEW_TARGET_CAPABILITY] =
             json!({"supported": true, "minimum_protocol_version": "1.21"});
+        manifest["worker_sessions"] = json!({"supported": true,
+            "minimum_protocol_version": PORTABLE_WORKER_AFFINITY_MINIMUM_PROTOCOL_VERSION});
         assert_eq!(body["capability_manifest"], manifest);
     }
 }
@@ -6019,7 +6021,7 @@ fn half_failed_group(policy: &str) -> Vec<HistoryEvent> {
 /// server#2252: a group that waits for every member still waits after a failure.
 #[test]
 fn a_settled_group_takes_the_cancellation_after_a_member_has_failed() {
-    let mut worker = cancellation_worker().parallel_group_policies([ParallelFailurePolicy::Settle]);
+    let mut worker = cancellation_worker();
     worker.register_workflow("cancel", |ctx, _input| async move {
         let step = || ParallelOperation::activity("step", json!([]));
         match ctx.parallel_settled(vec![step(), step()]).await {

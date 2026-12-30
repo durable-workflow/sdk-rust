@@ -915,7 +915,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             } else {
                 ParallelFailurePolicy::Settle
             };
-            worker = worker.parallel_group_policies([policy]);
             worker.register_workflow(workflow_type, move |ctx, _input| async move {
                 let operations = vec![
                     ParallelOperation::activity("leading", json!([])),

@@ -29,9 +29,7 @@ async fn check_identity(mode: Mode) {
     let saved = captured.clone();
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-worker"))
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(mode == Mode::Local)
-        .worker_sessions(mode == Mode::Session);
+        .poll_timeout(Duration::from_millis(10));
     if mode == Mode::Session {
         worker = worker.capabilities(["identity:fixture"]);
     }

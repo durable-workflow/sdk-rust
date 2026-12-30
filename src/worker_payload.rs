@@ -27,12 +27,6 @@ impl Worker {
             if !protection.can_write() {
                 return Err(ProtectionError::KeyUnavailable.into());
             }
-            if self.client.local_activities_enabled {
-                return Err(ProtectionError::NotCovered("Payload protection doesn't cover local activities, so this worker can't start with both. Remove `local_activities(true)`.").into());
-            }
-            if self.client.worker_sessions_enabled {
-                return Err(ProtectionError::NotCovered("Payload protection doesn't cover worker sessions, so this worker can't start with both. Remove `worker_sessions(true)`.").into());
-            }
         }
         Ok(())
     }

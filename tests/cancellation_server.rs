@@ -121,7 +121,7 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
     let control = client.clone();
     let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
     if case.starts_with("local-") {
-        worker = worker.local_activities(true);
+        worker = worker;
     }
     if case.starts_with("dropped") {
         worker = worker.drop_cancelled_activities(true);
@@ -903,9 +903,7 @@ async fn children_are_cancelled_with_the_step_that_waits_for_them() {
     let client = client();
     let queue = format!("children-{}", durable_workflow::Uuid::new_v4());
     let worker = |client: Client| {
-        let mut worker = Worker::new(client, &queue)
-            .poll_timeout(Duration::from_millis(500))
-            .parallel_group_policies([ParallelFailurePolicy::CancelRemaining]);
+        let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
         worker.register_workflow("waits-for-children", waits_for_children);
         worker.register_workflow("kid", |ctx, _| async move {
             ctx.sleep(DAY).await?;
@@ -1222,9 +1220,7 @@ async fn a_signal_that_comes_while_a_worker_is_lost_in_the_cleanup_is_seen() {
         let queue = format!("lost-{case}-{}", durable_workflow::Uuid::new_v4());
         let (begun, began) = std::sync::mpsc::channel::<()>();
         let worker = |client: Client, begun: Option<std::sync::mpsc::Sender<()>>| {
-            let mut worker = Worker::new(client, &queue)
-                .local_activities(true)
-                .poll_timeout(Duration::from_millis(500));
+            let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
             worker.register_workflow("lost-in-cleanup", lost_in_cleanup);
             worker
                 .declare_workflow_signals("lost-in-cleanup", &["go"])
@@ -1337,9 +1333,7 @@ async fn commands_after_a_scope_cancel_neither_block_the_run_nor_run_twice() {
         let ran = Count::default();
         let worker = |client: Client| {
             let ran = ran.clone();
-            let mut worker = Worker::new(client, &queue)
-                .local_activities(true)
-                .poll_timeout(Duration::from_millis(500));
+            let mut worker = Worker::new(client, &queue).poll_timeout(Duration::from_millis(500));
             worker.register_workflow("after-scope-cancel", goes_on_after_scope_cancel);
             worker.register_activity("tidy", move |_, _| {
                 ran.fetch_add(1, Ordering::SeqCst);

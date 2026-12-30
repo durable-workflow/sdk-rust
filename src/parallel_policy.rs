@@ -31,48 +31,18 @@ impl ParallelFailurePolicy {
         }
     }
 
-    fn bit(self) -> u8 {
-        match self {
-            Self::Propagate => 1,
-            Self::CancelRemaining => 2,
-            Self::Settle => 4,
-        }
-    }
-
     pub(super) fn parse(value: &Value) -> Option<Self> {
         let name = value.as_str()?;
         Self::ALL.into_iter().find(|policy| policy.as_str() == name)
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(super) struct Policies(pub(super) u8);
-
-impl Policies {
-    pub(super) fn requested(values: impl IntoIterator<Item = ParallelFailurePolicy>) -> Self {
-        Self(
-            values
-                .into_iter()
-                .fold(0, |bits, policy| bits | policy.bit()),
-        )
-    }
-
-    pub(super) fn contains(self, policy: ParallelFailurePolicy) -> bool {
-        self.0 & policy.bit() != 0
-    }
-
-    pub(super) fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub(super) fn descriptor(self) -> Value {
-        json!({
-            "supported": true, "version": 1,
-            "policies": ParallelFailurePolicy::ALL.into_iter()
-                .filter(|policy| self.contains(*policy)).map(ParallelFailurePolicy::as_str)
-                .collect::<Vec<_>>(),
-        })
-    }
+/// Every worker runs all of the policies.
+pub(super) fn manifest_entry() -> Value {
+    json!({
+        "supported": true, "version": 1,
+        "policies": ParallelFailurePolicy::ALL.map(ParallelFailurePolicy::as_str),
+    })
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -239,15 +209,6 @@ impl Recorded {
         Ok(())
     }
 
-    pub(super) fn check_supported(&self, policies: Policies) -> Result<()> {
-        if let Some(policy) = ParallelFailurePolicy::ALL.into_iter().find(|policy| {
-            !policies.contains(*policy) && self.groups.values().any(|value| *value == Some(*policy))
-        }) {
-            return Err(Error::ParallelGroupPolicyUnavailable(policy));
-        }
-        Ok(())
-    }
-
     /// The recorded policy of a group that history knows. It applies instead of
     /// the authored one, if both end the group at its first failure and differ
     /// only in what happens to the other members.
@@ -319,65 +280,4 @@ fn malformed(sequence: u64) -> Error {
         "invalid policy metadata",
         "explicit group policy requires canonical metadata and an event ordinal",
     )
-}
-
-pub(super) fn completion_refused(error: &Error, worker_id: &str, sent: Policies) -> bool {
-    if sent.is_empty() {
-        return false;
-    }
-    let Error::Http { status, body } = error else {
-        return false;
-    };
-    if *status != reqwest::StatusCode::CONFLICT {
-        return false;
-    }
-    let Ok(body) = serde_json::from_str::<Value>(body) else {
-        return false;
-    };
-    body["reason"] == "parallel_group_policy_not_supported"
-        && body["recorded"] == false
-        && body["worker_id"] == worker_id
-        && body["required_capability"] == CAPABILITY
-        && ParallelFailurePolicy::parse(&body[FIELD]).is_some_and(|policy| sent.contains(policy))
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn explicit_parallel_refusal_must_match_submitted_policy_and_current_lease() {
-        let error = |worker, policy, recorded| Error::Http {
-            status: reqwest::StatusCode::CONFLICT,
-            body: json!({
-                "reason": "parallel_group_policy_not_supported",
-                "worker_id": worker,
-                "required_capability": CAPABILITY,
-                "parallel_group_policy": policy,
-                "recorded": recorded,
-            })
-            .to_string(),
-        };
-        let sent = Policies::requested([ParallelFailurePolicy::Settle]);
-        assert!(completion_refused(
-            &error("worker", "settle", false),
-            "worker",
-            sent
-        ));
-        assert!(!completion_refused(
-            &error("other", "settle", false),
-            "worker",
-            sent
-        ));
-        assert!(!completion_refused(
-            &error("worker", "settle", true),
-            "worker",
-            sent
-        ));
-        assert!(!completion_refused(
-            &error("worker", "cancel_remaining", false),
-            "worker",
-            sent
-        ));
-    }
 }

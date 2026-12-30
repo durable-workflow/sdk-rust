@@ -51,7 +51,7 @@ pub(crate) fn id_taken(error: &Error) -> bool {
     has_reason(error, "lease_credential_mismatch")
 }
 
-fn has_reason(error: &Error, reason: &str) -> bool {
+pub(crate) fn has_reason(error: &Error, reason: &str) -> bool {
     match error {
         Error::WorkerShutdown { primary, .. } => has_reason(primary, reason),
         Error::Http { body, .. } => {

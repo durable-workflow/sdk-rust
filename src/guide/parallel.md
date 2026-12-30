@@ -6,18 +6,7 @@ their results in the order in which you wrote them. If one fails, it returns
 
 ## When one of them fails
 
-Choose another behavior by name, and allow it on the worker:
-
-```rust,no_run
-use durable_workflow::{Client, ParallelFailurePolicy, Worker};
-# fn configure(client: Client) {
-
-let worker = Worker::new(client, "payments").parallel_group_policies([
-    ParallelFailurePolicy::CancelRemaining,
-    ParallelFailurePolicy::Settle,
-]);
-# }
-```
+Choose another behavior by name:
 
 | Method | What it does |
 | --- | --- |

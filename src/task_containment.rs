@@ -1,15 +1,14 @@
-//! One task never stops a running worker (sdk-rust#643).
+//! One task never stops a running worker (sdk-rust#643, sdk-rust#789).
 //!
 //! Once a running worker has claimed a task, an error about that task, or a
-//! panic in its code, fails the task or leaves its claim to expire. Only
-//! errors about the worker itself still end [`Worker::run_until`]: refused
-//! credentials, a refused protocol version and a registration the Server no
-//! longer accepts. A transient
+//! panic in its code, fails the task or leaves its claim to expire. Only the
+//! errors in [`ends_worker`] end [`Worker::run_until`]. After any other one, of
+//! a task, a poll or a heartbeat, the worker keeps running. A transient
 //! error keeps its outage backoff. [`Worker::run_once`] returns every error,
 //! as documented there.
 use crate::sticky_worker::StickySnapshot;
 use crate::{
-    authentication_status, reportable_error_message, worker_error_is_transient,
+    authentication_status, register_again, reportable_error_message, worker_error_is_transient,
     workflow_task_report_is_settled, ActivityTask, Error, ManagedPollOutcome, Result, Worker,
     WorkflowTask,
 };
@@ -99,23 +98,22 @@ impl DeliveredActivityTask {
     }
 }
 
-/// Whether `error` concerns the worker rather than the task it held.
-fn concerns_worker(error: &Error) -> bool {
-    if authentication_status(error).is_some() || worker_error_is_transient(error) {
-        return true;
-    }
-    match error {
-        Error::Http { body, .. } => serde_json::from_str::<Value>(body)
-            .ok()
-            .and_then(|body| {
-                body["reason"]
-                    .as_str()
-                    .map(|reason| reason.starts_with("worker_"))
-            })
-            .unwrap_or(false),
-        Error::Protocol(_) | Error::WorkerLoop(_) | Error::WorkerShutdown { .. } => true,
-        _ => false,
-    }
+/// Whether the worker as such can't go on after `error`: the Server refuses its
+/// credentials, its registration, its protocol version or its SDK. A new reason
+/// belongs here only if every request of the worker would get it. Many reasons
+/// that start with `worker_` are about one task, such as
+/// `worker_capability_not_supported`.
+pub(super) fn ends_worker(error: &Error) -> bool {
+    authentication_status(error).is_some()
+        || registration_lost(error)
+        || register_again::has_reason(error, "worker_sdk_too_old")
+        || matches!(
+            error,
+            Error::Protocol(_)
+                | Error::MissingRoleCredentials { .. }
+                | Error::WorkerTokenRefused { .. }
+                | Error::WorkerShutdown { .. }
+        )
 }
 
 /// Whether the Server refused `error`'s request because the worker's
@@ -223,7 +221,7 @@ impl Worker {
 
     /// Whether a running worker keeps polling after `error` of a task it held.
     fn contains(&self, error: &Error) -> bool {
-        self.run_stop.is_some() && !concerns_worker(error)
+        self.run_stop.is_some() && !ends_worker(error) && !worker_error_is_transient(error)
     }
 
     /// Keep polling when one delivered activity can't be accepted: the Server
@@ -236,8 +234,6 @@ impl Worker {
         accepted: Result<T>,
     ) -> Result<T> {
         let error = match accepted {
-            // Here it says that the delivery or its grant is not valid.
-            Err(error @ Error::WorkerLoop(_)) if self.run_stop.is_some() => error,
             Err(error)
                 if self.contains(&error)
                     && !matches!(error, Error::ActivityExecutionAbandoned(_)) =>
@@ -295,6 +291,21 @@ impl Worker {
             "a task could not be settled; its claim will expire and the worker keeps running"
         );
         Ok(ManagedPollOutcome::Handled)
+    }
+
+    /// A poll or a heartbeat failed, and the worker keeps running. If it fails
+    /// again and again, the log gets fewer lines.
+    pub(super) fn log_contained(&self, error: &Error, failures: u32) {
+        if failures.is_power_of_two() {
+            tracing::error!(
+                target: "durable_workflow::worker",
+                worker_id = %self.worker_id,
+                task_queue = %self.task_queue,
+                error = %brief(self, error),
+                failures,
+                "a request of the worker failed; the worker keeps running and tries again"
+            );
+        }
     }
 
     /// Say which workflow a running worker failed a task of, and why.

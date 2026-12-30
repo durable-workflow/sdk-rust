@@ -48,9 +48,8 @@ impl Deployment {
         oneshot::Sender<()>,
         tokio::task::JoinHandle<Result<(), Error>>,
     ) {
-        let mut worker = Worker::new(self.client.clone(), &self.queue)
-            .local_activities(true)
-            .poll_timeout(Duration::from_secs(2));
+        let mut worker =
+            Worker::new(self.client.clone(), &self.queue).poll_timeout(Duration::from_secs(2));
         let (starts, started) = (self.starts.clone(), self.started.clone());
         let begin = move || {
             starts.fetch_add(1, Ordering::SeqCst);

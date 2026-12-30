@@ -2,8 +2,8 @@
 //! options that they were recorded with, and with others.
 use durable_workflow::{
     json, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions,
-    ConditionWaitOptions, Error, ParallelFailurePolicy, ParallelOperation, ParentClosePolicy,
-    Result, Value, Worker, WorkflowContext,
+    ConditionWaitOptions, Error, ParallelOperation, ParentClosePolicy, Result, Value, Worker,
+    WorkflowContext,
 };
 use std::time::Duration;
 
@@ -286,11 +286,7 @@ async fn started_in_a_cancelled_scope(ctx: WorkflowContext, input: Value) -> Res
     Ok(json!("done"))
 }
 
-pub fn register(worker: Worker, changed: bool) -> Worker {
-    let mut worker = worker.parallel_group_policies([
-        ParallelFailurePolicy::Propagate,
-        ParallelFailurePolicy::CancelRemaining,
-    ]);
+pub fn register(mut worker: Worker, changed: bool) -> Worker {
     worker.register_workflow("shared.changed-options", move |ctx, _| {
         changed_options(ctx, changed)
     });
