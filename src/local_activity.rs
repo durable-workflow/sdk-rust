@@ -1,6 +1,7 @@
 use super::*;
 use crate::activity_retry::wait_after;
 use crate::interceptors::CoreProgress;
+use std::panic::AssertUnwindSafe;
 
 mod failure_details;
 
@@ -393,15 +394,16 @@ impl LocalClaim<'_> {
     /// brings the cancellation, and the workflow goes on from there. Going on now
     /// could lose an outcome: under a cancellation request the Server refuses
     /// most new steps, together with everything reported beside them.
-    fn end_turn(self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
+    fn end_turn(&self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
         let mut commands = context.take_commands()?;
         commands.truncate(kept);
         drop_refused_group(&mut commands);
         if commands.is_empty() {
             let request = self
                 .request
-                .into_inner()
-                .map_err(|_| Error::WorkflowStatePoisoned)?;
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?
+                .take();
             return Ok(request.map_or(WorkflowTurn::ClaimLost, WorkflowTurn::CancellationRequested));
         }
         let (message_stream_cursors, message_stream_waits) = context.message_stream_metadata()?;
@@ -460,20 +462,45 @@ impl Worker {
             listens,
             request: Mutex::new(None),
         };
+        let mut ran = 0;
+        let turn = AssertUnwindSafe(self.run_workflow_turn(
+            &claim,
+            &context,
+            &mut future,
+            failure_details_limit,
+            &mut ran,
+        ))
+        .catch_unwind()
+        .await;
+        if ran > 0 && !matches!(turn, Ok(Ok(_))) {
+            // The task fails. What ran before that is recorded first, or each
+            // new try would run it again. The next task comes to the same fault.
+            if let Ok(turn @ WorkflowTurn::Decided(_)) = claim.end_turn(&context, ran) {
+                return Ok(turn);
+            }
+        }
+        turn.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+    }
+
+    /// `ran` tells how many commands there are up to the last local activity
+    /// that ran.
+    async fn run_workflow_turn(
+        &self,
+        claim: &LocalClaim<'_>,
+        context: &WorkflowContext,
+        future: &mut WorkflowFuture,
+        failure_details_limit: Option<usize>,
+        ran: &mut usize,
+    ) -> Result<WorkflowTurn> {
+        let task = claim.task;
         let mut ended = None;
-        let mut recorded = 0;
         loop {
             let outcome = match ended.take() {
                 Some(ended) => ended,
-                None => Self::poll_workflow_future(&context, &mut future)?,
+                None => Self::poll_workflow_future(context, future)?,
             };
-            // Do not run local work for a task that already must fail. What ran
-            // before is recorded first, or each new try would run it again. The
-            // next task comes to the same fault.
+            // Do not run local work for a task that already must fail.
             if let Some(error) = context.take_payload_binding_fault()? {
-                if recorded > 0 {
-                    return claim.end_turn(&context, recorded);
-                }
                 return Err(error);
             }
             let requests = {
@@ -485,7 +512,7 @@ impl Worker {
             };
             if requests.is_empty() {
                 #[cfg_attr(not(feature = "telemetry"), allow(unused_mut))]
-                let mut decision = self.finish_workflow_task_execution(&task, &context, outcome)?;
+                let mut decision = self.finish_workflow_task_execution(task, context, outcome)?;
                 #[cfg(feature = "telemetry")]
                 self.stamp_observability_commands(&mut decision.commands);
                 return Ok(WorkflowTurn::Decided(decision));
@@ -505,7 +532,7 @@ impl Worker {
                     return Ok(WorkflowTurn::Record(prefix));
                 }
                 let ended = self
-                    .execute_local_activity(&claim, &context, &request, failure_details_limit)
+                    .execute_local_activity(claim, context, &request, failure_details_limit)
                     .await?;
                 let (wire, result) = match ended {
                     LocalOutcome::Ended(ended) => *ended,
@@ -513,7 +540,7 @@ impl Worker {
                     // refused or uncertain lease. Reclaim owns subsequent work.
                     LocalOutcome::ClaimLost => return Ok(WorkflowTurn::ClaimLost),
                     LocalOutcome::Cancelled => {
-                        return claim.end_turn(&context, request.command_index)
+                        return claim.end_turn(context, request.command_index)
                     }
                 };
                 {
@@ -527,9 +554,9 @@ impl Worker {
                         .lock()
                         .map_err(|_| Error::WorkflowStatePoisoned)? = Some(result);
                 }
-                recorded = request.command_index + 1;
+                *ran = request.command_index + 1;
                 if claim.cancellation_requested() {
-                    return claim.end_turn(&context, request.command_index + 1);
+                    return claim.end_turn(context, request.command_index + 1);
                 }
             }
         }
