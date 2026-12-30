@@ -13985,8 +13985,9 @@ impl Worker {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         let _clock = replay_clock::Guard::enter(ctx);
         let outcome = future.as_mut().poll(&mut cx);
-        if outcome.is_pending() {
-            ctx.deliver_to_started_steps()?;
+        // An error of the replay fails the task.
+        if !matches!(&outcome, Poll::Ready(Err(error)) if workflow_task_integrity_error(error)) {
+            ctx.deliver_to_started_steps(outcome.is_ready())?;
         }
         Ok(outcome)
     }
@@ -14037,6 +14038,16 @@ impl Worker {
                     return Err(error);
                 }
             }
+            return self.message_stream_decision(ctx, ctx.take_commands()?);
+        }
+        let ends = match &outcome {
+            Poll::Ready(Ok(_)) => true,
+            Poll::Ready(Err(error)) => !workflow_task_integrity_error(error),
+            Poll::Pending => false,
+        };
+        if ends && ctx.cancels_open_steps()? {
+            // The workflow cancelled a scope and ended. The next task delivers
+            // the cancellation to the scope's open steps, and then ends the run.
             return self.message_stream_decision(ctx, ctx.take_commands()?);
         }
 
@@ -19198,8 +19209,8 @@ impl DurableOperationHandle {
     /// workflow, a group or a signal it resolves to
     /// [`Error::SelectionMemberNotCancellable`], also when the member has ended.
     /// To cancel child workflows, start the selection in a
-    /// [`cancellation_scope`](WorkflowContext::cancellation_scope), cancel the
-    /// scope and await the member's handle. A condition has no wait left to cancel.
+    /// [`cancellation_scope`](WorkflowContext::cancellation_scope) and cancel the
+    /// scope. A condition has no wait left to cancel.
     pub fn cancel(&self) -> CancelDurableOperationCall {
         CancelDurableOperationCall {
             handle: self.clone(),

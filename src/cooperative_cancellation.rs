@@ -1217,6 +1217,18 @@ pub(super) fn race_won_by_condition(event: &HistoryEvent) -> bool {
         && event.payload["resolution_event_type"] == "ConditionWaitSatisfied"
 }
 
+/// The kind of call that a durable leaf of a group is.
+pub(super) fn leaf_call_kind(operation: &ParallelOperation) -> CancellationCallKind {
+    match operation {
+        ParallelOperation::Activity { .. } => CancellationCallKind::Activity,
+        ParallelOperation::ChildWorkflow { .. } => CancellationCallKind::Child,
+        ParallelOperation::Timer(_) => CancellationCallKind::Timer,
+        ParallelOperation::Signal(_) => CancellationCallKind::Signal,
+        ParallelOperation::Condition { .. } => CancellationCallKind::Condition,
+        ParallelOperation::Group(_) => unreachable!("descriptor is a durable leaf"),
+    }
+}
+
 impl WorkflowState {
     fn next_cancellation_sequence(&self) -> Result<u64> {
         self.recorded_commands.get(self.command_cursor).map_or_else(
@@ -1446,14 +1458,7 @@ impl WorkflowState {
                 leaves.push(command);
                 continue;
             }
-            let kind = match &descriptor.operation {
-                ParallelOperation::Activity { .. } => CancellationCallKind::Activity,
-                ParallelOperation::ChildWorkflow { .. } => CancellationCallKind::Child,
-                ParallelOperation::Timer(_) => CancellationCallKind::Timer,
-                ParallelOperation::Signal(_) => CancellationCallKind::Signal,
-                ParallelOperation::Condition { .. } => CancellationCallKind::Condition,
-                ParallelOperation::Group(_) => unreachable!("descriptor is a durable leaf"),
-            };
+            let kind = leaf_call_kind(&descriptor.operation);
             leaves.push(RecordedCommand::CancellationBoundary {
                 sequence: leaf_sequence,
                 call_kind: kind,

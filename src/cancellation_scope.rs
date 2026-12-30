@@ -537,9 +537,10 @@ impl CancellationScope {
     /// already holds a request (from an earlier call or the run's own
     /// cancellation) records the request and keeps the first one.
     ///
-    /// If a group has failed, cancel the scope inside its body. After the
-    /// workflow has left the scope, the group's open activities and child
-    /// workflows run on.
+    /// It reaches every open activity and child workflow that was started in the
+    /// scope, whoever awaits it: a dropped call, the loser of a selection, the
+    /// members of a failed group, and also if the workflow ends right after it.
+    /// A step with the policy `Abandon` runs on.
     pub fn cancel(&self, reason: Option<&str>) -> Result<()> {
         self.request(reason, None)
     }
