@@ -6,7 +6,9 @@ use durable_workflow::{
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let client = Client::new("http://127.0.0.1:8080")?;
+    let client = Client::builder("http://127.0.0.1:8080")
+        .token(Some("dev-token".to_string()))
+        .build()?;
     let mut worker = Worker::new(client, "approval-workers");
 
     worker.register_workflow("approve-order", |ctx, _input| async move {
