@@ -25,6 +25,11 @@ This SDK needs Durable Workflow Server 3.82.0 or later. The Server at http://loc
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
   everything before them, and the next try fails at the same place without running them.
+- **`cancel` of a scope reaches every step that was started in it** ([#783](https://github.com/durable-workflow/sdk-rust/issues/783),
+  [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that nobody awaited,
+  that had lost a race, or whose group had failed ran on, even after the workflow had ended. Now it's cancelled when the
+  workflow waits for its next step, or before the run ends. An awaited handle of such a step returns
+  `Error::CancellationScopeRequested`.
 - **A run no longer stands still at `parallel_settled`, `parallel_cancel_remaining` or `parallel_propagate`** because its
   worker didn't name the policy. The worker kept such a task until its lease ended, again and again, and the run didn't show
   the reason.

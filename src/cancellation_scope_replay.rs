@@ -773,9 +773,8 @@ impl WorkflowState {
             .and_then(|replay| replay.cleanup_timers.get(&sequence));
         // The delivery can be at a step that the workflow started before the
         // timer. Then the timer isn't part of the cleanup.
-        let row = |matches: &dyn Fn(&HistoryEvent) -> bool| {
-            self.history_events.iter().position(|event| matches(event))
-        };
+        let row =
+            |matches: &dyn Fn(&HistoryEvent) -> bool| self.history_events.iter().position(matches);
         let scheduled = row(&|event| {
             event.event_type == "TimerScheduled" && durable_event_sequence(event) == Some(sequence)
         });

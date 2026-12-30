@@ -19218,8 +19218,8 @@ impl DurableOperationHandle {
     /// workflow, a group or a signal it resolves to
     /// [`Error::SelectionMemberNotCancellable`], also when the member has ended.
     /// To cancel child workflows, start the selection in a
-    /// [`cancellation_scope`](WorkflowContext::cancellation_scope), cancel the
-    /// scope and await the member's handle. A condition has no wait left to cancel.
+    /// [`cancellation_scope`](WorkflowContext::cancellation_scope) and cancel the
+    /// scope. A condition has no wait left to cancel.
     pub fn cancel(&self) -> CancelDurableOperationCall {
         CancelDurableOperationCall {
             handle: self.clone(),
