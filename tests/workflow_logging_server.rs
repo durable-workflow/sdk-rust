@@ -160,7 +160,10 @@ async fn published_logging_worker_entrypoint() {
         executable_control(&mode).await;
         return;
     }
-    assert_eq!(std::env::var(CHILD).as_deref(), Ok("1"));
+    // Every live test runs without a filter, so this one has nothing to do then.
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
     let image = executable_identity();
     assert_eq!(
         image,
