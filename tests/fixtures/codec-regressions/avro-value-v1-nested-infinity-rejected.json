@@ -1,0 +1,50 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.codec-regression/v1",
+  "id": "avro-value-v1-nested-infinity-rejected",
+  "protocol": {
+    "codec": "avro",
+    "schema": "durable_workflow.protocol.Value",
+    "version": "1",
+    "fingerprint": "e2a33dff55802237"
+  },
+  "bindings": [
+    "rust"
+  ],
+  "value": {
+    "type": "map",
+    "entries": [
+      {
+        "key": "prices",
+        "value": {
+          "type": "array",
+          "items": [
+            {
+              "type": "double",
+              "value": "1.5"
+            },
+            {
+              "type": "map",
+              "entries": [
+                {
+                  "key": "total",
+                  "value": {
+                    "type": "double",
+                    "value": "inf"
+                  }
+                }
+              ]
+            }
+          ]
+        }
+      }
+    ]
+  },
+  "framing": {
+    "encoding": "avro-single-object"
+  },
+  "failure_policy": {
+    "operation": "encode_reject",
+    "error": "finite"
+  }
+}
