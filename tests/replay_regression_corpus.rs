@@ -737,6 +737,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.session-activity-unrecorded-routing"
             | "corpus.replay-aware-logging"
             | "corpus.parallel-propagate"
+            | "corpus.scope-cancel-reaches-the-loser"
             | "corpus.messages-around-a-failed-task"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
@@ -965,6 +966,21 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     other => format!("{other:?}"),
                 });
                 Ok(json!(texts))
+            });
+        }
+        "corpus.scope-cancel-reaches-the-loser" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let race = |at: WorkflowContext| async move {
+                    let scope = at.current_cancellation_scope().expect("in a scope");
+                    let options = ChildWorkflowOptions::new("leftover-steps");
+                    let child = ParallelOperation::child_workflow("child", options, json!([20]));
+                    let quick = ParallelOperation::timer(Duration::from_secs(1));
+                    at.select(vec![child, quick]).await?;
+                    Ok(scope)
+                };
+                let scope = ctx.cancellation_scope(false, race).await?;
+                scope.cancel(Some("stop"))?;
+                ctx.activity("after", json!([true])).await
             });
         }
         "corpus.parallel-propagate" => {
