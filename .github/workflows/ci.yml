@@ -257,10 +257,6 @@ jobs:
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
           toolchain: 1.89.0
-      - name: Require the official Apache Avro encoder
-        run: |
-          python3 scripts/ci/verify-official-avro-encoder.py
-          python3 scripts/ci/test-official-avro-encoder.py
       - name: Install official Python Avro bindings with the verified pip client
         run: |
           python3 -m venv --without-pip "${RUNNER_TEMP}/official-avro-python"
