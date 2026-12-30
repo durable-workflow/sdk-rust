@@ -14207,7 +14207,7 @@ impl Worker {
             // Scope requests go ahead of the outcome (sdk-rust#551): the
             // Server records each at the next authored sequence.
             Poll::Ready(Ok(result)) => {
-                let mut commands = scope_requests.take();
+                let mut commands = scope_requests.take(update_id);
                 commands.push(json!({
                     "type": "complete_update",
                     "update_id": update_id,

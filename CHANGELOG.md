@@ -8,6 +8,9 @@
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
   everything before them, and the next try fails at the same place without running them.
+- **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
+  The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
+  the request names its update. This needs Server 3.83.0.
 
 ## [6.20.0] - 2026-12-30
 
