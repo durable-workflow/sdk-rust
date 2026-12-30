@@ -1,6 +1,6 @@
 # Changelog
 
-## [6.19.0] - 2026-12-26
+## [6.19.0] - 2026-12-30
 
 **This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
 workers. This version needs that Server to clean up after a cancellation scope.
