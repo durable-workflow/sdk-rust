@@ -165,7 +165,10 @@ fn worker(
 #[tokio::test]
 #[ignore = "entrypoint only for the isolated checkpoint qualifier parent"]
 async fn checkpoint_worker_entrypoint() {
-    assert_eq!(std::env::var(CHILD).as_deref(), Ok("1"));
+    // Every live test runs without a filter, so this one has nothing to do then.
+    if std::env::var(CHILD).is_err() {
+        return;
+    }
     let image = executable_identity();
     assert_eq!(
         image,
