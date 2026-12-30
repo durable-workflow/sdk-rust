@@ -2759,11 +2759,17 @@ impl Worker {
                     )
                     .await?;
                 let (delivered, history) = match self
-                    .deliver_scope_cancellation(&task, &prepared, snapshot)
+                    .client
+                    .deliver_cancellation_scope_with_history(
+                        &task,
+                        &prepared,
+                        &CancellationScopeDeliveryBudget::new(),
+                        snapshot,
+                    )
                     .await
                 {
                     Ok(Some(delivered)) => delivered,
-                    // An activity needs longer to stop. The turn ends without
+                    // An activity hasn't stopped yet. The turn ends without
                     // commands, and its stop wakes the run, also if it was
                     // recorded during this turn.
                     Ok(None) => {
@@ -2868,35 +2874,6 @@ impl Worker {
         Err(invalid(
             "workflow replay did not converge on its canonical cancellation boundary",
         ))
-    }
-
-    /// Asks for up to 5 seconds. `None`: an activity of the scope needs longer
-    /// to stop.
-    async fn deliver_scope_cancellation(
-        &self,
-        task: &WorkflowTask,
-        prepared: &CancellationScopeDeliveryReceipt,
-        tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<
-        Option<(
-            CancellationScopeDeliveryReceipt,
-            Option<tracked_history::TrackedWorkflowTaskHistory>,
-        )>,
-    > {
-        let end = tokio::time::Instant::now() + CONTROL_BUDGET;
-        let mut delay = Duration::from_millis(100);
-        loop {
-            let budget = CancellationScopeDeliveryBudget::new();
-            let delivered = self
-                .client
-                .deliver_cancellation_scope_with_history(task, prepared, &budget, tracked)
-                .await?;
-            if delivered.is_some() || tokio::time::Instant::now() + delay > end {
-                return Ok(delivered);
-            }
-            tokio::time::sleep(delay).await;
-            delay = (delay * 2).min(Duration::from_secs(1));
-        }
     }
 
     async fn refresh_cooperative_history(

@@ -4,6 +4,10 @@
 
 ### Fixed
 
+- **A run that waits for an activity to stop doesn't hold up other runs**
+  ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
+  cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
+  ends at once, and the Server wakes the run.
 - **A local activity doesn't run again when its workflow task fails**
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
