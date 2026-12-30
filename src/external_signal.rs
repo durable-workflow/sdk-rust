@@ -463,7 +463,7 @@ impl Future for ExternalSignalCall {
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
         let args = match self.args.take() {
-            Some(Ok(args)) => normalize_avro_arguments(args),
+            Some(Ok(args)) => args,
             Some(Err(error)) => return state.end_step(error),
             None => AvroValue::Array(Vec::new()),
         };
@@ -536,7 +536,7 @@ impl Future for ExternalSignalCall {
         }
         let arguments = match encode_typed_envelope(&args, &state.payload_codec) {
             Ok(arguments) => arguments,
-            Err(error) => return Poll::Ready(Err(error)),
+            Err(error) => return state.end_step(error),
         };
         state.commands.push(serde_json::json!({
             "type": COMMAND,

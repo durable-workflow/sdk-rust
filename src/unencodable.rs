@@ -5,9 +5,18 @@
 
 use super::*;
 
+/// `value`, if a payload can hold it: it isn't nested too deeply, and its
+/// doubles are finite.
+pub(super) fn checked(value: AvroValue) -> Result<AvroValue> {
+    avro_decode::value_depth(&value)?;
+    Ok(value)
+}
+
 impl WorkflowContext {
-    /// Keep `encoded`, and fail the task if it's an error.
+    /// The encoded value, once it's sure that a payload can hold it. Otherwise
+    /// the task fails.
     pub(crate) fn encodable(&self, encoded: Result<AvroValue>) -> Result<AvroValue> {
+        let encoded = encoded.and_then(checked);
         if let Err(error) = &encoded {
             self.refuse_value(error);
         }

@@ -3832,10 +3832,11 @@ pub fn encode_avro_value(value: &AvroValue) -> Result<PayloadEnvelope> {
     // decoded, and one deeper than any SDK decodes is refused (sdk-rust#579).
     let depth = avro_decode::value_depth(value)?;
     let datum = avro_decode::on_stack_for_depth(depth, avro_decode::Direction::Encode, || {
-        let datum = avro_value_to_datum(value)?;
-        let datum = to_avro_datum(avro_value_ordered_map_encoding_schema()?, datum)
-            .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))?;
-        Ok(datum)
+        to_avro_datum(
+            avro_value_ordered_map_encoding_schema()?,
+            avro_value_to_datum(value),
+        )
+        .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))
     })?;
     let mut bytes = Vec::with_capacity(datum.len() + 10);
     bytes.extend_from_slice(&AVRO_SINGLE_OBJECT_MAGIC);
@@ -3901,11 +3902,14 @@ fn encode_caller_arguments<T: Serialize>(
     operation: &'static str,
     name: &str,
 ) -> Result<AvroValue> {
-    AvroValue::from_serialize(value).map_err(|source| Error::ArgumentEncoding {
-        operation,
-        name: name.to_owned(),
-        source: Box::new(source),
-    })
+    AvroValue::from_serialize(value)
+        .map(normalize_avro_arguments)
+        .and_then(unencodable::checked)
+        .map_err(|source| Error::ArgumentEncoding {
+            operation,
+            name: name.to_owned(),
+            source: Box::new(source),
+        })
 }
 
 fn handler_type_error<T>(
@@ -4338,7 +4342,8 @@ impl Read for StrictAvroDatumReader<'_> {
     }
 }
 
-fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
+/// The datum of a value that [`avro_decode::value_depth`] accepts.
+fn avro_value_to_datum(value: &AvroValue) -> AvroDatum {
     let branch = match value {
         AvroValue::Null => AvroDatum::Union(0, Box::new(AvroDatum::Null)),
         AvroValue::Boolean(value) => AvroDatum::Union(
@@ -4355,20 +4360,13 @@ fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
                 AvroDatum::Long(*value),
             )])),
         ),
-        AvroValue::Double(value) => {
-            if !value.is_finite() {
-                return Err(Error::Codec(
-                    "non_finite_float: Avro Value doubles must be finite".to_string(),
-                ));
-            }
-            AvroDatum::Union(
-                3,
-                Box::new(AvroDatum::Record(vec![(
-                    "double".to_string(),
-                    AvroDatum::Double(*value),
-                )])),
-            )
-        }
+        AvroValue::Double(value) => AvroDatum::Union(
+            3,
+            Box::new(AvroDatum::Record(vec![(
+                "double".to_string(),
+                AvroDatum::Double(*value),
+            )])),
+        ),
         AvroValue::Bytes(value) => AvroDatum::Union(
             4,
             Box::new(AvroDatum::Record(vec![(
@@ -4387,12 +4385,7 @@ fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
             6,
             Box::new(AvroDatum::Record(vec![(
                 "items".to_string(),
-                AvroDatum::Array(
-                    values
-                        .iter()
-                        .map(avro_value_to_datum)
-                        .collect::<Result<Vec<_>>>()?,
-                ),
+                AvroDatum::Array(values.iter().map(avro_value_to_datum).collect()),
             )])),
         ),
         AvroValue::Map(values) => AvroDatum::Union(
@@ -4403,17 +4396,17 @@ fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
                     values
                         .iter()
                         .map(|(key, value)| {
-                            Ok(AvroDatum::Record(vec![
+                            AvroDatum::Record(vec![
                                 ("key".to_string(), AvroDatum::String(key.clone())),
-                                ("value".to_string(), avro_value_to_datum(value)?),
-                            ]))
+                                ("value".to_string(), avro_value_to_datum(value)),
+                            ])
                         })
-                        .collect::<Result<Vec<_>>>()?,
+                        .collect(),
                 ),
             )])),
         ),
     };
-    Ok(AvroDatum::Record(vec![("value".to_string(), branch)]))
+    AvroDatum::Record(vec![("value".to_string(), branch)])
 }
 
 fn avro_value_from_datum(datum: AvroDatum) -> Result<AvroValue> {
@@ -14081,6 +14074,8 @@ impl Worker {
         match outcome {
             Poll::Ready(Ok(result)) => {
                 ctx.ensure_history_consumed()?;
+                let result = unencodable::checked(result)
+                    .map_err(|error| Error::UnencodableValue(error.to_string()))?;
                 let result = encode_typed_envelope(&result, &task.payload_codec)?;
                 let mut commands = ctx.take_commands()?;
                 commands.push(json!({
@@ -15128,7 +15123,8 @@ impl WorkflowContext {
     ) -> Result<Value> {
         options.validate()?;
         Err(Error::ContinueAsNew(ContinueAsNewRequest {
-            arguments: normalize_avro_arguments(self.encodable(AvroValue::from_serialize(&args))?),
+            arguments: self
+                .encodable(AvroValue::from_serialize(&args).map(normalize_avro_arguments))?,
             options,
             target_build,
         }))
@@ -15884,7 +15880,7 @@ impl WorkflowContext {
             self.stop_observation_at_side_effect(&mut state)?;
         }
 
-        let value = callback();
+        let value = self.encodable(Ok(callback()))?;
         let mut state = self
             .state
             .lock()
@@ -20794,7 +20790,7 @@ impl ActivityCall {
                                 &self.activity_type,
                                 sequence,
                             ),
-                            &normalize_avro_arguments(args.clone()),
+                            args,
                         );
                         state.argument_check = Some(check);
                         if let Err(error) = compared {
@@ -20885,10 +20881,9 @@ impl ActivityCall {
                 Ok(args) => args,
                 Err(error) => return state.end_step(error),
             };
-            let arguments = normalize_avro_arguments(args);
-            let envelope = match encode_typed_envelope(&arguments, &state.payload_codec) {
+            let envelope = match encode_typed_envelope(&args, &state.payload_codec) {
                 Ok(envelope) => envelope,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
 
             let mut command = serde_json::Map::from_iter([
@@ -20968,7 +20963,7 @@ impl ActivityCall {
                     command_index,
                     shielded,
                     options,
-                    arguments,
+                    arguments: args,
                     result: result.clone(),
                     read,
                 });
@@ -21819,7 +21814,7 @@ impl ChildWorkflowCall {
                             &state.history_events,
                             (state.workflow_id.as_deref(), state.run_id.as_deref()),
                             (&self.workflow_type, sequence),
-                            &normalize_avro_arguments(args.clone()),
+                            args,
                         );
                         state.argument_check = Some(check);
                         if let Err(error) = compared {
@@ -21876,12 +21871,9 @@ impl ChildWorkflowCall {
                 Ok(args) => args,
                 Err(error) => return state.end_step(error),
             };
-            let arguments = match encode_typed_envelope(
-                &normalize_avro_arguments(args),
-                &state.payload_codec,
-            ) {
+            let arguments = match encode_typed_envelope(&args, &state.payload_codec) {
                 Ok(arguments) => arguments,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
             let mut command = json!({
                 "type": "start_child_workflow",

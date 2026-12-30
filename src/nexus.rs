@@ -591,7 +591,7 @@ impl Future for NexusServiceCall {
         };
         let request_payload = match encode_typed_envelope(&arguments, &state.payload_codec) {
             Ok(payload) => payload,
-            Err(error) => return Poll::Ready(Err(error)),
+            Err(error) => return state.end_step(error),
         };
         let payload_codec = state.payload_codec.clone();
         state.commands.push(json!({

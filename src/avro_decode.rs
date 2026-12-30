@@ -494,6 +494,8 @@ impl<'a> Iterator for Items<'a> {
 /// with the decoder's `invalid_payload_framing` error, since no SDK would
 /// read it back. The walk keeps its own stack of open arrays and maps, which
 /// that limit bounds, so measuring a value never recurses however deep it is.
+/// A double that isn't finite is refused too: these are the only values that no
+/// payload can hold.
 pub(crate) fn value_depth(value: &AvroValue) -> Result<usize> {
     let mut open: Vec<Items<'_>> = Vec::new();
     let mut deepest = 0;
@@ -502,6 +504,11 @@ pub(crate) fn value_depth(value: &AvroValue) -> Result<usize> {
         let items = match value {
             AvroValue::Array(items) => Some(Items::Array(items.iter())),
             AvroValue::Map(entries) => Some(Items::Map(entries.values())),
+            AvroValue::Double(number) if !number.is_finite() => {
+                return Err(Error::Codec(
+                    "non_finite_float: Avro Value doubles must be finite".to_string(),
+                ));
+            }
             _ => None,
         };
         if let Some(items) = items {
