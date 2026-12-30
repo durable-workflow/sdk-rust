@@ -22,8 +22,8 @@ from uuid import uuid4
 
 HERE = Path(__file__).resolve().parent
 CORPUS_COMMIT = "6a0e1b21c558ef14ea3f81d8cd3ac66f1867955e"
-# Native 3.81.0's published image index.
-NATIVE_IMAGE = "ghcr.io/durable-workflow/server@sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19"
+# Native 3.82.0's published image index.
+NATIVE_IMAGE = "ghcr.io/durable-workflow/server@sha256:702fee9ca408b63f3946654f71b8239bb55de9af6f39e6bb9a1e5db2914d9d2e"
 DELIVERY_CAPABILITY = "activity_delivery_release_v1"
 DRAIN_CASES = ("sigterm_drain", "terminal_report")
 LEASE_CASES = ("shutdown_expiry", "fenced_worker_release", "stale_report")
@@ -691,7 +691,7 @@ def main():
     parser.add_argument("--sdk-version", required=True)
     parser.add_argument("--receipt", type=Path, required=True)
     parser.add_argument("--native-image", default=NATIVE_IMAGE,
-                        help="immutable published Native image index (default: Native 3.81.0)")
+                        help="immutable published Native image index (default: Native 3.82.0)")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--case", choices=(*CASES, *PROVISIONAL_DELIVERY_CASES), action="append")
     selection.add_argument("--full-matrix", action="store_true",
