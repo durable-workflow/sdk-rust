@@ -268,6 +268,9 @@ fn worker(client: Client, queue: &str, reported: Arc<Mutex<Value>>) -> Worker {
     worker.register_workflow("around", |ctx, input: Value| async move {
         around(ctx, input[0].as_str().unwrap_or_default().to_owned()).await
     });
+    worker
+        .declare_workflow_signals("around", &["never"])
+        .unwrap();
     worker.register_activity("after", |_, input| async move { Ok(input[0].clone()) });
     worker.register_activity("report", move |_, input| {
         let reported = Arc::clone(&reported);

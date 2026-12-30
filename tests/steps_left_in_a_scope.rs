@@ -114,6 +114,9 @@ async fn leaves(ctx: WorkflowContext, input: Value) -> Result<Value> {
 fn worker(client: &Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(250));
     worker.register_workflow("leaves", leaves);
+    worker
+        .declare_workflow_signals("leaves", &["never"])
+        .unwrap();
     worker.register_update("leaves", "stop", |ctx, scope| async move {
         ctx.request_scope_cancellation(scope[0].as_str().unwrap(), Some("enough"))?;
         Ok(json!("stopped"))
