@@ -20217,6 +20217,11 @@ impl DurableOperationAwaitCall {
         if let Some(member) = &self.handle.unstarted {
             return member.poll(&self.handle, cx);
         }
+        // The answer is the same in every task: a cancellation that arrives
+        // later isn't delivered here.
+        if self.handle.lost_signal {
+            return Poll::Ready(Err(decided_selection::cancelled(&self.handle)));
+        }
         let mut state = match self.handle.ctx.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
@@ -20259,9 +20264,6 @@ impl DurableOperationAwaitCall {
                     },
                 )));
             }
-        }
-        if self.handle.lost_signal {
-            return Poll::Ready(Err(decided_selection::cancelled(&self.handle)));
         }
         let outcome = recorded_selection_member_outcome(&state, &self.handle, &BTreeMap::new());
         if let (Ok(None), Some(lost)) = (&outcome, &self.handle.lost) {

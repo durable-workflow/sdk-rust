@@ -291,10 +291,9 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         }
         Ok(json!(scope))
     });
-    // Server #1808: a scoped selection over two signal waits resolves with
-    // one; the other stays open. Awaiting its handle after the scope's
-    // cancellation is a selection-handle delivery, which fences the open
-    // wait and returns the scope's cancellation.
+    // A scoped selection over two signal waits resolves with one. Awaiting the
+    // other's handle after the scope's cancellation says that this wait is
+    // over, in the first task and in each replay, and the workflow goes on.
     worker.register_workflow(WAIT_SELECTED, |ctx, _| async move {
         let scope = ctx.cancellation_scope(false, kept).await?;
         let selected = scope
@@ -317,6 +316,8 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
                 .await
                 .map(|result| json!(format!("{result:?}"))),
         );
+        ctx.sleep(Duration::from_secs(1)).await?;
+        ctx.sleep(Duration::from_secs(1)).await?;
         Ok(
             json!({"winner": format!("{:?}", selected.key), "other": other,
             "scope": scope.id()}),

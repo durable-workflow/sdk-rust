@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Fixed
+
+- **A run no longer stands still after its workflow has awaited the losing signal of a race in a cancelled scope.** The
+  handle answered at once with `DurableOperationCancelled`, and the workflow went on. The next task tried to deliver the
+  scope's cancellation at that handle, and the Server refused it on every attempt. The handle's answer is now the same in
+  every task.
+
 ## [6.19.0] - 2026-12-30
 
 **This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new

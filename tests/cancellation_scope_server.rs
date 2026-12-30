@@ -736,8 +736,8 @@ async fn server_scope_wait_ends_with_a_signal_that_arrived_beside_its_cancellati
 }
 
 #[tokio::test]
-#[ignore = "requires Native Server 3.63.0 or later (selection-handle scope delivery)"]
-async fn server_scope_delivers_at_a_selection_handle_and_fences_its_open_wait() {
+#[ignore = "requires a Server"]
+async fn server_goes_on_after_a_losing_signal_in_a_cancelled_scope() {
     let client = client();
     let queue = queue();
     let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
@@ -759,22 +759,10 @@ async fn server_scope_delivers_at_a_selection_handle_and_fences_its_open_wait() 
     stop.store(true, std::sync::atomic::Ordering::SeqCst);
     task.await.unwrap();
     println!("selection result: {result}");
-    assert_eq!(
-        result["other"]["scope_cancelled"], result["scope"],
-        "{result}"
-    );
+    let other = result["other"]["error"].as_str().unwrap_or_default();
+    assert!(other.ends_with("was explicitly cancelled"), "{result}");
     let export = export(&client, &handle, "scope-wait-selected").await;
-    let delivered = events(&export, "CancellationScopeDelivered");
-    assert_eq!(delivered.len(), 1, "{export}");
-    assert_eq!(delivered[0]["payload"]["call_kind"], "selection_handle");
-    let opened = events(&export, "SignalWaitOpened");
-    assert_eq!(opened.len(), 2, "{export}");
-    let cancelled = events(&export, "SignalWaitCancelled");
-    assert_eq!(cancelled.len(), 1, "{export}");
-    assert_eq!(
-        delivered[0]["payload"]["operation_sequence"],
-        cancelled[0]["payload"]["sequence"]
-    );
+    assert_eq!(events(&export, "TimerFired").len(), 2, "{export}");
     replays(
         scope_worker(&client, &queue, CancellationPolicy::TryCancel),
         export,
