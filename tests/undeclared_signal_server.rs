@@ -46,6 +46,57 @@ fn worker(client: &Client, queue: &str, charged: &Arc<AtomicUsize>) -> Worker {
     worker
 }
 
+/// Every other fault does the same (durable-workflow/.github#1052).
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_task_that_fails_runs_no_local_activity_again() {
+    let client = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
+        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+        .build()
+        .unwrap();
+    let mut wrong = Vec::new();
+    for form in ["panic", "foreign future", "left behind", "refused"] {
+        let queue = format!("faulty-{}", durable_workflow::Uuid::new_v4());
+        let charged = Arc::new(AtomicUsize::new(0));
+        let mut worker = worker(&client, &queue, &charged);
+        worker.register_workflow("tests.faulty", move |ctx, _| async move {
+            ctx.local_activity("tests.charge", json!([])).await?;
+            ctx.local_activity("tests.charge", json!([])).await?;
+            match form {
+                "panic" => panic!("a mistake in the workflow"),
+                "foreign future" => std::future::pending().await,
+                "refused" => {
+                    // No name of a task queue is that long.
+                    let options = ChildWorkflowOptions::new("q".repeat(2000));
+                    ctx.start_child_workflow("tests.never", options, json!([]))
+                        .await?;
+                    Ok(json!("went on"))
+                }
+                _ => {
+                    // The workflow handles the refusal and goes on.
+                    let _ = ctx.wait_signal("release").await;
+                    Ok(json!("went on"))
+                }
+            }
+        });
+        worker.register().await.unwrap();
+        client
+            .start_workflow("tests.faulty", &queue, &queue, json!([]))
+            .await
+            .unwrap();
+        worker
+            .run_until(sleep(Duration::from_secs(8)))
+            .await
+            .unwrap();
+        let runs = charged.load(Ordering::SeqCst);
+        let status = client.describe_workflow(&queue).await.unwrap().status;
+        if runs != 2 || status.as_deref() == Some("completed") {
+            wrong.push(format!("{form}: {runs} runs, {status:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "two local activities: {wrong:?}");
+}
+
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "requires an isolated Server"]
 async fn a_run_goes_on_once_a_worker_declares_the_signal() {
