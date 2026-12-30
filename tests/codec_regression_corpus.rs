@@ -367,6 +367,28 @@ fn check_parallel_group_replay(fixture: &Value) {
     assert_eq!(replay["member_path"], serde_json::json!([1, 0]));
 }
 
+/// The list of arguments is one more level. The workflow ignores the error, so
+/// the run must not end without the step.
+fn check_workflow_argument(fixture: &Value) {
+    let Some(contract) = fixture.get("workflow_argument") else {
+        return;
+    };
+    let levels = contract["levels"].as_u64().expect("argument levels");
+    let mut environment = WorkflowEnvironment::new().expect("workflow environment");
+    environment.register_activity("step", |_, _| async { Ok(Value::Null) });
+    environment.register_workflow("argument", move |ctx, _| async move {
+        let argument = (0..levels).fold(AvroValue::Null, |value, _| AvroValue::Array(vec![value]));
+        let _ = ctx.activity("step", (argument,)).await;
+        Ok(Value::Null)
+    });
+    let ended = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(environment.run_workflow("argument", Vec::<Value>::new()));
+    let error = ended.expect_err("the task must fail").to_string();
+    let expected = contract["error"].as_str().expect("stable encode error");
+    assert!(error.contains(expected), "{error}");
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct TypedHandlerRequest {
     message: String,
@@ -614,6 +636,7 @@ fn check_corpus() {
         check_workflow_stream_encoding(&fixture);
         check_message_stream_delivery_encoding(&fixture);
         check_parallel_group_replay(&fixture);
+        check_workflow_argument(&fixture);
         check_typed_handler(&fixture);
         check_signed_zero_identity(&fixture);
         write_cross_language_payload(&fixture);
