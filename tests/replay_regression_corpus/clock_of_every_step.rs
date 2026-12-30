@@ -25,8 +25,7 @@ impl Reads {
 }
 
 fn worker(client: Client, queue: &str) -> Worker {
-    let mut worker =
-        Worker::new(client, queue).parallel_group_policies([ParallelFailurePolicy::Propagate]);
+    let mut worker = Worker::new(client, queue);
     let queue = queue.to_string();
     worker.register_workflow(WORKFLOW_TYPE, move |ctx, _| {
         let queue = queue.clone();

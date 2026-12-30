@@ -177,13 +177,6 @@ fn unauthorized(path: &str, _body: &str, number: usize) -> Option<(&'static str,
     fatal_after_outage("401 Unauthorized", json!({"reason":"unauthorized"}))(path, number)
 }
 
-fn not_retryable(path: &str, _body: &str, number: usize) -> Option<(&'static str, String)> {
-    fatal_after_outage(
-        "503 Service Unavailable",
-        json!({"reason":"storage_unavailable","retryable":false}),
-    )(path, number)
-}
-
 fn forbidden_registration(
     path: &str,
     _body: &str,
@@ -213,10 +206,9 @@ fn authentication_refusal(status: &'static str, reason: &str) -> (&'static str, 
 }
 
 #[tokio::test]
-async fn auth_and_non_retryable_failures_stop_the_worker() {
+async fn a_refused_token_stops_the_worker() {
     for (name, handler, status) in [
         ("401 poll", unauthorized as RequestOverride, 401),
-        ("retryable:false poll", not_retryable, 503),
         ("403 registration", forbidden_registration, 403),
     ] {
         let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
@@ -1267,7 +1259,7 @@ async fn local_activity_runs(
         request_override: Some(answers),
         ..MockWorkerBehavior::default()
     });
-    let mut worker = failover_worker(&server, false, false).local_activities(true);
+    let mut worker = failover_worker(&server, false, false);
     worker.register_workflow("local.workflow", |ctx, _input| async move {
         ctx.local_activity("local", json!([])).await
     });

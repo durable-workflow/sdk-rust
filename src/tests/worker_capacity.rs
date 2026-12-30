@@ -62,12 +62,15 @@ async fn terminal_poll_does_not_refill(respond: RequestOverride, workflow: bool,
 }
 
 #[tokio::test]
-async fn malformed_poll_stops_queued_lanes_before_refill() {
-    fn malformed(path: &str, _: &str, _: usize) -> Option<(&'static str, String)> {
+async fn a_lost_registration_stops_queued_lanes_before_refill() {
+    fn lost(path: &str, _: &str, _: usize) -> Option<(&'static str, String)> {
+        let refusal = json!({"reason":"worker_registration_superseded"});
         path.ends_with("/poll")
-            .then(|| ("200 OK", json!({"task":{"task_id":7}}).to_string()))
+            .then(|| ("409 Conflict", refusal.to_string()))
     }
-    terminal_poll_does_not_refill(malformed, true, false).await;
+    for workflow in [true, false] {
+        terminal_poll_does_not_refill(lost, workflow, false).await;
+    }
 }
 
 #[tokio::test]
@@ -86,9 +89,23 @@ async fn server_stop_is_visible_before_queued_pollers_wake() {
 }
 
 #[tokio::test]
-async fn failed_activity_hydration_stops_queued_lanes_without_settlement() {
-    fn broken_payload(path: &str, _: &str, _: usize) -> Option<(&'static str, String)> {
-        path.ends_with("/poll").then(|| {
+async fn an_activity_whose_input_cannot_be_loaded_does_not_stop_the_worker() {
+    const COMPLETE: &str = "/api/worker/activity-tasks/next/complete";
+    fn broken_payload(path: &str, _: &str, number: usize) -> Option<(&'static str, String)> {
+        if path == COMPLETE {
+            return Some(("200 OK", json!({"recorded":true}).to_string()));
+        }
+        if path != "/api/worker/activity-tasks/poll" {
+            return None;
+        }
+        if number == 2 {
+            let task = json!({"task":{"task_id":"next", "workflow_id":"workflow", "run_id":"run",
+                "activity_attempt_id":"attempt", "attempt_number":1, "activity_type":"activity",
+                "payload_codec":"avro", "arguments":fixture_envelope(json!([])),
+                "lease_owner":"capacity-worker"}});
+            return Some(("200 OK", task.to_string()));
+        }
+        (number == 1).then(|| {
             ("200 OK", json!({"task":{
             "task_id":"hydrate-task","workflow_id":"workflow","run_id":"run",
             "activity_execution_id":"execution","activity_type":"activity",
@@ -99,7 +116,24 @@ async fn failed_activity_hydration_stops_queued_lanes_without_settlement() {
         }}).to_string())
         })
     }
-    terminal_poll_does_not_refill(broken_payload, false, false).await;
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(broken_payload),
+        ..MockWorkerBehavior::default()
+    });
+    let client = Client::builder(server.base_url()).build().unwrap();
+    let mut worker = Worker::new(client, "capacity-queue")
+        .worker_id("capacity-worker")
+        .max_concurrent_activity_tasks(1);
+    worker.register_activity("activity", |_, _| async move { Ok(Value::Null) });
+    let next = async {
+        while server.request_count(COMPLETE) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(10), worker.run_until(next))
+        .await
+        .expect("the worker takes the next activity")
+        .expect("one activity doesn't stop the worker");
 }
 
 #[tokio::test]

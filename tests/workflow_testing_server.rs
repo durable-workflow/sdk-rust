@@ -901,8 +901,7 @@ async fn a_staged_patch_takes_effect_after_every_kind_of_step() {
     let mut worker = Worker::new(client.clone(), &queue)
         .poll_timeout(Duration::from_millis(500))
         .supported_patch_ids(&["pricing"])
-        .unwrap()
-        .parallel_group_policies([ParallelFailurePolicy::Settle]);
+        .unwrap();
     worker.register_activity("echo", |_, input| async move { Ok(input) });
     worker.register_activity("fails", |_, _| async {
         Err::<durable_workflow::Value, _>(

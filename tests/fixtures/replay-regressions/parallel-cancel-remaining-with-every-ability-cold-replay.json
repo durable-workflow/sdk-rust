@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "rust-parallel-cancel-remaining-cold-replay",
+  "id": "rust-parallel-cancel-remaining-with-every-ability-cold-replay",
   "protocol_version": "1.20",
   "bindings": [
     "rust"
@@ -202,7 +202,9 @@
         "supported": true,
         "version": 1,
         "policies": [
-          "cancel_remaining"
+          "propagate",
+          "cancel_remaining",
+          "settle"
         ]
       }
     }

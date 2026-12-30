@@ -36,7 +36,6 @@ async fn main() -> Result<()> {
         .build()?;
     let queue = std::env::var("TASK_QUEUE").unwrap_or_else(|_| "rust-session-example".into());
     let mut worker = Worker::new(client.clone(), &queue)
-        .worker_sessions(true)
         .worker_id(format!("rust-session-example-{}", Uuid::new_v4()))
         .capabilities(["cache:example"])
         .poll_timeout(Duration::from_secs(1));

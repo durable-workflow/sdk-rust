@@ -137,9 +137,8 @@ async fn local_activity_through(outage: Outage) -> Result<(), String> {
     let name = outage.name;
     let queue = unique("outage");
     let relay = Arc::new(Relay::start(outage.at, Duration::from_secs(outage.lasts)));
-    let mut worker = Worker::new(client(&relay.url), &queue)
-        .local_activities(true)
-        .poll_timeout(Duration::from_millis(500));
+    let mut worker =
+        Worker::new(client(&relay.url), &queue).poll_timeout(Duration::from_millis(500));
     let runs = Arc::new(AtomicUsize::new(0));
     let (count, away) = (runs.clone(), relay.clone());
     worker.register_activity("local", move |_, _| {
@@ -224,9 +223,7 @@ async fn a_local_activity_runs_once_while_the_server_is_away() {
 
 /// Each step runs in one session. `close` closes it from the first step.
 fn session_worker(url: &str, queue: &str, close: bool, steps: &Arc<AtomicUsize>) -> Worker {
-    let mut worker = Worker::new(client(url), queue)
-        .worker_sessions(true)
-        .poll_timeout(Duration::from_millis(500));
+    let mut worker = Worker::new(client(url), queue).poll_timeout(Duration::from_millis(500));
     let session = WorkerSessionOptions::new(format!("{queue}-session")).queue(queue);
     worker.register_workflow("steps", move |ctx, _| {
         let session = session.clone();

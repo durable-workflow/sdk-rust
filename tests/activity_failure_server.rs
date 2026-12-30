@@ -32,8 +32,7 @@ async fn check_typed_failures(local: bool) {
     ]);
     let mut worker = Worker::new(client.clone(), &queue)
         .worker_id(format!("{queue}-worker"))
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(local);
+        .poll_timeout(Duration::from_millis(10));
     worker.register_activity("typed.failure", {
         let calls = calls.clone();
         move |_, arguments| {

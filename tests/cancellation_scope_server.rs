@@ -1490,9 +1490,7 @@ async fn server_scope_opens_after_any_step_of_a_run_that_has_read_a_stream() {
 
 /// Every kind of step ends, and then begins, after a cleanup time of five seconds.
 fn long_cleanup_worker(client: &Client, queue: &str) -> Worker {
-    let mut worker = Worker::new(client.clone(), queue)
-        .local_activities(true)
-        .poll_timeout(Duration::from_millis(100));
+    let mut worker = Worker::new(client.clone(), queue).poll_timeout(Duration::from_millis(100));
     worker.register_workflow("long-cleanup", |ctx, input| async move {
         let scope = ctx.cancellation_scope(false, kept).await?;
         let scoped = scope.context();

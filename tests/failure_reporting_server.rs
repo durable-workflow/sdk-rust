@@ -54,8 +54,7 @@ fn replay_worker(
                 "original"
             }
         ))
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(local);
+        .poll_timeout(Duration::from_millis(10));
     worker.register_activity("large", move |ctx, _| {
         assert!(!replacement, "cold replay must not invoke callbacks");
         calls.fetch_add(1, Ordering::SeqCst);

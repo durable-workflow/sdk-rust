@@ -59,6 +59,7 @@ fn scope_opened() -> HistoryEvent {
 async fn a_step_that_protection_does_not_cover_ends_the_run() {
     for (step, wanted) in [
         ("local", "Payload protection doesn't cover local activities, so this workflow can't run one while protection is on."),
+        ("session", "Payload protection doesn't cover worker sessions, so this workflow can't run an activity in one while protection is on."),
         ("signal", "Payload protection doesn't cover signals to other workflows, so this workflow can't send one while protection is on."),
         ("nexus", "Payload protection doesn't cover Nexus operations, so this workflow can't start one while protection is on."),
         ("append", "Payload protection doesn't cover workflow streams, so this workflow can't write to one while protection is on."),
@@ -78,6 +79,11 @@ async fn a_step_that_protection_does_not_cover_ends_the_run() {
                 ctx.side_effect(|| 7)?;
                 let _handled = match step {
                     "local" => place.local_activity("render", json!([NAME])).await.is_ok(),
+                    "session" => place
+                        .activity("render", json!([NAME]))
+                        .in_worker_session(crate::WorkerSessionOptions::new("s-1"))
+                        .await
+                        .is_ok(),
                     "signal" => place
                         .signal_external_workflow("other", "stop", json!([NAME]))
                         .await
@@ -166,16 +172,26 @@ async fn commands_before_a_scope_leave_the_worker_encrypted() {
     }
 }
 
-#[test]
-fn a_protected_worker_says_what_it_cannot_run() {
-    let server = MockWorkerServer::start();
-    let worker = || Worker::new(client(&server, true), "queue");
-    for (worker, named) in [
-        (worker().local_activities(true), "local activities"),
-        (worker().worker_sessions(true), "worker sessions"),
-    ] {
-        let refused = worker.check_protected_worker_configuration().unwrap_err();
-        assert!(refused.to_string().contains(named), "{refused}");
+/// The Server must not give it a task that it can't run.
+#[tokio::test]
+async fn only_an_unprotected_worker_announces_what_protection_does_not_cover() {
+    for protected in [true, false] {
+        let server = MockWorkerServer::start();
+        let mut worker = Worker::new(client(&server, protected), "queue");
+        worker.register_workflow("steps", |_, _| async move { Ok(Value::Null) });
+        worker.register().await.unwrap();
+        let request = server.request_body("/api/worker/register");
+        for ability in ["local_activities", "worker_sessions"] {
+            let listed = request["capabilities"]
+                .as_array()
+                .unwrap()
+                .contains(&json!(ability));
+            assert_eq!(listed, !protected, "{ability}");
+            assert_eq!(
+                request["capability_manifest"][ability]["supported"], !protected,
+                "{ability}"
+            );
+        }
     }
 }
 

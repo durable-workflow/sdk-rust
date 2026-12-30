@@ -178,15 +178,14 @@ query values. Child runs and continue-as-new inherit protection. External
 payload storage receives encrypted bytes. Operators can see the protected
 envelope and its public key ID without access to the key.
 
-**With protection on, a local activity, a signal to another workflow, a Nexus call, a write to a
-workflow stream or a read from a message stream ends the workflow, and compensation for earlier
-steps doesn't run.** The values of these steps can't be encrypted. The run fails at the step, with an
+**With protection on, a local activity, an activity in a worker session, a signal to another
+workflow, a Nexus call, a write to a workflow stream or a read from a message stream ends the
+workflow, and compensation for earlier steps doesn't run.** The values of these steps can't be encrypted. The run fails at the step, with an
 error that names it, and the workflow's code never sees that error, so a saga doesn't undo anything
 either. Use an ordinary activity instead.
 
 Steps that already stand in the history of a run, from before protection was turned on, stay as they
-are, and the run goes on. It also goes on reading a message stream that its history already names. A
-worker with `local_activities(true)` or `worker_sessions(true)` doesn't start while protection is on.
+are, and the run goes on. It also goes on reading a message stream that its history already names.
 
 **Reasons of cancellations:** the reason that workflow code gives when it cancels a scope never
 leaves the worker. The workflow and its history have no reason then, and the worker's log says so
