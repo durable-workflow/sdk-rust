@@ -5,7 +5,9 @@ use super::*;
 use crate::cancellation_scope_history::{
     boundary_scope_states, CommittedCancellationScopeHistory, ScopeBoundary, ScopeRequest,
 };
-use crate::cooperative_cancellation::{ended_in_a_task, is_local_activity, race_won_by_condition};
+use crate::cooperative_cancellation::{
+    ended_in_a_task, is_local_activity, leaf_call_kind, race_won_by_condition,
+};
 use crate::wire_time::Timestamp;
 
 /// A cancellation scope's cancellation, raised at the scope call the workflow
@@ -50,6 +52,9 @@ pub(super) struct ScopeReplay {
     /// (`SignalWaitCancelled` or `ConditionWaitCancelled` with a scope
     /// block, Server #1808), by the wait's sequence, with the wait's scope.
     pub cancelled_waits: BTreeMap<u64, String>,
+    /// Where a cancellation began at a member of a group, by the member's sequence. Only a
+    /// member that the workflow left open gets one ([`WorkflowState::leave_open`]).
+    left_members: BTreeSet<u64>,
 }
 
 fn invalid(sequence: u64, detail: &str) -> Error {
@@ -301,7 +306,18 @@ impl ScopeReplay {
             }
         }
         let updates = crate::update_scope::update_request_sequences(history);
+        let left_members = history
+            .iter()
+            .filter(|row| !row.payload["parallel_group_path"].is_null())
+            .filter_map(durable_event_sequence)
+            .filter(|sequence| {
+                canonical.preparations.values().any(|prepared| {
+                    prepared.boundary.sequence == *sequence && scalar(prepared.boundary.call_kind)
+                })
+            })
+            .collect();
         Ok(Self {
+            left_members,
             canonical,
             tree: tree.clone(),
             active_scope: "root".into(),
@@ -400,6 +416,11 @@ impl ScopeReplay {
                 );
                 continue;
             }
+            if self.left_members.contains(&sequence) {
+                // The workflow had left the group. Replay takes this delivery
+                // where the workflow awaits a step of the scope, not here.
+                continue;
+            }
             let original = if commands
                 .get(index)
                 .is_some_and(|command| command.sequence() == sequence)
@@ -438,7 +459,8 @@ impl WorkflowState {
         };
         let index = self.command_cursor;
         let sequence = descriptors[0].group_path[0].parallel_group_base_sequence;
-        if let Some(delivered) = replay.canonical.deliveries.get(&sequence) {
+        let delivered = replay.canonical.deliveries.get(&sequence);
+        if let Some(delivered) = delivered.filter(|_| !replay.left_members.contains(&sequence)) {
             let delivered = delivered.clone();
             let held = self.delivered_after_the_shield(index);
             if !replay.boundary_states[delivered.context.scope_id()]
@@ -493,6 +515,14 @@ impl WorkflowState {
             return Ok(false);
         };
         let span = descriptors.len() as u64;
+        if !replay.contexts.contains_key(request.context.scope_id())
+            && !self.starting.now()
+            && self.group_ended_before(&descriptors[0].group_path[0], &request)
+        {
+            self.leave_open(descriptors, sequence, &request);
+            return Ok(false);
+        }
+        let replay = self.scope_delivery.as_ref().expect("read above");
         if replay.contexts.contains_key(request.context.scope_id())
             || self.only_starts_in_scope(
                 index,
@@ -577,6 +607,37 @@ impl WorkflowState {
         Ok(true)
     }
 
+    /// The workflow goes on after this group, and some members can still be
+    /// open. The first of them takes the scope's cancellation if the workflow
+    /// waits elsewhere or ends, so that the Server cancels the scope's steps.
+    fn leave_open(
+        &mut self,
+        descriptors: &[ParallelDescriptor],
+        base: u64,
+        request: &ScopeRequest,
+    ) {
+        for descriptor in descriptors {
+            let sequence = base + descriptor.offset as u64;
+            let kind = leaf_call_kind(&descriptor.operation);
+            // A timer or a wait does nothing that a cancellation has to stop.
+            let runs = matches!(
+                kind,
+                CancellationCallKind::Activity | CancellationCallKind::Child
+            );
+            let takes_it = match self.prepared_step(request) {
+                Some(prepared) => prepared == sequence,
+                None => {
+                    !self.ended_before(sequence, request)
+                        && !self.passed_since(sequence, request)
+                        && !self.abandoned_step(sequence)
+                }
+            };
+            if runs && takes_it {
+                self.leave_step_open(sequence, kind, request);
+            }
+        }
+    }
+
     fn ended_before(&self, sequence: u64, request: &ScopeRequest) -> bool {
         self.history_events
             .iter()
@@ -597,12 +658,13 @@ impl WorkflowState {
     }
 
     fn scope_is_prepared(&self, request: &ScopeRequest) -> bool {
-        self.scope_delivery.as_ref().is_some_and(|replay| {
-            replay
-                .canonical
-                .preparations
-                .contains_key(request.context.scope_id())
-        })
+        self.prepared_step(request).is_some()
+    }
+
+    fn prepared_step(&self, request: &ScopeRequest) -> Option<u64> {
+        let preparations = &self.scope_delivery.as_ref()?.canonical.preparations;
+        let prepared = preparations.get(request.context.scope_id())?;
+        Some(prepared.boundary.sequence)
     }
 
     /// Whether the workflow left this group before the scope was cancelled,
@@ -817,14 +879,7 @@ impl WorkflowState {
                 "prepared scope changed its original authored boundary",
             ));
         }
-        let intent = ScopeDeliveryIntent {
-            context: request.context.clone(),
-            boundary,
-            command_count: self.commands.len(),
-            commands_end: None,
-        };
-        self.scope_delivery.as_mut().unwrap().intent = Some(intent);
-        self.matched_recorded_pending = true;
+        self.deliver_at(request.context.clone(), boundary);
         if index < self.recorded_commands.len() {
             self.command_cursor = index + 1;
         }
@@ -885,6 +940,9 @@ impl WorkflowState {
         // The member's scope was delivered at another call: an open member
         // was fenced with it.
         let intended = replay.intent.is_some();
+        if let Some(cancelled) = self.cancelled_while_left_open(handle, &scope) {
+            return cancelled;
+        }
         let replay = self.scope_delivery.as_ref().unwrap();
         if let Some((context, _)) = replay.contexts.get(&scope) {
             if self.shield_holds(context) {
@@ -955,7 +1013,7 @@ impl WorkflowState {
             operation_sequence: Some(handle.base_sequence),
             operation_sequence_span: handle.size as u64,
         };
-        let replay = self.scope_delivery.as_mut().unwrap();
+        let replay = self.scope_delivery.as_ref().unwrap();
         if replay
             .canonical
             .preparations
@@ -967,14 +1025,71 @@ impl WorkflowState {
                 "prepared scope changed its original selection handle",
             ));
         }
-        replay.intent = Some(ScopeDeliveryIntent {
-            context: request.context,
-            boundary,
-            command_count: self.commands.len(),
-            commands_end: None,
-        });
-        self.matched_recorded_pending = true;
+        self.deliver_at(request.context, boundary);
         Ok(true)
+    }
+
+    /// The workflow awaits a member whose scope's cancellation began at a step
+    /// that the workflow had left open. A member that ended before that still
+    /// has its own result. `None` if there is no such cancellation.
+    fn cancelled_while_left_open(
+        &mut self,
+        handle: &DurableOperationHandle,
+        scope: &str,
+    ) -> Option<Result<bool>> {
+        let replay = self.scope_delivery.as_ref()?;
+        let prepared = replay
+            .canonical
+            .preparations
+            .values()
+            .find(|prepared| {
+                replay.left_members.contains(&prepared.boundary.sequence)
+                    && replay.boundary_states[prepared.context.scope_id()].contains_key(scope)
+            })?
+            .clone();
+        if self.shield_holds(&prepared.context) {
+            return None;
+        }
+        let began = self
+            .history_events
+            .iter()
+            .position(|event| event.raw["id"] == prepared.event.raw["id"]);
+        if self.member_ended_before(handle, began) {
+            return Some(Ok(false));
+        }
+        let (sequence, kind) = (prepared.boundary.sequence, prepared.boundary.call_kind);
+        if !replay.canonical.deliveries.contains_key(&sequence) {
+            self.deliver_at(prepared.context, prepared.boundary);
+            return Some(Ok(true));
+        }
+        if !replay.consumed.contains(&sequence) {
+            return match self.consume_scope_delivery(sequence, kind) {
+                Ok(cancelled) => cancelled.map(Err),
+                Err(error) => Some(Err(error)),
+            };
+        }
+        Some(Err(Error::CancellationScopeRequested(Box::new(
+            CancellationScopeRequested {
+                context: replay.contexts[scope]
+                    .0
+                    .clone()
+                    .with_replay(Some(Arc::downgrade(&handle.ctx.state))),
+                delivery: prepared.boundary,
+            },
+        ))))
+    }
+
+    fn deliver_at(&mut self, context: ScopedCancellationContext, boundary: CancellationDelivery) {
+        let command_count = self.commands.len();
+        if let Some(replay) = &mut self.scope_delivery {
+            replay.intent = Some(ScopeDeliveryIntent {
+                context,
+                boundary,
+                command_count,
+                commands_end: None,
+            });
+        }
+        self.matched_recorded_pending = true;
     }
 
     /// Whether `scope` (or an ancestor it isn't shielded from) holds a
@@ -1042,7 +1157,7 @@ impl WorkflowState {
                     if !scalar(kind) && kind != CancellationCallKind::Parallel {
                         return Err(Error::CancellationScopeExecutionUnavailable);
                     }
-                    let boundary = CancellationDelivery {
+                    let mut boundary = CancellationDelivery {
                         request_id: request.context.request_id().into(),
                         sequence,
                         call_kind: kind,
@@ -1051,24 +1166,26 @@ impl WorkflowState {
                         operation_sequence_span: 1,
                     };
                     let replay = self.scope_delivery.as_ref().unwrap();
-                    if replay
+                    let prepared = replay
                         .canonical
                         .preparations
                         .get(request.context.scope_id())
-                        .is_some_and(|prepared| prepared.boundary != boundary)
-                    {
+                        .filter(|prepared| prepared.boundary != boundary);
+                    let earlier = prepared.filter(|prepared| {
+                        self.recorded_commands[..self.command_cursor]
+                            .iter()
+                            .any(|command| command.sequence() == prepared.boundary.sequence)
+                    });
+                    if let Some(earlier) = earlier {
+                        // It began at another step that the workflow had started.
+                        boundary = earlier.boundary.clone();
+                    } else if prepared.is_some() {
                         return Err(invalid(
                             sequence,
                             "prepared scope changed its original awaited call",
                         ));
                     }
-                    self.scope_delivery.as_mut().unwrap().intent = Some(ScopeDeliveryIntent {
-                        context: request.context,
-                        boundary,
-                        command_count: self.commands.len(),
-                        commands_end: None,
-                    });
-                    self.matched_recorded_pending = true;
+                    self.deliver_at(request.context, boundary);
                     return Ok(true);
                 }
             }

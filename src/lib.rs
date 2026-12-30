@@ -13985,7 +13985,8 @@ impl Worker {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         let _clock = replay_clock::Guard::enter(ctx);
         let outcome = future.as_mut().poll(&mut cx);
-        if outcome.is_pending() {
+        // An error of the replay fails the task.
+        if !matches!(&outcome, Poll::Ready(Err(error)) if workflow_task_integrity_error(error)) {
             ctx.deliver_to_started_steps()?;
         }
         Ok(outcome)
@@ -14037,6 +14038,16 @@ impl Worker {
                     return Err(error);
                 }
             }
+            return self.message_stream_decision(ctx, ctx.take_commands()?);
+        }
+        let ends = match &outcome {
+            Poll::Ready(Ok(_)) => true,
+            Poll::Ready(Err(error)) => !workflow_task_integrity_error(error),
+            Poll::Pending => false,
+        };
+        if ends && ctx.cancels_open_steps()? {
+            // The workflow cancelled a scope and ended. The next task delivers
+            // the cancellation to the scope's open steps, and then ends the run.
             return self.message_stream_decision(ctx, ctx.take_commands()?);
         }
 
