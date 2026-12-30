@@ -347,15 +347,20 @@ impl WorkflowState {
         self.starting.delivers.then_some(intent.command_count)
     }
 
-    /// Whether the scope's cancellation with this ID would stop a step.
+    /// Whether the scope's cancellation with this ID would stop a step, or has
+    /// already begun to.
     fn request_stops_a_step(&self, request: &str) -> bool {
-        let states = self
-            .scope_delivery
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        let history = &replay.canonical;
+        history
+            .pending_requests
             .iter()
-            .flat_map(|replay| replay.canonical.pending_requests.values());
-        states
-            .filter(|pending| pending.context.request_id() == request)
-            .any(|pending| self.has_open_steps(pending.context.scope_id()))
+            .filter(|(_, pending)| pending.context.request_id() == request)
+            .any(|(scope, _)| {
+                history.preparations.contains_key(scope) || self.has_open_steps(scope)
+            })
     }
 
     /// Whether cancelling `scope` would stop an activity or a child workflow.
