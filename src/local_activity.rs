@@ -291,6 +291,7 @@ fn millis(duration: Duration) -> u64 {
 }
 
 /// How the workflow code ran in a workflow task.
+#[allow(clippy::large_enum_variant)] // One per turn, and it's taken apart at once.
 pub(super) enum WorkflowTurn {
     Decided(WorkflowTaskDecision),
     /// The claim is lost or uncertain. Another claim runs the workflow again.
@@ -298,6 +299,9 @@ pub(super) enum WorkflowTurn {
     /// A cancellation was requested before anything was decided. The workflow
     /// has to run again to take it.
     CancellationRequested(CancellationRequest),
+    /// The Server has to record these commands before a local activity runs, and
+    /// then the workflow runs again.
+    Record(cooperative_cancellation::ScopePrefix),
 }
 
 enum LocalOutcome {
@@ -345,17 +349,25 @@ impl LocalClaim<'_> {
     /// Whether the claim still counts, by the Server's word. Without an answer
     /// it asks again until the lease is over.
     async fn is_active(&self) -> bool {
-        let mut tries = 0;
-        while let Err(error) = self.renew().await {
-            let client = &self.worker.client;
-            if !client
-                .try_workflow_task_again(&error, "heartbeat", &mut tries)
-                .await
-            {
-                return false;
+        let client = &self.worker.client;
+        let (mut tries, mut late) = (0, false);
+        loop {
+            match self.renew().await {
+                Ok(()) if !client.workflow_lease_is_over() => return true,
+                // The worker stood still after the answer, and another one may
+                // have the task by now.
+                Ok(()) if late => return false,
+                Ok(()) => late = true,
+                Err(error) => {
+                    if !client
+                        .try_workflow_task_again(&error, "heartbeat", &mut tries)
+                        .await
+                    {
+                        return false;
+                    }
+                }
             }
         }
-        true
     }
 
     /// Renews the claim while a local activity runs. Without an answer the
@@ -384,13 +396,7 @@ impl LocalClaim<'_> {
     fn end_turn(self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
         let mut commands = context.take_commands()?;
         commands.truncate(kept);
-        // The Server takes no member of a group under a cancellation request.
-        if let Some(group) = commands
-            .iter()
-            .position(|command| command.get("parallel_group_path").is_some())
-        {
-            commands.truncate(group);
-        }
+        drop_refused_group(&mut commands);
         if commands.is_empty() {
             let request = self
                 .request
@@ -404,6 +410,21 @@ impl LocalClaim<'_> {
             message_stream_waits,
             ..WorkflowTaskDecision::without_message_streams(commands)
         }))
+    }
+}
+
+/// Under a cancellation request the Server records everything up to the last
+/// outcome of a local activity. It takes no member of a group after that.
+pub(super) fn drop_refused_group(commands: &mut Vec<Value>) {
+    let recorded = commands
+        .iter()
+        .rposition(|command| command["type"] == "record_local_activity")
+        .map_or(0, |last| last + 1);
+    if let Some(group) = commands[recorded..]
+        .iter()
+        .position(|command| command.get("parallel_group_path").is_some())
+    {
+        commands.truncate(recorded + group);
     }
 }
 
@@ -439,8 +460,12 @@ impl Worker {
             listens,
             request: Mutex::new(None),
         };
+        let mut ended = None;
         loop {
-            let outcome = Self::poll_workflow_future(&context, &mut future)?;
+            let outcome = match ended.take() {
+                Some(ended) => ended,
+                None => Self::poll_workflow_future(&context, &mut future)?,
+            };
             // Do not run local work for a task that already must fail.
             if let Some(error) = context.take_payload_binding_fault()? {
                 return Err(error);
@@ -462,12 +487,20 @@ impl Worker {
             if !self.client.local_activities_enabled {
                 return Err(Error::WorkerLoop("local_activities_not_enabled: opt in with Worker::local_activities(true) before executing inline local work".into()));
             }
-            // A custom future cannot publish a terminal decision while ignoring
-            // an unresolved local call. Resolve only genuinely suspended work.
+            // The workflow ended without waiting for these. They still run, and
+            // it ends with their results in history.
             if !outcome.is_pending() {
-                return Err(Error::WorkflowYieldedWithoutCommand);
+                ended = Some(outcome);
             }
             for request in requests {
+                let contested = context
+                    .state
+                    .lock()
+                    .map_err(|_| Error::WorkflowStatePoisoned)?
+                    .ends_to_record(request.command_index);
+                if let Some(prefix) = contested {
+                    return Ok(WorkflowTurn::Record(prefix));
+                }
                 let ended = self
                     .execute_local_activity(&claim, &context, &request, failure_details_limit)
                     .await?;
@@ -542,7 +575,9 @@ impl Worker {
             {
                 WorkflowTurn::Decided(decision) => Ok(Some(decision)),
                 WorkflowTurn::ClaimLost => Ok(None),
-                WorkflowTurn::CancellationRequested(_) => panic!("the workflow has to run again"),
+                WorkflowTurn::CancellationRequested(_) | WorkflowTurn::Record(_) => {
+                    panic!("the workflow has to run again")
+                }
             }
         };
         self.observe_workflow_task(&task, core).await.0

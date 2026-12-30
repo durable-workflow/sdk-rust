@@ -77,6 +77,8 @@ mod loser_then_cancelled;
 #[path = "replay_regression_corpus/recording.rs"]
 mod recording;
 
+#[path = "replay_regression_corpus/run_in_a_scope.rs"]
+mod run_in_a_scope;
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
 
@@ -668,6 +670,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
+    }
+    if workflow_type == run_in_a_scope::WORKFLOW_TYPE {
+        return run_in_a_scope::execute(fixture);
     }
     if workflow_type == cleanup_timers::WORKFLOW_TYPE {
         return cleanup_timers::execute(fixture);
@@ -1458,6 +1463,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 }))
             });
         }
+        #[allow(deprecated)]
         "corpus.scope-cancel-started-step-outside-scope" => {
             // sdk-rust#747: a workflow starts a step inside a scope, cancels the
             // scope itself, and waits outside the scope.

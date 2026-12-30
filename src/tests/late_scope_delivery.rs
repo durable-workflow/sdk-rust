@@ -203,9 +203,14 @@ fn server(path: &str, body: &str, number: usize) -> Option<(&'static str, String
 
 /// Cleans up in the cancelled scope for half of the time that is left.
 async fn late_scope(ctx: WorkflowContext, input: Value) -> Result<Value> {
-    let scope = ctx.open_cancellation_scope(false).await?;
+    let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
     let inner = match input[0].as_str() {
-        Some("nested") => Some(scope.context().open_cancellation_scope(false).await?),
+        Some("nested") => Some(
+            scope
+                .context()
+                .cancellation_scope(false, crate::tests::kept)
+                .await?,
+        ),
         _ => None,
     };
     let scoped = inner.as_ref().unwrap_or(&scope).context();

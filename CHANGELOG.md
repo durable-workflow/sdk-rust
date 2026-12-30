@@ -1,9 +1,66 @@
 # Changelog
 
-## [Unreleased]
+## [6.19.0] - 2026-12-30
+
+**This release belongs to Server 3.81.0. Update both together:** stop the workers, update the Server and start the new
+workers. This version needs that Server to clean up after a cancellation scope.
+
+### Changed
+
+- **A cleanup around a cancellation scope runs when the whole run is cancelled, also without a shield**
+  ([.github#904](https://github.com/durable-workflow/.github/issues/904)). The run's cancellation now arrives where the
+  error of `cancellation_scope` leaves the outermost scope. Before, it interrupted the next step, so the first step of the
+  cleanup never started. Code that catches the error and goes on isn't interrupted any more: check
+  `ctx.is_cancellation_requested()` first. A run that was
+  cancelled in a scope before the upgrade may fail its replay as non-deterministic.
+- **`open_cancellation_scope` is marked as deprecated.** It works as before, but this scope has no end, so a cleanup after
+  it needs a shield. Use `cancellation_scope`, and return the steps or the handle that later code needs from its closure.
 
 ### Fixed
 
+- **A local activity no longer runs twice if its condition had already lost.** The workflow saw its condition come true in a
+  race, a group or with a time limit, and ran the next local activity in the same task. If another member had ended first,
+  or the time was over, the Server refused the task, and it ran again. Now the end of such a condition is recorded before
+  the local activity runs.
+- **A run no longer stands still after a worker died between recording a task's steps and opening the next cancellation
+  scope.** If an update arrived meanwhile, the next worker recorded its answer under the same ID, and the Server refused
+  that on every attempt.
+- **A wait that an inner scope's cancellation has already ended no longer fails a workflow task.** The task ran again about a
+  second later.
+- **`cancel()` on a child workflow, a group or a signal of a `select()` returns an error.** Before, the Server refused the
+  request, and the run stood still. The new `Error::SelectionMemberNotCancellable` comes also if the member has ended. Only
+  activities and timers can be cancelled like this. To cancel child workflows, start the `select()` in a
+  `cancellation_scope`, cancel the scope and await the member's handle.
+- **A run no longer stands still if it's cancelled while a worker opens a cancellation scope.** The worker had taken the task
+  before the cancellation, and learned of it only in the scope. It started the cleanup without the run's cancellation, and
+  no later replay fitted the history.
+- **A worker that stood still doesn't start a local activity after its lease.** If it was frozen right after it had renewed
+  the lease, another worker may have had the task by then, and the activity ran twice. Now it looks at its clock and asks
+  the Server again.
+- **A cancellation during a local activity no longer loses its result beside an open group.** If the workflow had started
+  a group of activities or children and not awaited it, the worker left the group and the result out when it ended the
+  task, so history never said that the local activity had run. Now it records both.
+- **A step that was started in a shield no longer blocks a cancelled run.** If the run was cancelled in the shield, and
+  the workflow awaited the step after it, every replay failed, so the cleanup never ran. If a local activity ran between
+  the two, its result was lost too.
+- **`scope.cancel()` reaches the steps of a scope that the workflow has left, also if it awaits them in a shield.** Before,
+  the shield held the cancellation back until the step ended by itself. If the run had been cancelled too, its cleanup
+  time ran out meanwhile, and the cleanup never ran.
+- **A run goes on if a scope's cancellation arrives at a step that was started in a shield.** Every replay failed, so the
+  cleanup never ran.
+- **A timer in a shield no longer blocks a run that's cancelled in an outer scope**, if the workflow then awaits a step of
+  an inner scope. Every replay failed, so the cleanup never ran.
+- **A workflow can return while a local activity that it started is open.** The worker runs the activity first. Before,
+  the workflow task failed on every attempt.
+- **`scope.cancel()` stops the open steps of a scope that the workflow no longer waits in**
+  ([#747](https://github.com/durable-workflow/sdk-rust/issues/747)). Before, an activity, a timer or a child that was
+  started in the scope ran on until the workflow awaited it. One case is left: if another open step of the scope was
+  started in a shield, all of them still run on
+  ([#764](https://github.com/durable-workflow/sdk-rust/issues/764)).
+- **A cancellation scope opens at once beside a wait that was started and not awaited yet**
+  ([#728](https://github.com/durable-workflow/sdk-rust/issues/728)). That is a wait for a signal, a condition or a message
+  of a stream. Before, the scope only opened when the wait ended, so the steps in it didn't start until then. It needs
+  Server 3.79.0 or later.
 - **A workflow that waits for a signal its worker doesn't declare says so**
   ([.github#986](https://github.com/durable-workflow/.github/issues/986)). Nobody can send such a signal, so the run used
   to wait for ever without a word. Now the workflow task fails with `Error::UndeclaredSignal`, which names the signal,

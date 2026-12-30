@@ -577,7 +577,7 @@ fn late_scope_worker(client: Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client, queue).poll_timeout(Duration::from_millis(500));
     worker.register_workflow(NAME, |ctx, input| async move {
         let case = input[0].as_str().unwrap().to_owned();
-        let outer = ctx.open_cancellation_scope(false).await?;
+        let outer = ctx.cancellation_scope(false, kept).await?;
         if case != "during" {
             let signals = ctx.clone();
             ctx.wait_condition(ConditionWaitOptions::new("go", "v1"), move || {
@@ -589,7 +589,7 @@ fn late_scope_worker(client: Client, queue: &str) -> Worker {
             outer.cancel(Some("customer withdrew"))?;
         }
         let work = async {
-            let inner = outer.context().open_cancellation_scope(false).await?;
+            let inner = outer.context().cancellation_scope(false, kept).await?;
             let inner = inner.context();
             let run = input[1].as_str().unwrap().to_owned();
             inner
@@ -782,7 +782,7 @@ async fn a_cleanup_reaches_other_workflows_and_services() {
                 let stopped = ctx.sleep(DAY).await.unwrap_err();
                 assert!(stopped.is_cancellation(), "{stopped}");
                 let part = || async {
-                    let scope = ctx.open_cancellation_scope(false).await?;
+                    let scope = ctx.cancellation_scope(false, kept).await?;
                     Ok::<_, Error>(scope.context().clone())
                 };
                 fn done(value: impl std::fmt::Debug) -> String {
@@ -978,7 +978,7 @@ async fn children_are_cancelled_with_the_step_that_waits_for_them() {
 /// sdk-rust#746: starts a step, doesn't await it, and waits for another one.
 async fn starts_a_step(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
     let scope = match input[1] == "scope" {
-        true => Some(ctx.open_cancellation_scope(false).await?),
+        true => Some(ctx.cancellation_scope(false, kept).await?),
         false => None,
     };
     let at = scope.as_ref().map_or(&ctx, |scope| scope.context());
@@ -1178,7 +1178,7 @@ async fn steps_that_end_at_once_keep_their_place_in_a_cancelled_run() {
 /// for a signal.
 async fn lost_in_cleanup(ctx: WorkflowContext, input: Value) -> durable_workflow::Result<Value> {
     let place = if input[0] == "scope" {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         scope.cancel(Some("too slow"))?;
         scope.context().clone()
     } else {
@@ -1285,6 +1285,94 @@ async fn a_signal_that_comes_while_a_worker_is_lost_in_the_cleanup_is_seen() {
         }
     }
     assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// Cancels a scope while its step runs, goes on in a shield, and then writes
+/// commands in the task that delivers the scope's cancellation to that step.
+async fn goes_on_after_scope_cancel(
+    ctx: WorkflowContext,
+    input: Value,
+) -> durable_workflow::Result<Value> {
+    let scope = ctx
+        .cancellation_scope(false, |ctx| async move {
+            Ok(ctx.current_cancellation_scope().unwrap())
+        })
+        .await?;
+    let at = scope.context();
+    let open = at.start(at.sleep(DAY));
+    ctx.sleep(Duration::from_secs(1)).await?;
+    scope.cancel(Some("stop"))?;
+    {
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(Duration::from_secs(1)).await?;
+    }
+    if input[0] == "local" {
+        ctx.local_activity("tidy", json!([input[1]])).await?;
+    }
+    let _other = ctx.start(ctx.sleep(Duration::from_secs(1)));
+    if input[1] == "await" {
+        assert!(open.await.is_err());
+    }
+    ctx.activity("release", json!([])).await
+}
+
+/// The Server refused that task again and again (sdk-rust#747). A local
+/// activity that ran in it must not run again after the delivery.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn commands_after_a_scope_cancel_neither_block_the_run_nor_run_twice() {
+    let mut wrong = Vec::new();
+    for case in [
+        ["plain", "wait"],
+        ["plain", "await"],
+        ["local", "wait"],
+        ["local", "await"],
+    ] {
+        let client = client();
+        let queue = format!(
+            "after-{}-{}",
+            case.concat(),
+            durable_workflow::Uuid::new_v4()
+        );
+        let ran = Count::default();
+        let worker = |client: Client| {
+            let ran = ran.clone();
+            let mut worker = Worker::new(client, &queue)
+                .local_activities(true)
+                .poll_timeout(Duration::from_millis(500));
+            worker.register_workflow("after-scope-cancel", goes_on_after_scope_cancel);
+            worker.register_activity("tidy", move |_, _| {
+                ran.fetch_add(1, Ordering::SeqCst);
+                async { Ok(Value::Null) }
+            });
+            worker.register_activity("release", |_, _| async { Ok(Value::Null) });
+            worker
+        };
+        let running = worker(client.clone());
+        let (stop, stopped) = oneshot::channel::<()>();
+        let running =
+            tokio::spawn(async move { running.run_until(async { drop(stopped.await) }).await });
+        let handle = client
+            .start_workflow("after-scope-cancel", &queue, &queue, json!(case))
+            .await
+            .unwrap();
+        let options = WorkflowResultOptions::new().timeout(Duration::from_secs(30));
+        let ended = handle.result(options).await;
+        stop.send(()).unwrap();
+        running.await.unwrap().unwrap();
+        let run = handle.describe().await.unwrap().run_id.unwrap();
+        let export = client.export_workflow_history(&queue, &run).await.unwrap();
+        let ran = ran.load(Ordering::SeqCst);
+        let offline = worker(Client::new("http://127.0.0.1:9").unwrap());
+        let report = WorkflowEnvironment::from_worker(offline)
+            .replay(&WorkflowHistory::from_export(export).unwrap());
+        println!("{case:?}: {ended:?}, tidy ran {ran} times, replay {report:?}");
+        let replays = report.is_ok_and(|report| report.completed);
+        if ended.is_err() || !replays || ran != usize::from(case[0] == "local") {
+            wrong.push(case);
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
 }
 
 /// See `shielded` in `continued_runs/mod.rs`.
@@ -1544,7 +1632,7 @@ async fn only_another_error_is_a_failed_cleanup() {
                             .await
                     }
                     "group in a scope" => {
-                        let scope = ctx.open_cancellation_scope(false).await?;
+                        let scope = ctx.cancellation_scope(false, kept).await?;
                         let group = scope.context().parallel(vec![day(), day()]);
                         group.await.map(drop)
                     }
@@ -1717,4 +1805,11 @@ fn replay_end(export: &Value) -> durable_workflow::Result<()> {
     WorkflowEnvironment::from_worker(worker)
         .replay(&history)
         .map(drop)
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

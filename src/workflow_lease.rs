@@ -131,6 +131,12 @@ impl Client {
         (until > tokio::time::Instant::now()).then_some(until)
     }
 
+    /// Whether the lease of this client's workflow task is known to be over.
+    pub(super) fn workflow_lease_is_over(&self) -> bool {
+        let until = self.workflow_lease.as_ref().and_then(|lease| lease.until());
+        until.is_some_and(|until| until <= tokio::time::Instant::now())
+    }
+
     /// Waits until a worker may send a request for its workflow task again.
     /// Returns `false` if it shouldn't: the answer is final, the worker stops,
     /// or the lease or the time for the cleanup is over first. Without a known

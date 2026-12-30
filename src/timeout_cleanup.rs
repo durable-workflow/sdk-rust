@@ -42,8 +42,7 @@ const CANCELLATION: &str = "cancellation";
 /// request (.github#985):
 ///
 /// - Outside a scope, that's the run's delivery.
-/// - In a scope, the lineage names the run's request with the scope `root`. In
-///   a child, the parent's request comes first, so every entry counts. A scope
+/// - In a scope, the lineage names the run's request with the scope `root`. A scope
 ///   that the workflow cancelled itself has only a request of its own: a
 ///   cleanup that gives up on it isn't marked.
 ///
@@ -56,22 +55,7 @@ pub(super) fn failure_marker(error: &Error, state: &WorkflowState) -> Option<Val
         Error::CooperativeCancellationRequested(escaped) => {
             escaped.request == *request && delivered.delivery.as_ref() == Some(&escaped.delivery)
         }
-        Error::CancellationScopeRequested(escaped) => {
-            let raised = state.scope_delivery.as_ref().is_some_and(|replay| {
-                let scope = escaped.context.scope_id();
-                replay
-                    .contexts
-                    .get(scope)
-                    .is_some_and(|(context, _)| *context == escaped.context)
-                    && replay
-                        .consumed_delivery_for_scope(scope)
-                        .is_some_and(|delivery| delivery.boundary == escaped.delivery)
-            });
-            raised
-                && escaped.context.lineage().iter().any(|entry| {
-                    entry.scope_id() == "root" && entry.request_id() == request.request_id
-                })
-        }
+        Error::CancellationScopeRequested(escaped) => state.is_run_cancellation_of_a_scope(escaped),
         _ => false,
     };
     // A child of a run whose time is over is an ordinary cancelled run.

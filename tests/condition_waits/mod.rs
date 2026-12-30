@@ -133,7 +133,7 @@ async fn waits(ctx: WorkflowContext, input: Value, differences: Differences) -> 
             run.note("vote", json!(vote))?;
         }
         _ => {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, kept).await?;
             let wait = scope
                 .context()
                 .wait_condition(options("two").timeout(limit), run.votes(2));
@@ -190,4 +190,11 @@ pub fn register(worker: &mut Worker) -> Differences {
     }
     worker.register_activity("echo", |_, input| async move { Ok(input) });
     differences
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

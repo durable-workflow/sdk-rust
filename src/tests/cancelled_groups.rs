@@ -35,7 +35,7 @@ fn decide(name: &str, failing: bool) -> WorkflowTaskDecision {
     let queue = fixture["workflow"]["task_queue"].as_str().unwrap();
     let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), queue);
     worker.register_workflow(SELECT, move |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
         let ctx = scope.context();
         let timer = ParallelOperation::timer(Duration::from_secs(600));
         if failing {

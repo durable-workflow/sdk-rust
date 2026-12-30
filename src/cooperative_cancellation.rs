@@ -20,6 +20,13 @@ pub(super) fn scope_child_completion_pending(error: &Error) -> bool {
             && body.contains("cancellation_scope_child_completion_not_established"))
 }
 
+/// Whether something else ended a condition wait first, so that the Server gives
+/// the task to the next claim.
+fn condition_wait_ended(error: &Error) -> bool {
+    matches!(error, Error::Http { status, body }
+        if *status == reqwest::StatusCode::CONFLICT && body.contains("condition_wait_ended"))
+}
+
 /// The Server's reason while an activity of the scope hasn't confirmed its stop.
 pub(super) const SCOPE_ACTIVITY_STOP_PENDING: &str =
     "cancellation_scope_activity_stop_not_acknowledged";
@@ -85,12 +92,35 @@ pub(super) struct CooperativeTrackedClaim {
 /// without the opening, and a prefix that wakes nothing (a side effect, a
 /// marker, a memo) would leave the run waiting.
 pub(super) struct ScopePrefix {
-    start: u64,
-    boundary: u64,
-    commands: Vec<Value>,
+    pub(super) start: u64,
+    pub(super) boundary: u64,
+    pub(super) commands: Vec<Value>,
+}
+
+/// Names a checkpoint after its content. A repeat has the same ID, and any
+/// other checkpoint another one. Its first step alone doesn't identify it: the
+/// answer to an update takes none, so the next checkpoint can start there too.
+pub(super) fn identified(mut body: Value) -> Value {
+    body["checkpoint_id"] = format!("{:x}", Sha256::digest(body.to_string())).into();
+    body
 }
 
 impl ScopePrefix {
+    /// The same before a local activity runs, from the first step that history
+    /// doesn't have.
+    pub(super) fn before_code(start: u64, commands: &[Value]) -> Option<Self> {
+        if !scope_prefix(commands) {
+            return None;
+        }
+        let mut commands = commands.to_vec();
+        let boundary = start + steps(first_checkpoint(&mut commands));
+        Some(Self {
+            start,
+            boundary,
+            commands,
+        })
+    }
+
     pub(super) fn before_boundary(decision: &WorkflowTaskDecision) -> Option<Self> {
         let boundary = decision
             .cancellation_scope_opening
@@ -100,7 +130,10 @@ impl ScopePrefix {
                 decision
                     .cancellation_scope_delivery
                     .as_ref()
-                    .map(|delivery| delivery.boundary.sequence)
+                    .map(|delivery| {
+                        let end = delivery.commands_end;
+                        end.unwrap_or(delivery.boundary.sequence)
+                    })
             })?;
         let opens = decision.cancellation_scope_opening.is_some();
         // The step of a delivery can be in history already. An answer to an
@@ -136,14 +169,13 @@ impl ScopePrefix {
     ) -> Result<Option<tracked_history::TrackedWorkflowTaskHistory>> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
-        let checkpoint_id = format!("rust-scope-prefix-{}", self.start);
         let mut commands = self.commands.clone();
         client.seal_workflow_commands(&mut commands)?;
-        let body = json!({
-            "checkpoint_id":checkpoint_id, "start_sequence":self.start,
+        let body = identified(json!({
+            "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
             "commands":commands, "checkpoint_local_activities":true,
-        });
+        }));
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
@@ -156,7 +188,7 @@ impl ScopePrefix {
             || receipt["workflow_run_id"] != run_id
             || receipt["workflow_task_attempt"] != task.workflow_task_attempt
             || receipt["lease_owner"] != owner
-            || receipt["checkpoint_id"] != checkpoint_id
+            || receipt["checkpoint_id"] != body["checkpoint_id"]
             || receipt["start_sequence"] != self.start
             || receipt["next_sequence"] != self.boundary
             || !receipt["fingerprint"].is_string()
@@ -200,12 +232,8 @@ impl ScopePrefix {
 
 /// Whether the checkpoint route commits these commands under a retained claim:
 /// no terminal command, selection cancellation, scope request, child start
-/// turn or external signal, which belong to the task's completion. A wait does
-/// too, unless the workflow has already gone on after one.
+/// turn or external signal, which belong to the task's completion.
 fn scope_prefix(commands: &[Value]) -> bool {
-    let resolves = commands
-        .iter()
-        .any(|command| command["type"] == "resolve_condition_wait");
     commands.iter().all(|command| {
         let kind = command["type"].as_str().unwrap_or_default();
         !(matches!(
@@ -216,8 +244,7 @@ fn scope_prefix(commands: &[Value]) -> bool {
                 | "cancel_selection_operation"
                 | "signal_external_workflow"
                 | cancellation_scope::REQUEST_COMMAND
-        ) || matches!(kind, "open_condition_wait" | "open_signal_wait") && !resolves
-            || kind == "start_child_workflow" && command["await"] == "started")
+        ) || kind == "start_child_workflow" && command["await"] == "started")
     })
 }
 
@@ -303,7 +330,6 @@ impl<'a> StagedScopePrefix<'a> {
         tracked: &CooperativeTrackedClaim,
     ) -> Result<tracked_history::TrackedWorkflowTaskHistory> {
         let (owner, run_id) = cancellation_claim(task)?;
-        let checkpoint_id = format!("rust-version-prefix-{}", self.start);
         let sorted: Vec<BTreeMap<&str, &Value>> = self
             .commands
             .iter()
@@ -317,11 +343,11 @@ impl<'a> StagedScopePrefix<'a> {
             })
             .collect();
         let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted)?));
-        let body = json!({
-            "checkpoint_id":checkpoint_id, "start_sequence":self.start,
+        let body = identified(json!({
+            "start_sequence":self.start,
             "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
             "commands":self.commands,
-        });
+        }));
         let path = format!(
             "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
             percent_encode_path_segment(&task.task_id)
@@ -337,7 +363,7 @@ impl<'a> StagedScopePrefix<'a> {
                 || receipt["workflow_run_id"] != run_id
                 || receipt["workflow_task_attempt"] != task.workflow_task_attempt
                 || receipt["lease_owner"] != owner
-                || receipt["checkpoint_id"] != checkpoint_id
+                || receipt["checkpoint_id"] != body["checkpoint_id"]
                 || receipt["start_sequence"] != self.start
                 || receipt["next_sequence"] != self.boundary
                 || receipt["fingerprint"] != fingerprint
@@ -705,6 +731,8 @@ pub enum CancellationCallKind {
     Parallel,
     SelectionHandle,
     ServiceOperation,
+    /// Where the error of a cancelled scope left the outermost scope.
+    CancellationScope,
 }
 
 /// One committed delivery marker, bound to the original cancellation request.
@@ -1286,6 +1314,11 @@ impl WorkflowState {
         if self.prepare_scalar_scope_cancellation(index, kind, group_path)? {
             return Ok(true);
         }
+        if self.delivered_after_the_shield(index) {
+            self.matched_recorded_pending = true;
+            self.command_cursor = index + 1;
+            return Ok(true);
+        }
         if !self.cancellation_delivery_enabled
             || self.cancellation_shield_depth > 0 && !self.starting.now()
         {
@@ -1388,11 +1421,13 @@ impl WorkflowState {
         else {
             return Ok(());
         };
-        self.validate_cancellation_call(
-            sequence,
-            CancellationCallKind::Parallel,
-            CancellationCallKind::Parallel,
-        )?;
+        if !self.delivered_after_the_shield(self.command_cursor) {
+            self.validate_cancellation_call(
+                sequence,
+                CancellationCallKind::Parallel,
+                CancellationCallKind::Parallel,
+            )?;
+        }
         if descriptors.len() as u64 != span {
             return Err(invalid_recorded_history(
                 "cooperative_cancellation_call_mismatch",
@@ -1525,6 +1560,9 @@ impl WorkflowState {
         kind: CancellationCallKind,
     ) -> Result<()> {
         self.replay_scope_cancellation_at(index, kind)?;
+        if self.delivered_after_the_shield(index) {
+            return Ok(());
+        }
         if let Some(RecordedCommand::CancellationBoundary {
             sequence,
             call_kind,
@@ -1641,8 +1679,8 @@ impl WorkflowContext {
 
     /// Hold back every cancellation that comes from outside the shield: of the
     /// run, or of a scope around it. The first step after the shield gets it.
-    /// A scope opened in the shield can still be cancelled by itself, with
-    /// [`CancellationScope::cancel`].
+    /// A scope opened in the shield, or one that the workflow has left, can
+    /// still be cancelled by itself, with [`CancellationScope::cancel`].
     ///
     /// Keep the returned guard alive across cleanup awaits. Scopes can nest.
     /// The Server retains and enforces the original immutable cleanup deadline.
@@ -2617,6 +2655,24 @@ impl Worker {
         }
 
         for _ in 0..1000 {
+            if observation.is_none() && task.history_events.iter().any(requests_cancellation) {
+                // The run was cancelled after the claim, and a scope that opened
+                // since then has shown it.
+                let renewed = self.client.heartbeat_workflow_task(&task, None).await?;
+                let request = renewed.cancellation_request.ok_or_else(|| {
+                    invalid("workflow heartbeat omitted the request that history records")
+                })?;
+                worker
+                    .refresh_cooperative_history(
+                        &mut task,
+                        &request,
+                        &mut tracked,
+                        registration,
+                        &mut verified_payloads,
+                    )
+                    .await?;
+                observation = Some(request);
+            }
             let turn = worker
                 .execute_workflow_turn(task.clone(), observation.as_ref(), failure_details_limit)
                 .await
@@ -2624,6 +2680,35 @@ impl Worker {
             let mut decision = match turn {
                 WorkflowTurn::Decided(decision) => decision,
                 WorkflowTurn::ClaimLost => return Ok(None),
+                WorkflowTurn::Record(prefix) => {
+                    let checkpoint = prefix.checkpoint(&self.client, &mut task, tracked.as_ref());
+                    let history = match checkpoint.await {
+                        Ok(history) => history,
+                        // The Server has given the task to the next claim already.
+                        Err(error) if condition_wait_ended(&error) => return Ok(None),
+                        Err(error) => return Err(error),
+                    };
+                    let events = task.history_events.clone();
+                    worker.apply_cooperative_refresh(
+                        &mut task,
+                        tracked.as_mut(),
+                        registration,
+                        history,
+                        || events,
+                    )?;
+                    if let Some(observation) = &observation {
+                        worker
+                            .refresh_cooperative_history(
+                                &mut task,
+                                observation,
+                                &mut tracked,
+                                registration,
+                                &mut verified_payloads,
+                            )
+                            .await?;
+                    }
+                    continue;
+                }
                 WorkflowTurn::CancellationRequested(request) => {
                     worker
                         .refresh_cooperative_history(
@@ -2905,6 +2990,10 @@ impl Worker {
     }
 }
 
+fn requests_cancellation(event: &HistoryEvent) -> bool {
+    event.event_type == REQUEST_EVENT
+}
+
 pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {
     let owner = task
         .lease_owner
@@ -2978,6 +3067,8 @@ mod scope_prefix_tests {
             (json!({"type":"complete_update","update_id":"u"}), 0),
             (json!({"type":"fail_update","update_id":"u"}), 0),
             (json!({"type":"record_side_effect"}), 1),
+            (json!({"type":"open_signal_wait","signal_name":"go"}), 1),
+            (json!({"type":"open_condition_wait"}), 1),
             (json!({"type":"record_version_marker"}), 1),
             (json!({"type":"upsert_memo"}), 1),
             (json!({"type":"upsert_search_attributes"}), 1),
@@ -3014,8 +3105,6 @@ mod scope_prefix_tests {
     #[test]
     fn completion_only_commands_keep_the_opening_for_a_later_turn() {
         for command in [
-            json!({"type":"open_signal_wait","signal_name":"go"}),
-            json!({"type":"open_condition_wait"}),
             json!({"type":"request_scope_cancellation","scope_id":"s"}),
             json!({"type":"signal_external_workflow"}),
             json!({"type":"start_child_workflow","await":"started"}),

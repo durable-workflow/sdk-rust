@@ -28,6 +28,7 @@ mod failure_reporting;
 pub mod guide;
 pub mod interceptors;
 mod lease_credential;
+mod leaving_a_scope;
 mod local_activity;
 pub mod metrics;
 mod namespaces;
@@ -571,6 +572,10 @@ pub enum Error {
     InvalidParallelGroup(ParallelGroupError),
     #[error(transparent)]
     DurableOperationCancelled(DurableOperationCancelled),
+    /// [`DurableOperationHandle::cancel`] was called for a child workflow, a group
+    /// or a signal.
+    #[error("cancel() can't cancel the {kind} of a selection, only an activity or a timer. To cancel child workflows, start the selection in a cancellation_scope, cancel the scope and await this handle")]
+    SelectionMemberNotCancellable { kind: String },
     /// The run was cancelled without time for cleanup. Only
     /// [`WorkflowContext::throw_if_cancellation_requested`] returns it. Match all
     /// cancellations with [`Error::is_cancellation`].
@@ -16694,6 +16699,7 @@ struct WorkflowState {
     starting: started_step::Starting,
     /// How many shields stood when a scope opened, if any did.
     scope_shields: HashMap<String, u64>,
+    scope_bodies: leaving_a_scope::ScopeBodies,
     cancellation_delivery_enabled: bool,
     cancellation_delivery_intent: Option<CancellationDelivery>,
     cancellation_delivery_command_count: usize,
@@ -16733,6 +16739,8 @@ struct WorkflowState {
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
     local_activity_requests: Vec<local_activity::Request>,
+    /// Where `commands` end a condition that something else can have ended.
+    contested_ends: Vec<usize>,
     message_stream_messages: HashMap<String, UnreadMessages>,
     message_stream_cursors: HashMap<String, u64>,
     /// The message streams that history names.
@@ -17112,6 +17120,7 @@ impl WorkflowState {
             cancellation_shield_depth: 0,
             starting: started_step::Starting::default(),
             scope_shields: HashMap::new(),
+            scope_bodies: leaving_a_scope::ScopeBodies::default(),
             cancellation_delivery_enabled: false,
             cancellation_delivery_intent: None,
             cancellation_delivery_command_count: 0,
@@ -17141,6 +17150,7 @@ impl WorkflowState {
             staged_patch_ids: None,
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
+            contested_ends: Vec::new(),
             message_stream_messages: HashMap::new(),
             message_stream_cursors,
             message_stream_names,
@@ -18613,6 +18623,12 @@ impl ParallelCall {
     }
 
     fn poll_members(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        let this = self;
+        let outcome = this.poll_group(cx);
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_group(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.operations.is_some() {
             if let Err(error) = self.initialize() {
                 let ended = cancelled_scope::end_group(&self.ctx, error);
@@ -18630,6 +18646,19 @@ impl ParallelCall {
         let mut failures = Vec::new();
         let mut pending = false;
         let ctx = self.ctx.clone();
+        let base = self.leaves[0].sequence;
+        let delivered = ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .delivered_to_started(
+                &ctx.cancellation_scope_id,
+                base,
+                CancellationCallKind::Parallel,
+            );
+        if let Some(error) = delivered {
+            return Poll::Ready(Err(error));
+        }
         for (index, leaf) in self.leaves.iter_mut().enumerate() {
             if leaf.result.is_some() || leaf.failure.is_some() {
                 continue;
@@ -19218,6 +19247,13 @@ impl DurableOperationHandle {
     /// Request cancellation without affecting siblings. The future resolves
     /// to unit; only `SelectionOperationCancelled` history proves cancellation
     /// beat a concurrently committed terminal result.
+    ///
+    /// Only an activity and a timer can be cancelled like this. For a child
+    /// workflow, a group or a signal it resolves to
+    /// [`Error::SelectionMemberNotCancellable`], also when the member has ended.
+    /// To cancel child workflows, start the selection in a
+    /// [`cancellation_scope`](WorkflowContext::cancellation_scope), cancel the
+    /// scope and await the member's handle. A condition has no wait left to cancel.
     pub fn cancel(&self) -> CancelDurableOperationCall {
         CancelDurableOperationCall {
             handle: self.clone(),
@@ -19365,7 +19401,18 @@ impl SelectCall {
 impl Future for SelectCall {
     type Output = Result<SelectionResult>;
 
-    fn poll(mut self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_group(cx);
+        this.ctx.leave_scope(outcome)
+    }
+}
+
+impl SelectCall {
+    fn poll_group(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<SelectionResult>> {
         if self.operations.is_some() {
             if let Err(error) = self.initialize() {
                 let ended = cancelled_scope::end_group(&self.ctx, error);
@@ -20159,6 +20206,14 @@ impl Future for DurableOperationAwaitCall {
     type Output = Result<ParallelResult>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_member(cx);
+        this.handle.ctx.leave_scope(outcome)
+    }
+}
+
+impl DurableOperationAwaitCall {
+    fn poll_member(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<ParallelResult>> {
         if let Some(member) = &self.handle.unstarted {
             return member.poll(&self.handle, cx);
         }
@@ -20340,6 +20395,15 @@ impl Future for CancelDurableOperationCall {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        // The answer mustn't depend on when the member ends.
+        if !matches!(
+            self.handle.kind.as_str(),
+            "activity" | "timer" | "condition"
+        ) {
+            return Poll::Ready(Err(Error::SelectionMemberNotCancellable {
+                kind: self.handle.kind.clone(),
+            }));
+        }
         if let Some(member) = &self.handle.unstarted {
             return Poll::Ready(member.cancel());
         }
@@ -20557,6 +20621,18 @@ impl ActivityCall {
 
     /// The result and, for a recorded remote result, its history sequence.
     fn poll_recorded_result(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(AvroValue, Option<u64>)>> {
@@ -20934,7 +21010,16 @@ impl Future for TimerCall {
 }
 
 impl TimerCall {
-    fn poll_history(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+    fn poll_history(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.matched_pending {
             return self
                 .ctx
@@ -21081,7 +21166,21 @@ pub struct ConditionWaitCall {
 impl Future for ConditionWaitCall {
     type Output = Result<ConditionWaitResult>;
 
-    fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+}
+
+impl ConditionWaitCall {
+    fn poll_step(
+        mut self: Pin<&mut Self>,
+        _cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<ConditionWaitResult>> {
         if self.opened_wait {
             if self.started_sequence.is_some() {
                 return self
@@ -21533,8 +21632,29 @@ impl WorkflowState {
             .then_some(read)
     }
 
+    /// The commands to record before a local activity runs, if one of them ends a
+    /// condition whose race, group or time limit can have ended meanwhile. If the
+    /// Server refused that only with the task's completion, the next task would
+    /// run the activity a second time.
+    fn ends_to_record(&self, before: usize) -> Option<cooperative_cancellation::ScopePrefix> {
+        let ends = &self.contested_ends;
+        let last = *ends.iter().rfind(|index| **index < before)?;
+        cooperative_cancellation::ScopePrefix::before_code(
+            self.max_recorded_sequence() + 1,
+            &self.commands[..=last],
+        )
+    }
+
     /// End the wait of a condition that is true, and go on with the workflow.
     fn resolve_condition(&mut self, sequence: u64, path: &[ParallelGroupMetadata]) {
+        let limited = self.history_events.iter().any(|event| {
+            event.event_type == "ConditionWaitOpened"
+                && event.payload["sequence"] == sequence
+                && !event.payload["timeout_seconds"].is_null()
+        });
+        if sequence <= self.max_recorded_sequence() && (limited || !path.is_empty()) {
+            self.contested_ends.push(self.commands.len());
+        }
         self.commands
             .push(json!({"type": "resolve_condition_wait", "sequence": sequence}));
         self.condition_became_true(sequence);
@@ -21605,6 +21725,18 @@ impl ChildWorkflowCall {
     }
 
     fn poll_recorded_result(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
@@ -21893,6 +22025,18 @@ impl SignalCall {
     }
 
     fn poll_arguments(
+        self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<SignalArguments>> {
+        let this = self.get_mut();
+        let outcome = Pin::new(&mut *this).poll_step(cx);
+        if !this.parallel_group_path.is_empty() {
+            return outcome;
+        }
+        this.ctx.leave_scope(outcome)
+    }
+
+    fn poll_step(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<SignalArguments>> {
@@ -24782,6 +24926,12 @@ extern crate self as durable_workflow;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Opens a scope and keeps its handle for later code.
+    pub(crate) async fn kept(ctx: WorkflowContext) -> Result<CancellationScope> {
+        Ok(ctx.current_cancellation_scope().unwrap())
+    }
+
     #[cfg(feature = "telemetry")]
     static OBSERVABILITY_PROPAGATOR_TEST_LOCK: tokio::sync::Mutex<()> =
         tokio::sync::Mutex::const_new(());
@@ -24821,6 +24971,7 @@ mod tests {
     mod nexus;
     mod observation_side_effect;
     mod older_runs;
+    mod open_local_activity;
     mod outer_after_inner;
     mod passed_before_a_cancellation;
     mod path_segments;
@@ -24844,6 +24995,7 @@ mod tests {
     mod sdk_behavior_flags;
     pub(crate) mod server_fields;
     mod server_history_events;
+    mod shielded_await;
     mod signal_clock;
     mod started_steps;
     mod static_credentials;
@@ -26529,7 +26681,7 @@ mod tests {
     }
 
     #[test]
-    fn selection_nested_later_failure_before_cancel_remains_the_awaited_failure() {
+    fn a_group_that_failed_after_the_race_refuses_cancel_and_keeps_its_failure() {
         let nested_member = SelectionMemberMetadata {
             key: SelectionKey::Name("nested".to_string()),
             index: 0,
@@ -26643,7 +26795,7 @@ mod tests {
         let mut cancel = Box::pin(nested.cancel());
         assert!(matches!(
             cancel.as_mut().poll(&mut task_context),
-            Poll::Ready(Ok(()))
+            Poll::Ready(Err(Error::SelectionMemberNotCancellable { .. }))
         ));
         let mut await_nested = Box::pin(nested.await_result());
 
@@ -30982,6 +31134,36 @@ mod tests {
 
     fn resolved(sequence: u64) -> Value {
         json!({"type": "resolve_condition_wait", "sequence": sequence})
+    }
+
+    #[test]
+    fn the_end_of_a_condition_that_the_server_can_refuse_is_recorded_before_a_local_activity() {
+        for limit in [Some(5), None] {
+            let mut options = ConditionWaitOptions::new("ready", "v1");
+            if let Some(limit) = limit {
+                options = options.timeout(Duration::from_secs(limit));
+            }
+            let recorded = options.clone().validate().unwrap();
+            let opened = json!({
+                "sequence": 1, "condition_wait_id": "condition:1", "timeout_seconds": limit,
+                "condition_key": recorded.condition_key,
+                "condition_definition_fingerprint": recorded.predicate_identity,
+            });
+            let ctx = workflow_context(vec![history_event("ConditionWaitOpened", opened)]);
+            let mut workflow = Box::pin(async {
+                ctx.wait_condition(options, || Ok(true)).await?;
+                ctx.local_activity("charge", json!([])).await
+            });
+            let mut task_context = TaskContext::from_waker(noop_waker_ref());
+            assert!(workflow.as_mut().poll(&mut task_context).is_pending());
+            let state = ctx.state.lock().unwrap();
+            let before = state.local_activity_requests[0].command_index;
+            let prefix = state.ends_to_record(before);
+            assert_eq!(
+                prefix.map(|prefix| (prefix.start, prefix.boundary, prefix.commands)),
+                limit.map(|_| (2, 2, vec![resolved(1)])),
+            );
+        }
     }
 
     fn values(values: Vec<Result<Vec<Value>>>) -> Vec<Vec<Value>> {

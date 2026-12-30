@@ -71,7 +71,7 @@ async fn a_step_that_protection_does_not_cover_ends_the_run() {
             let mut worker = Worker::new(client(&server, true), "queue");
             worker.register_workflow("steps", move |ctx, _| async move {
                 let place = if in_scope {
-                    ctx.open_cancellation_scope(false).await?.context().clone()
+                    ctx.cancellation_scope(false, crate::tests::kept).await?.context().clone()
                 } else {
                     ctx.clone()
                 };
@@ -127,7 +127,7 @@ async fn commands_before_a_scope_leave_the_worker_encrypted() {
             ctx.side_effect(|| NAME.to_owned())?;
             ctx.get_version("change", 1, 1)?;
             let _open = ctx.start(ctx.activity("work", json!([NAME])));
-            ctx.open_cancellation_scope(false).await?;
+            ctx.cancellation_scope(false, crate::tests::kept).await?;
             Ok(json!(null))
         });
         let mut task = task(protected, vec![]);
@@ -197,7 +197,7 @@ async fn the_reason_of_a_scope_leaves_the_worker_only_without_protection() {
         });
         let mut worker = Worker::new(client(&server, protected), "queue");
         worker.register_workflow("steps", |ctx, _| async move {
-            let scope = ctx.open_cancellation_scope(false).await?;
+            let scope = ctx.cancellation_scope(false, crate::tests::kept).await?;
             scope.cancel_with_cleanup_timeout(Some(NAME), Duration::from_secs(30))?;
             scope.context().activity("work", json!([])).await
         });

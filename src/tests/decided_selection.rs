@@ -94,6 +94,32 @@ fn a_signal_that_the_server_has_not_applied_is_waited_for_alone() {
 }
 
 #[test]
+fn only_an_activity_and_a_timer_can_be_cancelled_by_their_handle() {
+    let ctx = workflow_context(Vec::new());
+    let result = select(
+        &ctx,
+        vec![
+            condition("yes", true),
+            child(),
+            ParallelOperation::group(vec![child(), child()]),
+            ParallelOperation::signal("go"),
+            ParallelOperation::activity("work", json!([])),
+        ],
+    );
+    let cancelled = |index: usize| poll(&mut result.handles[index].cancel());
+    for (index, expected) in [(1, "child"), (2, "group"), (3, "signal")] {
+        let Poll::Ready(Err(Error::SelectionMemberNotCancellable { kind })) = cancelled(index)
+        else {
+            panic!("{expected} was cancelled");
+        };
+        assert_eq!(kind, expected);
+    }
+    for index in [0, 4] {
+        assert!(matches!(cancelled(index), Poll::Ready(Ok(()))));
+    }
+}
+
+#[test]
 fn a_member_that_never_started_starts_when_it_is_awaited() {
     let opened = Arc::new(AtomicBool::new(false));
     let later = opened.clone();

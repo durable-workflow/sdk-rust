@@ -68,6 +68,7 @@ impl fmt::Debug for Error {
             SagaCompensationFailed(a);
             InvalidParallelGroup(a);
             DurableOperationCancelled(a);
+            SelectionMemberNotCancellable { kind };
             WorkflowCancellationRequested(a);
             CooperativeCancellationRequested(a);
             CancellationScopeRequested(a);

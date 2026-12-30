@@ -88,8 +88,8 @@ async fn query(fixture: &Value, history: Value) -> Result<Value, String> {
         WORKFLOW_TYPE,
         Progress::default,
         |ctx, _, state| async move {
-            let outer = ctx.open_cancellation_scope(false).await?;
-            let inner = outer.context().open_cancellation_scope(false).await?;
+            let outer = ctx.cancellation_scope(false, kept).await?;
+            let inner = outer.context().cancellation_scope(false, kept).await?;
             state.update(|progress| {
                 progress.scopes = vec![outer.id().to_string(), inner.id().to_string()];
             })?;
@@ -154,4 +154,11 @@ pub(super) async fn execute(fixture: &Value) -> Result<Value, String> {
     }
     fixture_matches(&expected, &actual, "replayed scope query")?;
     Ok(actual)
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

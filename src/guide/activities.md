@@ -76,7 +76,8 @@ let steady = ActivityRetryPolicy::unlimited().backoff_intervals([Duration::from_
 
 The number counts the first attempt. What a policy doesn't name is as without a policy. A
 [local activity](crate::WorkflowContext::local_activity) runs inside the workflow's task and
-has one attempt, unless its policy names a number.
+has one attempt, unless its policy names a number. If the workflow starts one and returns without
+awaiting it, the worker still runs it before the workflow ends.
 
 You can change these options while runs are open. The change applies to activities that start
 afterwards.

@@ -520,7 +520,7 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
     let checkpointed_handler = Arc::clone(&checkpointed);
     let opened_flag = Arc::new(AtomicBool::new(false));
     let opened_handler = Arc::clone(&opened_flag);
-    let handler: Handler = Arc::new(move |path: &str, _body: &str, _number: usize| {
+    let handler: Handler = Arc::new(move |path: &str, body: &str, _number: usize| {
         let (now, lease_end) = future_lease();
         let started = started_event();
         let side_effect = json!({
@@ -547,6 +547,7 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
         }
         if path.ends_with("/cancellation-scopes/checkpoint") {
             checkpointed_handler.store(true, Ordering::SeqCst);
+            let sent: Value = serde_json::from_str(body).unwrap();
             return Some((
                 "200 OK",
                 json!({
@@ -557,7 +558,7 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
                     "workflow_run_id": "run-ckpt",
                     "workflow_task_attempt": 1,
                     "lease_owner": "original",
-                    "checkpoint_id": "rust-scope-prefix-1",
+                    "checkpoint_id": sent["checkpoint_id"],
                     "start_sequence": 1,
                     "next_sequence": 2,
                     "fingerprint": "fp-1",
@@ -599,4 +600,11 @@ async fn unanswered_scope_checkpoint_is_retried_and_opens_scope() {
     assert_eq!(server.count("/cancellation-scopes/checkpoint"), 2);
     assert_eq!(server.count("/cancellation-scopes/open"), 1);
     assert_eq!(server.count("/complete"), 1);
+    // The Server knows a repeat by its ID.
+    let requests = server.requests.lock().unwrap();
+    let sent: Vec<_> = requests
+        .iter()
+        .filter(|(path, _)| path.ends_with("/checkpoint"))
+        .collect();
+    assert_eq!(sent[0], sent[1]);
 }

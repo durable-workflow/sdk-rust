@@ -46,6 +46,14 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             return Some(("200 OK", json!({"renewed":true}).to_string()));
         }
         let request: Value = serde_json::from_str(body).unwrap();
+        // The lease that `frozen` begins with, so by the worker's clock it's over.
+        let over =
+            path.starts_with("/frozen/") && number == 1 || path.starts_with("/frozen-again/");
+        let expires = if over {
+            LEASE_START
+        } else {
+            "2099-01-01T00:00:00Z"
+        };
         // The cancellation arrives while the first local activity runs.
         let cancellation = (path.starts_with("/cancelled/") && number > 1).then(|| {
             json!({"request_id":"request-one", "requested_at":"2098-12-31T23:59:00Z",
@@ -56,14 +64,16 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             json!({"cancellation_request":cancellation, "task_id":"local-task", "lease_owner":request["lease_owner"],
             "workflow_task_attempt":request["workflow_task_attempt"], "renewed":true,
             "reason":null,"task_status":"leased","run_status":"running",
-            "lease_expires_at":"2099-01-01T00:00:00Z"})
+            "lease_expires_at":expires})
             .to_string(),
         ));
     }
     None
 }
 
-fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
+const LEASE_START: &str = "2098-12-31T23:59:00Z";
+
+pub(super) fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
         request_override: Some(responses),
         ..MockWorkerBehavior::default()
@@ -743,6 +753,33 @@ async fn a_running_local_activity_renews_its_claim_once_a_second() {
 }
 
 #[tokio::test]
+async fn a_local_activity_starts_only_while_the_lease_lasts_by_the_workers_clock() {
+    // A worker that stood still after the renewal's answer asks once more.
+    for (case, renewals, runs) in [("frozen", 3, 1), ("frozen-again", 2, 0)] {
+        let (server, mut worker, task) = setup(case);
+        worker.client.workflow_lease = workflow_lease::WorkflowLease::read(
+            &json!({"server_time": LEASE_START, "task": {"lease_expires_at": LEASE_START}}),
+        );
+        let ran = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&ran);
+        worker.register_workflow("local.workflow", |ctx, _| async move {
+            ctx.local_activity("count", json!([])).await
+        });
+        worker.register_activity("count", move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!("done")) }
+        });
+        let decision = worker
+            .execute_workflow_with_local_activities(task, None)
+            .await
+            .unwrap();
+        assert_eq!(decision.is_some(), runs == 1, "{case}");
+        assert_eq!(ran.load(Ordering::SeqCst), runs, "{case}");
+        assert_eq!(heartbeats(&server), renewals, "{case}");
+    }
+}
+
+#[tokio::test]
 async fn a_refused_renewal_ends_the_local_activity_and_is_not_repeated() {
     let (server, mut worker, task) = setup("closed");
     worker.register_workflow("local.workflow", |ctx, _| async move {
@@ -849,4 +886,51 @@ async fn a_local_activity_that_stops_for_the_cancellation_records_nothing() {
         );
         assert_eq!((ran, second), (1, 0), "{first}");
     }
+}
+
+#[tokio::test]
+async fn an_outcome_is_kept_beside_a_group_that_is_still_open() {
+    let (_server, mut worker, task) = setup("cancelled");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        let child = || {
+            ParallelOperation::child_workflow("child", ChildWorkflowOptions::new("q"), json!([]))
+        };
+        let _group = ctx.start(ctx.parallel(vec![child(), child()]));
+        ctx.local_activity("ends", json!([])).await
+    });
+    worker.register_activity("ends", |_, _| async { Ok(json!("done")) });
+    let turn = worker
+        .execute_workflow_turn(task, None, None)
+        .await
+        .unwrap();
+    let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
+        panic!("the outcome was dropped");
+    };
+    let kinds: Vec<_> = decision.commands.iter().map(|one| &one["type"]).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start_child_workflow",
+            "start_child_workflow",
+            "record_local_activity"
+        ]
+    );
+}
+
+#[test]
+fn only_a_group_after_the_last_outcome_is_dropped() {
+    let member = json!({"type": "start_child_workflow", "parallel_group_path": []});
+    let outcome = json!({"type": "record_local_activity"});
+    let timer = json!({"type": "start_timer"});
+    let mut commands = vec![member.clone(), outcome, timer, member.clone(), member];
+    crate::local_activity::drop_refused_group(&mut commands);
+    let kinds: Vec<_> = commands.iter().map(|one| &one["type"]).collect();
+    assert_eq!(
+        kinds,
+        [
+            "start_child_workflow",
+            "record_local_activity",
+            "start_timer"
+        ]
+    );
 }

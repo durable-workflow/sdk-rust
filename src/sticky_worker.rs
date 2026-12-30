@@ -817,10 +817,14 @@ mod tests {
         };
         let command = r#"[{"change_id":"pricing","max_supported":1,"min_supported":-1,"type":"record_version_marker","version":1}]"#;
         let fingerprint = format!("{:x}", Sha256::digest(command.as_bytes()));
+        let sent = cooperative_cancellation::identified(json!({
+            "start_sequence":1, "lease_owner":"worker", "workflow_task_attempt":7,
+            "commands":serde_json::from_str::<Value>(command).unwrap(),
+        }));
         let checkpoint = json!({
             "checkpointed":true, "duplicate":false, "reason":null, "task_id":"task-now",
             "workflow_run_id":"run", "workflow_task_attempt":7, "lease_owner":"worker",
-            "checkpoint_id":"rust-version-prefix-1", "start_sequence":1, "next_sequence":2,
+            "checkpoint_id":sent["checkpoint_id"], "start_sequence":1, "next_sequence":2,
             "fingerprint":fingerprint, "created_task_ids":[], "history_refresh_page_token":"cut-two",
         });
         let open = json!({

@@ -137,7 +137,7 @@ fn replay_refuses_a_wait_moved_out_of_its_scope() {
     );
     // The same workflow, with the signal wait outside the recorded scope.
     worker.register_workflow(support::WAIT_SIGNAL, |ctx, _| async move {
-        let scope = ctx.open_cancellation_scope(false).await?;
+        let scope = ctx.cancellation_scope(false, kept).await?;
         ctx.wait_signal("approve").await?;
         Ok(json!({"scope": scope.id()}))
     });
@@ -146,4 +146,11 @@ fn replay_refuses_a_wait_moved_out_of_its_scope() {
         error.contains("cancellation_scope_membership_changed"),
         "{error}"
     );
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }

@@ -19,9 +19,14 @@ pub(super) struct Starting {
     /// How many commands the task had before the step.
     commands_before: usize,
     place: Option<Place>,
-    /// Whether the step belongs to a scope whose cancellation can arrive now.
-    in_cancelled_scope: bool,
-    open_in_cancelled_scopes: Vec<Place>,
+    /// The request to cancel the scope of the step, and whether a shield holds
+    /// it back. The workflow can reach the request after the step (sdk-rust#747).
+    request: Option<(String, bool)>,
+    /// The open steps with such a request.
+    requested: Vec<(Place, String, bool)>,
+    /// Whether the step ended with the cancellation of its scope, which is
+    /// also the run's. The workflow doesn't see that until it awaits the step.
+    pub(super) leaves_scope: bool,
     /// Whether a new step took the cancellation of its scope when it started.
     /// The workflow doesn't see that until it awaits the step.
     delivers: bool,
@@ -34,6 +39,7 @@ pub(super) struct StartedStep {
     place: Place,
     /// Where its commands begin, if this task sends them.
     unsent_from: Option<usize>,
+    shielded: bool,
 }
 
 impl WorkflowContext {
@@ -42,7 +48,8 @@ impl WorkflowContext {
             state.starting.now = true;
             state.starting.commands_before = state.commands.len();
             state.starting.place = None;
-            state.starting.in_cancelled_scope = false;
+            state.starting.request = None;
+            state.starting.leaves_scope = false;
             state.starting.delivers |= !state.scope_delivers();
         }
     }
@@ -52,14 +59,16 @@ impl WorkflowContext {
         state.starting.now = false;
         state.starting.delivers &= state.scope_delivers();
         let place = state.starting.place.take().filter(|_| open)?;
-        if state.starting.in_cancelled_scope {
-            state.starting.open_in_cancelled_scopes.push(place.clone());
+        if let Some((request, shielded)) = state.starting.request.take() {
+            let step = (place.clone(), request, shielded);
+            state.starting.requested.push(step);
         }
         let before = state.starting.commands_before;
         Some(StartedStep {
             state: Arc::downgrade(&self.state),
             place,
             unsent_from: (state.commands.len() > before).then_some(before),
+            shielded: state.cancellation_shield_depth > 0,
         })
     }
 
@@ -76,35 +85,30 @@ impl WorkflowContext {
                 .local_activity_requests
                 .retain(|request| request.command_index < sent);
         }
+        state.drop_commands_after_delivery();
         if !state.local_activity_requests.is_empty() {
             return Ok(());
         }
-        for place in std::mem::take(&mut state.starting.open_in_cancelled_scopes) {
+        let steps = std::mem::take(&mut state.starting.requested);
+        // With the delivery, the Server cancels every step of the scope, also
+        // one in a shield. So a scope with such a step waits for the workflow.
+        let shielded = |id: &str| steps.iter().any(|(_, of, shielded)| *shielded && of == id);
+        for (place, request, _) in &steps {
+            if shielded(request) {
+                continue;
+            }
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
                 break;
             }
-            // Respect the shield active where the workflow waits (sdk-rust#764):
-            // a shield holds delivery back until it ends instead of restoring
-            // the earlier shield depth where the step started.
-            if state.prepare_started_cancellation(
+            // A shield in the scope holds the delivery back until it ends.
+            state.prepare_started_cancellation(
                 &place.scope,
                 place.sequence,
                 place.kind,
                 place.span,
-            )? {
-                // `place` is already recorded in history, so any newly authored
-                // commands in this task come after it and will be re-emitted
-                // after the scope cancellation is delivered (sdk-rust#747).
-                state.commands.clear();
-                if let Some(intent) = state
-                    .scope_delivery
-                    .as_mut()
-                    .and_then(|replay| replay.intent.as_mut())
-                {
-                    intent.command_count = 0;
-                }
-            }
+            )?;
         }
+        state.drop_commands_after_delivery();
         Ok(())
     }
 }
@@ -137,12 +141,20 @@ impl StartedStep {
         )?;
         if let Some(from) = self.unsent_from.filter(|_| delivers) {
             // The Server doesn't know the step yet, so it never starts. Steps
-            // started after it get their commands from the next task.
-            state.commands.truncate(from);
-            state.cancellation_delivery_command_count = from;
+            // started after it get their commands from the next task. But a
+            // local activity after it that ran must not run again: then the
+            // commands up to that one go out, and the next task delivers. So
+            // does a step from a shield, where it starts in a cancelled run too.
+            let kept = if self.shielded {
+                state.commands.len()
+            } else {
+                state.after_local_activities(from)
+            };
+            state.commands.truncate(kept);
+            state.cancellation_delivery_command_count = kept;
             state
                 .local_activity_requests
-                .retain(|request| request.command_index < from);
+                .retain(|request| request.command_index < kept);
         }
         Ok(())
     }
@@ -160,6 +172,151 @@ impl WorkflowState {
         delivery.is_some_and(|replay| replay.intent.is_some())
     }
 
+    /// History can have the step that takes a scope's cancellation. Then what
+    /// this task has written comes after the delivery, and the workflow writes
+    /// it again after it (sdk-rust#747). Only a local activity that ran must not
+    /// run again, so the commands up to it go out before the delivery.
+    fn drop_commands_after_delivery(&mut self) {
+        let replay = self.scope_delivery.as_ref();
+        let Some(intent) = replay.and_then(|replay| replay.intent.as_ref()) else {
+            return;
+        };
+        let at = Some(intent.boundary.sequence);
+        let mut events = self.history_events.iter();
+        if !events.any(|event| event.payload["sequence"].as_u64() == at) {
+            return;
+        }
+        let kept = self.after_local_activities(0);
+        self.commands.truncate(kept);
+        self.local_activity_requests
+            .retain(|request| request.command_index < kept);
+        let next = self.next_sequence();
+        let replay = self.scope_delivery.as_mut();
+        if let Some(intent) = replay.and_then(|replay| replay.intent.as_mut()) {
+            intent.command_count = kept;
+            intent.commands_end = next;
+        }
+    }
+
+    /// Whether a cancellation was delivered at the recorded step at `index`,
+    /// which the workflow starts in a shield. It arrives where the workflow
+    /// awaits the step after the shield.
+    pub(super) fn delivered_after_the_shield(&self, index: usize) -> bool {
+        let Some(command) = self.recorded_commands.get(index) else {
+            return false;
+        };
+        if !self.starting.now {
+            return false;
+        }
+        if let Some(context) = self.scope_delivery_at(command.sequence()) {
+            return self.shield_holds(context);
+        }
+        self.cancellation_shield_depth > 0
+            && matches!(
+                command,
+                RecordedCommand::CancellationBoundary { .. }
+                    | RecordedCommand::CancellationGroup { .. }
+            )
+    }
+
+    /// The cancellation, if history has its delivery at this step of `scope`,
+    /// which the workflow started in a shield and awaits now.
+    pub(super) fn delivered_to_started(
+        &mut self,
+        scope: &str,
+        sequence: u64,
+        kind: CancellationCallKind,
+    ) -> Option<Error> {
+        if let Some(context) = self.scope_delivery_at(sequence) {
+            let own = self.request_of_the_workflow(context.scope_id());
+            if self.shield_holds(context) && own.is_none()
+                || !self.scope_request_authored(context.request_id())
+            {
+                return None;
+            }
+            self.scope_delivery.as_mut()?.active_scope = scope.to_owned();
+            return self
+                .consume_scope_delivery(sequence, kind)
+                .unwrap_or_else(Some);
+        }
+        let delivery = self.cancellation_history.delivery.as_ref()?;
+        let passed = self.recorded_commands[..self.command_cursor]
+            .iter()
+            .any(|command| command.sequence() == sequence);
+        if self.cancellation_consumed
+            || self.cancellation_shield_depth > 0
+            || !passed
+            || (delivery.sequence, delivery.call_kind) != (sequence, kind)
+        {
+            return None;
+        }
+        self.cancellation_consumed = true;
+        self.cancel_requested = true;
+        Some(self.cancellation_error())
+    }
+
+    /// Where in history the workflow cancelled `scope` itself, if it has left it.
+    fn request_of_the_workflow(&self, scope: &str) -> Option<usize> {
+        let mut events = self.history_events.iter();
+        let asked = events.position(|event| {
+            event.event_type == "ScopeCancellationRequested" && event.payload["scope_id"] == scope
+        });
+        asked.filter(|_| self.has_left(scope))
+    }
+
+    /// The cancellation that arrives where the workflow waits for a step of
+    /// `scope`, which it started before. A shield around the wait holds it back.
+    /// But if the workflow has left a scope and cancels it, that reaches its
+    /// steps in a shield, too. The run can have been cancelled before: then the
+    /// request counts from the workflow's own on.
+    pub(super) fn request_at_started(
+        &self,
+        scope: &str,
+    ) -> Result<Option<cancellation_scope_history::ScopeRequest>> {
+        let Some(replay) = &self.scope_delivery else {
+            return Ok(None);
+        };
+        let pending = replay
+            .canonical
+            .pending_request_for_scope(scope, &replay.tree)?;
+        if pending.is_none_or(|request| !self.shield_holds(&request.context)) {
+            return Ok(pending.cloned());
+        }
+        let mut found = None;
+        let mut scope = scope;
+        while let Some(opening) = replay
+            .tree
+            .openings
+            .values()
+            .find(|opening| opening.scope_id == scope)
+        {
+            let request = replay.canonical.pending_requests.get(scope);
+            if let (Some(asked), Some(request)) = (self.request_of_the_workflow(scope), request) {
+                let mut request = request.clone();
+                request.history_index = asked;
+                found = Some(request);
+            }
+            if opening.shield_parent {
+                break;
+            }
+            scope = &opening.parent_scope_id;
+        }
+        Ok(found)
+    }
+
+    /// Where the commands after the last local activity that ran begin, but not
+    /// before `from`.
+    fn after_local_activities(&self, from: usize) -> usize {
+        let waits = |index| {
+            let mut requests = self.local_activity_requests.iter();
+            requests.any(|request| request.command_index == index)
+        };
+        let ran = (from..self.commands.len()).rfind(|&index| {
+            self.commands[index]["type"] == "record_local_activity" && !waits(index)
+        });
+        ran.map_or(from, |index| index + 1)
+    }
+
     /// How many commands go out if a step took a cancellation when it started.
     /// The workflow went on, and writes the others again in the next task.
     pub(super) fn sent_before_a_start(&self) -> Option<usize> {
@@ -167,11 +324,11 @@ impl WorkflowState {
         self.starting.delivers.then_some(intent.command_count)
     }
 
-    fn note_started(&mut self, place: Place, in_cancelled_scope: bool) {
+    fn note_started(&mut self, place: Place, request: Option<(String, bool)>) {
         // A group comes before its members.
         if self.starting.place.is_none() {
             self.starting.place = Some(place);
-            self.starting.in_cancelled_scope = in_cancelled_scope;
+            self.starting.request = request;
         }
     }
 
@@ -187,7 +344,7 @@ impl WorkflowState {
             kind: delivery.call_kind,
             span: delivery.sequence_span,
         };
-        self.note_started(place, false);
+        self.note_started(place, None);
         true
     }
 
@@ -218,10 +375,8 @@ impl WorkflowState {
             kind,
             span,
         };
-        // Keep the open unshielded step even when `scope.cancel()` is authored
-        // later in the same replay pass (sdk-rust#747); `prepare_started_cancellation`
-        // verifies `scope_request_authored` once replay suspends.
-        self.note_started(place, !shielded);
+        let id = request.context.request_id().to_owned();
+        self.note_started(place, Some((id, shielded)));
         !prepared
     }
 

@@ -56,7 +56,7 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         let shielded = kind.starts_with("shielded");
         let scope = match shielded || kind.contains("scope") {
             true => ctx
-                .open_cancellation_scope(shielded)
+                .cancellation_scope(shielded, kept)
                 .await?
                 .context()
                 .clone(),
@@ -144,9 +144,9 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
             };
             let won = ctx.select(members).await?;
             ctx.sleep(Duration::from_secs(6)).await?;
-            won.remaining()[0].cancel().await?;
+            let refused = won.remaining()[0].cancel().await.is_err();
             ctx.activity("echo", json!(["after"])).await?;
-            Ok(json!(won.index))
+            Ok(json!([won.index, refused]))
         }
     });
     (worker, differences)
@@ -368,7 +368,9 @@ async fn cancelling_a_loser_that_has_ended_sends_nothing() {
             .unwrap();
     }
     for case in cases {
-        assert_eq!(result(&client, &id(case)).await, json!(0), "{case}");
+        // A child can't be cancelled like that, also when it has ended.
+        let expected = json!([0, case == "child"]);
+        assert_eq!(result(&client, &id(case)).await, expected, "{case}");
         let export = replay(&client, &queue, &id(case)).await;
         let events = export["history_events"].as_array().unwrap();
         assert!(
@@ -530,4 +532,11 @@ async fn replay(client: &Client, queue: &str, id: &str) -> Value {
     let differences = differences.lock().unwrap().clone();
     assert!(differences.is_empty(), "{id}: {differences:#?}");
     export
+}
+
+/// Opens a scope and keeps its handle for later code.
+async fn kept(
+    ctx: durable_workflow::WorkflowContext,
+) -> durable_workflow::Result<durable_workflow::CancellationScope> {
+    Ok(ctx.current_cancellation_scope().unwrap())
 }
