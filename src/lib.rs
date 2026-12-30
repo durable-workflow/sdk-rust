@@ -92,6 +92,7 @@ mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
 pub mod tracked_history;
+mod unencodable;
 mod update_outcome;
 mod update_replay;
 mod update_scope;
@@ -699,6 +700,10 @@ pub enum Error {
         workflow_type: String,
         signal_name: String,
     },
+    /// No payload can hold a value that workflow code gave to a step. The
+    /// workflow task fails, and the run goes on with corrected code.
+    #[error("a value of the workflow can't be encoded: {0}")]
+    UnencodableValue(String),
     #[error("{primary}; worker deregistration also failed: {deregistration}")]
     WorkerShutdown {
         primary: Box<Error>,
@@ -5751,6 +5756,9 @@ impl Client {
         max_pending_items: Option<u64>,
     ) -> Result<WorkflowStreamAppendResult> {
         self.refuse_unsupported_protected_boundary()?;
+        if let Some(error) = unencodable::stream_item(items) {
+            return Err(error);
+        }
         if items.is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_items_empty: append requires at least one item".to_string(),
@@ -9331,14 +9339,26 @@ pub struct WorkflowStreamAppendItem {
     pub item_type: Option<String>,
     pub content_type: Option<String>,
     pub idempotency_key: Option<String>,
+    /// Why [`new`](Self::new) couldn't encode the payload. The append fails with it.
+    pub encode_error: Option<String>,
 }
 
 impl WorkflowStreamAppendItem {
     /// Encode an inline payload with the SDK's fixed Avro Value envelope.
+    ///
+    /// This always returns an item. If its payload can't be encoded, the append
+    /// fails: [`Client::append_workflow_stream`] returns the error, and
+    /// [`WorkflowContext::append_workflow_stream`] fails the workflow task.
     pub fn new<T: Serialize>(payload: T) -> Result<Self> {
-        let value = AvroValue::from_serialize(&payload)?;
+        let envelope = AvroValue::from_serialize(&payload)
+            .and_then(|value| encode_typed_envelope(&value, DEFAULT_CODEC));
+        let (payload_envelope, encode_error) = match envelope {
+            Ok(envelope) => (Some(envelope), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Ok(Self {
-            payload_envelope: Some(encode_typed_envelope(&value, DEFAULT_CODEC)?),
+            payload_envelope,
+            encode_error,
             ..Self::default()
         })
     }
@@ -10661,15 +10681,17 @@ impl Worker {
         ) {
             return;
         }
+        let handler_name = workflow_type.clone();
         let handler = Arc::new(handler);
         self.workflows.insert(
             workflow_type,
             RegisteredWorkflow {
                 execute: Arc::new(move |ctx, input| {
                     let handler = Arc::clone(&handler);
+                    let handler_name = handler_name.clone();
                     Ok(Box::pin(async move {
                         let result = handler(ctx, input.into_json()?).await?;
-                        AvroValue::from_serialize(&result)
+                        encode_handler_result(&result, HandlerKind::Workflow, &handler_name)
                     }))
                 }),
                 replay: None,
@@ -10793,12 +10815,15 @@ impl Worker {
 
         let execute_factory = Arc::clone(&state_factory);
         let execute_handler = Arc::clone(&handler);
+        let handler_name = workflow_type.clone();
+        let execute_name = handler_name.clone();
         let execute = Arc::new(move |ctx: WorkflowContext, input: AvroValue| {
             let state = WorkflowInstance::new(execute_factory());
             let handler = Arc::clone(&execute_handler);
+            let handler_name = execute_name.clone();
             Ok(Box::pin(async move {
                 let result = handler(ctx, input.into_json()?, state).await?;
-                AvroValue::from_serialize(&result)
+                encode_handler_result(&result, HandlerKind::Workflow, &handler_name)
             }) as WorkflowFuture)
         });
 
@@ -10808,9 +10833,10 @@ impl Worker {
             let snapshot: WorkflowStateSnapshot =
                 Arc::new(move || Ok(Arc::new(snapshot_state.snapshot()?) as ErasedWorkflowState));
             let replay_handler = Arc::clone(&handler);
+            let handler_name = handler_name.clone();
             let future = async move {
                 let result = replay_handler(ctx, input.into_json()?, state).await?;
-                AvroValue::from_serialize(&result)
+                encode_handler_result(&result, HandlerKind::Workflow, &handler_name)
             };
             Ok(ReplayedWorkflowInvocation {
                 future: Box::pin(future),
@@ -12371,8 +12397,9 @@ impl Worker {
             }
             Err(error) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
-                if let Some(failure) =
-                    payload_replay_task_failure(&error, self.client.protection_enabled())
+                let protection = self.client.protection_enabled();
+                if let Some(failure) = payload_replay_task_failure(&error, protection)
+                    .or_else(|| unencodable::task_failure(&error, protection))
                 {
                     self.client
                         .fail_workflow_task_with_failure(task_id, lease_owner, attempt, failure)
@@ -15101,7 +15128,7 @@ impl WorkflowContext {
     ) -> Result<Value> {
         options.validate()?;
         Err(Error::ContinueAsNew(ContinueAsNewRequest {
-            arguments: normalize_avro_arguments(AvroValue::from_serialize(&args)?),
+            arguments: normalize_avro_arguments(self.encodable(AvroValue::from_serialize(&args))?),
             options,
             target_build,
         }))
@@ -15187,7 +15214,7 @@ impl WorkflowContext {
         source: Option<&'static Location<'static>>,
     ) -> ActivityCall {
         let activity_type = activity_type.into();
-        let args = encode_caller_arguments(&args, "activity", &activity_type);
+        let args = self.encodable(encode_caller_arguments(&args, "activity", &activity_type));
         ActivityCall {
             source,
             ctx: self.clone(),
@@ -15262,7 +15289,7 @@ impl WorkflowContext {
         O: DeserializeOwned,
     {
         let activity_type = activity_type.into();
-        let encoded = encode_caller_arguments(&args, "activity", &activity_type);
+        let encoded = self.encodable(encode_caller_arguments(&args, "activity", &activity_type));
         let mut call = ActivityCall {
             source: None,
             ctx: self.clone(),
@@ -15820,7 +15847,7 @@ impl WorkflowContext {
         }
 
         let value = callback();
-        let avro_value = AvroValue::from_serialize(&value)?;
+        let avro_value = self.encodable(AvroValue::from_serialize(&value))?;
         let mut state = self
             .state
             .lock()
@@ -15881,6 +15908,10 @@ impl WorkflowContext {
         items: &[WorkflowStreamAppendItem],
         max_pending_items: Option<u64>,
     ) -> Result<()> {
+        if let Some(error) = unencodable::stream_item(items) {
+            self.refuse_value(&error);
+            return Err(error);
+        }
         if items.is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_items_empty: append requires at least one item".to_string(),
@@ -16321,7 +16352,8 @@ impl WorkflowContext {
     /// Avro `null` deletes a key. The SDK encodes the complete patch in the
     /// public Avro payload envelope consumed by Server and Cloud runtimes.
     pub fn upsert_memo<T: Serialize>(&self, entries: T) -> Result<()> {
-        let entries = canonical_memo_entries(AvroValue::from_serialize(&entries)?, true)?;
+        let entries =
+            canonical_memo_entries(self.encodable(AvroValue::from_serialize(&entries))?, true)?;
         let mut state = self
             .state
             .lock()
@@ -16390,7 +16422,11 @@ impl WorkflowContext {
         args: T,
     ) -> ChildWorkflowCall {
         let workflow_type = workflow_type.into();
-        let args = encode_caller_arguments(&args, "child workflow", &workflow_type);
+        let args = self.encodable(encode_caller_arguments(
+            &args,
+            "child workflow",
+            &workflow_type,
+        ));
         ChildWorkflowCall {
             ctx: self.clone(),
             workflow_type,
@@ -18481,6 +18517,7 @@ impl ParallelCall {
             session.to_wire()?;
         }
         let operations = self.operations.take().unwrap_or_default();
+        self.ctx.encodable_members(&operations);
         validate_parallel_operations(&operations, &mut Vec::new(), true)?;
         self.shape = Some(parallel_shape(&operations));
         if operations.is_empty() {
@@ -19299,6 +19336,8 @@ impl SelectCall {
                 None => state.next_sequence().ok_or(Error::TimerDurationOverflow)?,
             }
         };
+        self.ctx
+            .encodable_members(operations.iter().map(|(_, operation)| operation));
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
         if let Some(index) = self.recorded_member(&descriptors, &members)? {
             self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
@@ -20474,7 +20513,9 @@ impl Saga {
             ));
         }
         options.validate().map_err(Error::InvalidActivityOptions)?;
-        let arguments = encode_caller_arguments(&args, "activity", &activity_type)?;
+        let arguments =
+            self.ctx
+                .encodable(encode_caller_arguments(&args, "activity", &activity_type))?;
         let registration_order = self.compensations.len() + 1;
         self.compensations.push(SagaCompensation {
             activity_type,
@@ -20842,7 +20883,7 @@ impl ActivityCall {
         if !self.scheduled {
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
             let arguments = normalize_avro_arguments(args);
             let envelope = match encode_typed_envelope(&arguments, &state.payload_codec) {
@@ -21833,7 +21874,7 @@ impl ChildWorkflowCall {
         if !self.scheduled {
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
             let arguments = match encode_typed_envelope(
                 &normalize_avro_arguments(args),
@@ -24481,6 +24522,12 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
             | Error::UndeclaredSignal { .. }
+            | Error::UnencodableValue(_)
+            | Error::HandlerType {
+                handler_kind: HandlerKind::Workflow,
+                value_kind: HandlerValueKind::Result,
+                ..
+            }
     )
 }
 
@@ -24970,6 +25017,7 @@ mod tests {
     mod typed_signal_readers;
     mod unanswered_control_request;
     mod undeclared_signal;
+    mod unencodable_values;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;

@@ -395,7 +395,11 @@ impl WorkflowContext {
         args: T,
     ) -> ExternalSignalCall {
         let signal_name = signal_name.into();
-        let args = crate::encode_caller_arguments(&args, "signal", &signal_name);
+        let args = self.encodable(crate::encode_caller_arguments(
+            &args,
+            "signal",
+            &signal_name,
+        ));
         ExternalSignalCall {
             ctx: self.clone(),
             workflow_id: workflow_id.into(),
@@ -453,15 +457,15 @@ impl Future for ExternalSignalCall {
         if self.matched_pending || self.submitted {
             return Poll::Pending;
         }
-        let args = match self.args.take() {
-            Some(Ok(args)) => normalize_avro_arguments(args),
-            Some(Err(error)) => return Poll::Ready(Err(error)),
-            None => AvroValue::Array(Vec::new()),
-        };
         let ctx = self.ctx.clone();
         let mut state = match ctx.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
+        };
+        let args = match self.args.take() {
+            Some(Ok(args)) => normalize_avro_arguments(args),
+            Some(Err(error)) => return state.end_step(error),
+            None => AvroValue::Array(Vec::new()),
         };
 
         if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {

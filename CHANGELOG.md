@@ -4,6 +4,13 @@
 
 ### Fixed
 
+- **A value that can't be encoded no longer ends a run, and no step runs twice because of it**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). If the arguments of a step, a side effect's
+  value or the workflow's own result couldn't be encoded, the run failed for good. A workflow that handled the error went
+  on without the step, and the next activity could run again. That is a mistake in the code, so now the workflow task fails
+  with the reason `payload_encode_failed`, whatever the workflow does with the error, and the run goes on with corrected
+  code. A replay of the history returns the new `Error::UnencodableValue`.
+  `WorkflowStreamAppendItem::new` keeps such an error in the new field `encode_error`, and the append fails with it.
 - **A local activity doesn't run again when its workflow task fails**
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
