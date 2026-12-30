@@ -737,6 +737,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.session-activity-unrecorded-routing"
             | "corpus.replay-aware-logging"
             | "corpus.parallel-propagate"
+            | "corpus.messages-around-a-failed-task"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
@@ -950,6 +951,20 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     Err(error) => Err(error),
                     Ok(_) => Ok(json!({"unexpected": "parallel group did not fail"})),
                 }
+            });
+        }
+        "corpus.messages-around-a-failed-task" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let inbox = ctx.message_stream("inbox")?;
+                ctx.sleep(Duration::from_secs(3)).await?;
+                let first = inbox.receive_one().await?;
+                ctx.local_activity("tests.charge", json!([])).await?;
+                let second = inbox.receive_one().await?;
+                let texts = [first, second].map(|message| match &message.arguments[..] {
+                    [AvroValue::String(text)] => text.clone(),
+                    other => format!("{other:?}"),
+                });
+                Ok(json!(texts))
             });
         }
         "corpus.parallel-propagate" => {
