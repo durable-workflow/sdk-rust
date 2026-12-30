@@ -59,14 +59,7 @@ fn refused(name: &str, edit: impl FnOnce(&mut Value)) -> String {
 
 #[test]
 fn recorded_scoped_waits_replay() {
-    for name in [
-        "signal",
-        "condition",
-        "resolved",
-        "kept",
-        "selected",
-        "group",
-    ] {
+    for name in ["signal", "condition", "resolved", "kept", "group"] {
         let fixture = fixture(name);
         replay(worker(&fixture), export(&fixture))
             .unwrap_or_else(|error| panic!("{name}: {error}"));

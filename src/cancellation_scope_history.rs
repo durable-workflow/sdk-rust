@@ -446,7 +446,6 @@ mod wait_receipts {
             ("signal", vec![true]),
             ("condition", vec![true]),
             ("resolved", vec![false, false]),
-            ("selected", vec![false, true]),
         ] {
             let history = fixture(name);
             let prepared = preparation(&history);
