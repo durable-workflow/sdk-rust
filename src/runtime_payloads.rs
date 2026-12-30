@@ -44,6 +44,16 @@ fn native_integrity_refusal(status: reqwest::StatusCode, body: &str) -> bool {
         })
 }
 
+/// Whether the stored object is missing or damaged. Another attempt won't help.
+fn lost(error: &Error) -> bool {
+    match error {
+        Error::RecordedExternalPayloadFault { .. } => true,
+        Error::Codec(message) => message == INTEGRITY_MISMATCH,
+        Error::Http { status, .. } => matches!(status.as_u16(), 404 | 410 | 422),
+        _ => false,
+    }
+}
+
 impl Reference {
     pub(super) fn parse(envelope: &Value) -> Result<Option<Self>> {
         let Some(raw) = envelope.get("external_payload") else {
@@ -103,11 +113,17 @@ impl Client {
         let mut remaining = self.max_external_payload_bytes;
         let workflow_history =
             self.worker_storage_admission.is_some() && path.starts_with("/worker/workflow-tasks/");
+        let worker = !matches!(protocol, RequestProtocol::ControlPlane);
         for path in envelope_paths(path, protocol) {
             let mut envelopes = Vec::new();
             let within_history = workflow_history && path.contains(&"history_events");
-            at(response, &path, within_history, None, &mut envelopes);
-            for (envelope, sequence) in envelopes {
+            let slot = Slot {
+                within_history,
+                sequence: None,
+                signal: worker && path.contains(&"signals"),
+            };
+            at(response, &path, slot, &mut envelopes);
+            for (envelope, slot) in envelopes {
                 let Some(reference) = Reference::parse(envelope)? else {
                     continue;
                 };
@@ -120,9 +136,14 @@ impl Client {
                 let blob = if let Some(blob) = fetched.get(&reference) {
                     blob.clone()
                 } else {
-                    let blob = self
-                        .fetch_runtime_payload(&reference, protocol, sequence)
-                        .await?;
+                    let blob = match self
+                        .fetch_runtime_payload(&reference, protocol, slot.sequence)
+                        .await
+                    {
+                        // It stops only a workflow that reads the signal.
+                        Err(error) if worker && slot.signal && lost(&error) => continue,
+                        blob => blob?,
+                    };
                     // A claim can reuse verified immutable bytes during canonical
                     // refresh. Retention stays bounded; response limits still count hits.
                     if fetched.values().map(String::len).sum::<usize>()
@@ -331,34 +352,46 @@ fn export_paths(prefix: &[&'static str], paths: &mut Vec<Vec<&'static str>>) {
     }
 }
 
+#[derive(Clone, Copy)]
+struct Slot {
+    within_history: bool,
+    /// The place in the history.
+    sequence: Option<u64>,
+    /// Whether it has the arguments of a signal.
+    signal: bool,
+}
+
 fn at<'a>(
     value: &'a mut Value,
     path: &[&str],
-    within_history: bool,
-    sequence: Option<u64>,
-    output: &mut Vec<(&'a mut Value, Option<u64>)>,
+    slot: Slot,
+    output: &mut Vec<(&'a mut Value, Slot)>,
 ) {
     let Some((key, rest)) = path.split_first() else {
-        output.push((value, sequence));
+        output.push((value, slot));
         return;
     };
     if *key == "*" {
         if let Some(items) = value.as_array_mut() {
             for item in items {
                 if applies_to_history_slot(item, rest) {
-                    let sequence = if within_history && rest.first() == Some(&"payload") {
-                        item["sequence"]
-                            .as_u64()
-                            .filter(|sequence| (1..=i64::MAX as u64).contains(sequence))
-                    } else {
-                        sequence
-                    };
-                    at(item, rest, within_history, sequence, output);
+                    let mut slot = slot;
+                    if rest.first() == Some(&"payload") {
+                        let kind = item.get("event_type").or_else(|| item.get("type"));
+                        let kind = kind.and_then(Value::as_str).unwrap_or_default();
+                        slot.signal = unfit_signals::is_signal(kind, &item["payload"]);
+                        if slot.within_history {
+                            slot.sequence = item["sequence"]
+                                .as_u64()
+                                .filter(|sequence| (1..=i64::MAX as u64).contains(sequence));
+                        }
+                    }
+                    at(item, rest, slot, output);
                 }
             }
         }
     } else if let Some(value) = value.get_mut(*key) {
-        at(value, rest, within_history, sequence, output);
+        at(value, rest, slot, output);
     }
 }
 

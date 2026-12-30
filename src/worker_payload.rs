@@ -1,8 +1,9 @@
 //! Claim-scoped protected payload handling before application dispatch.
 
 use crate::{
-    decode_wire_avro_value, encode_typed_envelope, validate_payload_codec, ActivityTask, AvroValue,
-    Boundary, Client, HistoryEvent, QueryTask, Result, Worker, WorkflowTask, DEFAULT_CODEC,
+    decode_wire_avro_value, encode_typed_envelope, unfit_signals, validate_payload_codec,
+    ActivityTask, AvroValue, Boundary, Client, HistoryEvent, QueryTask, Result, Worker,
+    WorkflowTask, DEFAULT_CODEC,
 };
 use serde_json::Value;
 
@@ -18,7 +19,6 @@ use base64::Engine as _;
 
 pub(super) const PROTECTED_QUERY_TASKS: &str = "protected_query_tasks_v1";
 pub(super) const PROTECTED_UPDATE_TASKS: &str = "protected_update_tasks_v1";
-pub(super) const PROTECTED_SIGNAL_VALIDATION: &str = "protected_signal_validation_v1";
 
 impl Worker {
     pub(super) fn check_protected_worker_configuration(&self) -> Result<()> {
@@ -34,46 +34,6 @@ impl Worker {
     pub(super) fn worker_needs_update_validation(&self) -> bool {
         self.has_update_validators()
             || (self.client.protection_enabled() && !self.updates.is_empty())
-            || self.worker_uses_protected_signals()
-    }
-
-    pub(super) fn worker_uses_protected_signals(&self) -> bool {
-        self.client.protection_enabled() && self.signals.values().any(|names| !names.is_empty())
-    }
-
-    pub(super) fn check_protected_signal_offer(&self, _task: &Value) -> Result<()> {
-        #[cfg(feature = "payload-protection")]
-        {
-            let name = _task["signal_name"].as_str().unwrap_or_default();
-            let workflow_type = _task["workflow_type"].as_str().unwrap_or_default();
-            let offer = &_task["protected_signal"];
-            if !self.client.protection_enabled()
-                || _task["namespace"].as_str() != Some(self.client.namespace.as_str())
-                || _task["lease_owner"].as_str() != Some(self.worker_id.as_str())
-                || _task["payload_codec"] != DEFAULT_CODEC
-                || _task.get("protected_update").is_some()
-                || _task.get("update_arguments").is_some()
-                || !offer["contract"].is_object()
-                || !self
-                    .signals
-                    .get(workflow_type)
-                    .is_some_and(|names| names.iter().any(|declared| declared == name))
-            {
-                return Err(ProtectionError::AuthenticationFailed.into());
-            }
-            self.client.check_protected_command(
-                _task.get("signal_arguments"),
-                offer,
-                name,
-                Boundary::SignalInput,
-            )
-        }
-        #[cfg(not(feature = "payload-protection"))]
-        {
-            Err(crate::Error::UpdateValidationUnavailable(
-                "protected signal validation requires payload protection".into(),
-            ))
-        }
     }
 
     pub(super) fn check_protected_query_offer(&self, _task: &Value) -> Result<()> {
@@ -156,6 +116,9 @@ impl Client {
             if disposition == Some(SettledArguments::DecodeRefused) {
                 continue;
             }
+            if unfit_signals::is_signal(&event.event_type, &event.payload) {
+                continue;
+            }
             if let Err(error) = project_history_event(self, event) {
                 if disposition == Some(SettledArguments::ProtectedFailure) {
                     // Older Native releases erase the specific protected failure code.
@@ -194,7 +157,11 @@ impl Client {
         self.project_required_input(&mut task.workflow_arguments, Boundary::WorkflowInput)?;
         self.project_required_input(&mut task.query_arguments, boundary)?;
         for event in &mut task.history_events {
-            project_history_event(self, event)?;
+            if unfit_signals::is_signal(&event.event_type, &event.payload) {
+                self.open_signal(&event.event_type, &mut event.payload, &task.payload_codec);
+            } else {
+                project_history_event(self, event)?;
+            }
         }
         if let Some(export) = task.history_export.as_mut() {
             for event in items(export, "history_events") {
@@ -205,11 +172,18 @@ impl Client {
                     .unwrap_or_default()
                     .to_owned();
                 if let Some(payload) = event.get_mut("payload") {
-                    project_history_payload(self, &event_type, payload)?;
+                    if unfit_signals::is_signal(&event_type, payload) {
+                        self.open_signal(&event_type, payload, DEFAULT_CODEC);
+                    } else {
+                        project_history_payload(self, &event_type, payload)?;
+                    }
                 }
             }
             for signal in items(export, "signals") {
-                project_optional(self, signal.get_mut("arguments"), Boundary::SignalInput)?;
+                let arguments = signal.get_mut("arguments");
+                if let Some(arguments) = arguments.filter(|value| !value.is_null()) {
+                    self.open_signal_value(arguments, DEFAULT_CODEC);
+                }
             }
             for activity in items(export, "activities") {
                 project_optional(self, activity.get_mut("arguments"), Boundary::ActivityInput)?;
@@ -445,7 +419,11 @@ fn project_optional(client: &Client, value: Option<&mut Value>, boundary: Bounda
     Ok(())
 }
 
-fn project_payload(client: &Client, value: &mut Value, boundary: Boundary) -> Result<()> {
+pub(super) fn project_payload(
+    client: &Client,
+    value: &mut Value,
+    boundary: Boundary,
+) -> Result<()> {
     // A few history slots use the bare Avro blob. They have the same
     // authoritative namespace and boundary as the object form.
     let envelope = match value.as_str() {
@@ -478,7 +456,7 @@ fn has_heartbeat_details(details: &Value) -> bool {
 }
 
 #[cfg(feature = "payload-protection")]
-fn is_protected_value(value: &Value) -> bool {
+pub(super) fn is_protected_value(value: &Value) -> bool {
     value
         .get("blob")
         .and_then(Value::as_str)

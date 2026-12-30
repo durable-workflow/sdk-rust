@@ -91,7 +91,7 @@ pub(super) fn visible_arguments(
     }
     match decode_update_event_arguments(event, codec) {
         Ok(values) => Ok(Some(SignalArguments {
-            values,
+            values: Some(values),
             history_sequence: recorded_history_sequence(event),
         })),
         Err(_) if disposition == Some(SettledArguments::Unanswered) => Ok(None),
@@ -189,7 +189,7 @@ pub(super) fn context(
         history_events: Arc::new(before.to_vec()),
         signal_events: Arc::new(signal_events),
         update_scopes: None,
-        scope_read_failure: Arc::default(),
+        read_failure: Arc::default(),
     })
 }
 

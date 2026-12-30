@@ -757,6 +757,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.shielded-step-in-cancelled-scope"
             | "corpus.scope-cancel-started-step-outside-scope"
             | "corpus.condition-immediate"
+            | "corpus.unfit-signals"
     ) {
         return Err(format!(
             "replay fixture {fixture_id} has no registered Rust workflow {workflow_type:?}"
@@ -1431,6 +1432,28 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     SearchAttributeUpdate::new().string("customer_tier", "gold")?,
                 )?;
                 Ok(json!("unreachable"))
+            });
+        }
+        "corpus.unfit-signals" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                type Amount = (std::collections::BTreeMap<String, i64>,);
+                let read = |at: WorkflowContext| async move {
+                    let reads = at.clone();
+                    let options = ConditionWaitOptions::new(
+                        "in a scope",
+                        "dwpy2:sha256:4b7956778926751ea9f6c7548b663994cf189d4e907120fde5a2cd25ede9b0d8",
+                    );
+                    at.wait_condition(options, move || {
+                        Ok(!reads.signals_as::<Amount>("go")?.is_empty())
+                    })
+                    .await?;
+                    at.signals_as::<Amount>("go")
+                };
+                let amounts = ctx.cancellation_scope(false, read).await?;
+                Ok(json!(amounts
+                    .iter()
+                    .map(|amount| amount.0["n"])
+                    .collect::<Vec<_>>()))
             });
         }
         "corpus.condition-immediate" => {

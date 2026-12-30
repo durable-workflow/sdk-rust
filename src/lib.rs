@@ -92,6 +92,7 @@ mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
 pub mod tracked_history;
+mod unfit_signals;
 mod update_outcome;
 mod update_replay;
 mod update_scope;
@@ -200,6 +201,7 @@ pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 pub use stop_signal::stop_signal;
 use thiserror::Error;
 pub use transport_error::TransportError;
+pub use unfit_signals::UnfitSignal;
 pub use update_outcome::{UpdateExecutionFailed, UpdatePending, UpdateWaitStage};
 pub use uuid::Uuid;
 pub use worker_session::{WorkerSession, WorkerSessionOptions};
@@ -526,6 +528,10 @@ pub enum Error {
         /// A decoded Avro kind the declared Rust type could not accept.
         value_kind_mismatch: bool,
     },
+    /// A new signal's arguments don't fit. The Server withdraws the signal, and
+    /// the run goes on as if it hadn't come.
+    #[error(transparent)]
+    UnfitSignal(Box<UnfitSignal>),
     /// A recorded child-workflow result did not bind to the declared Rust type.
     #[non_exhaustive]
     #[error("the worker could not decode the recorded child-workflow result")]
@@ -9983,6 +9989,8 @@ pub struct QuerySignal {
     pub arguments: Vec<Value>,
     avro_arguments: Vec<AvroValue>,
     pub workflow_sequence: Option<u64>,
+    /// The place of a signal in the history that this worker can't read.
+    unreadable: Option<u64>,
 }
 
 impl QuerySignal {
@@ -10010,9 +10018,9 @@ pub struct QueryContext {
     replay_time: Option<wire_time::Timestamp>,
     /// An update handler's scope requests; `None` for a query.
     update_scopes: Option<update_scope::UpdateScopeRequests>,
-    /// The first scope history `cancellation_scope_id` could not read. The
+    /// The first signal or scope history that the handler could not read. The
     /// worker fails the handler's task with it (sdk-rust#595).
-    scope_read_failure: update_scope::ScopeReadFailure,
+    read_failure: update_scope::ReadFailure,
 }
 
 impl QueryContext {
@@ -10032,24 +10040,41 @@ impl QueryContext {
     }
 
     /// All decoded signals in committed workflow order.
+    ///
+    /// If this worker can't read one of them, the handler's answer is an error.
     pub fn signal_events(&self) -> &[QuerySignal] {
+        self.note_signal_reads(self.signal_events.iter());
         self.signal_events.as_slice()
     }
 
     /// Decoded argument lists for each committed signal with `signal_name`.
     pub fn signals(&self, signal_name: &str) -> Vec<Vec<Value>> {
-        self.signal_events
-            .iter()
-            .filter(|signal| signal.name == signal_name)
+        self.signals_named(signal_name)
             .map(|signal| signal.arguments.clone())
             .collect()
     }
 
+    fn signals_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a QuerySignal> {
+        let named = move || self.signal_events.iter().filter(move |it| it.name == name);
+        self.note_signal_reads(named());
+        named()
+    }
+
+    fn note_signal_reads<'a>(&self, mut signals: impl Iterator<Item = &'a QuerySignal>) {
+        let Some(sequence) = signals.find_map(|signal| signal.unreadable) else {
+            return;
+        };
+        if let Ok(mut failure) = self.read_failure.lock() {
+            failure.get_or_insert(Error::SignalReplayFault {
+                sequence: Some(sequence),
+                value_kind_mismatch: false,
+            });
+        }
+    }
+
     /// Lossless fixed Avro Value arguments for committed signals with `signal_name`.
     pub fn signals_avro_value(&self, signal_name: &str) -> Vec<Vec<AvroValue>> {
-        self.signal_events
-            .iter()
-            .filter(|signal| signal.name == signal_name)
+        self.signals_named(signal_name)
             .map(|signal| signal.avro_arguments.clone())
             .collect()
     }
@@ -11549,8 +11574,6 @@ impl Worker {
                         .then(|| worker_payload::PROTECTED_QUERY_TASKS.to_string()),
                     (self.client.protection_enabled() && !self.updates.is_empty())
                         .then(|| worker_payload::PROTECTED_UPDATE_TASKS.to_string()),
-                    self.worker_uses_protected_signals()
-                        .then(|| worker_payload::PROTECTED_SIGNAL_VALIDATION.to_string()),
                     (!self.workflows.is_empty()).then(|| parallel_policy::CAPABILITY.to_string()),
                     (!self.client.protection_enabled()
                         && worker_protocol_supports_message_streams(WORKER_PROTOCOL_VERSION))
@@ -13529,6 +13552,7 @@ impl Worker {
                 "QueryWorkflowStateUnavailable",
             )
         })?;
+        unfit_signals::leave_out_withdrawn(&mut task.history_events);
         if let Some(replay) = self.tracked_replay.as_ref() {
             task.history_events
                 .retain(|event| !replay.defers_observation(event));
@@ -13552,9 +13576,9 @@ impl Worker {
             history_events: Arc::clone(&history_events),
             signal_events: Arc::new(signal_events),
             update_scopes: None,
-            scope_read_failure: Arc::default(),
+            read_failure: Arc::default(),
         };
-        let scope_read_failure = Arc::clone(&context.scope_read_failure);
+        let read_failure = Arc::clone(&context.read_failure);
 
         let mut reconstructed: Option<(WorkflowContext, usize)> = None;
         let future = match query {
@@ -13777,7 +13801,7 @@ impl Worker {
 
         if !read_only {
             let outcome = future.await;
-            update_scope::scope_read_failure(&scope_read_failure)?;
+            update_scope::check_read_failure(&read_failure)?;
             return Ok(outcome);
         }
         let outcome = match std::panic::AssertUnwindSafe(future).catch_unwind().await {
@@ -13790,7 +13814,7 @@ impl Worker {
                 ))
             }
         };
-        update_scope::scope_read_failure(&scope_read_failure)?;
+        update_scope::check_read_failure(&read_failure)?;
         if let Some((workflow_context, before)) = reconstructed {
             let after = workflow_context
                 .state
@@ -13860,6 +13884,10 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
+        unfit_signals::leave_out_withdrawn(&mut task.history_events);
+        if let Some(unfit) = self.client.open_signals(&mut task) {
+            return Err(Error::UnfitSignal(unfit));
+        }
         self.client.project_workflow_claim(&mut task)?;
         validate_workflow_task_payloads(&task)?;
         self.prepare_projected_workflow_task_execution(task, observation, scope_history)
@@ -14207,11 +14235,11 @@ impl Worker {
         let mut context = update_replay::context(task, history, update_id)?;
         let scope_requests = update_scope::UpdateScopeRequests::default();
         context.update_scopes = Some(scope_requests.clone());
-        let scope_read_failure = Arc::clone(&context.scope_read_failure);
+        let read_failure = Arc::clone(&context.read_failure);
         let outcome = update_replay::poll_handler(handler, context, arguments);
         // A scope history the handler could not read fails the workflow
         // task, not the update (sdk-rust#595).
-        if let Some(error) = update_scope::take_scope_read_failure(&scope_read_failure) {
+        if let Some(error) = update_scope::take_read_failure(&read_failure) {
             return Err(error);
         }
         match outcome {
@@ -15516,7 +15544,8 @@ impl WorkflowContext {
         else {
             return Ok(None);
         };
-        arguments_into_json(signal.values).map(Some)
+        drop(state);
+        arguments_into_json(signal.read(self)?).map(Some)
     }
 
     /// The arguments of every signal with this name that arrived before the
@@ -15538,7 +15567,10 @@ impl WorkflowContext {
     /// Lossless fixed Avro Value view of committed signals with the given name.
     pub fn signals_avro_value(&self, signal_name: &str) -> Result<Vec<Vec<AvroValue>>> {
         let signals = self.visible_arguments(applied_messages::MessageKind::Signal, signal_name)?;
-        Ok(signals.into_iter().map(|signal| signal.values).collect())
+        signals
+            .into_iter()
+            .map(|signal| signal.read(self))
+            .collect()
     }
 
     /// Bind each committed signal argument list to a Rust type in history order.
@@ -15572,9 +15604,10 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        Ok(state
-            .visible_argument_at(applied_messages::MessageKind::Signal, name, position)?
-            .map(|signal| signal.values))
+        let signal =
+            state.visible_argument_at(applied_messages::MessageKind::Signal, name, position)?;
+        drop(state);
+        signal.map(|signal| signal.read(self)).transpose()
     }
 
     /// Return the earliest signal named `signal_name` that no earlier
@@ -15654,7 +15687,8 @@ impl WorkflowContext {
         else {
             return Ok(None);
         };
-        arguments_into_json(update.values).map(Some)
+        drop(state);
+        arguments_into_json(update.read(self)?).map(Some)
     }
 
     /// The arguments of every update with this name that arrived before the
@@ -15675,7 +15709,10 @@ impl WorkflowContext {
     /// Lossless fixed Avro Value view of committed updates with the given name.
     pub fn updates_avro_value(&self, update_name: &str) -> Result<Vec<Vec<AvroValue>>> {
         let updates = self.visible_arguments(applied_messages::MessageKind::Update, update_name)?;
-        Ok(updates.into_iter().map(|update| update.values).collect())
+        updates
+            .into_iter()
+            .map(|update| update.read(self))
+            .collect()
     }
 
     /// Bind each committed update's positional argument list in history order.
@@ -15689,7 +15726,7 @@ impl WorkflowContext {
             .into_iter()
             .map(|update| {
                 let sequence = update.history_sequence;
-                let arguments = AvroValue::Array(update.values);
+                let arguments = AvroValue::Array(update.read(self)?);
                 arguments.deserialize_binding().map_err(|error| {
                     let value_kind_mismatch = is_avro_kind_mismatch(&error);
                     self.record_payload_binding_fault(PayloadBindingFault::Update {
@@ -16508,32 +16545,7 @@ impl WorkflowContext {
         }
         let fault = state.payload_binding_fault.take();
         drop(state);
-        Ok(fault.map(|fault| match fault {
-            PayloadBindingFault::Activity(mismatch) => {
-                Error::PayloadTypeMismatch(Box::new(mismatch))
-            }
-            PayloadBindingFault::Signal {
-                sequence,
-                value_kind_mismatch,
-            } => Error::SignalReplayFault {
-                sequence,
-                value_kind_mismatch,
-            },
-            PayloadBindingFault::Update {
-                sequence,
-                value_kind_mismatch,
-            } => Error::UpdateReplayFault {
-                sequence,
-                value_kind_mismatch,
-            },
-            PayloadBindingFault::Child {
-                sequence,
-                value_kind_mismatch,
-            } => Error::ChildResultReplayFault {
-                sequence,
-                value_kind_mismatch,
-            },
-        }))
+        Ok(fault.map(Error::from))
     }
 
     /// A query or update-validator replay reads committed history only. A side
@@ -16738,6 +16750,7 @@ struct WorkflowState {
 #[derive(Debug)]
 enum PayloadBindingFault {
     Activity(PayloadTypeMismatch),
+    Unfit(Box<UnfitSignal>),
     Signal {
         sequence: Option<u64>,
         value_kind_mismatch: bool,
@@ -16750,6 +16763,38 @@ enum PayloadBindingFault {
         sequence: Option<u64>,
         value_kind_mismatch: bool,
     },
+}
+
+impl From<PayloadBindingFault> for Error {
+    fn from(fault: PayloadBindingFault) -> Self {
+        match fault {
+            PayloadBindingFault::Activity(mismatch) => {
+                Error::PayloadTypeMismatch(Box::new(mismatch))
+            }
+            PayloadBindingFault::Signal {
+                sequence,
+                value_kind_mismatch,
+            } => Error::SignalReplayFault {
+                sequence,
+                value_kind_mismatch,
+            },
+            PayloadBindingFault::Update {
+                sequence,
+                value_kind_mismatch,
+            } => Error::UpdateReplayFault {
+                sequence,
+                value_kind_mismatch,
+            },
+            PayloadBindingFault::Child {
+                sequence,
+                value_kind_mismatch,
+            } => Error::ChildResultReplayFault {
+                sequence,
+                value_kind_mismatch,
+            },
+            PayloadBindingFault::Unfit(unfit) => Self::UnfitSignal(unfit),
+        }
+    }
 }
 
 /// `cancellation_reason` of an `ActivityCancelled` that the run's own close
@@ -17883,39 +17928,47 @@ fn ensure_version_supported(
     )))
 }
 
+fn unreadable_signal(sequence: Option<u64>) -> PayloadBindingFault {
+    PayloadBindingFault::Signal {
+        sequence,
+        value_kind_mismatch: false,
+    }
+}
+
+/// The arguments of a signal or an update.
 #[derive(Clone, Debug)]
 struct SignalArguments {
-    values: Vec<AvroValue>,
+    /// `None` if this worker can't read them. Only a read of them fails.
+    values: Option<Vec<AvroValue>>,
     history_sequence: Option<u64>,
 }
 
 impl SignalArguments {
-    fn from_event(
-        event: &HistoryEvent,
-        codec: &str,
-        history_sequence: Option<u64>,
-    ) -> Result<Self> {
-        Ok(Self {
-            values: decode_signal_event_arguments(event, codec)?,
+    fn from_event(event: &HistoryEvent, codec: &str, history_sequence: Option<u64>) -> Self {
+        Self {
+            values: decode_signal_event_arguments(event, codec).ok(),
             history_sequence,
-        })
+        }
+    }
+
+    fn read(self, context: &WorkflowContext) -> Result<Vec<AvroValue>> {
+        if self.values.is_none() {
+            context.record_payload_binding_fault(unreadable_signal(self.history_sequence));
+        }
+        self.values
+            .ok_or_else(|| unreadable_signal(self.history_sequence).into())
     }
 
     fn bind<T: DeserializeOwned>(self, context: &WorkflowContext) -> Result<T> {
-        AvroValue::Array(self.values)
-            .deserialize_binding()
-            .map_err(|error| {
-                let sequence = self.history_sequence;
-                let value_kind_mismatch = is_avro_kind_mismatch(&error);
-                context.record_payload_binding_fault(PayloadBindingFault::Signal {
-                    sequence,
-                    value_kind_mismatch,
-                });
-                Error::SignalReplayFault {
-                    sequence,
-                    value_kind_mismatch,
-                }
-            })
+        let sequence = self.history_sequence;
+        let bound = AvroValue::Array(self.read(context)?).deserialize_binding();
+        match bound {
+            Ok(value) => {
+                context.signal_fits(sequence);
+                Ok(value)
+            }
+            Err(error) => Err(context.signal_type_fault(sequence, is_avro_kind_mismatch(&error))),
+        }
     }
 }
 
@@ -20014,7 +20067,10 @@ fn recorded_selection_member_outcome(
                 None => return Ok(None),
             },
             RecordedCommand::SignalWait { value, .. } => match value {
-                Some(value) => ParallelAvroResult::Signal(value.values.clone()),
+                Some(value) => match &value.values {
+                    Some(values) => ParallelAvroResult::Signal(values.clone()),
+                    None => return Err(unreadable_signal(value.history_sequence).into()),
+                },
                 None => return Ok(None),
             },
             RecordedCommand::ConditionWait { result, .. } => {
@@ -20277,6 +20333,11 @@ impl WorkflowState {
                 Poll::Ready(Ok(result))
             }
             Ok(None) => Poll::Pending,
+            Err(Error::SignalReplayFault { sequence, .. }) => {
+                self.payload_binding_fault
+                    .get_or_insert(unreadable_signal(sequence));
+                Poll::Ready(Err(unreadable_signal(sequence).into()))
+            }
             Err(error) => {
                 if !workflow_task_integrity_error(&error) {
                     self.consume_replay_handle(handle, true);
@@ -21987,7 +22048,9 @@ impl SignalCall {
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Vec<AvroValue>>> {
-        self.poll_arguments(cx).map_ok(|arguments| arguments.values)
+        let context = self.ctx.clone();
+        self.poll_arguments(cx)
+            .map(|arguments| arguments?.read(&context))
     }
 
     fn poll_arguments(
@@ -22408,6 +22471,7 @@ fn is_payload_replay_fault(error: &Error) -> bool {
     matches!(
         error,
         Error::PayloadTypeMismatch(_)
+            | Error::UnfitSignal(_)
             | Error::SignalReplayFault { .. }
             | Error::UpdateReplayFault { .. }
             | Error::ChildResultReplayFault { .. }
@@ -22418,6 +22482,7 @@ fn is_payload_replay_fault(error: &Error) -> bool {
 fn payload_replay_task_failure(error: &Error, protection: bool) -> Option<Value> {
     let (mut failure, value_kind_mismatch) = match error {
         Error::PayloadTypeMismatch(mismatch) => return Some(mismatch.task_failure(protection)),
+        Error::UnfitSignal(unfit) => return Some(unfit.task_failure()),
         Error::SignalReplayFault {
             sequence,
             value_kind_mismatch,
@@ -22470,6 +22535,9 @@ fn validate_workflow_task_payloads(task: &WorkflowTask) -> Result<()> {
     validate_optional_inbound_payload(task.arguments.as_ref(), &task.payload_codec)?;
     let settled_updates = update_replay::settled_arguments(&task.history_events);
     for event in &task.history_events {
+        if unfit_signals::is_signal(&event.event_type, &event.payload) {
+            continue;
+        }
         // Nothing depends on arguments that no worker could decode, and an
         // update without an answer gets one that says so.
         if matches!(
@@ -22524,16 +22592,6 @@ fn validate_query_task_payloads(task: &QueryTask) -> Result<()> {
             }
         }
     }
-    for signal in export
-        .get("signals")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let codec = declared_payload_codec(signal, "payload_codec")?.unwrap_or(export_codec);
-        validate_payload_codec(codec)?;
-        validate_optional_inbound_payload(signal.get("arguments"), codec)?;
-    }
     for activity in export
         .get("activities")
         .and_then(Value::as_array)
@@ -22557,6 +22615,9 @@ fn validate_history_payloads(
     payload: &Value,
     fallback_codec: &str,
 ) -> Result<()> {
+    if unfit_signals::is_signal(event_type, payload) {
+        return Ok(());
+    }
     let codec = declared_payload_codec(payload, "payload_codec")?.unwrap_or(fallback_codec);
     validate_payload_codec(codec)?;
     for field in history_payload_fields(event_type) {
@@ -23379,8 +23440,7 @@ fn recorded_commands(
                             fallback_codec,
                             recorded_history_sequence(received),
                         )
-                    })
-                    .transpose()?;
+                    });
                 return Ok(RecordedCommand::SignalWait {
                     sequence,
                     signal_name,
@@ -24474,6 +24534,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
         Error::NonDeterministicReplay(_)
             | Error::UpdateReplayFault { .. }
             | Error::SignalReplayFault { .. }
+            | Error::UnfitSignal(_)
             | Error::ChildResultReplayFault { .. }
             | Error::RecordedExternalPayloadFault { .. }
             | Error::Protocol(_)
@@ -24772,7 +24833,11 @@ fn history_signal_events(
         let raw_arguments = signal_history_payload(&event.payload)
             .filter(|value| !value.is_null())
             .or_else(|| matched_export.and_then(|signal| signal.get("arguments")));
-        let (arguments, avro_arguments) = decode_query_signal_arguments(raw_arguments, codec)?;
+        let decoded = decode_query_signal_arguments(raw_arguments, codec);
+        let unreadable = decoded
+            .is_err()
+            .then(|| recorded_history_sequence(event).unwrap_or(0));
+        let (arguments, avro_arguments) = decoded.unwrap_or_default();
         let workflow_sequence = event
             .payload
             .get("workflow_sequence")
@@ -24820,6 +24885,7 @@ fn history_signal_events(
                 arguments,
                 avro_arguments,
                 workflow_sequence,
+                unreadable,
             });
         }
         if let Some(id) = id {
@@ -24842,14 +24908,16 @@ fn history_signal_events(
                 .get("payload_codec")
                 .and_then(Value::as_str)
                 .unwrap_or(export_codec);
-            let (arguments, avro_arguments) =
-                decode_query_signal_arguments(signal.get("arguments"), codec)?;
+            let decoded = decode_query_signal_arguments(signal.get("arguments"), codec);
+            let unreadable = decoded.is_err().then_some(0);
+            let (arguments, avro_arguments) = decoded.unwrap_or_default();
             signals.push(QuerySignal {
                 id: signal.get("id").and_then(Value::as_str).map(str::to_string),
                 name: name.to_string(),
                 arguments,
                 avro_arguments,
                 workflow_sequence: signal.get("workflow_sequence").and_then(value_as_u64),
+                unreadable,
             });
         }
         signals.sort_by_key(|signal| signal.workflow_sequence.unwrap_or(u64::MAX));
@@ -24970,6 +25038,7 @@ mod tests {
     mod typed_signal_readers;
     mod unanswered_control_request;
     mod undeclared_signal;
+    mod unfit_signals;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;
@@ -28666,11 +28735,13 @@ mod tests {
         let mut bad_input = task.clone();
         bad_input.arguments = Some(json!({"codec": DEFAULT_CODEC, "blob": "invalid"}));
         assert!(worker.execute_workflow_task(bad_input).is_err());
+        assert_eq!(calls.load(Ordering::SeqCst), 0);
         task.history_events.insert(0, history_event("SignalReceived", json!({
             "signal_name": "changed", "arguments": {"codec": DEFAULT_CODEC, "blob": "invalid"},
         })));
-        assert!(worker.execute_workflow_task(task).is_err());
-        assert_eq!(calls.load(Ordering::SeqCst), 0);
+        // The handler doesn't read the signal.
+        assert!(worker.execute_workflow_task(task).is_ok());
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
@@ -29382,12 +29453,10 @@ mod tests {
             }
         }))
         .expect("query task");
-        let failure = worker
+        worker
             .execute_query_task(query)
             .await
-            .expect_err("exported signal codec must be checked before query invocation");
-        assert_eq!(failure.reason, "query_payload_decode_failed");
-        assert!(failure.message.contains("unsupported_payload_codec"));
+            .expect("the query doesn't read the signal");
 
         let exported_history: QueryTask = serde_json::from_value(json!({
             "query_task_id": "query-invalid-history-codec",
@@ -29409,18 +29478,14 @@ mod tests {
             .expect_err("exported history codec must be checked before query invocation");
         assert_eq!(failure.reason, "query_payload_decode_failed");
         assert!(failure.message.contains("unsupported_payload_codec"));
-        // The workflow alone, after the answer to the update.
-        assert_eq!(handler_calls.load(Ordering::SeqCst), 1);
+        // The workflow, after the answer to the update, and the query.
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 2);
 
         let mut unknown_workflow = workflow_task("missing", Vec::new(), DEFAULT_CODEC);
         unknown_workflow.arguments = None;
         unknown_workflow.history_events.push(history_event(
-            "SignalReceived",
-            json!({
-                "signal_name": "empty",
-                "payload_codec": "json",
-                "arguments": null
-            }),
+            "ActivityCompleted",
+            json!({"payload_codec": "json", "result": null}),
         ));
         let error = worker
             .execute_workflow_task(unknown_workflow)
@@ -29472,64 +29537,6 @@ mod tests {
             .expect_err("codec must precede unknown query outcome");
         assert_eq!(failure.reason, "query_payload_decode_failed");
         assert!(failure.message.contains("unsupported_payload_codec"));
-    }
-
-    #[tokio::test]
-    async fn invalid_signal_history_payload_aliases_precede_shortcuts() {
-        let client = Client::new("http://127.0.0.1:8080").expect("client");
-        let worker = Worker::new(client, "rust-workers");
-
-        for event_type in ["SignalReceived", "SignalApplied"] {
-            for (payload_field, codec) in [("input", "unknown"), ("arguments", "json")] {
-                let payload = json!({
-                    "signal_name": "empty",
-                    payload_field: {"codec": codec, "blob": null}
-                });
-                let mut event = history_event(event_type, payload.clone());
-                event.raw.insert("sequence".into(), json!(5));
-                let workflow = workflow_task("missing", vec![event], DEFAULT_CODEC);
-                let error = worker
-                    .execute_workflow_task(workflow)
-                    .expect_err("signal payload codec must precede unknown workflow outcome");
-                assert!(
-                    matches!(
-                        error,
-                        Error::SignalReplayFault {
-                            sequence: Some(5),
-                            ..
-                        }
-                    ),
-                    "{event_type}.{payload_field} returned an unrelated workflow error: {error}"
-                );
-
-                let query: QueryTask = serde_json::from_value(json!({
-                    "query_task_id": format!("query-{event_type}-{payload_field}"),
-                    "workflow_type": "missing",
-                    "query_name": "missing",
-                    "payload_codec": DEFAULT_CODEC,
-                    "workflow_arguments": null,
-                    "query_arguments": null,
-                    "history_events": [{
-                        "event_type": event_type,
-                        "payload": payload
-                    }]
-                }))
-                .expect("query task");
-                let failure = worker
-                    .execute_query_task(query)
-                    .await
-                    .expect_err("signal payload codec must precede unknown query outcome");
-                assert_eq!(
-                    failure.reason, "query_payload_decode_failed",
-                    "{event_type}.{payload_field} returned an unrelated query outcome"
-                );
-                assert!(
-                    failure.message.contains("unsupported_payload_codec"),
-                    "{event_type}.{payload_field} returned an unrelated query error: {}",
-                    failure.message
-                );
-            }
-        }
     }
 
     #[test]

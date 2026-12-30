@@ -32,14 +32,14 @@ impl UpdateScopeRequests {
 
 /// The first error `cancellation_scope_id` met reading the run's scope
 /// history, shared by the clones of one handler's context.
-pub(crate) type ScopeReadFailure = Arc<Mutex<Option<Error>>>;
+pub(crate) type ReadFailure = Arc<Mutex<Option<Error>>>;
 
 /// The scope history error a query or validator handler met, as the failure
 /// of its task: the history, not the handler, is at fault (sdk-rust#595).
-pub(crate) fn scope_read_failure(
-    failure: &ScopeReadFailure,
+pub(crate) fn check_read_failure(
+    failure: &ReadFailure,
 ) -> std::result::Result<(), QueryTaskExecutionFailure> {
-    match take_scope_read_failure(failure) {
+    match take_read_failure(failure) {
         None => Ok(()),
         Some(error) => Err(QueryTaskExecutionFailure::new(
             "query_workflow_state_unavailable",
@@ -50,7 +50,7 @@ pub(crate) fn scope_read_failure(
 }
 
 /// The scope history error an update handler met, if any.
-pub(crate) fn take_scope_read_failure(failure: &ScopeReadFailure) -> Option<Error> {
+pub(crate) fn take_read_failure(failure: &ReadFailure) -> Option<Error> {
     match failure.lock() {
         Ok(mut failure) => failure.take(),
         Err(_) => Some(Error::WorkflowStatePoisoned),
@@ -95,7 +95,7 @@ impl QueryContext {
         ) {
             Ok(scopes) => scopes,
             Err(error) => {
-                self.record_scope_read_failure(error);
+                self.record_read_failure(error);
                 return None;
             }
         };
@@ -116,9 +116,9 @@ impl QueryContext {
 
     /// Keep the first scope history error for the worker, which fails the
     /// handler's task with it. The handler gets the same reason.
-    fn record_scope_read_failure(&self, error: Error) -> Error {
+    fn record_read_failure(&self, error: Error) -> Error {
         let returned = Error::InvalidCooperativeCancellation(error.to_string());
-        if let Ok(mut failure) = self.scope_read_failure.lock() {
+        if let Ok(mut failure) = self.read_failure.lock() {
             failure.get_or_insert(error);
         }
         returned
@@ -168,7 +168,7 @@ impl QueryContext {
             self.history_events(),
             self.run_id.as_deref().unwrap_or_default(),
         )
-        .map_err(|error| self.record_scope_read_failure(error))?
+        .map_err(|error| self.record_read_failure(error))?
         .openings
         .values()
         .any(|opening| opening.scope_id == scope_id);
@@ -263,7 +263,7 @@ mod tests {
             signal_events: Arc::default(),
             replay_time: None,
             update_scopes: scopes,
-            scope_read_failure: Arc::default(),
+            read_failure: Arc::default(),
         }
     }
 
@@ -350,8 +350,8 @@ mod tests {
         unreadable[2].raw.remove("namespace");
         let ctx = context(unreadable, Some(UpdateScopeRequests::default()));
         assert_eq!(ctx.cancellation_scope_id(), None);
-        let failure = take_scope_read_failure(&ctx.scope_read_failure)
-            .expect("the reader error is kept for the worker");
+        let failure =
+            take_read_failure(&ctx.read_failure).expect("the reader error is kept for the worker");
         assert!(
             failure
                 .to_string()
@@ -368,10 +368,10 @@ mod tests {
                 if message.contains("invalid_cancellation_scope_history")),
             "{error}"
         );
-        assert!(take_scope_read_failure(&ctx.scope_read_failure).is_some());
+        assert!(take_read_failure(&ctx.read_failure).is_some());
         let readable = context(scoped(), None);
         assert_eq!(readable.cancellation_scope_id().as_deref(), Some("scope-a"));
-        assert!(scope_read_failure(&readable.scope_read_failure).is_ok());
+        assert!(check_read_failure(&readable.read_failure).is_ok());
     }
 
     #[test]
