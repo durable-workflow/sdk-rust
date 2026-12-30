@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.20.0] - 2026-12-30
 
 **This release needs Durable Workflow Server 3.82.0 or later.** Stop the workers, update the Server, then start the
 workers with this release. A worker doesn't start with an older Server and says which version it found:
