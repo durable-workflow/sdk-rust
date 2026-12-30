@@ -40,17 +40,15 @@ Qualified tags select reviewed source before merge, so merged-PR auto-generated
 notes would describe the preceding release. Package source is never modified to
 produce release text.
 
-## Local activity qualification
+## Live tests
 
-`activity-identity-server` in `.github/workflows/ci.yml` runs
-`local_activity_server` and `activity_failure_server` against the published
-native Server image with a 10-second workflow task lease
-(`DW_WORKFLOW_TASK_TIMEOUT=10`). The disposable Node proxy
-(`scripts/ci/local-activity-ack-proxy.mjs`) forwards one completion to Server,
-consumes its successful response, then closes the SDK connection to prove
-lost-acknowledgement replay. Another case sends SIGKILL to a real child Worker
-and awaits natural lease reclamation. No task or lease rows are edited to force
-either result.
+`live-tests.sh` runs every test of `tests/*.rs` that has `#[ignore]` against a Server that it starts itself: the image in
+`SERVER_IMAGE`, or the development Server of the `dw` in `DW`. A new file runs without being listed. The script names the
+files that need other settings of the Server, with the reason. `live-tests` in `.github/workflows/ci.yml` runs it on the
+published image.
+
+`local-activity-ack-proxy.mjs` forwards one completion to the Server, consumes its answer and closes the connection of
+the SDK, so the worker loses an acknowledgement.
 
 ## Stable API documentation
 

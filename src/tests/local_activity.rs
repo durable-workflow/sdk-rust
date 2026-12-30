@@ -81,9 +81,7 @@ pub(super) fn setup(case: &str) -> (MockWorkerServer, Worker, WorkflowTask) {
     let client = Client::builder(format!("{}/{case}", server.base_url()))
         .build()
         .unwrap();
-    let worker = Worker::new(client, "local-queue")
-        .worker_id("local-worker")
-        .local_activities(true);
+    let worker = Worker::new(client, "local-queue").worker_id("local-worker");
     let mut task = workflow_task("local.workflow", Vec::new(), DEFAULT_CODEC);
     task.task_id = "local-task".into();
     task.run_id = Some("local-run".into());
@@ -638,25 +636,9 @@ fn local_call_rejects_remote_and_unmarked_history() {
 }
 
 #[tokio::test]
-async fn disabled_local_execution_refuses_before_callback_or_lease_request() {
-    let (server, mut worker, task) = setup("disabled");
-    worker = worker.local_activities(false);
-    worker.register_workflow("local.workflow", |ctx, _| async move {
-        ctx.local_activity("work", json!([])).await
-    });
-    worker.register_activity("work", |_, _| async {
-        panic!("disabled local work must not execute")
-    });
-    assert!(
-        matches!(worker.execute_workflow_with_local_activities(task, None).await, Err(Error::WorkerLoop(message))
-        if message.starts_with("local_activities_not_enabled:"))
-    );
-    assert!(server.captured_paths().is_empty());
-}
-
-#[tokio::test]
 async fn local_registration_belongs_to_one_worker_id() {
-    let (server, worker, _) = setup("registration");
+    let (server, mut worker, _) = setup("registration");
+    worker.register_workflow("local.workflow", |_, _| async move { Ok(Value::Null) });
     worker.register().await.unwrap();
     let request = server.request_body("/registration/api/worker/register");
     assert_eq!(

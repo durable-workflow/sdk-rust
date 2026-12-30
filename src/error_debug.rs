@@ -64,7 +64,6 @@ impl fmt::Debug for Error {
             ActivityHandler(a);
             NexusOperationFailed(a);
             ParallelFailed(a);
-            ParallelGroupPolicyUnavailable(a);
             SagaCompensationFailed(a);
             InvalidParallelGroup(a);
             DurableOperationCancelled(a);

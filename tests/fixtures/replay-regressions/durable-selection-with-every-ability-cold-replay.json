@@ -1,7 +1,7 @@
 {
   "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
   "fixture_schema": "durable-workflow.replay-regression/v1",
-  "id": "rust-durable-selection-portable-affinity-cold-replay",
+  "id": "rust-durable-selection-with-every-ability-cold-replay",
   "protocol_version": "1.19",
   "bindings": [
     "rust"
@@ -14,19 +14,26 @@
   "worker_registration": {
     "capability_manifest": {
       "local_activities": {
-        "supported": false,
-        "minimum_protocol_version": "1.18",
-        "reason": "rust_worker_does_not_execute_record_local_activity"
+        "supported": true,
+        "minimum_protocol_version": "1.18"
       },
       "worker_sessions": {
-        "supported": false,
-        "minimum_protocol_version": "1.18",
-        "reason": "rust_worker_has_no_typed_session_lifecycle"
+        "supported": true,
+        "minimum_protocol_version": "1.18"
       },
       "sticky_execution": {
         "supported": false,
         "minimum_protocol_version": "1.18",
         "reason": "rust_worker_uses_complete_durable_history_replay"
+      },
+      "parallel_group_policies": {
+        "supported": true,
+        "version": 1,
+        "policies": [
+          "propagate",
+          "cancel_remaining",
+          "settle"
+        ]
       }
     }
   },

@@ -786,7 +786,7 @@ async fn a_core_dropped_partway_is_reported_as_abandoned() {
     let stash = Arc::new(Mutex::new(None));
     // A local activity makes the core wait on the network, so dropping it
     // after one poll abandons it partway.
-    let mut worker = tamper_worker("abandon-started", &stash).local_activities(true);
+    let mut worker = tamper_worker("abandon-started", &stash);
     let workflow_ran = Arc::new(AtomicBool::new(false));
     let activity_ran = Arc::new(AtomicBool::new(false));
     let ran = workflow_ran.clone();
@@ -910,7 +910,6 @@ async fn a_local_activity_runs_through_the_activity_hook_inside_the_workflow_tas
     let events = events();
     let mut worker = Worker::new(client, "orders")
         .worker_id("interceptor-worker")
-        .local_activities(true)
         .interceptor(Local(events.clone()));
     worker.register_workflow("ship-order", |ctx, _| async move {
         ctx.local_activity("label", json!(["parcel"])).await

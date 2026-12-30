@@ -136,9 +136,7 @@ async fn check_shared_failures(local: bool) {
         .into();
     let client = isolated_client();
     let queue = format!("rust-wrapped-failure-{}", durable_workflow::Uuid::new_v4());
-    let mut worker = Worker::new(client.clone(), &queue)
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(local);
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(10));
     worker.register_activity("shared.failure", {
         let cases = cases.clone();
         let calls = calls.clone();
@@ -295,9 +293,7 @@ async fn local_failure_details_follow_the_native_v1_structure_boundaries() {
         "rust-local-failure-structure-{}",
         durable_workflow::Uuid::new_v4()
     );
-    let mut worker = Worker::new(client.clone(), &queue)
-        .poll_timeout(Duration::from_millis(10))
-        .local_activities(true);
+    let mut worker = Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(10));
 
     worker.register_activity("local.failure.structure", {
         let cases = cases.clone();

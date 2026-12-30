@@ -441,11 +441,7 @@ async fn a_test_that_cannot_go_on_says_what_the_workflow_waits_for() {
 
 #[tokio::test]
 async fn a_group_follows_its_failure_policy() {
-    let worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "test")
-        .parallel_group_policies([
-            ParallelFailurePolicy::Settle,
-            ParallelFailurePolicy::CancelRemaining,
-        ]);
+    let worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "test");
     let mut env = WorkflowEnvironment::from_worker(worker);
     env.register_activity("ship", |_, _| async { Ok(json!("ship done")) });
     env.register_activity("charge", |_, _| async {

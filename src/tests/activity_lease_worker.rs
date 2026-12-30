@@ -725,7 +725,7 @@ fn session_replies(path: &str, body: &str, number: usize) -> Option<(&'static st
 #[tokio::test]
 async fn acknowledged_same_session_renewal_keeps_the_callback_session_live() {
     let server = server(session_replies);
-    let mut worker = worker(&server).worker_sessions(true);
+    let mut worker = worker(&server);
     worker.registered.store(true, Ordering::SeqCst);
     worker.register_activity("LeaseActivity", |ctx, _args| async move {
         tokio::time::sleep(Duration::from_millis(850)).await;
@@ -762,7 +762,7 @@ async fn an_activity_that_closes_its_session_reports_its_end() {
         }
     }
     let server = server(closed);
-    let mut worker = worker(&server).worker_sessions(true);
+    let mut worker = worker(&server);
     worker.registered.store(true, Ordering::SeqCst);
     worker.register_activity("LeaseActivity", |ctx, _args| async move {
         ctx.worker_session().unwrap().close("done").await?;
@@ -786,7 +786,7 @@ async fn missing_required_session_renewal_abandons_without_running_user_code() {
         session_replies(path, body, number)
     }
     let server = server(missing);
-    let mut worker = worker(&server).worker_sessions(true);
+    let mut worker = worker(&server);
     worker.registered.store(true, Ordering::SeqCst);
     let called = Arc::new(AtomicBool::new(false));
     let seen = called.clone();
@@ -979,7 +979,7 @@ async fn required_session_original_ttl_cannot_be_extended_by_an_activity_renewal
         session_replies(path, body, number)
     }
     let server = server(changed_ttl);
-    let mut worker = worker(&server).worker_sessions(true);
+    let mut worker = worker(&server);
     worker.registered.store(true, Ordering::SeqCst);
     worker.register_activity("LeaseActivity", |_ctx, _args| async {
         tokio::time::sleep(Duration::from_millis(850)).await;

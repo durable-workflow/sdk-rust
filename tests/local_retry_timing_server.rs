@@ -25,7 +25,6 @@ fn worker(
 ) -> Worker {
     let mut worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{replacement}"))
-        .local_activities(true)
         .poll_timeout(Duration::from_millis(100));
     worker.register_workflow(kind, move |ctx, _| {
         let policy = retry_policy(&intervals);

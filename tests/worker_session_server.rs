@@ -38,7 +38,6 @@ fn options(queue: &str) -> WorkerSessionOptions {
 fn worker(client: &Client, queue: &str, holder: &str) -> Worker {
     let worker = Worker::new(client.clone(), queue)
         .worker_id(format!("{queue}-{holder}"))
-        .worker_sessions(true)
         .capabilities(["cache:local"])
         .poll_timeout(Duration::from_millis(10));
     if std::env::var("DURABLE_WORKFLOW_STICKY_CACHE_QUALIFICATION").as_deref() == Ok("1") {

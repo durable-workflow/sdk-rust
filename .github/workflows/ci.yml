@@ -6,11 +6,6 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      local_sdk_version:
-        description: Optional exact crates.io SDK version for published Server qualification
-        type: string
-        default: ""
 
 permissions:
   contents: read
@@ -384,25 +379,18 @@ jobs:
           python scripts/ci/test-example-base-urls.py
           python -m unittest discover -s scripts/acceptance/cross-release-replay -p 'test_*.py'
 
-  history-limit-server:
-    name: Published native Server history-limit qualification
+  live-tests:
+    name: Live tests on the published Server
     needs: [action-policy]
     runs-on: ubuntu-latest
     concurrency:
-      group: ${{ github.workflow }}-history-limit-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+      group: ${{ github.workflow }}-live-tests-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 20
+    timeout-minutes: 75
     env:
-      # durable-workflow/.github#228: published native Server 3.81.0 with a
-      # lowered history-transaction budget, so a fan-out within the completion
-      # size limit is refused with 409 history_transaction_limit_exceeded.
       SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19
-      DURABLE_WORKFLOW_EXPECT_SERVER_VERSION: 3.81.0
-      DURABLE_WORKFLOW_HISTORY_TRANSACTION_BYTES: '65536'
-      DURABLE_WORKFLOW_AUTH_TOKEN: history-limit-test-token
-      DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
-      DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8080
-      LOCAL_SDK_VERSION: ${{ inputs.local_sdk_version }}
+      SERVER_VERSION: 3.81.0
+      CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
         with:
@@ -418,183 +406,8 @@ jobs:
         uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
         with:
           toolchain: 1.89.0
-      - name: Start the published native Server with a lowered history budget
-        run: |
-          docker pull "$SERVER_IMAGE"
-          docker run --detach --init --name sdk-rust-history-limit-runtime \
-            --cpus 1 --memory 512m --pids-limit 256 \
-            --publish 127.0.0.1:8080:8080 \
-            --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
-            --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
-            --env DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES="$DURABLE_WORKFLOW_HISTORY_TRANSACTION_BYTES" \
-            "$SERVER_IMAGE"
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null; then break; fi
-            sleep 1
-          done
-          curl --fail --silent "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
-      - name: Prepare an exact published SDK consumer when requested
-        if: ${{ inputs.local_sdk_version != '' }}
-        run: |
-          [[ "$LOCAL_SDK_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]
-          mkdir -p .history-consumer/tests .history-consumer/src
-          printf '[package]\nname = "history-limit-consumer"\nversion = "0.0.0"\nedition = "2021"\n[dependencies]\ndurable-workflow = "=%s"\nserde_json = "1"\ntokio = { version = "1", features = ["full"] }\n' "$LOCAL_SDK_VERSION" > .history-consumer/Cargo.toml
-          printf 'fn main() {}\n' > .history-consumer/src/main.rs
-          cp tests/history_limit_server.rs .history-consumer/tests/
-      - name: Fail the over-budget fan-out once and complete a follow-up on the same Worker
-        run: |
-          set -euo pipefail
-          arguments=(--locked)
-          if [ -n "$LOCAL_SDK_VERSION" ]; then arguments=(--manifest-path .history-consumer/Cargo.toml); fi
-          cargo test "${arguments[@]}" --test history_limit_server -- --ignored --nocapture --test-threads=1 2>&1 | tee history-limit-results.log
-          grep -F 'PASS: over-budget fan-out failed once' history-limit-results.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Read early and late signals with next_signal across a worker replacement
-        if: ${{ inputs.local_sdk_version == '' }}
-        run: |
-          set -euo pipefail
-          cargo test --locked --test next_signal_server -- --ignored --nocapture --test-threads=1 2>&1 | tee next-signal-results.log
-          grep -F 'PASS: next_signal' next-signal-results.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Wait for conditions and read messages across worker replacements
-        if: ${{ inputs.local_sdk_version == '' }}
-        run: |
-          set -euo pipefail
-          cargo test --locked --test condition_waits_server -- --ignored --nocapture --test-threads=1 2>&1 | tee condition-waits-results.log
-      - name: Repeat signals and updates under the same request ID
-        if: ${{ inputs.local_sdk_version == '' }}
-        run: cargo test --locked --test command_keys_server -- --ignored --nocapture --test-threads=1
-      - name: Retain bounded scenario evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
-        with:
-          name: history-limit-server-${{ github.sha }}
-          path: |
-            history-limit-results.log
-            next-signal-results.log
-            condition-waits-results.log
-          retention-days: 30
-          if-no-files-found: warn
-      - name: Emit failure diagnostics
-        if: ${{ failure() }}
-        run: docker logs --tail 200 sdk-rust-history-limit-runtime || true
-      - name: Remove the runtime
-        if: ${{ always() }}
-        run: docker rm --force --volumes sdk-rust-history-limit-runtime || true
-
-  activity-identity-server:
-    name: Published native Server activity identity
-    needs: [action-policy]
-    runs-on: ubuntu-latest
-    concurrency:
-      group: ${{ github.workflow }}-activity-identity-server-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
-    timeout-minutes: 45
-    env:
-      # Published native Server 3.81.0. Retried remote, cooperative, local and
-      # session activities keep their logical identity and cold-replay (#496).
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19
-      DURABLE_WORKFLOW_AUTH_TOKEN: identity-test-token
-      DURABLE_WORKFLOW_LOCAL_ISOLATED: '1'
-      DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8080
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
-        with:
-          persist-credentials: false
-      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1  # v6
-        with:
-          python-version: "3.12"
-      - name: Bootstrap verified dependency trust
-        uses: durable-workflow/.github/.github/actions/bootstrap-patched-pip@75587fc33ff40c34f32ef777293dad56bb6f48c7  # clean-trust
-        with:
-          clients: pip,python,cargo,curl,git
-      - name: Install Rust 1.89
-        uses: dtolnay/rust-toolchain@4cda84d5c5c54efe2404f9d843567869ab1699d4  # stable
-        with:
-          toolchain: 1.89.0
-      - name: Start the published native Server
-        run: |
-          docker pull "$SERVER_IMAGE"
-          docker run --detach --init --name sdk-rust-identity-runtime \
-            --cpus 1 --memory 512m --pids-limit 256 \
-            --publish 127.0.0.1:8080:8080 \
-            --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
-            --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
-            "$SERVER_IMAGE"
-          for attempt in $(seq 1 30); do
-            if curl --fail --silent "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null; then break; fi
-            sleep 1
-          done
-          curl --fail --silent "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
-      - name: Retry each activity mode once and cold-replay the run
-        run: |
-          set -euo pipefail
-          cargo test --locked --test activity_identity_server -- --ignored --nocapture --test-threads=1 2>&1 | tee activity-identity-results.log
-          grep -o 'published activity identity passed: mode=[A-Za-z]*' activity-identity-results.log | cut -d= -f2 | sort | diff <(printf '%s\n' Local Remote Session) -
-          grep -F 'published activity identity passed' activity-identity-results.log >> "$GITHUB_STEP_SUMMARY"
-      - name: Cancel runs at every kind of step, clean up and cold-replay
-        run: cargo test --locked --features payload-protection --test cancellation_server --test cancellation_scope_server --test run_cancellation_around_a_scope --test scope_beside_an_open_wait --test steps_left_in_a_scope -- --ignored --nocapture --test-threads=1
-      - name: Finish what runs when the worker is asked to stop
-        run: cargo test --locked --test stopping_worker_server -- --ignored --nocapture --test-threads=1
-      - name: Run each step once while the Server is away, and in a closed session
-        run: cargo test --locked --test lease_server -- --ignored --nocapture --test-threads=1
-      - name: Retry a failed activity without a policy
-        run: cargo test --locked --test retry_by_default_server -- --ignored --nocapture --test-threads=1
-      - name: Keep what payload protection doesn't cover inside the worker
-        run: cargo test --locked --features payload-protection --test payload_protection_server -- --ignored --nocapture --test-threads=1
-      - name: Run local activity and activity failure scenarios with lost-ack proxy
-        env:
-          DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8081
-          DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL: http://127.0.0.1:3000
-        run: |
-          set -euo pipefail
-          proxy_pid=""
-          cleanup() {
-            if [ -n "$proxy_pid" ]; then kill "$proxy_pid" 2>/dev/null || true; fi
-            docker rm --force sdk-rust-local-runtime || true
-          }
-          trap cleanup EXIT
-          docker run --detach --init --name sdk-rust-local-runtime \
-            --cpus 1 --memory 512m --pids-limit 256 \
-            --publish 127.0.0.1:8081:8080 \
-            --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
-            --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
-            --env DW_WORKFLOW_TASK_TIMEOUT=10 \
-            "$SERVER_IMAGE"
-          curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
-          DURABLE_WORKFLOW_ACK_UPSTREAM="$DURABLE_WORKFLOW_SERVER_URL" PORT=3000 node scripts/ci/local-activity-ack-proxy.mjs &
-          proxy_pid=$!
-          curl --fail --silent --retry 15 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL/__qualification/lost-ack" > /dev/null
-          cargo test --locked --test local_activity_server --test activity_failure_server -- --ignored --nocapture --test-threads=1
-      - name: Apply staged patches after every kind of step
-        env:
-          DURABLE_WORKFLOW_SERVER_URL: http://127.0.0.1:8081
-        run: |
-          set -euo pipefail
-          for grouped in false true; do
-            docker run --detach --init --name "sdk-rust-turns-$grouped" \
-              --cpus 1 --memory 512m --pids-limit 256 \
-              --publish 127.0.0.1:8081:8080 \
-              --env DB_CONNECTION=sqlite --env DW_AUTH_DRIVER=token \
-              --env DW_AUTH_TOKEN="$DURABLE_WORKFLOW_AUTH_TOKEN" \
-              --env DW_WORKFLOW_TURN_ENROLLMENT=true \
-              --env DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING="$grouped" \
-              "$SERVER_IMAGE"
-            curl --fail --silent --retry 30 --retry-delay 1 --retry-all-errors "$DURABLE_WORKFLOW_SERVER_URL/api/ready" > /dev/null
-            filter=()
-            if [ "$grouped" = false ]; then filter=(a_staged_patch_takes_effect_after_every_kind_of_step); fi
-            cargo test --locked --test workflow_testing_server -- --ignored --nocapture --test-threads=1 "${filter[@]}"
-            docker rm --force "sdk-rust-turns-$grouped"
-          done
-      - name: Show the runtime log on failure
-        if: ${{ failure() }}
-        run: docker logs --tail 100 sdk-rust-identity-runtime
-      - name: Retain bounded scenario evidence
-        if: ${{ always() }}
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a  # v7
-        with:
-          name: activity-identity-server-${{ github.sha }}
-          path: activity-identity-results.log
-          if-no-files-found: ignore
-          retention-days: 14
+      - name: Run every live test
+        run: scripts/ci/live-tests.sh
 
   laravel:
     name: Laravel for Rust integration
@@ -608,7 +421,7 @@ jobs:
       run:
         working-directory: integrations/laravel
     env:
-      # The published native Server image that history-limit-server also uses.
+      # The published native Server image that live-tests also uses.
       SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:8d511947118bd8a56787bfd7f912c5831d2d435c2d4fe42f3089b5c50277cf19
       DURABLE_WORKFLOW_TOKEN: laravel-integration-token
       DURABLE_WORKFLOW_RUNTIME_URL: http://127.0.0.1:8080
@@ -725,7 +538,7 @@ jobs:
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, history-limit-server, activity-identity-server, laravel, quickstart]
+    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, live-tests, laravel, quickstart]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -742,8 +555,7 @@ jobs:
           PACKAGE_RESULT: ${{ needs.package.result }}
           PROTOCOL_RESULT: ${{ needs.protocol.result }}
           TEST_RESULT: ${{ needs.test.result }}
-          HISTORY_LIMIT_RESULT: ${{ needs.history-limit-server.result }}
-          ACTIVITY_IDENTITY_RESULT: ${{ needs.activity-identity-server.result }}
+          LIVE_TESTS_RESULT: ${{ needs.live-tests.result }}
           LARAVEL_RESULT: ${{ needs.laravel.result }}
           QUICKSTART_RESULT: ${{ needs.quickstart.result }}
         run: |
@@ -753,7 +565,6 @@ jobs:
           test "$PACKAGE_RESULT" = success
           test "$PROTOCOL_RESULT" = success
           test "$TEST_RESULT" = success
-          test "$HISTORY_LIMIT_RESULT" = success
-          test "$ACTIVITY_IDENTITY_RESULT" = success
+          test "$LIVE_TESTS_RESULT" = success
           test "$QUICKSTART_RESULT" = success
           test "$LARAVEL_RESULT" = success

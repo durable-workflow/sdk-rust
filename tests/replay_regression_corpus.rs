@@ -736,6 +736,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.local-activity-untimed"
             | "corpus.session-activity-unrecorded-routing"
             | "corpus.replay-aware-logging"
+            | "corpus.parallel-propagate"
             | "corpus.continue-as-new-promoted"
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
@@ -915,7 +916,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             } else {
                 ParallelFailurePolicy::Settle
             };
-            worker = worker.parallel_group_policies([policy]);
             worker.register_workflow(workflow_type, move |ctx, _input| async move {
                 let operations = vec![
                     ParallelOperation::activity("leading", json!([])),
@@ -950,6 +950,13 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     Err(error) => Err(error),
                     Ok(_) => Ok(json!({"unexpected": "parallel group did not fail"})),
                 }
+            });
+        }
+        "corpus.parallel-propagate" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let step = || ParallelOperation::activity("loc", json!([]));
+                let members = ctx.parallel_propagate(vec![step(), step()]).await?;
+                Ok(json!({"members": members.len()}))
             });
         }
         "corpus.continue-as-new-promoted" => {
@@ -2543,21 +2550,20 @@ async fn run_close_cancellations_never_resolve_a_member_on_cold_replay() {
 }
 
 #[tokio::test]
-async fn portable_affinity_refusals_survive_durable_selection_cold_replay() {
+async fn a_selection_replays_cold_on_a_worker_with_every_ability() {
     let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR")).join(
-        "tests/fixtures/replay-regressions/durable-selection-portable-affinity-cold-replay.json",
+        "tests/fixtures/replay-regressions/durable-selection-with-every-ability-cold-replay.json",
     );
     let fixture: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path)
-            .expect("read checked-in portable-affinity selection fixture"),
+        &fs::read_to_string(fixture_path).expect("read checked-in selection fixture"),
     )
-    .expect("parse checked-in portable-affinity selection fixture");
+    .expect("parse checked-in selection fixture");
     let first = execute_fixture_delivery(&fixture, "delivery-a")
         .await
-        .expect("first portable-affinity selection replay must execute");
+        .expect("first selection replay must execute");
     let restarted = execute_fixture_delivery(&fixture, "delivery-b")
         .await
-        .expect("cold portable-affinity selection replay must execute");
+        .expect("cold selection replay must execute");
 
     assert_eq!(first, restarted);
 }

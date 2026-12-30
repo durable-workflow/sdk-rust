@@ -239,7 +239,6 @@ async fn a_run_goes_on_when_protection_is_turned_on() {
     let append = |key: &'static str| plain.append_message_stream(&id, "inbox", key, json!([key]));
     append("one").await.unwrap();
     worker(plain.clone(), &queue)
-        .local_activities(true)
         .run_until(sleep(Duration::from_secs(6)))
         .await
         .unwrap();
