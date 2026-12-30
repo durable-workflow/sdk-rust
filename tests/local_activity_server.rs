@@ -3,9 +3,9 @@
 //! DURABLE_WORKFLOW_LOCAL_ISOLATED=1. Ordinary cargo tests leave these ignored.
 
 use durable_workflow::{
-    json, ActivityError, ActivityRetryPolicy, AvroValue, Client, Error, LocalActivityOptions,
-    StickyCacheOptions, Value, Worker, WorkflowCommandOptions, WorkflowHandle,
-    WorkflowResultOptions,
+    json, ActivityError, ActivityRetryPolicy, AvroValue, Client, CreateNamespaceOptions, Error,
+    LocalActivityOptions, NamespaceExternalStorageOptions, StickyCacheOptions, Value, Worker,
+    WorkflowCommandOptions, WorkflowHandle, WorkflowResultOptions,
 };
 use std::{
     collections::BTreeMap,
@@ -29,6 +29,10 @@ async fn finish_on(worker: &Worker, handle: &WorkflowHandle) {
 }
 
 fn client() -> Client {
+    client_in("default")
+}
+
+fn client_in(namespace: &str) -> Client {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1"),
@@ -36,6 +40,7 @@ fn client() -> Client {
     );
     Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
         .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+        .namespace(namespace)
         .build()
         .unwrap()
 }
@@ -55,6 +60,10 @@ fn fidelity_value() -> AvroValue {
 }
 
 async fn history(handle: &WorkflowHandle) -> Value {
+    history_in("default", handle).await
+}
+
+async fn history_in(namespace: &str, handle: &WorkflowHandle) -> Value {
     let response = reqwest::Client::new()
         .get(format!(
             "{}/api/workflows/{}/runs/{}/history",
@@ -64,7 +73,7 @@ async fn history(handle: &WorkflowHandle) -> Value {
         ))
         .query(&[("page_size", "1000")])
         .bearer_auth(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap())
-        .header("X-Namespace", "default")
+        .header("X-Namespace", namespace)
         .header("X-Durable-Workflow-Control-Plane-Version", "2")
         .send()
         .await
@@ -289,19 +298,21 @@ async fn published_server_terminal_cancel_drops_local_callback_without_applicati
 #[tokio::test]
 #[ignore = "requires isolated published Server"]
 async fn published_server_external_payloads_survive_local_completion_and_cold_replay() {
-    let client = client();
     let queue = queue();
-    let response = reqwest::Client::new().put(format!("{}/api/namespaces/default/external-storage",
-        std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap()))
-        .bearer_auth(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap())
-        .header("X-Namespace", "default").header("X-Durable-Workflow-Control-Plane-Version", "2")
-        .json(&json!({"driver":"local","threshold_bytes":256,"config":{"uri":"file:///app/database/runtime-external-payloads/default"}}))
-        .send().await.unwrap();
-    assert!(
-        response.status().is_success(),
-        "isolated namespace external storage setup: {}",
-        response.text().await.unwrap()
-    );
+    let admin = client();
+    admin
+        .create_namespace(&queue, CreateNamespaceOptions::new())
+        .await
+        .unwrap();
+    // Without a uri, the Server stores in its own directory for the namespace.
+    admin
+        .set_namespace_external_storage(
+            &queue,
+            NamespaceExternalStorageOptions::new("local").threshold_bytes(256),
+        )
+        .await
+        .unwrap();
+    let client = client_in(&queue);
     let value = AvroValue::Bytes([0, 255, 7, 128].repeat(2048));
     let input = value.clone();
     let mut worker = Worker::new(client.clone(), &queue)
@@ -329,7 +340,7 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
         .await
         .unwrap();
     worker.run_once().await.unwrap();
-    let committed = history(&handle).await;
+    let committed = history_in(&queue, &handle).await;
     assert_eq!(count(&committed, "ActivityCompleted"), 1);
     assert!(
         committed.to_string().contains("external_payload"),
@@ -368,7 +379,10 @@ async fn published_server_external_payloads_survive_local_completion_and_cold_re
             .unwrap(),
         AvroValue::Array(vec![value])
     );
-    assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 1);
+    assert_eq!(
+        count(&history_in(&queue, &handle).await, "ActivityCompleted"),
+        1
+    );
     println!(
         "external local input, result and heartbeats survived cold replay: {}",
         handle.workflow_id
