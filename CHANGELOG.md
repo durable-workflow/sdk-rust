@@ -8,6 +8,10 @@
   handle answered at once with `DurableOperationCancelled`, and the workflow went on. The next task tried to deliver the
   scope's cancellation at that handle, and the Server refused it on every attempt. The handle's answer is now the same in
   every task.
+- **Every step before a local activity or a cancellation scope is recorded first.** This needs Server 3.82.0. Before, the
+  worker left out the cancellation of a scope or of a race's loser, a signal to another workflow and a child whose start
+  is awaited. A local activity behind one of them could run twice. And Server 3.81.0 refused a service call right before a
+  scope, so the run stood still.
 
 ## [6.19.0] - 2026-12-30
 

@@ -109,7 +109,7 @@ impl ScopePrefix {
     /// The same before a local activity runs, from the first step that history
     /// doesn't have.
     pub(super) fn before_code(start: u64, commands: &[Value]) -> Option<Self> {
-        if !scope_prefix(commands) {
+        if commands.iter().any(ends_run) {
             return None;
         }
         let mut commands = commands.to_vec();
@@ -142,11 +142,10 @@ impl ScopePrefix {
             return None;
         }
         let mut commands = decision.commands.clone();
-        commands.retain(|command| !(opens && cancels_loser(command)));
         // How far the streams were read goes with the task's completion. It
         // doesn't keep a command back: without the opening, nothing might wake
         // the run again (sdk-rust#726).
-        if commands.is_empty() || !scope_prefix(&commands) {
+        if commands.is_empty() || commands.iter().any(ends_run) {
             return None;
         }
         let start = boundary
@@ -230,22 +229,12 @@ impl ScopePrefix {
     }
 }
 
-/// Whether the checkpoint route commits these commands under a retained claim:
-/// no terminal command, selection cancellation, scope request, child start
-/// turn or external signal, which belong to the task's completion.
-fn scope_prefix(commands: &[Value]) -> bool {
-    commands.iter().all(|command| {
-        let kind = command["type"].as_str().unwrap_or_default();
-        !(matches!(
-            kind,
-            "" | "complete_workflow"
-                | "fail_workflow"
-                | "continue_as_new"
-                | "cancel_selection_operation"
-                | "signal_external_workflow"
-                | cancellation_scope::REQUEST_COMMAND
-        ) || kind == "start_child_workflow" && command["await"] == "started")
-    })
+/// Whether a command ends the run. Only a task's completion carries it.
+fn ends_run(command: &Value) -> bool {
+    matches!(
+        command["type"].as_str(),
+        None | Some("" | "complete_workflow" | "fail_workflow" | "continue_as_new")
+    )
 }
 
 /// The Server takes at most 100 commands at once. The replay after this
@@ -256,12 +245,6 @@ fn first_checkpoint(commands: &mut Vec<Value>) -> &[Value] {
         commands.truncate(if splits { 99 } else { 100 });
     }
     commands
-}
-
-/// The cancellation of a race's loser. It takes no step, and only a completion
-/// may carry it. So a scope opens first, and the next replay sends it.
-fn cancels_loser(command: &Value) -> bool {
-    command["type"] == "cancel_selection_operation"
 }
 
 fn answers_update(command: &Value) -> bool {
@@ -2815,7 +2798,7 @@ impl Worker {
                 decision.cancellation_delivery.as_ref(),
                 decision.cancellation_scope_opening.as_ref(),
             ) {
-                if !decision.commands.iter().all(cancels_loser) {
+                if !decision.commands.is_empty() {
                     decision.cancellation_scope_opening = None;
                     return Ok(Some(decision));
                 }
@@ -3103,17 +3086,26 @@ mod scope_prefix_tests {
     }
 
     #[test]
-    fn completion_only_commands_keep_the_opening_for_a_later_turn() {
-        for command in [
-            json!({"type":"request_scope_cancellation","scope_id":"s"}),
-            json!({"type":"signal_external_workflow"}),
-            json!({"type":"start_child_workflow","await":"started"}),
+    fn every_step_that_does_not_end_the_run_is_checkpointed() {
+        for (command, steps) in [
+            (json!({"type":"request_scope_cancellation","scope_id":"s"}), 1),
+            (json!({"type":"signal_external_workflow"}), 1),
+            (json!({"type":"start_service_operation"}), 1),
+            (json!({"type":"start_child_workflow","await":"started"}), 1),
+            (json!({"type":"cancel_selection_operation"}), 0),
         ] {
-            let prefix = decision(
-                vec![json!({"type":"record_side_effect"}), command.clone()],
-                3,
-            );
-            assert!(ScopePrefix::before_boundary(&prefix).is_none(), "{command}");
+            let commands = vec![json!({"type":"record_side_effect"}), command.clone()];
+            for prefix in [
+                ScopePrefix::before_code(1, &commands),
+                ScopePrefix::before_boundary(&decision(commands.clone(), 2 + steps)),
+            ] {
+                let prefix = prefix.unwrap_or_else(|| panic!("{command}"));
+                let found = (prefix.start, prefix.boundary, prefix.commands.len());
+                assert_eq!(found, (1, 2 + steps, 2), "{command}");
+            }
+        }
+        for kind in ["complete_workflow", "fail_workflow", "continue_as_new"] {
+            assert!(ScopePrefix::before_code(1, &[json!({"type":kind})]).is_none());
         }
         // Nothing to checkpoint, or no boundary.
         assert!(ScopePrefix::before_boundary(&decision(Vec::new(), 1)).is_none());
