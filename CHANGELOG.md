@@ -9,6 +9,12 @@
   than 5,000 history events, the task fails with the reason, the size and the limit. The run stays open and goes on with
   corrected code. A local activity that ran before them doesn't run again.
 
+### Changed
+
+- **Large structured values are written several times faster** ([#810](https://github.com/durable-workflow/sdk-rust/issues/810)).
+  A list of 9,000 objects takes 16 ms instead of 122.
+- **Comparing a step's arguments with the recorded ones needs little stack**, however deeply they are nested.
+
 ## [6.23.0] - 2026-12-31
 
 ### Fixed

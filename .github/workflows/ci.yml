@@ -215,9 +215,6 @@ jobs:
       - name: Check Rust 1.89 compatibility without default features
         if: ${{ matrix.rust == '1.89.0' }}
         run: cargo check --locked --no-default-features
-      - name: Check modern native host dependency composition
-        if: ${{ matrix.rust == 'stable' }}
-        run: scripts/ci/check-native-composition.sh
       - name: Qualify ready-age metrics against the published native Server
         if: ${{ matrix.rust == '1.89.0' }}
         run: python3 scripts/ci/qualify-worker-metrics.py

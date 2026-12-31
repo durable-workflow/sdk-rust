@@ -2,14 +2,9 @@
 
 use std::{
     collections::BTreeMap,
-    io::{self, Read},
-    sync::{
-        atomic::{AtomicBool, Ordering},
-        OnceLock,
-    },
+    sync::atomic::{AtomicBool, Ordering},
 };
 
-use apache_avro::{from_avro_datum, to_avro_datum, types::Value as Datum, Schema};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use chacha20poly1305::{
     aead::{Aead, KeyInit, Payload},
@@ -17,13 +12,15 @@ use chacha20poly1305::{
 };
 use zeroize::Zeroizing;
 
-use crate::{decode_avro_value_blob, encode_avro_value, AvroValue, PayloadEnvelope};
+use crate::{
+    avro_decode, avro_encode, decode_avro_value_blob, encode_avro_value, AvroValue, PayloadEnvelope,
+};
 
 use crate::payload_protection::Boundary;
 
 use crate::client_payload::PROTECTED_VALUE_V1_HEADER as HEADER;
 const PLAIN_HEADER: [u8; 10] = [0xc3, 0x01, 0xe2, 0xa3, 0x3d, 0xff, 0x55, 0x80, 0x22, 0x37];
-const VERSION: i32 = 1;
+const VERSION: i64 = 1;
 const ALGORITHM: &str = "xchacha20poly1305-ietf";
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -238,16 +235,7 @@ impl PayloadProtection {
                 },
             )
             .map_err(|_| ProtectionError::Unavailable)?;
-        let datum = Datum::Record(vec![
-            ("dw_protected".into(), Datum::Int(VERSION)),
-            ("alg".into(), Datum::String(ALGORITHM.into())),
-            ("key_id".into(), Datum::String(key_id.into())),
-            ("nonce".into(), Datum::Bytes(nonce.to_vec())),
-            ("ciphertext".into(), Datum::Bytes(ciphertext)),
-        ]);
-        let mut wire = HEADER.to_vec();
-        let mut body = to_avro_datum(schema()?, datum).map_err(|_| ProtectionError::Unavailable)?;
-        wire.append(&mut body);
+        let wire = frame(key_id, &nonce, &ciphertext);
         Ok(PayloadEnvelope {
             codec: "avro".into(),
             blob: BASE64.encode(wire),
@@ -294,23 +282,16 @@ impl PayloadProtection {
         let body = wire
             .strip_prefix(&HEADER)
             .ok_or(ProtectionError::EnvelopeUnsupported)?;
-        let mut reader = StrictAvroDatumReader::new(body);
-        let datum = from_avro_datum(schema()?, &mut reader, None)
-            .map_err(|_| ProtectionError::EnvelopeUnsupported)?;
-        if reader.truncated || reader.remaining() != 0 {
-            return Err(ProtectionError::EnvelopeUnsupported);
-        }
-        let Datum::Record(fields) = datum else {
-            return Err(ProtectionError::EnvelopeUnsupported);
-        };
-        let [(_, Datum::Int(VERSION)), (_, Datum::String(alg)), (_, Datum::String(key_id)), (_, Datum::Bytes(nonce)), (_, Datum::Bytes(ciphertext))] =
-            fields.as_slice()
+        let (VERSION, [alg, key_id, nonce, ciphertext]) =
+            avro_decode::read_fields(body).map_err(|_| ProtectionError::EnvelopeUnsupported)?
         else {
             return Err(ProtectionError::EnvelopeUnsupported);
         };
-        let nonce = <[u8; NONCE_LEN]>::try_from(nonce.as_slice())
-            .map_err(|_| ProtectionError::EnvelopeUnsupported)?;
-        if alg != ALGORITHM || !valid_key_id(key_id) || ciphertext.len() < TAG_LEN {
+        let nonce =
+            <[u8; NONCE_LEN]>::try_from(nonce).map_err(|_| ProtectionError::EnvelopeUnsupported)?;
+        let key_id =
+            std::str::from_utf8(key_id).map_err(|_| ProtectionError::EnvelopeUnsupported)?;
+        if alg != ALGORITHM.as_bytes() || !valid_key_id(key_id) || ciphertext.len() < TAG_LEN {
             return Err(ProtectionError::EnvelopeUnsupported);
         }
         let cipher = self
@@ -336,12 +317,14 @@ impl PayloadProtection {
     }
 }
 
-fn schema() -> Result<&'static Schema, ProtectionError> {
-    static SCHEMA: OnceLock<Option<Schema>> = OnceLock::new();
-    SCHEMA
-        .get_or_init(|| Schema::parse_str(include_str!("../schema/protected-value-v1.avsc")).ok())
-        .as_ref()
-        .ok_or(ProtectionError::Unavailable)
+/// The record of `schema/protected-value-v1.avsc`, field after field.
+fn frame(key_id: &str, nonce: &[u8], ciphertext: &[u8]) -> Vec<u8> {
+    let mut frame = HEADER.to_vec();
+    avro_encode::long(&mut frame, VERSION);
+    for field in [ALGORITHM.as_bytes(), key_id.as_bytes(), nonce, ciphertext] {
+        avro_encode::bytes(&mut frame, field);
+    }
+    frame
 }
 
 fn valid_key_id(id: &str) -> bool {
@@ -349,39 +332,6 @@ fn valid_key_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
-}
-
-struct StrictAvroDatumReader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-    truncated: bool,
-}
-
-impl<'a> StrictAvroDatumReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            offset: 0,
-            truncated: false,
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.offset
-    }
-}
-
-impl Read for StrictAvroDatumReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = buffer.len().min(self.remaining());
-        buffer[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
-        self.offset += count;
-        if count < buffer.len() {
-            self.truncated = true;
-        }
-
-        Ok(count)
-    }
 }
 
 #[cfg(test)]
@@ -449,6 +399,55 @@ mod tests {
             missing.open(&encrypted, scope),
             Err(ProtectionError::KeyUnavailable)
         );
+    }
+
+    #[test]
+    fn frames_that_apache_avro_wrote_are_read_and_written_alike() {
+        let recorded: Value = serde_json::from_str(include_str!(
+            "../tests/fixtures/protected-frames-apache-avro.json"
+        ))
+        .unwrap();
+        let text = |value: &Value| value.as_str().unwrap().to_owned();
+        let (key, nonce) = (
+            unhex(&text(&recorded["key"])),
+            unhex(&text(&recorded["nonce"])),
+        );
+        let namespace = text(&recorded["namespace"]);
+        let scope = ProtectionContext::new(&namespace, Boundary::WorkflowInput).unwrap();
+        for frame in recorded["frames"].as_array().unwrap() {
+            let key_id = text(&frame["key_id"]);
+            let protection =
+                PayloadProtection::new([(key_id.clone(), key)], Some(key_id.clone())).unwrap();
+            let value = decode_avro_value_blob(&text(&frame["plain"])).unwrap();
+            let written = protection
+                .protect_with_nonce(&value, scope, &key_id, nonce)
+                .unwrap();
+            assert_eq!(written.blob, text(&frame["blob"]));
+            assert_eq!(protection.open(&written, scope).unwrap(), value);
+        }
+    }
+
+    #[test]
+    fn an_envelope_that_is_cut_off_or_too_long_is_refused() {
+        let scope = ProtectionContext::new("orders", Boundary::SignalInput).unwrap();
+        let protection =
+            PayloadProtection::new([("key".into(), [7; 32])], Some("key".into())).unwrap();
+        let whole = protection.protect(&AvroValue::Null, scope).unwrap();
+        let whole = BASE64.decode(whole.blob).unwrap();
+        let longer = [&whole[..], &[0]].concat();
+        for wire in (0..whole.len())
+            .map(|end| &whole[..end])
+            .chain([&longer[..]])
+        {
+            let envelope = PayloadEnvelope {
+                codec: "avro".into(),
+                blob: BASE64.encode(wire),
+            };
+            assert_eq!(
+                protection.open(&envelope, scope),
+                Err(ProtectionError::EnvelopeUnsupported)
+            );
+        }
     }
 
     #[test]
