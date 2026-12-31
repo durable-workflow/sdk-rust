@@ -794,13 +794,15 @@ async fn a_core_dropped_partway_is_reported_as_abandoned() {
         ran.store(true, Ordering::SeqCst);
         async move { ctx.local_activity("label", json!([])).await }
     });
+    let mut task = workflow_task(Vec::new());
+    task.lease_owner = Some(worker.worker_id.clone());
     let label = activity_ran.clone();
     worker.register_activity("label", move |_, args| {
         label.store(true, Ordering::SeqCst);
         async move { Ok(args) }
     });
     let error = worker
-        .execute_workflow_with_local_activities(workflow_task(Vec::new()), None)
+        .execute_workflow_with_local_activities(task, None)
         .await
         .expect_err("an abandoned core fails the task");
     assert!(

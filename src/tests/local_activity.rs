@@ -10,11 +10,14 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
         return Some(("200 OK", json!({"registered":true,"worker_id":request["worker_id"],"namespace":"default",
             "task_queue":request["task_queue"],"capability_manifest":manifest,"protocol_version":"1.20"}).to_string()));
     }
+    if path.ends_with("/cancellation-scopes/checkpoint") {
+        return Some(("200 OK", json!({}).to_string()));
+    }
     if path.contains("/worker/registrations/") {
         return Some(("200 OK", json!({"worker_id":"local-worker","outcome":"deregistered","recovered_workflow_task_count":0}).to_string()));
     }
     if path.ends_with("/cluster/info") {
-        if path.starts_with("/external/") || path.starts_with("/upload-refused/") {
+        if path.starts_with("/external/") {
             return Some(("200 OK", runtime_uploads::policy().to_string()));
         }
         return Some((
@@ -23,12 +26,6 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
         ));
     }
     if path.ends_with("/external-payloads/v1") {
-        if path.starts_with("/upload-refused/") {
-            return Some((
-                "409 Conflict",
-                json!({"reason":"lease_expired"}).to_string(),
-            ));
-        }
         return Some((
             "201 Created",
             json!({"schema":"durable-workflow.v2.runtime-external-payload-upload.v1", "transport_version":1,
@@ -307,7 +304,7 @@ async fn local_activity_timeout_drops_callback_and_replays_typed_failure() {
     }
 }
 
-/// The report of a failed activity holds them all, and has to fit into one request.
+/// The report of a failed activity holds them all.
 #[tokio::test]
 async fn the_heartbeats_of_a_local_activity_are_bounded_over_all_its_attempts() {
     let (_server, mut worker, task) = setup("many-heartbeats");
@@ -317,7 +314,9 @@ async fn the_heartbeats_of_a_local_activity_are_bounded_over_all_its_attempts() 
             .await
     });
     worker.register_activity("large", |ctx, _| async move {
-        ctx.heartbeat("h".repeat(200_000)).await?;
+        for _ in 0..10 {
+            ctx.heartbeat("h".repeat(700_000)).await?;
+        }
         Err(Error::WorkerLoop("again".into()))
     });
     let decision = worker
@@ -332,7 +331,7 @@ async fn the_heartbeats_of_a_local_activity_are_bounded_over_all_its_attempts() 
 }
 
 #[tokio::test]
-async fn local_activity_externalizes_input_result_and_heartbeat_details() {
+async fn a_local_activitys_input_and_result_go_to_the_storage_with_the_task() {
     let (server, mut worker, task) = setup("external");
     worker.register_workflow("local.workflow", |ctx, _| async move {
         ctx.local_activity("large", json!(["a".repeat(128)])).await
@@ -341,41 +340,171 @@ async fn local_activity_externalizes_input_result_and_heartbeat_details() {
         ctx.heartbeat(json!("h".repeat(128))).await?;
         Ok(json!("r".repeat(128)))
     });
-    let decision = worker
+    let mut decision = worker
         .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
         .unwrap();
-    for field in [
-        &decision.commands[0]["arguments"],
-        &decision.commands[0]["result"],
-        &decision.commands[0]["attempts"][0]["heartbeats"][0]["details"],
-    ] {
+    let completion = worker
+        .workflow_completion(&mut decision, ("local-task", "local-worker", 1), None, None)
+        .await
+        .unwrap();
+    let command = &completion.body["commands"][0];
+    for field in [&command["arguments"], &command["result"]] {
         assert_eq!(
             field["external_payload"]["schema"],
             crate::runtime_payloads::SCHEMA
         );
     }
+    let heartbeat = &command["attempts"][0]["heartbeats"][0];
+    assert!(heartbeat["details"]["blob"].is_string());
     assert_eq!(
         server.request_count("/external/api/external-payloads/v1"),
-        3
+        2
     );
 }
 
+const CHECKPOINT: &str = "/api/worker/workflow-tasks/local-task/cancellation-scopes/checkpoint";
+
+/// The commands of each checkpoint.
+pub(super) fn checkpoints(server: &MockWorkerServer, case: &str) -> Vec<Vec<Value>> {
+    let sent = server.request_bodies(&format!("/{case}{CHECKPOINT}"));
+    let commands = |body: Value| body["commands"].as_array().unwrap().clone();
+    sent.into_iter().map(commands).collect()
+}
+
+/// Each new try of the failed task would run the code again otherwise.
 #[tokio::test]
-async fn local_activity_refused_input_upload_prevents_callback_execution() {
-    let (_server, mut worker, task) = setup("upload-refused");
+async fn local_activities_that_ran_are_recorded_before_the_task_fails() {
+    for late in ["value", "arguments"] {
+        let (server, mut worker, task) = setup("large-value");
+        worker.register_workflow("local.workflow", move |ctx, _| async move {
+            ctx.local_activity("small", json!([])).await?;
+            let large = "a".repeat(1_048_576);
+            if late == "value" {
+                ctx.side_effect(|| json!(large))?;
+            }
+            ctx.local_activity("large", json!([large])).await
+        });
+        worker.register_activity("small", |_, _| async { Ok(json!("done")) });
+        worker.register_activity("large", |_, _| async {
+            panic!("the size is checked before the code runs")
+        });
+        let turn = worker.execute_workflow_turn(task, None, None).await;
+        if late == "value" {
+            // The checkpoint finds out that it is too large.
+            let Ok(crate::local_activity::WorkflowTurn::Record(_)) = turn else {
+                panic!("the value was not recorded before the activity");
+            };
+            assert!(checkpoints(&server, "large-value").is_empty());
+            continue;
+        }
+        let error = turn.err().unwrap();
+        assert!(matches!(error, Error::UnencodableValue(_)), "{error}");
+        assert!(
+            error.to_string().contains("the limit is 1048576 bytes"),
+            "{error}"
+        );
+        let sent = checkpoints(&server, "large-value");
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].len(), 1);
+        assert_eq!(sent[0][0]["activity_type"], "small");
+    }
+}
+
+#[tokio::test]
+async fn a_local_activity_is_recorded_before_a_value_that_is_too_large() {
+    let (server, mut worker, task) = setup("large-value");
     worker.register_workflow("local.workflow", |ctx, _| async move {
-        ctx.local_activity("large", json!(["a".repeat(128)])).await
+        ctx.local_activity("small", json!([])).await?;
+        ctx.side_effect(|| json!("x".repeat(1_048_576)))
     });
-    worker.register_activity("large", |_, _| async {
-        panic!("input must be admitted before side effects")
-    });
-    assert!(worker
+    worker.register_activity("small", |_, _| async { Ok(json!("done")) });
+    let mut decision = worker
         .execute_workflow_with_local_activities(task, None)
         .await
         .unwrap()
-        .is_none());
+        .unwrap();
+    assert_eq!(decision.commands.len(), 3);
+    let error = worker
+        .workflow_completion(&mut decision, ("local-task", "local-worker", 1), None, None)
+        .await
+        .err()
+        .unwrap();
+    assert!(crate::runtime_uploads::is_too_large(&error), "{error}");
+    let sent = checkpoints(&server, "large-value");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].len(), 1);
+    assert_eq!(sent[0][0]["type"], "record_local_activity");
+}
+
+/// The Server writes at most 5,000 events at once, and a local activity makes
+/// three.
+#[tokio::test]
+async fn many_steps_are_recorded_before_the_next_local_activity() {
+    let (_server, mut worker, task) = setup("many");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let count = Arc::clone(&calls);
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        for _ in 0..1_000 {
+            ctx.local_activity("small", json!([])).await?;
+        }
+        Ok(Value::Null)
+    });
+    worker.register_activity("small", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!("done")) }
+    });
+    let turn = worker.execute_workflow_turn(task, None, None).await;
+    assert!(matches!(
+        turn,
+        Ok(crate::local_activity::WorkflowTurn::Record(_))
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 334);
+}
+
+/// The Server takes 1,000 heartbeats for all attempts together.
+#[tokio::test]
+async fn the_newest_of_too_many_heartbeats_is_kept() {
+    let (_server, mut worker, task) = setup("beats");
+    let calls = Arc::new(AtomicUsize::new(0));
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        let options = LocalActivityOptions::new().retry_policy(ActivityRetryPolicy::new(3));
+        ctx.local_activity_with_options("beats", options, json!([]))
+            .await
+    });
+    worker.register_activity("beats", move |ctx, _| {
+        let attempt = calls.fetch_add(1, Ordering::SeqCst);
+        async move {
+            for at in 0..[400, 1_200, 1_200][attempt] {
+                ctx.heartbeat(at).await?;
+            }
+            if attempt < 2 {
+                return Err(Error::WorkerLoop("again".into()));
+            }
+            Ok(json!("done"))
+        }
+    });
+    let decision = worker
+        .execute_workflow_with_local_activities(task, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let attempts = decision.commands[0]["attempts"].as_array().unwrap();
+    let beats: Vec<_> = attempts
+        .iter()
+        .map(|attempt| attempt["heartbeats"].as_array().unwrap())
+        .collect();
+    assert_eq!(
+        beats.iter().map(|beats| beats.len()).collect::<Vec<_>>(),
+        [400, 600, 0]
+    );
+    let last = encode_typed_envelope(
+        &crate::unencodable::heartbeat_details(&1_199).unwrap(),
+        DEFAULT_CODEC,
+    )
+    .unwrap();
+    assert_eq!(beats[1][599]["details"], last);
 }
 
 #[tokio::test]
@@ -485,35 +614,6 @@ async fn local_work_retains_the_workflow_future_across_mixed_commands() {
             "record_local_activity",
             "schedule_activity"
         ]
-    );
-}
-
-#[tokio::test]
-async fn local_heartbeat_report_budget_is_enforced_even_when_handler_ignores_errors() {
-    let (_server, mut worker, task) = setup("report-budget");
-    worker.register_workflow("local.workflow", |ctx, _| async move {
-        let failure = ctx.local_activity("spam", json!([])).await.unwrap_err();
-        assert!(matches!(failure, Error::ActivityFailed(f) if f.non_retryable));
-        Ok(Value::Null)
-    });
-    worker.register_activity("spam", |ctx, _| async move {
-        for _ in 0..1001 {
-            let _ = ctx.heartbeat(Value::Null).await;
-        }
-        Ok(Value::Null)
-    });
-    let decision = worker
-        .execute_workflow_with_local_activities(task, None)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(decision.commands[0]["outcome"], "failed");
-    assert_eq!(
-        decision.commands[0]["attempts"][0]["heartbeats"]
-            .as_array()
-            .unwrap()
-            .len(),
-        1000
     );
 }
 
@@ -868,12 +968,13 @@ async fn an_outcome_is_kept_when_the_cancellation_arrives_during_a_local_activit
         ("ignores", "completed"),
     ] {
         let (turn, ran, second) = turn_cancelled_during(first, false).await;
-        let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
+        let crate::local_activity::WorkflowTurn::Record(prefix) = turn else {
             panic!("{first}: the outcome was dropped");
         };
-        assert_eq!(decision.commands.len(), 1, "{first}");
-        assert_eq!(decision.commands[0]["type"], "record_local_activity");
-        assert_eq!(decision.commands[0]["outcome"], outcome, "{first}");
+        let commands = prefix.commands();
+        assert_eq!(commands.len(), 1, "{first}");
+        assert_eq!(commands[0]["type"], "record_local_activity");
+        assert_eq!(commands[0]["outcome"], outcome, "{first}");
         assert_eq!((ran, second), (1, 0), "{first}");
     }
 }
@@ -909,10 +1010,10 @@ async fn an_outcome_is_kept_beside_a_group_that_is_still_open() {
         .execute_workflow_turn(task, None, None)
         .await
         .unwrap();
-    let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
+    let crate::local_activity::WorkflowTurn::Record(prefix) = turn else {
         panic!("the outcome was dropped");
     };
-    let kinds: Vec<_> = decision.commands.iter().map(|one| &one["type"]).collect();
+    let kinds: Vec<_> = prefix.commands().iter().map(|one| &one["type"]).collect();
     assert_eq!(
         kinds,
         [

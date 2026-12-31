@@ -1,0 +1,17 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-many-steps-before-a-local-activity",
+  "protocol_version": "1.20",
+  "bindings": ["rust"],
+  "description": "The Server writes at most 5,000 events at once by default (durable-workflow/.github#1061). A local activity makes three. After 334 of them, the worker records them before the next one runs.",
+  "workflow": {
+    "type": "corpus.many-steps",
+    "input": [{"local_activities": 1000}],
+    "payload_codec": "avro"
+  },
+  "command_sequence": [{"type": "workflow_task_request", "route": "checkpoint", "commands": 334, "ran": 334}],
+  "expected": {
+    "command_sequence": [{"type": "workflow_task_request", "route": "checkpoint", "commands": 334, "ran": 334}]
+  }
+}

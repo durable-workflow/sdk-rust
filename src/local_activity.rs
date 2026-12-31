@@ -7,8 +7,12 @@ mod failure_details;
 
 const MAX_ATTEMPTS: u64 = 100;
 const MAX_HEARTBEATS: usize = 1000;
-/// A failed activity's report holds the details of all its heartbeats, and has to fit into one request.
-const MAX_HEARTBEAT_BYTES: usize = crate::failure_reporting::REQUEST_BYTES / 2;
+/// How many bytes the heartbeats of one local activity may have together: half
+/// of what the Server takes for a whole workflow task.
+const MAX_HEARTBEAT_BYTES: usize = 16 * 1024 * 1024;
+/// Far below the 5,000 events that the Server writes for one completion or
+/// checkpoint by default.
+const MAX_UNRECORDED_EVENTS: usize = 1000;
 const LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const FAILURE_DETAILS_V1_MAX_BYTES: usize = 64 * 1024;
 
@@ -212,8 +216,6 @@ pub(super) struct Request {
     pub options: ValidatedActivityOptions,
     pub arguments: AvroValue,
     pub result: Arc<Mutex<Option<ActivityOutcome>>>,
-    /// How far the workflow had read its message streams at this call.
-    pub read: StreamPositions,
 }
 
 #[derive(Debug)]
@@ -223,9 +225,10 @@ pub(super) struct Heartbeats {
     last: Instant,
     reports: Vec<Value>,
     capacity: usize,
+    /// How many bytes one heartbeat may have.
+    limit: usize,
     /// How many bytes of details still fit.
     room: usize,
-    overflowed: bool,
     cancelled: bool,
 }
 
@@ -238,8 +241,8 @@ impl Heartbeats {
             last: now,
             reports: Vec::new(),
             capacity: MAX_HEARTBEATS,
+            limit: runtime_uploads::DEFAULT_PAYLOAD_BYTES,
             room: MAX_HEARTBEAT_BYTES,
-            overflowed: false,
             cancelled: false,
         }));
         let close = CloseAttempt(reports.clone());
@@ -255,22 +258,31 @@ impl Heartbeats {
                 "the activity was cancelled".into(),
             ));
         }
-        if self.reports.len() >= self.capacity {
-            self.overflowed = true;
-            return Err(Error::WorkerLoop(
-                "local_activity_heartbeat_limit_exceeded: at most 1000 reports per local command"
-                    .into(),
-            ));
-        }
         let details =
             encode_typed_envelope(&unencodable::heartbeat_details(&details)?, DEFAULT_CODEC)?;
-        let size = serde_json::to_vec(&details)?.len();
-        self.room = self.room.checked_sub(size).ok_or_else(|| {
+        let size = details["blob"].as_str().map_or(0, str::len);
+        if size > self.limit {
+            return Err(runtime_uploads::heartbeat_too_large(size, self.limit));
+        }
+        let now = Instant::now();
+        // The Server takes no more heartbeats than that. The newest one takes the
+        // place of the attempt's last one, if it has any.
+        let full = self.reports.len() >= self.capacity;
+        if full && self.reports.is_empty() {
+            self.last = now;
+            return Ok(heartbeat_response(true));
+        }
+        let replaced = self.reports.last().filter(|_| full).map_or(0, |last| {
+            last["details"]["blob"].as_str().map_or(0, str::len)
+        });
+        self.room = (self.room + replaced).checked_sub(size).ok_or_else(|| {
             Error::Codec(format!(
                 "payload_too_large: the heartbeats of a local activity can't hold more than {MAX_HEARTBEAT_BYTES} bytes in all"
             ))
         })?;
-        let now = Instant::now();
+        if full {
+            self.reports.pop();
+        }
         self.reports.push(
             json!({"elapsed_ms": millis(now.duration_since(self.started)), "details": details}),
         );
@@ -404,19 +416,10 @@ impl LocalClaim<'_> {
         !activity.shielded && self.cancellation_requested()
     }
 
-    /// Ends the turn with its first `kept` commands. The next workflow task
-    /// brings the cancellation, and the workflow goes on from there. Going on now
-    /// could lose an outcome: under a cancellation request the Server refuses
-    /// most new steps, together with everything reported beside them.
-    ///
-    /// `read` is how far the workflow had read its message streams by then. A
-    /// message that it read later doesn't count as read.
-    fn end_turn(
-        &self,
-        context: &WorkflowContext,
-        kept: usize,
-        read: StreamPositions,
-    ) -> Result<WorkflowTurn> {
+    /// Has the Server record the first `kept` commands. Then the workflow runs
+    /// again in the same task, with the cancellation if there is one.
+    fn record(&self, context: &WorkflowContext, kept: usize) -> Result<WorkflowTurn> {
+        let start = first_new_step(context)?;
         let mut commands = context.take_commands()?;
         commands.truncate(kept);
         drop_refused_group(&mut commands);
@@ -428,22 +431,35 @@ impl LocalClaim<'_> {
                 .take();
             return Ok(request.map_or(WorkflowTurn::ClaimLost, WorkflowTurn::CancellationRequested));
         }
-        let (message_stream_cursors, message_stream_waits) = read;
-        Ok(WorkflowTurn::Decided(WorkflowTaskDecision {
-            message_stream_cursors,
-            message_stream_waits,
-            ..WorkflowTaskDecision::without_message_streams(commands)
-        }))
+        let prefix = cooperative_cancellation::ScopePrefix::before_code(start, &commands);
+        Ok(prefix.map_or(WorkflowTurn::ClaimLost, WorkflowTurn::Record))
     }
+}
+
+/// About how many events the command writes: a local activity its schedule, and
+/// for each attempt the start, the heartbeats and the end.
+fn events(command: &Value) -> usize {
+    let attempts = command["attempts"].as_array().into_iter().flatten();
+    let beats = |attempt: &Value| attempt["heartbeats"].as_array().map_or(0, Vec::len);
+    1 + attempts.map(|attempt| 2 + beats(attempt)).sum::<usize>()
+}
+
+/// Whether the command is a local activity that has ended.
+pub(super) fn ran(command: &Value) -> bool {
+    command["type"] == "record_local_activity"
+}
+
+/// The first step that history doesn't have.
+fn first_new_step(context: &WorkflowContext) -> Result<u64> {
+    let state = context.state.lock();
+    let state = state.map_err(|_| Error::WorkflowStatePoisoned)?;
+    Ok(state.max_recorded_sequence() + 1)
 }
 
 /// Under a cancellation request the Server records everything up to the last
 /// outcome of a local activity. It takes no member of a group after that.
 pub(super) fn drop_refused_group(commands: &mut Vec<Value>) {
-    let recorded = commands
-        .iter()
-        .rposition(|command| command["type"] == "record_local_activity")
-        .map_or(0, |last| last + 1);
+    let recorded = commands.iter().rposition(ran).map_or(0, |last| last + 1);
     if let Some(group) = commands[recorded..]
         .iter()
         .position(|command| command.get("parallel_group_path").is_some())
@@ -484,6 +500,7 @@ impl Worker {
             listens,
             request: Mutex::new(None),
         };
+        let start = first_new_step(&context)?;
         let mut ran = None;
         let turn = AssertUnwindSafe(self.run_workflow_turn(
             &claim,
@@ -494,28 +511,40 @@ impl Worker {
         ))
         .catch_unwind()
         .await;
-        if let Some((kept, read)) = ran.filter(|_| !matches!(turn, Ok(Ok(_)))) {
+        if let Some(kept) = ran.filter(|_| !matches!(turn, Ok(Ok(_)))) {
             // The task fails. What ran before that is recorded first, or each
-            // new try would run it again. The next task comes to the same fault.
-            if let Ok(turn @ WorkflowTurn::Decided(_)) = claim.end_turn(&context, kept, read) {
-                return Ok(turn);
-            }
+            // new try would run it again.
+            let mut commands = context.take_commands()?;
+            commands.truncate(kept);
+            let owner = task.lease_owner.as_deref().unwrap_or_default();
+            self.record_ran(
+                (&task.task_id, owner, task.workflow_task_attempt),
+                start,
+                &commands,
+            )
+            .await;
         }
-        turn.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+        let mut turn = turn.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
+        if let Ok(WorkflowTurn::Decided(decision)) = &mut turn {
+            decision.ran_from = ran.map(|_| start);
+        }
+        turn
     }
 
     /// `ran` tells how many commands there are up to the last local activity
-    /// that ran, and how far the streams were read there.
+    /// that ran.
     async fn run_workflow_turn(
         &self,
         claim: &LocalClaim<'_>,
         context: &WorkflowContext,
         future: &mut WorkflowFuture,
         failure_details_limit: Option<usize>,
-        ran: &mut Option<(usize, StreamPositions)>,
+        ran: &mut Option<usize>,
     ) -> Result<WorkflowTurn> {
         let task = claim.task;
         let mut ended = None;
+        // How many commands are measured, and their bytes and events.
+        let (mut measured, mut unrecorded, mut unrecorded_events) = (0, 0, 0);
         loop {
             let outcome = match ended.take() {
                 Some(ended) => ended,
@@ -545,14 +574,27 @@ impl Worker {
                 ended = Some(outcome);
             }
             for request in requests {
-                let contested = context
-                    .state
-                    .lock()
-                    .map_err(|_| Error::WorkflowStatePoisoned)?
-                    .ends_to_record(request.command_index);
+                let (contested, new) = {
+                    let state = context
+                        .state
+                        .lock()
+                        .map_err(|_| Error::WorkflowStatePoisoned)?;
+                    let new = state.commands[measured..request.command_index].to_vec();
+                    (state.ends_to_record(request.command_index), new)
+                };
                 if let Some(prefix) = contested {
                     return Ok(WorkflowTurn::Record(prefix));
                 }
+                measured = request.command_index;
+                unrecorded += crate::failure_reporting::encoded_size(&new)?;
+                unrecorded_events += new.iter().map(events).sum::<usize>();
+                if unrecorded > self.payload_limit() || unrecorded_events > MAX_UNRECORDED_EVENTS {
+                    // No completion grows too large then, and no local activity
+                    // runs behind a value that can't be recorded yet.
+                    return claim.record(context, request.command_index);
+                }
+                self.store_large_arguments(task, context, request.command_index, ran.is_some())
+                    .await?;
                 let ended = self
                     .execute_local_activity(claim, context, &request, failure_details_limit)
                     .await?;
@@ -561,9 +603,7 @@ impl Worker {
                     // Do not fail, complete, or continue the workflow after a
                     // refused or uncertain lease. Reclaim owns subsequent work.
                     LocalOutcome::ClaimLost => return Ok(WorkflowTurn::ClaimLost),
-                    LocalOutcome::Cancelled => {
-                        return claim.end_turn(context, request.command_index, request.read)
-                    }
+                    LocalOutcome::Cancelled => return claim.record(context, request.command_index),
                 };
                 {
                     let mut state = context
@@ -577,9 +617,9 @@ impl Worker {
                         .map_err(|_| Error::WorkflowStatePoisoned)? = Some(result);
                 }
                 let kept = request.command_index + 1;
-                *ran = Some((kept, request.read.clone()));
+                *ran = Some(kept);
                 if claim.cancellation_requested() {
-                    return claim.end_turn(context, kept, request.read);
+                    return claim.record(context, kept);
                 }
             }
         }
@@ -645,64 +685,83 @@ impl Worker {
         }
     }
 
-    async fn externalize_local_command(
+    fn payload_limit(&self) -> usize {
+        self.client
+            .known_payload_limit(RequestProtocol::DefaultWorker)
+    }
+
+    /// Stores the arguments of a local activity before its code runs if they
+    /// don't fit inline. It couldn't be recorded while the storage is away.
+    async fn store_large_arguments(
         &self,
         task: &WorkflowTask,
         context: &WorkflowContext,
         index: usize,
-        wire: &mut Value,
-        messages: &[(usize, crate::failure_reporting::LocalText)],
+        once: bool,
     ) -> Result<()> {
-        let mut commands = context
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .commands
-            .clone();
-        commands[index] = wire.clone();
-        let mut body = json!({"lease_owner": task.lease_owner, "workflow_task_attempt": task.workflow_task_attempt,
-            "commands": commands});
-        let path = format!("/worker/workflow-tasks/{}/complete", task.task_id);
-        let limit = self
-            .client
-            .known_failure_request_limit(RequestProtocol::DefaultWorker)?;
-        crate::failure_reporting::fit_local(&mut body, index, messages, limit)?;
+        let poisoned = |_| Error::WorkflowStatePoisoned;
+        let command = context.state.lock().map_err(poisoned)?.commands[index].clone();
+        if crate::failure_reporting::encoded_size(&command["arguments"])? <= self.payload_limit() {
+            return Ok(());
+        }
+        let mut request = crate::WorkflowCompletion {
+            path: format!("/worker/workflow-tasks/{}/complete", task.task_id),
+            protocol: RequestProtocol::DefaultWorker,
+            body: json!({"commands": [command]}),
+        };
         self.client
-            .externalize_runtime_payloads(&mut body, &path, RequestProtocol::DefaultWorker)
-            .await?;
-        let limit = self
-            .client
-            .known_failure_request_limit(RequestProtocol::DefaultWorker)?;
-        crate::failure_reporting::fit_local(&mut body, index, messages, limit)?;
-        *wire = body["commands"][index].take();
+            .place_workflow_payloads(&mut request, once)
+            .await
+            .map_err(unencodable::too_large)?;
+        context.state.lock().map_err(poisoned)?.commands[index] =
+            request.body["commands"][0].take();
         Ok(())
     }
 
-    async fn admit_local_command(
-        &self,
-        task: &WorkflowTask,
-        context: &WorkflowContext,
-        index: usize,
-        wire: &mut Value,
-        messages: &[(usize, crate::failure_reporting::LocalText)],
-    ) -> Result<bool> {
+    async fn payloads_admitted(&self, task: &WorkflowTask, commands: Vec<Value>) -> Result<bool> {
+        let path = format!("/worker/workflow-tasks/{}/complete", task.task_id);
+        let mut body = json!({"commands": commands});
         let mut tries = 0;
         loop {
-            let error = match self
-                .externalize_local_command(task, context, index, wire, messages)
-                .await
-            {
-                Ok(()) => return Ok(true),
-                Err(error @ Error::FailureReporting(_)) => return Err(error),
-                Err(error) => error,
-            };
-            if !self
+            let checked = self
                 .client
-                .try_workflow_task_again(&error, "external payload", &mut tries)
-                .await
-            {
-                return Ok(false);
+                .check_payload_sizes(&mut body, &path, RequestProtocol::DefaultWorker)
+                .await;
+            match checked {
+                Ok(()) => return Ok(true),
+                Err(error) if runtime_uploads::is_too_large(&error) => return Err(error),
+                Err(error) => {
+                    if !self
+                        .client
+                        .try_workflow_task_again(&error, "external payload", &mut tries)
+                        .await
+                    {
+                        return Ok(false);
+                    }
+                }
             }
+        }
+    }
+
+    /// The payload with a local activity's result, or the failure in its place.
+    async fn encode_local_result(
+        &self,
+        task: &WorkflowTask,
+        result: &AvroValue,
+    ) -> std::result::Result<Value, ActivityError> {
+        let envelope = encode_typed_envelope(result, &task.payload_codec).map_err(|error| {
+            ActivityError::new("LocalActivityResultCodecError", error.to_string())
+                .non_retryable(true)
+        })?;
+        let command = json!({"type": "record_local_activity", "result": envelope});
+        match self.payloads_admitted(task, vec![command]).await {
+            Err(error) => Err(ActivityError::new(
+                crate::ACTIVITY_RESULT_TOO_LARGE,
+                error.to_string(),
+            )
+            .non_retryable(true)),
+            // If the claim is over, the next request for the task finds out.
+            Ok(_) => Ok(envelope),
         }
     }
 
@@ -720,13 +779,7 @@ impl Worker {
             .map_err(|_| Error::WorkflowStatePoisoned)?
             .commands[request.command_index]
             .clone();
-        // Serialize and admit input before the callback can produce side effects.
-        if !self
-            .admit_local_command(task, context, request.command_index, &mut wire, &[])
-            .await?
-        {
-            return Ok(LocalOutcome::ClaimLost);
-        }
+        let limit = self.payload_limit();
         let activity_type = wire["activity_type"]
             .as_str()
             .unwrap_or_default()
@@ -757,8 +810,8 @@ impl Worker {
                 last: attempt_started,
                 reports: Vec::new(),
                 capacity: MAX_HEARTBEATS - heartbeat_count,
+                limit,
                 room: heartbeat_room,
-                overflowed: false,
                 cancelled: false,
             }));
             let close = CloseAttempt(reports.clone());
@@ -869,38 +922,21 @@ impl Worker {
             };
             drop(future);
             drop(close);
-            let (heartbeats, overflowed) = {
+            let heartbeats = {
                 let mut reports = reports.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
                 heartbeat_room = reports.room;
-                (std::mem::take(&mut reports.reports), reports.overflowed)
+                std::mem::take(&mut reports.reports)
             };
             heartbeat_count += heartbeats.len();
-            let outcome = if overflowed {
-                Err(LocalAttemptFailure::application(
-                    ActivityError::new(
-                        "LocalActivityHeartbeatLimit",
-                        "local activity exceeded 1000 heartbeat reports",
-                    )
-                    .non_retryable(true),
-                ))
-            } else {
-                outcome
-            };
             let mut report = json!({"attempt_number": number, "attempt_id": attempt_id,
                 "duration_ms": millis(attempt_started.elapsed()), "heartbeats": heartbeats});
             let (result, failure) = match outcome {
-                Ok(result) => match encode_typed_envelope(&result, &task.payload_codec) {
+                Ok(result) => match self.encode_local_result(task, &result).await {
                     Ok(envelope) => {
                         wire["result"] = envelope;
                         (Some(result), None)
                     }
-                    Err(error) => (
-                        None,
-                        Some(LocalAttemptFailure::application(
-                            ActivityError::new("LocalActivityResultCodecError", error.to_string())
-                                .non_retryable(true),
-                        )),
-                    ),
+                    Err(failure) => (None, Some(LocalAttemptFailure::application(failure))),
                 },
                 Err(failure) => (None, Some(failure)),
             };
@@ -987,11 +1023,8 @@ impl Worker {
                 if let Some(details) = details {
                     wire["failure_details"] = details;
                 }
-                if !self
-                    .admit_local_command(task, context, request.command_index, &mut wire, &messages)
-                    .await?
-                    || !claim.is_active().await
-                {
+                crate::failure_reporting::fit_local(&mut wire, &messages)?;
+                if !claim.is_active().await {
                     return Ok(LocalOutcome::ClaimLost);
                 }
                 // Match the terminal fields Server persists. Database-generated
@@ -1030,11 +1063,8 @@ impl Worker {
             attempts.push(report);
             wire["outcome"] = json!("completed");
             wire["attempts"] = json!(attempts);
-            if !self
-                .admit_local_command(task, context, request.command_index, &mut wire, &messages)
-                .await?
-                || !claim.is_active().await
-            {
+            crate::failure_reporting::fit_local(&mut wire, &messages)?;
+            if !claim.is_active().await {
                 return Ok(LocalOutcome::ClaimLost);
             }
             return Ok(LocalOutcome::Ended(Box::new((wire, Ok(result.unwrap())))));

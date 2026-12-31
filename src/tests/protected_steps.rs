@@ -136,17 +136,13 @@ async fn commands_before_a_scope_leave_the_worker_encrypted() {
             ctx.cancellation_scope(false, crate::tests::kept).await?;
             Ok(json!(null))
         });
-        let mut task = task(protected, vec![]);
-        task.lease_owner = Some("worker".into());
-        task.workflow_task_attempt = 1;
-        let decision = worker.execute_workflow_task_decision(task.clone()).unwrap();
+        let task = task(protected, vec![]);
+        let decision = worker.execute_workflow_task_decision(task).unwrap();
         let prefix =
             crate::cooperative_cancellation::ScopePrefix::before_boundary(&decision).unwrap();
-        // The answer of this Server doesn't matter here.
-        let _ = prefix.checkpoint(&worker.client, &mut task, None).await;
-        let path = "/api/worker/workflow-tasks/wft-steps/cancellation-scopes/checkpoint";
-        let sent = server.request_bodies(path);
-        let commands = &sent[0]["commands"];
+        let claim = ("wft-steps", "worker", 1);
+        let request = prefix.request(&worker.client, claim).await.unwrap();
+        let commands = &request.body["commands"];
         let kinds: Vec<_> = commands
             .as_array()
             .unwrap()

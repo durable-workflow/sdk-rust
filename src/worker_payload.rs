@@ -314,14 +314,6 @@ impl Client {
         Ok(())
     }
 
-    pub(super) fn worker_query_projection(&self, _value: Value) -> Value {
-        if self.protection_enabled() {
-            Value::Null
-        } else {
-            _value
-        }
-    }
-
     #[cfg(feature = "payload-protection")]
     fn check_protected_command(
         &self,
