@@ -107,8 +107,8 @@ Places that compare payloads:
 - `external_signal.rs` and `nexus.rs` compare decoded `AvroValue`s through
   `avro_json_numbers::matches_recorded`;
 - query-signal deduplication and memo upserts compare decoded values;
-- `tracked_history.rs`, `cancellation_scope_history.rs`, `update_replay.rs`
-  and the sticky cache compare IDs, sequences and JSON metadata, not payload
+- `cancellation_scope_history.rs`, `update_replay.rs` and the sticky cache
+  compare IDs, sequences and JSON metadata, not payload
   bytes;
 - the replay regression corpus decodes payloads before comparing them.
 

@@ -1,0 +1,39 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-workflow-task-turns-refused-offline",
+  "description": "An export with workflow task turns. Which branch a patch took there can depend on a turn that no event shows, so offline replay refuses it.",
+  "protocol_version": "1.24",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.history-export-revision",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "payload": {
+        "workflow_type": "corpus.history-export-revision"
+      }
+    }
+  ],
+  "history_export": {
+    "schema": "durable-workflow.v2.history-export",
+    "schema_version": 3,
+    "workflow_task_turns": [
+      {
+        "turn_sequence": 1,
+        "history_start_sequence": 1,
+        "history_end_sequence": 1
+      }
+    ]
+  },
+  "expected": {
+    "export_error": "the run has workflow task turns or SDK behavior flags, which this SDK can't replay",
+    "history_error": "the run has workflow task turns or SDK behavior flags, which this SDK can't replay"
+  }
+}

@@ -75,28 +75,12 @@ curl --fail --silent --retry 15 --retry-delay 1 --retry-all-errors \
   "$DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL/__qualification/lost-ack" > /dev/null
 run local_activity_server
 
-# Staged patches are off by default, and dw can't turn them on: it doesn't take
-# DW_WORKFLOW_TURN_ENROLLMENT. There, only the test without one runs.
-if [ -n "${DW:-}" ]; then
-  start_server
-  run workflow_testing_server published_server_history_export_replays_offline_and_detects_changed_activity
-else
-  for grouped in false true; do
-    start_server DW_WORKFLOW_TURN_ENROLLMENT=true DW_GROUPED_WORKFLOW_TURN_INPUT_AUTHORING="$grouped"
-    if [ "$grouped" = true ]; then
-      run workflow_testing_server
-    else
-      run workflow_testing_server a_staged_patch_takes_effect_after_every_kind_of_step
-    fi
-  done
-fi
-
 start_server
 for path in tests/*.rs; do
   grep -q '^ *#\[ignore' "$path" || continue
   file="$(basename "$path" .rs)"
   case "$file" in
-    repair_server|local_activity_server|workflow_testing_server) ;;
+    repair_server|local_activity_server) ;;
     *) run "$file" ;;
   esac
 done

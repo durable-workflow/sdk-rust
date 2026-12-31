@@ -28,8 +28,6 @@ impl fmt::Debug for Error {
         }
         derived! {
             ReplayClockUnavailable;
-            UnsupportedStagedWorkflowPatch { change_id, recorded_version };
-            UnsupportedSdkBehaviorFlag { flag_id, turn_sequence };
             RunFromAnOlderRelease;
             Transport(a);
             InvalidBaseUrl;

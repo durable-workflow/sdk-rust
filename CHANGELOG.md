@@ -2,6 +2,24 @@
 
 ## [Unreleased]
 
+### Removed
+
+`patched()` and `get_version()` do the same without an option: a run that reaches a change for the first time takes the
+new code and records a marker, and a run that passed the place before keeps the old code. With staged patches these
+public names go:
+
+- `Worker::supported_patch_ids()`.
+- `Error::UnsupportedStagedWorkflowPatch` and `Error::UnsupportedSdkBehaviorFlag`.
+- The module `tracked_history` with `TrackedWorkflowTaskHistory`, `WorkflowTaskTurn`, `WorkflowTaskInput`,
+  `StagedWorkflowPatchState` and `StagedPatchReadiness`, and `Client::tracked_workflow_task_history()`.
+- `testing::WorkflowHistory::from_tracked_export()`. Use `from_export()`.
+- `testing::HistoryExportRevision` and `Client::export_workflow_history_with_revision()`. Use
+  `Client::export_workflow_history()`.
+- The last argument of `testing::WorkflowHistory::from_portable_export()` and `from_portable_export_json()`.
+
+The worker doesn't offer logical turns and SDK behavior flags to the Server any more. An export, a history or a workflow
+task that has them is refused with an error that says so.
+
 ## [6.24.0] - 2026-12-31
 
 ### Fixed

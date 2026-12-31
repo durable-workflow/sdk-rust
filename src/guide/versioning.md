@@ -25,11 +25,6 @@ worker.register_workflow("orders", |ctx, order: Value| async move {
 A run that was already past this point takes the old branch, and new runs take the new one.
 [`get_version`](crate::WorkflowContext::get_version) does the same with numbers.
 
-To switch a whole queue at one moment, declare the patch with
-[`Worker::supported_patch_ids`](crate::Worker::supported_patch_ids) and activate it on the
-Server, which needs `DW_WORKFLOW_TURN_ENROLLMENT=true` for that:
-[staged patches](https://durable-workflow.com/docs/features/versioning#staged-patches).
-
 ## Change an option of a step
 
 Task queues, timeouts, retry and cancellation policies, the duration of a timer and the time

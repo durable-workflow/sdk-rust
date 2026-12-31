@@ -572,7 +572,6 @@ impl WorkflowState {
         name: &str,
         arguments: &SignalArguments,
     ) -> Result<()> {
-        self.consume_turn_signal(arguments.history_sequence, &[]);
         self.consume_signal_delivery(arguments.history_sequence, &[]);
         self.signal_taken(name, arguments);
         Ok(())

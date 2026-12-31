@@ -459,8 +459,7 @@ impl Harness {
             .await
             .expect("history export");
         self.report["export_schema_version"] = export["schema_version"].clone();
-        let history = WorkflowHistory::from_export(export.clone())
-            .or_else(|_| WorkflowHistory::from_tracked_export(export, &[]));
+        let history = WorkflowHistory::from_export(export);
         let outcome = match history {
             Ok(history) => match WorkflowEnvironment::from_worker(worker).replay(&history) {
                 Ok(report) if report.completed => "pass".to_string(),

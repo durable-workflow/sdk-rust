@@ -4,11 +4,10 @@ use crate::{
     normalize_avro_arguments, path_segment, validate_history_payloads,
     validate_optional_inbound_payload, validate_payload_codec, validate_query_task_payloads,
     value_as_u64, AvroValue, Client, HistoryEvent, QueryTask, RequestProtocol, Result, Value,
-    WorkflowTask, DEFAULT_CODEC,
+    WorkflowTask, DEFAULT_CODEC, HAS_TURNS,
 };
 use serde::Serialize;
 use std::collections::HashMap;
-use std::sync::Arc;
 
 const HISTORY_EXPORT_SCHEMA: &str = "durable-workflow.v2.history-export";
 
@@ -18,37 +17,17 @@ pub struct WorkflowHistory {
     pub(super) task: WorkflowTask,
     pub(super) task_queue: Option<String>,
     pub(super) replay_clock: Option<Value>,
-    tracked: Option<Arc<crate::workflow_turn_replay::Replay>>,
     original_export: Option<Value>,
     /// Imported from a single-run export bundle, whose events may omit the
     /// namespace that the Worker API sends on every event.
     pub(super) export_bundle: bool,
 }
 
-/// Wire revision to request for a portable workflow history export.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-#[non_exhaustive]
-pub enum HistoryExportRevision {
-    /// Legacy replay bundle used by Go, PHP, Python and Rust clients.
-    Legacy,
-    /// Native bundle that preserves logical turns and applied inputs.
-    WorkflowTurns,
-}
-
-impl HistoryExportRevision {
-    fn number(self) -> u64 {
-        match self {
-            Self::Legacy => 2,
-            Self::WorkflowTurns => 3,
-        }
-    }
-}
-
 pub(super) fn invalid(message: &str) -> crate::Error {
     TestingError::InvalidHistory(message.into()).into()
 }
 
-fn require_untracked_history(history: &Value) -> Result<()> {
+fn refuse_turns(history: &Value) -> Result<()> {
     if history["schema"] == HISTORY_EXPORT_SCHEMA
         && history
             .get("schema_version")
@@ -66,17 +45,23 @@ fn require_untracked_history(history: &Value) -> Result<()> {
         || history.get("workflow_task_open_turn").is_some()
     {
         return Err(invalid(
-            "offline replay cannot apply logical workflow turns",
+            HAS_TURNS,
         ));
     }
-    if crate::sdk_behavior_flags::raw_contains_activation(history) {
-        return Err(invalid(SDK_BEHAVIOR_FLAGS_NEED_TURNS));
+    let events = [history, &history["history_events"], &history["events"]];
+    if events
+        .iter()
+        .filter_map(|events| events.as_array())
+        .flatten()
+        .any(|event| {
+            event.get("event_type").or_else(|| event.get("type"))
+                == Some(&json!("SdkBehaviorFlagsActivated"))
+        })
+    {
+        return Err(invalid(HAS_TURNS));
     }
     Ok(())
 }
-
-const SDK_BEHAVIOR_FLAGS_NEED_TURNS: &str =
-    "SDK behavior flag history requires recorded workflow turns; import it with from_tracked_export or a tracked portable export";
 
 fn check_activity_causes(events: &[HistoryEvent], allow_causes: bool) -> Result<()> {
     for event in events.iter().filter(|event| {
@@ -106,103 +91,33 @@ impl WorkflowHistory {
     /// Payloads must be present and resolved; redacted/pruned input is refused.
     pub fn from_export(export: Value) -> Result<Self> {
         if portable_history::is_candidate(&export) {
-            return Self::from_portable_export(export, None, None);
+            return Self::from_portable_export(export, None);
         }
-        require_untracked_history(&export)?;
+        refuse_turns(&export)?;
         Self::decode_export(&export)
-    }
-
-    /// Import a Native revision 3 history and declare the staged decisions
-    /// supported by the workflow code that will replay it.
-    ///
-    /// A history with `SdkBehaviorFlagsActivated` events is validated against
-    /// its recorded turns. If a flag this SDK does not implement is effective
-    /// at any recorded turn, this returns
-    /// [`crate::Error::UnsupportedSdkBehaviorFlag`] with the flag ID and the
-    /// first logical turn it affects, and no workflow code runs. A prefix that
-    /// ends at the emitting turn replays normally.
-    pub fn from_tracked_export(export: Value, supported_patch_ids: &[&str]) -> Result<Self> {
-        if portable_history::is_candidate(&export) {
-            return Self::from_portable_export(export, None, Some(supported_patch_ids));
-        }
-        if export["schema_version"].as_u64() != Some(HistoryExportRevision::WorkflowTurns.number())
-        {
-            return Err(invalid("tracked replay requires history export revision 3"));
-        }
-        let mut history = Self::decode_export(&export)?;
-        history.apply_committed_turns(&export, supported_patch_ids)?;
-        history.original_export = Some(export);
-        Ok(history)
     }
 
     /// Verify and import a complete portable revision-1 history envelope.
     ///
     /// Supply the signing key for a signed envelope. Supplying a key requires
-    /// a valid signature. Use `None` for `supported_patch_ids` with an
-    /// untracked history or `Some(&[])` for a tracked history with no patches.
+    /// a valid signature.
     /// Use [`Self::from_portable_export_json`] when reading original JSON bytes
     /// so that duplicate object keys can be refused before parsing.
-    pub fn from_portable_export(
-        export: Value,
-        signing_key: Option<&str>,
-        supported_patch_ids: Option<&[&str]>,
-    ) -> Result<Self> {
+    pub fn from_portable_export(export: Value, signing_key: Option<&str>) -> Result<Self> {
         let body = portable_history::verified_body(&export, signing_key)?;
-        if portable_history::is_tracked(body) != supported_patch_ids.is_some() {
-            return Err(invalid(
-                "portable replay requires the matching tracked or untracked entry point",
-            ));
-        }
+        refuse_turns(body)?;
         let mut history = Self::decode_body(body, true)?;
         history.export_bundle = true;
-        if let Some(supported_patch_ids) = supported_patch_ids {
-            history.apply_committed_turns(body, supported_patch_ids)?;
-        } else if crate::sdk_behavior_flags::contains_activation(history.events()) {
-            return Err(invalid(SDK_BEHAVIOR_FLAGS_NEED_TURNS));
-        }
         history.original_export = Some(export);
         Ok(history)
     }
 
-    /// Import JSON bytes using the same integrity and turn checks as
+    /// Import JSON bytes using the same checks as
     /// [`Self::from_portable_export`]. Duplicate keys anywhere in the
     /// envelope are rejected before the document is converted to a value.
-    pub fn from_portable_export_json(
-        export: &[u8],
-        signing_key: Option<&str>,
-        supported_patch_ids: Option<&[&str]>,
-    ) -> Result<Self> {
+    pub fn from_portable_export_json(export: &[u8], signing_key: Option<&str>) -> Result<Self> {
         let export = portable_history::parse_json(export)?;
-        Self::from_portable_export(export, signing_key, supported_patch_ids)
-    }
-
-    fn apply_committed_turns(&mut self, body: &Value, supported_patch_ids: &[&str]) -> Result<()> {
-        let declared = crate::workflow_turn_replay::declared_ids(supported_patch_ids)?;
-        let observation = crate::tracked_history::Observation::read(
-            &json!({
-                "last_history_sequence": body["workflow"]["last_history_sequence"],
-                "workflow_task_turns": body["workflow_task_turns"],
-                "workflow_task_turn_inputs": body["workflow_task_turn_inputs"],
-            }),
-            self.events(),
-        )?
-        .ok_or_else(|| invalid("tracked export requires a committed turn projection"))?;
-        // An unknown effective flag is refused here, before replay invokes
-        // any workflow code (sdk-rust#520).
-        let replay = crate::workflow_turn_replay::Replay::from_observation(
-            self.events(),
-            &observation,
-            &declared,
-        )?;
-        self.task
-            .history_events
-            .retain(|event| !replay.defers_observation(event));
-        self.tracked = Some(Arc::new(replay));
-        Ok(())
-    }
-
-    pub(super) fn tracked_replay(&self) -> Option<Arc<crate::workflow_turn_replay::Replay>> {
-        self.tracked.clone()
+        Self::from_portable_export(export, signing_key)
     }
 
     fn decode_export(export: &Value) -> Result<Self> {
@@ -298,7 +213,7 @@ impl WorkflowHistory {
                 "portable replay requires an intact export envelope",
             ));
         }
-        require_untracked_history(&history)?;
+        refuse_turns(&history)?;
         if history
             .get("next_page_token")
             .is_some_and(|token| !token.is_null() && token.as_str() != Some(""))
@@ -367,7 +282,6 @@ impl WorkflowHistory {
             task,
             task_queue,
             replay_clock: None,
-            tracked: None,
             original_export: None,
             export_bundle: false,
         })
@@ -443,20 +357,18 @@ impl Client {
     /// `history_export_portable_envelope_required`. Use
     /// [`Self::export_portable_workflow_history`] for such runs.
     pub async fn export_workflow_history(&self, workflow_id: &str, run_id: &str) -> Result<Value> {
-        self.download_workflow_history(workflow_id, run_id, None)
-            .await
-    }
-
-    /// Request an exact bundle revision. Use `WorkflowTurns` to retrieve the
-    /// turn projection for a tracked Native run.
-    pub async fn export_workflow_history_with_revision(
-        &self,
-        workflow_id: &str,
-        run_id: &str,
-        revision: HistoryExportRevision,
-    ) -> Result<Value> {
-        self.download_workflow_history(workflow_id, run_id, Some(revision))
-            .await
+        let path = format!(
+            "/workflows/{}/runs/{}/history/export",
+            path_segment("workflow_id", workflow_id)?,
+            path_segment("run_id", run_id)?
+        );
+        self.request_json(
+            reqwest::Method::GET,
+            &path,
+            RequestProtocol::ControlPlane,
+            Option::<&Value>::None,
+        )
+        .await
     }
 
     /// Download the portable revision-1 history envelope
@@ -489,39 +401,6 @@ impl Client {
             .await?;
         portable_history::verified_envelope(&envelope, signing_key)?;
         Ok(envelope)
-    }
-
-    async fn download_workflow_history(
-        &self,
-        workflow_id: &str,
-        run_id: &str,
-        revision: Option<HistoryExportRevision>,
-    ) -> Result<Value> {
-        let mut path = format!(
-            "/workflows/{}/runs/{}/history/export",
-            path_segment("workflow_id", workflow_id)?,
-            path_segment("run_id", run_id)?
-        );
-        if let Some(revision) = revision {
-            path.push_str(&format!("?schema_version={}", revision.number()));
-        }
-        let bundle: Value = self
-            .request_json(
-                reqwest::Method::GET,
-                &path,
-                RequestProtocol::ControlPlane,
-                Option::<&Value>::None,
-            )
-            .await?;
-        if let Some(revision) = revision {
-            if bundle["schema_version"].as_u64() != Some(revision.number()) {
-                return Err(crate::Error::Codec(format!(
-                    "the server did not return history export revision {}",
-                    revision.number()
-                )));
-            }
-        }
-        Ok(bundle)
     }
 }
 

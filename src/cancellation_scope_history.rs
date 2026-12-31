@@ -1916,9 +1916,8 @@ impl Client {
         boundary: &CancellationDelivery,
         budget: &CancellationScopeDeliveryBudget,
     ) -> Result<CancellationScopeDeliveryReceipt> {
-        self.prepare_cancellation_scope_with_history(task, context, boundary, budget, None)
+        self.prepare_cancellation_scope_with_history(task, context, boundary, budget)
             .await
-            .map(|(receipt, _)| receipt)
     }
 
     pub(super) async fn prepare_cancellation_scope_with_history(
@@ -1927,11 +1926,7 @@ impl Client {
         context: &ScopedCancellationContext,
         boundary: &CancellationDelivery,
         budget: &CancellationScopeDeliveryBudget,
-        tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<(
-        CancellationScopeDeliveryReceipt,
-        Option<tracked_history::TrackedWorkflowTaskHistory>,
-    )> {
+    ) -> Result<CancellationScopeDeliveryReceipt> {
         if !self.has_workflow_task_lease() {
             budget.remaining()?;
         }
@@ -1952,7 +1947,7 @@ impl Client {
                 "scope preparation lacks its original pending request on this claim",
             ));
         }
-        self.cancellation_scope_boundary_on_claim(task, context, boundary, None, budget, tracked)
+        self.cancellation_scope_boundary_on_claim(task, context, boundary, None, budget)
             .await?
             .ok_or_else(|| invalid("a scope preparation waits for nothing"))
     }
@@ -1965,9 +1960,8 @@ impl Client {
         original: &CancellationScopeDeliveryReceipt,
         budget: &CancellationScopeDeliveryBudget,
     ) -> Result<CancellationScopeDeliveryReceipt> {
-        self.deliver_cancellation_scope_with_history(task, original, budget, None)
+        self.deliver_cancellation_scope_with_history(task, original, budget)
             .await?
-            .map(|(receipt, _)| receipt)
             .ok_or(Error::Timeout)
     }
 
@@ -1978,20 +1972,13 @@ impl Client {
         task: &WorkflowTask,
         original: &CancellationScopeDeliveryReceipt,
         budget: &CancellationScopeDeliveryBudget,
-        tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<
-        Option<(
-            CancellationScopeDeliveryReceipt,
-            Option<tracked_history::TrackedWorkflowTaskHistory>,
-        )>,
-    > {
+    ) -> Result<Option<CancellationScopeDeliveryReceipt>> {
         self.cancellation_scope_boundary_on_claim(
             task,
             original.context(),
             original.boundary(),
             Some(original),
             budget,
-            tracked,
         )
         .await
     }
@@ -2003,13 +1990,7 @@ impl Client {
         boundary: &CancellationDelivery,
         original: Option<&CancellationScopeDeliveryReceipt>,
         budget: &CancellationScopeDeliveryBudget,
-        tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<
-        Option<(
-            CancellationScopeDeliveryReceipt,
-            Option<tracked_history::TrackedWorkflowTaskHistory>,
-        )>,
-    > {
+    ) -> Result<Option<CancellationScopeDeliveryReceipt>> {
         let (owner, run) = cooperative_cancellation::cancellation_claim(task)?;
         let workflow = task.workflow_id.as_deref().unwrap_or_default();
         if [
@@ -2106,24 +2087,6 @@ impl Client {
             }
             let first =
                 CancellationScopeDeliveryReceipt::acknowledge(&receipt, &expected, delivering)?;
-            if let Some(claim) = tracked {
-                let history = self
-                    .refresh_tracked_workflow_task_history(claim, first)
-                    .await?;
-                let proved = CancellationScopeDeliveryReceipt::from_history(
-                    &receipt,
-                    history.events.clone(),
-                    &expected,
-                    delivering,
-                )?;
-                if let Some(original) = original {
-                    proved.assert_original_preparation(original)?;
-                }
-                if !managed {
-                    budget.remaining()?;
-                }
-                return Ok(Some((proved, Some(history))));
-            }
             let claim = history_loader::HistoryClaim::workflow_task(task, owner);
             let history = self
                 .read_history_pages(&claim, Vec::new(), Some(first.to_owned()), None, None)
@@ -2139,7 +2102,7 @@ impl Client {
             if !managed {
                 budget.remaining()?;
             }
-            Ok(Some((proved, None)))
+            Ok(Some(proved))
         };
         if managed {
             work.await
