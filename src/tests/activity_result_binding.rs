@@ -374,22 +374,6 @@ fn compatible_binding_recovers_the_original_run() {
 }
 
 #[test]
-fn caught_argument_encode_errors_keep_completing_the_run() {
-    let mut worker = worker();
-    worker.register_workflow("encode", |ctx, _| async move {
-        match ctx.activity_typed::<_, i64>(ACTIVITY, u64::MAX).await {
-            Err(Error::ArgumentEncoding { .. }) => Ok(json!("encode error handled")),
-            other => panic!("expected an argument encoding error, got {other:?}"),
-        }
-    });
-    let commands = worker
-        .execute_workflow_task(task("encode", Vec::new()))
-        .unwrap();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["type"], "complete_workflow");
-}
-
-#[test]
 fn local_activity_result_binding_errors_are_unchanged() {
     // Local results are not the remote ActivityCompleted boundary.
     let call = ActivityCall {

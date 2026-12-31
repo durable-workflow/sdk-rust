@@ -21,36 +21,31 @@ fn assert_argument_error(error: Error, expected_operation: &str, expected_name: 
 }
 
 #[test]
-fn workflow_callers_own_activity_and_child_argument_overflow() {
-    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "orders");
-    worker.register_workflow("arguments", |ctx, _| async move {
-        assert_argument_error(
-            ctx.activity_typed::<_, Value>("orders.charge", u64::MAX)
-                .await
-                .unwrap_err(),
-            "activity",
-            "orders.charge",
+fn a_failed_task_names_the_step_whose_argument_overflows() {
+    for (kind, name) in [
+        ("activity", "orders.charge"),
+        ("activity", "orders.local_charge"),
+        ("child workflow", "child"),
+    ] {
+        let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "orders");
+        worker.register_workflow("arguments", move |ctx, _| async move {
+            match name {
+                "orders.charge" => ctx.activity_typed(name, u64::MAX).await,
+                "orders.local_charge" => ctx.local_activity_typed(name, u64::MAX).await,
+                _ => ctx
+                    .start_child_workflow(name, ChildWorkflowOptions::new("orders"), u64::MAX)
+                    .await
+                    .map(|_| Value::Null),
+            }
+        });
+        let task = workflow_task("arguments", Vec::new(), DEFAULT_CODEC);
+        let error = worker.execute_workflow_task(task).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("could not encode arguments for {kind} {name:?}"))
+                && error.contains("integer_overflow:"),
+            "{error}"
         );
-        assert_argument_error(
-            ctx.local_activity_typed::<_, Value>("orders.local_charge", u64::MAX)
-                .await
-                .unwrap_err(),
-            "activity",
-            "orders.local_charge",
-        );
-        assert_argument_error(
-            ctx.start_child_workflow("child", ChildWorkflowOptions::new("orders"), u64::MAX)
-                .await
-                .unwrap_err(),
-            "child workflow",
-            "child",
-        );
-        Ok(Value::Null)
-    });
-    let task = workflow_task("arguments", Vec::new(), DEFAULT_CODEC);
-    let commands = worker.execute_workflow_task(task).unwrap();
-    assert_eq!(commands.len(), 1);
-    assert_eq!(commands[0]["type"], "complete_workflow");
+    }
 }
 
 #[test]

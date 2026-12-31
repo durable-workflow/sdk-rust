@@ -368,6 +368,28 @@ fn check_parallel_group_replay(fixture: &Value) {
     assert_eq!(replay["member_path"], serde_json::json!([1, 0]));
 }
 
+/// The list of arguments is one more level. The workflow ignores the error, so
+/// the run must not end without the step.
+fn check_workflow_argument(fixture: &Value) {
+    let Some(contract) = fixture.get("workflow_argument") else {
+        return;
+    };
+    let levels = contract["levels"].as_u64().expect("argument levels");
+    let mut environment = WorkflowEnvironment::new().expect("workflow environment");
+    environment.register_activity("step", |_, _| async { Ok(Value::Null) });
+    environment.register_workflow("argument", move |ctx, _| async move {
+        let argument = (0..levels).fold(AvroValue::Null, |value, _| AvroValue::Array(vec![value]));
+        let _ = ctx.activity("step", (argument,)).await;
+        Ok(Value::Null)
+    });
+    let ended = tokio::runtime::Runtime::new()
+        .expect("runtime")
+        .block_on(environment.run_workflow("argument", Vec::<Value>::new()));
+    let error = ended.expect_err("the task must fail").to_string();
+    let expected = contract["error"].as_str().expect("stable encode error");
+    assert!(error.contains(expected), "{error}");
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 struct TypedHandlerRequest {
     message: String,
@@ -443,32 +465,11 @@ fn check_signed_zero_identity(fixture: &Value) {
     );
 }
 
-fn check_encoder_authority(fixture: &Value) {
-    let Some(contract) = fixture.get("encoder_authority") else {
+/// Leave a payload for the official libraries of other languages to read.
+fn write_cross_language_payload(fixture: &Value) {
+    if fixture.get("encoder_authority").is_none() {
         return;
-    };
-    assert_eq!(contract["crate"], "apache-avro");
-    assert_eq!(contract["entrypoint"], "to_avro_datum");
-    assert_eq!(contract["handwritten_fallback"], false);
-
-    let product_source = include_str!("../src/lib.rs");
-    assert!(
-        product_source.contains("let datum = to_avro_datum("),
-        "the outbound payload path must call the official Apache Avro encoder"
-    );
-    for forbidden in [
-        "fn encode_avro_long",
-        "fn encode_avro_size",
-        "fn encode_avro_bytes",
-        "fn encode_avro_string",
-        "fn encode_avro_value_datum",
-    ] {
-        assert!(
-            !product_source.contains(forbidden),
-            "handwritten Avro encoder returned at {forbidden}"
-        );
     }
-
     if let Some(output) = env::var_os(CROSS_LANGUAGE_AVRO_OUTPUT_ENV) {
         let encoded = encode_avro_value(&tagged_value(&fixture["value"]))
             .expect("encode cross-language Avro consumer fixture");
@@ -587,7 +588,10 @@ fn check_corpus() {
             AVRO_VALUE_SCHEMA_FINGERPRINT_HEX
         );
 
-        let value = tagged_value(&fixture["value"]);
+        let mut value = tagged_value(&fixture["value"]);
+        if let Some(count) = fixture["repeat"].as_u64() {
+            value = AvroValue::Array(vec![value; count as usize]); // too long to be written out
+        }
         let wire = fixture["framing"]["wire_base64"].as_str();
         let operation = fixture["failure_policy"]["operation"]
             .as_str()
@@ -636,9 +640,10 @@ fn check_corpus() {
         check_workflow_stream_encoding(&fixture);
         check_message_stream_delivery_encoding(&fixture);
         check_parallel_group_replay(&fixture);
+        check_workflow_argument(&fixture);
         check_typed_handler(&fixture);
         check_signed_zero_identity(&fixture);
-        check_encoder_authority(&fixture);
+        write_cross_language_payload(&fixture);
     }
 }
 

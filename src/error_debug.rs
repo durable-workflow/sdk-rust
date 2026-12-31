@@ -128,6 +128,7 @@ impl fmt::Debug for Error {
             ContinueAsNew(a);
             UndeclaredSignal { workflow_type, signal_name };
             UnfitSignal(a);
+            UnencodableValue(a);
         }
     }
 }

@@ -150,6 +150,8 @@ impl ActivityContext {
             {
                 Err(claim.lose(&refusal.reason))
             }
+            // Nothing was recorded, and the claim holds: the activity may handle it.
+            Err(error @ Error::Codec(_)) => Err(error),
             reply => match &self.worker_session {
                 Some(session) => worker_session::settle_activity_heartbeat(
                     session,

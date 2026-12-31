@@ -915,6 +915,29 @@ fn no_storage_after_rediscovery(
 }
 
 #[tokio::test]
+async fn a_result_that_no_payload_can_hold_fails_the_activity_for_good() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(still_too_large),
+        ..MockWorkerBehavior::default()
+    });
+    let client = Client::builder(server.base_url()).build().expect("client");
+    let mut worker = Worker::new(client, "rust-workers").worker_id("retry-worker");
+    worker.register_activity_avro_value("RetryActivity", |_, _| async move {
+        Ok(AvroValue::Array(vec![AvroValue::Double(f64::NAN)]))
+    });
+    let outcome = worker.poll_activity_once().await;
+    assert!(
+        matches!(outcome, Ok(ManagedPollOutcome::Handled)),
+        "{outcome:?}"
+    );
+    assert!(server.request_bodies(COMPLETE).is_empty());
+    let failures = server.request_bodies(FAIL);
+    assert_eq!(failures.len(), 1);
+    assert_eq!(failures[0]["failure"]["type"], "ActivityCodecError");
+    assert_eq!(failures[0]["failure"]["non_retryable"], true);
+}
+
+#[tokio::test]
 async fn a_result_still_too_large_after_rediscovery_fails_the_attempt_not_the_worker() {
     for (case, handler) in [
         ("refused again", still_too_large as RequestOverride),
