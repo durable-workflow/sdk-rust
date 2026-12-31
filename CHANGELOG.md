@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [6.24.0] - 2026-12-31
+
 ### Fixed
 
 - **Steps that are too much for one workflow task together no longer end the run**
