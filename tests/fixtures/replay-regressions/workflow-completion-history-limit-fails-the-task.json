@@ -1,0 +1,73 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-workflow-completion-history-limit-fails-the-task",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "issues": [
+    "durable-workflow/.github#1061"
+  ],
+  "supersedes": [
+    "rust-workflow-completion-history-limit"
+  ],
+  "fixture_revision": 2,
+  "workflow": {
+    "type": "corpus.history-limit-refusal",
+    "payload_codec": "avro",
+    "input": []
+  },
+  "worker_task": {
+    "history_limit_refusal": {
+      "outcome": "completed",
+      "recorded": false,
+      "run_id": null,
+      "run_status": null,
+      "created_task_ids": [],
+      "reason": "history_transaction_limit_exceeded",
+      "limit_kind": "history_transaction_bytes",
+      "current_value": 65,
+      "configured_limit": 64,
+      "message": "Structural limit exceeded: history_transaction_bytes: this workflow task completion would write 65 history bytes in one transaction (limit 64)."
+    }
+  },
+  "command_sequence": [
+    {
+      "type": "workflow_task_request",
+      "route": "complete",
+      "command_types": [
+        "schedule_activity",
+        "schedule_activity",
+        "schedule_activity"
+      ]
+    },
+    {
+      "type": "workflow_task_request",
+      "route": "fail",
+      "command_types": [],
+      "reason": "workflow_task_completion_refused",
+      "message": "The Server refused the workflow task's completion: history_transaction_limit_exceeded (HTTP 409). Structural limit exceeded: history_transaction_bytes: the workflow task completion would write 65 history bytes in one history transaction, over the server limit of 64 history bytes. Split the fan-out into smaller batches, move work into child workflows, or continue-as-new."
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "workflow_task_request",
+        "route": "complete",
+        "command_types": [
+          "schedule_activity",
+          "schedule_activity",
+          "schedule_activity"
+        ]
+      },
+      {
+        "type": "workflow_task_request",
+        "route": "fail",
+        "command_types": [],
+        "reason": "workflow_task_completion_refused",
+        "message": "The Server refused the workflow task's completion: history_transaction_limit_exceeded (HTTP 409). Structural limit exceeded: history_transaction_bytes: the workflow task completion would write 65 history bytes in one history transaction, over the server limit of 64 history bytes. Split the fan-out into smaller batches, move work into child workflows, or continue-as-new."
+      }
+    ]
+  }
+}

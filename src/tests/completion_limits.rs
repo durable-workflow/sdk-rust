@@ -356,15 +356,10 @@ async fn completion_limits_keep_authoritative_413_and_settle_without_retrying_th
         .unwrap();
     assert!(matches!(outcome, ManagedPollOutcome::Handled));
     let sent = server.request_bodies("/refused/api/worker/workflow-tasks/test/complete");
-    assert_eq!(sent.len(), 2);
+    assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["commands"], body["commands"]);
-    assert_eq!(sent[1]["commands"].as_array().unwrap().len(), 1);
-    assert_eq!(sent[1]["commands"][0]["type"], "fail_workflow");
-    assert_eq!(sent[1]["commands"][0]["non_retryable"], true);
-    assert_eq!(sent[1]["lease_owner"], "worker");
-    assert_eq!(sent[1]["workflow_task_attempt"], 2);
     assert_eq!(
         server.request_count("/refused/api/worker/workflow-tasks/test/fail"),
-        0
+        1
     );
 }

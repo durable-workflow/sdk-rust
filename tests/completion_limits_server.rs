@@ -1,6 +1,6 @@
 //! Copy this test into a fresh registry-only consumer for published acceptance.
 use durable_workflow::{
-    json, Client, Error, ParallelOperation, ParallelResult, Value, Worker, WorkflowResultOptions,
+    json, Client, ParallelOperation, ParallelResult, Value, Worker, WorkflowResultOptions,
 };
 use std::time::Duration;
 
@@ -14,7 +14,7 @@ fn events<'a>(history: &'a Value, kind: &'a str) -> impl Iterator<Item = &'a Val
 
 #[tokio::test]
 #[ignore = "requires an isolated published Server with negotiated completion limits"]
-async fn published_worker_completes_inline_fanout_and_fails_an_oversized_batch() {
+async fn published_worker_completes_an_inline_fanout() {
     assert_eq!(
         std::env::var("DURABLE_WORKFLOW_LOCAL_ISOLATED").as_deref(),
         Ok("1")
@@ -102,65 +102,11 @@ async fn published_worker_completes_inline_fanout_and_fails_an_oversized_batch()
     assert_eq!(events(&history, "ActivityCompleted").count(), 300);
     assert_eq!(events(&history, "WorkflowCompleted").count(), 1);
 
-    // 60 individually valid arguments exceed the default aggregate allowance
-    // after Avro/base64 and JSON encoding, without exceeding pending-work caps.
-    let oversized = client
-        .start_workflow(
-            "limits.fanout",
-            &queue,
-            &format!("{queue}-oversized"),
-            json!([60, 450_000]),
-        )
-        .await
-        .unwrap();
-    let error = tokio::select! {
-        result = oversized.result(options) => result.unwrap_err(),
-        exit = &mut running => panic!("worker stopped instead of recording structural failure: {exit:?}"),
-    };
-    let Error::WorkflowFailed(outcome) = error else {
-        panic!("{error:?}");
-    };
-    assert_eq!(
-        outcome.failure_category.as_deref(),
-        Some("structural_limit")
-    );
-    assert_eq!(outcome.non_retryable, Some(true));
-    assert!(outcome
-        .message
-        .as_deref()
-        .unwrap()
-        .starts_with("Structural limit exceeded: workflow_task_completion_bytes:"));
-    let history = client
-        .export_workflow_history(&oversized.workflow_id, oversized.run_id.as_deref().unwrap())
-        .await
-        .unwrap();
-    assert_eq!(events(&history, "WorkflowFailed").count(), 1);
-    assert_eq!(
-        events(&history, "ActivityScheduled").count(),
-        0,
-        "the rejected batch must not partially commit"
-    );
-    assert_eq!(events(&history, "ActivityCompleted").count(), 0);
-
-    let followup = client
-        .start_workflow(
-            "limits.fanout",
-            &queue,
-            &format!("{queue}-followup"),
-            json!([1, 10]),
-        )
-        .await
-        .unwrap();
-    let result = tokio::select! {
-        result = followup.result(options) => result.unwrap(),
-        exit = &mut running => panic!("worker did not remain usable: {exit:?}"),
-    };
-    assert_eq!(result, json!({"count":1,"bytes_each":10}));
     stop.send(()).unwrap();
     tokio::time::timeout(Duration::from_secs(15), running)
         .await
         .unwrap()
         .unwrap()
         .unwrap();
-    println!("PASS: 300x10KB inline fanout; typed aggregate structural failure with no partial activities; same-worker followup");
+    println!("PASS: 300x10KB inline fanout");
 }

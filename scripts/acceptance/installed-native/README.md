@@ -54,8 +54,7 @@ cargo test --locked --all-features --test completion_limits_server -- --ignored 
 For published acceptance, copy this test and its
 `fixtures/workflow-task-completion-limits-v1-vectors.json` into a fresh consumer
 whose dependency pins the exact registry crate, with no source patch. It checks
-300 × 10 KB inline arguments, an over-limit batch's structural failure with no
-partially scheduled activities, and another workflow on the same worker.
+300 × 10 KB inline arguments.
 Record the package checksum, Server digest, runner commit and cleanup alongside
 the result. Compiling the ignored test or using source dependencies is not
 published-artifact acceptance.

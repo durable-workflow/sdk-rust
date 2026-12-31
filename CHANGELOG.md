@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **Steps that are too much for one workflow task together no longer end the run**
+  ([.github#1061](https://github.com/durable-workflow/.github/issues/1061)). If they have more than 32 MiB or write more
+  than 5,000 history events, the task fails with the reason, the size and the limit. The run stays open and goes on with
+  corrected code. A local activity that ran before them doesn't run again.
+
 ## [6.23.0] - 2026-12-31
 
 ### Fixed
