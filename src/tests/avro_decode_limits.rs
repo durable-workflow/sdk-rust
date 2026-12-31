@@ -420,7 +420,7 @@ fn depth_limit_is_configurable_downward() {
     );
 }
 
-/// The scan keeps its own stack, so even a very deep frame is refused
+/// The reader keeps its own stack, so even a very deep frame is refused
 /// without recursion.
 #[test]
 fn very_deep_frames_are_refused_without_recursion() {
@@ -428,7 +428,7 @@ fn very_deep_frames_are_refused_without_recursion() {
     let refusal = std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
-            crate::avro_decode::scan_datum(&bytes[10..], AvroDecodeLimits::new())
+            crate::avro_decode::read_datum(&bytes[10..], AvroDecodeLimits::new())
                 .map(|_| ())
                 .map_err(|error| error.to_string())
         })
@@ -531,16 +531,6 @@ fn deepest_values_replay_on_a_small_stack() {
         .expect("spawn")
         .join()
         .expect("replay the deepest value");
-}
-
-#[test]
-fn scan_reports_the_deepest_nesting() {
-    let limits = AvroDecodeLimits::new();
-    let scan = |bytes: &[u8]| crate::avro_decode::scan_datum(&bytes[10..], limits);
-    assert_eq!(scan(&frame(&[0x00])).unwrap(), 0);
-    assert_eq!(scan(&null_array_frame(3)).unwrap(), 1);
-    assert_eq!(scan(&nested_array_frame(40)).unwrap(), 40);
-    assert_eq!(scan(&nested_map_frame(9)).unwrap(), 9);
 }
 
 #[test]

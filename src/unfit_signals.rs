@@ -161,7 +161,7 @@ impl Client {
             if self.protection_enabled() {
                 worker_payload::project_payload(self, value, Boundary::SignalInput)
             } else {
-                decode_wire_avro_value(value, codec).map(drop)
+                check_wire_avro_value(value, codec)
             }
         });
         let error = opened.err()?;

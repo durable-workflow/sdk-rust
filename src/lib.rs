@@ -170,7 +170,6 @@ use std::{
     any::{type_name, Any, TypeId},
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     future::Future,
-    io::{self, Read},
     panic::Location,
     pin::Pin,
     sync::{
@@ -181,7 +180,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use apache_avro::{from_avro_datum, to_avro_datum, types::Value as AvroDatum, Schema};
+use apache_avro::{to_avro_datum, types::Value as AvroDatum, Schema};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{future::OptionFuture, task::noop_waker_ref, FutureExt as _};
 /// The timestamp library behind every public time value, such as
@@ -382,7 +381,6 @@ pub const AVRO_VALUE_SCHEMA_FINGERPRINT_HEX: &str = "e2a33dff55802237";
 pub const AVRO_VALUE_SCHEMA_FINGERPRINT: [u8; 8] = [0xe2, 0xa3, 0x3d, 0xff, 0x55, 0x80, 0x22, 0x37];
 const AVRO_SINGLE_OBJECT_MAGIC: [u8; 2] = [0xc3, 0x01];
 
-static AVRO_VALUE_SCHEMA: OnceLock<std::result::Result<Schema, String>> = OnceLock::new();
 static AVRO_VALUE_ORDERED_MAP_ENCODING_SCHEMA: OnceLock<std::result::Result<Schema, String>> =
     OnceLock::new();
 
@@ -3857,10 +3855,10 @@ impl Serialize for AvroValue {
 
 pub fn encode_avro_value(value: &AvroValue) -> Result<PayloadEnvelope> {
     // Building, writing and dropping the datum recurse once per level, so a
-    // deep value is encoded on a stack sized for it, as a deep payload is
-    // decoded, and one deeper than any SDK decodes is refused (sdk-rust#579).
+    // deep value is encoded on a stack sized for it, and one deeper than any
+    // SDK decodes is refused (sdk-rust#579).
     let depth = avro_decode::value_depth(value)?;
-    let datum = avro_decode::on_stack_for_depth(depth, avro_decode::Direction::Encode, || {
+    let datum = avro_decode::on_stack_for_depth(depth, || {
         to_avro_datum(
             avro_value_ordered_map_encoding_schema()?,
             avro_value_to_datum(value),
@@ -4084,25 +4082,30 @@ fn encode_typed_envelope(value: &AvroValue, codec: &str) -> Result<Value> {
 }
 
 fn decode_wire_avro_value(value: &Value, fallback_codec: &str) -> Result<AvroValue> {
+    wire_blob(value, fallback_codec)?.map_or(Ok(AvroValue::Null), decode_avro_value_blob)
+}
+
+/// Whether [`decode_wire_avro_value`] reads this value. It builds nothing.
+fn check_wire_avro_value(value: &Value, fallback_codec: &str) -> Result<()> {
+    wire_blob(value, fallback_codec)?.map_or(Ok(()), |blob| {
+        avro_decode::check_datum(&avro_value_frame(blob)?[10..], avro_decode_limits())
+    })
+}
+
+/// The Avro payload in a wire value, or `None` for a null.
+fn wire_blob<'a>(value: &'a Value, fallback_codec: &str) -> Result<Option<&'a str>> {
     validate_payload_codec(fallback_codec)?;
 
     if value.is_null() {
-        return Ok(AvroValue::Null);
+        return Ok(None);
     }
 
     if let Some((codec, blob)) = payload_envelope_parts(value)? {
         validate_payload_codec(codec)?;
-        return decode_avro_value_blob(blob);
+        return Ok(Some(blob));
     }
 
-    if let Some(blob) = value.as_str() {
-        return match fallback_codec {
-            DEFAULT_CODEC => decode_avro_value_blob(blob),
-            other => Err(unsupported_payload_codec(other)),
-        };
-    }
-
-    Err(untagged_payload_value())
+    value.as_str().map(Some).ok_or_else(untagged_payload_value)
 }
 
 fn normalize_avro_arguments(value: AvroValue) -> AvroValue {
@@ -4269,6 +4272,11 @@ fn decode_avro_value_blob(blob: &str) -> Result<AvroValue> {
 }
 
 fn decode_avro_value_blob_within(blob: &str, limits: AvroDecodeLimits) -> Result<AvroValue> {
+    avro_decode::read_datum(&avro_value_frame(blob)?[10..], limits)
+}
+
+/// The bytes of an Avro Value payload: a header of 10 bytes and the datum.
+fn avro_value_frame(blob: &str) -> Result<Vec<u8>> {
     let bytes = BASE64.decode(blob).map_err(|err| {
         Error::Codec(format!(
             "invalid_payload_framing: expected strict base64 Avro single-object bytes: {err}"
@@ -4302,74 +4310,7 @@ fn decode_avro_value_blob_within(blob: &str, limits: AvroDecodeLimits) -> Result
         )));
     }
 
-    // Apache Avro has no value-count or nesting limit, reserves room for a
-    // block's declared item count, and recurses once per level. The scan
-    // refuses a malformed datum, or one over the limits, before Apache Avro
-    // allocates anything for it (sdk-rust#573).
-    let datum = &bytes[10..];
-    let depth = avro_decode::scan_datum(datum, limits)?;
-    avro_decode::on_stack_for_depth(depth, avro_decode::Direction::Decode, || {
-        decode_scanned_avro_value_datum(datum)
-    })
-}
-
-/// Decode a datum that [`avro_decode::scan_datum`] accepted.
-fn decode_scanned_avro_value_datum(datum: &[u8]) -> Result<AvroValue> {
-    let mut datum_reader = StrictAvroDatumReader::new(datum);
-    // The current fingerprint selects the current immutable schema, so reader
-    // resolution would only re-walk the same recursive union. Future retained
-    // writer fingerprints supply a distinct reader schema in this branch.
-    let datum = from_avro_datum(avro_value_schema()?, &mut datum_reader, None);
-    if datum_reader.truncated {
-        return Err(Error::Codec(
-            "invalid_payload_framing: truncated Avro Value datum".to_string(),
-        ));
-    }
-    let datum = datum.map_err(|err| {
-        Error::Codec(format!(
-            "invalid_payload_framing: malformed Avro Value datum: {err}"
-        ))
-    })?;
-    if datum_reader.remaining() != 0 {
-        return Err(Error::Codec(format!(
-            "invalid_payload_framing: {} trailing bytes after Avro Value datum",
-            datum_reader.remaining()
-        )));
-    }
-    avro_value_from_datum(datum)
-}
-
-struct StrictAvroDatumReader<'a> {
-    bytes: &'a [u8],
-    offset: usize,
-    truncated: bool,
-}
-
-impl<'a> StrictAvroDatumReader<'a> {
-    fn new(bytes: &'a [u8]) -> Self {
-        Self {
-            bytes,
-            offset: 0,
-            truncated: false,
-        }
-    }
-
-    fn remaining(&self) -> usize {
-        self.bytes.len() - self.offset
-    }
-}
-
-impl Read for StrictAvroDatumReader<'_> {
-    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
-        let count = buffer.len().min(self.remaining());
-        buffer[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
-        self.offset += count;
-        if count < buffer.len() {
-            self.truncated = true;
-        }
-
-        Ok(count)
-    }
+    Ok(bytes)
 }
 
 /// The datum of a value that [`avro_decode::value_depth`] accepts.
@@ -4437,66 +4378,6 @@ fn avro_value_to_datum(value: &AvroValue) -> AvroDatum {
         ),
     };
     AvroDatum::Record(vec![("value".to_string(), branch)])
-}
-
-fn avro_value_from_datum(datum: AvroDatum) -> Result<AvroValue> {
-    let AvroDatum::Record(mut outer) = datum else {
-        return Err(Error::Codec(
-            "invalid_payload_framing: datum is not a Value record".to_string(),
-        ));
-    };
-    let (_, branch) = outer
-        .pop()
-        .filter(|(name, _)| name == "value")
-        .ok_or_else(|| Error::Codec("invalid_payload_framing: Value field missing".to_string()))?;
-    let AvroDatum::Union(_, branch) = branch else {
-        return Err(Error::Codec(
-            "invalid_payload_framing: invalid Value union".to_string(),
-        ));
-    };
-    match *branch {
-        AvroDatum::Null => Ok(AvroValue::Null),
-        AvroDatum::Record(mut fields) => {
-            let (name, value) = fields.pop().ok_or_else(|| {
-                Error::Codec("invalid_payload_framing: empty Value branch".to_string())
-            })?;
-            match (name.as_str(), value) {
-                ("boolean", AvroDatum::Boolean(value)) => Ok(AvroValue::Boolean(value)),
-                ("long", AvroDatum::Long(value)) => Ok(AvroValue::Long(value)),
-                ("double", AvroDatum::Double(value)) if value.is_finite() => {
-                    Ok(AvroValue::Double(value))
-                }
-                ("bytes", AvroDatum::Bytes(value)) => Ok(AvroValue::Bytes(value)),
-                ("string", AvroDatum::String(value)) => Ok(AvroValue::String(value)),
-                ("items", AvroDatum::Array(values)) => values
-                    .into_iter()
-                    .map(avro_value_from_datum)
-                    .collect::<Result<Vec<_>>>()
-                    .map(AvroValue::Array),
-                ("entries", AvroDatum::Map(values)) => values
-                    .into_iter()
-                    .map(|(key, value)| Ok((key, avro_value_from_datum(value)?)))
-                    .collect::<Result<BTreeMap<_, _>>>()
-                    .map(AvroValue::Map),
-                _ => Err(Error::Codec(
-                    "invalid_payload_framing: unknown Value branch".to_string(),
-                )),
-            }
-        }
-        _ => Err(Error::Codec(
-            "invalid_payload_framing: invalid Value branch".to_string(),
-        )),
-    }
-}
-
-fn avro_value_schema() -> Result<&'static Schema> {
-    match AVRO_VALUE_SCHEMA.get_or_init(|| {
-        Schema::parse_str(AVRO_VALUE_SCHEMA_JSON)
-            .map_err(|err| format!("could not parse Avro Value schema: {err}"))
-    }) {
-        Ok(schema) => Ok(schema),
-        Err(message) => Err(Error::Codec(message.clone())),
-    }
 }
 
 fn avro_value_ordered_map_encoding_schema() -> Result<&'static Schema> {
@@ -22787,7 +22668,7 @@ fn declared_payload_codec<'a>(value: &'a Value, field: &str) -> Result<Option<&'
 fn validate_optional_inbound_payload(value: Option<&Value>, codec: &str) -> Result<()> {
     validate_payload_codec(codec)?;
     if let Some(value) = value.filter(|value| !value.is_null()) {
-        decode_wire_avro_value(value, codec)?;
+        check_wire_avro_value(value, codec)?;
     }
     Ok(())
 }

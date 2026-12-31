@@ -1,4 +1,11 @@
-use std::{collections::BTreeMap, env, fs, path::Path, time::Duration};
+use std::{
+    alloc::{GlobalAlloc, Layout, System},
+    cell::Cell,
+    collections::BTreeMap,
+    env, fs,
+    path::Path,
+    time::Duration,
+};
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
@@ -9,6 +16,38 @@ use durable_workflow::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+
+/// Counts the memory that each thread holds, and the most that it has held.
+struct CountingAllocator;
+
+thread_local! {
+    static HELD: Cell<isize> = const { Cell::new(0) };
+    static MOST: Cell<isize> = const { Cell::new(0) };
+}
+
+fn count(bytes: isize) {
+    let _ = HELD.try_with(|held| {
+        held.set(held.get() + bytes);
+        let _ = MOST.try_with(|most| most.set(most.get().max(held.get())));
+    });
+}
+
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        count(layout.size() as isize);
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.alloc(layout) }
+    }
+
+    unsafe fn dealloc(&self, pointer: *mut u8, layout: Layout) {
+        count(-(layout.size() as isize));
+        // SAFETY: forwarded unchanged to the system allocator.
+        unsafe { System.dealloc(pointer, layout) }
+    }
+}
+
+#[global_allocator]
+static GLOBAL: CountingAllocator = CountingAllocator;
 
 const FIXTURE_DIRECTORY: &str = "tests/fixtures/codec-regressions";
 const FIXTURE_MANIFEST: &str = include_str!("fixtures/codec-regressions/manifest.txt");
@@ -633,11 +672,16 @@ fn check_corpus() {
                 let wire = wire.expect("round-trip wire");
                 let encoded = encode_avro_value(&value).expect("encode fixture");
                 assert_eq!(encoded.blob, wire, "{name}");
-                let decoded = decode_avro_value(&PayloadEnvelope {
+                let envelope = PayloadEnvelope {
                     codec: DEFAULT_CODEC.to_string(),
                     blob: wire.to_string(),
-                })
-                .expect("decode fixture");
+                };
+                let held = HELD.get();
+                MOST.set(held);
+                let decoded = decode_avro_value(&envelope).expect("decode fixture");
+                let most = (MOST.get() - held) as u64;
+                let limit = fixture["most_memory"].as_u64().unwrap_or(u64::MAX);
+                assert!(most <= limit, "{name}: {most} bytes to decode it");
                 assert_eq!(decoded, value, "{name}");
                 assert_eq!(
                     encode_avro_value(&decoded).expect("reencode fixture").blob,

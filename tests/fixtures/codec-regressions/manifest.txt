@@ -21,3 +21,4 @@ typed-handler-avro-request.json
 workflow-memo-signed-zero-envelope.json
 workflow-stream-typed-payload-reference.json
 avro-value-v1-nesting-1024-into-an-own-type.json
+avro-value-v1-memory-of-4000-longs.json

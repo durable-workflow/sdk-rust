@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Large structured values are read several times faster** ([#810](https://github.com/durable-workflow/sdk-rust/issues/810)).
+  A list of 9,000 objects takes 9 ms instead of 53. The worker reads each recorded result again in every workflow task,
+  so a run with many large ones gains the most.
+
 ## [6.22.0] - 2026-12-31
 
 ### Changed
