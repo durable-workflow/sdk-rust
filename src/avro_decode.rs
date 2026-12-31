@@ -474,6 +474,40 @@ pub(crate) fn on_stack_for_depth<T: Send>(
     })
 }
 
+/// Runs `work`, which converts `value` and recurses once per level. A deep
+/// value gets a stack of its own, sized for it: on the caller's stack it could
+/// overflow, which ends the whole process. Unlike [`on_stack_for_depth`], this
+/// stays on the caller's thread, because an application's types needn't be
+/// `Send`.
+pub(crate) fn with_stack_for<T>(value: AvroValue, work: impl FnOnce(AvroValue) -> T) -> T {
+    let depth = nesting(&value);
+    if depth <= INLINE_DEPTH {
+        return work(value);
+    }
+    stacker::grow(STACK_BASE + depth * STACK_PER_LEVEL, || work(value))
+}
+
+/// Runs `work`, which handles one array or map of a value and comes back here
+/// for each one in it. It continues on more stack whenever little is left.
+pub(crate) fn on_enough_stack<T>(work: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(256 * 1024, STACK_BASE, work)
+}
+
+/// The deepest nesting of arrays and maps in `value`, without recursing.
+fn nesting(value: &AvroValue) -> usize {
+    let mut next = vec![(value, 1)];
+    let mut deepest = 0;
+    while let Some((value, depth)) = next.pop() {
+        match value {
+            AvroValue::Array(items) => next.extend(items.iter().map(|item| (item, depth + 1))),
+            AvroValue::Map(entries) => next.extend(entries.values().map(|item| (item, depth + 1))),
+            _ => continue,
+        }
+        deepest = deepest.max(depth);
+    }
+    deepest
+}
+
 /// Why a value nested deeper than [`AvroDecodeLimits::MAX_DEPTH`] is
 /// refused: the decoder's own refusal at its default limit.
 pub(crate) const NESTING_EXCEEDED: &str =

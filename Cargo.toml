@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow"
-version = "6.21.0"
+version = "6.22.0"
 edition = "2021"
 description = "Write long-running processes as ordinary Rust code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server."
 license = "MIT"
@@ -34,7 +34,7 @@ include = [
 ]
 
 [package.metadata.durable-workflow]
-product-train = "6.21.0"
+product-train = "6.22.0"
 compatibility-authority = "protocol-manifests"
 worker-protocol-version = "1.20"
 portable-worker-affinity-minimum-worker-protocol-version = "1.18"
@@ -157,6 +157,8 @@ serde = { version = "1", features = ["derive"] }
 # digits (#181). Cargo unifies features across a worker binary.
 serde_json = { version = "1", features = ["float_roundtrip", "raw_value"] }
 serde-value = "0.7"
+# More stack for deeply nested values: an overflow would end the whole worker.
+stacker = "0.1.25"
 sha2 = "0.10"
 thiserror = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal", "sync", "time"] }

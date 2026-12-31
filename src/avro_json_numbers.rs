@@ -6,7 +6,7 @@
 //! The same wrappers count the arrays and maps open around each value, so a
 //! value nested deeper than any SDK decodes is refused before serializing it
 //! could overflow the stack (sdk-rust#579).
-use crate::avro_decode::{AvroDecodeLimits, NESTING_EXCEEDED};
+use crate::avro_decode::{self, AvroDecodeLimits, NESTING_EXCEEDED};
 use serde::ser::{self, Error as _, Serialize, Serializer};
 
 const NUMBER: &str = "$serde_json::private::Number";
@@ -25,7 +25,7 @@ impl<'a, T: ?Sized> Preserve<'a, T> {
 
 impl<T: Serialize + ?Sized> Serialize for Preserve<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        self.0.serialize(Numbers(serializer, self.1))
+        avro_decode::on_enough_stack(|| self.0.serialize(Numbers(serializer, self.1)))
     }
 }
 

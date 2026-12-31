@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.22.0] - 2026-12-31
 
 ### Changed
 
@@ -21,6 +21,8 @@
   failure, also if a workflow task's last page is missing.
 - **A workflow task replays only the events that it was given.** If the run got a new event while the worker read the
   history's pages, the workflow saw that event too early.
+- **A very deeply nested value no longer ends the worker process.** In debug builds, reading a value with close to 1,024
+  levels overflowed the stack.
 - **A run whose history has more than 128 pages goes on.** It stood still once the worker had to read a cancellation.
 
 ## [6.21.0] - 2026-12-31

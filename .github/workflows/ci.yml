@@ -272,6 +272,8 @@ jobs:
         run: composer install --no-interaction --no-progress --prefer-dist
       - name: Verify Rust payloads with the official PHP and Python Avro bindings
         run: OFFICIAL_AVRO_PYTHON="${RUNNER_TEMP}/official-avro-python/bin/python" scripts/ci/qualify-cross-language-avro-consumers.sh
+      - name: Take the deepest values through an optimized build on half the usual stack
+        run: cargo test --locked --release --lib deepest_values
       - name: Enforce the Avro Value regression budget
         run: cargo run --locked --release --example avro_value_benchmark -- --enforce
 

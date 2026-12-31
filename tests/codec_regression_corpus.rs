@@ -508,6 +508,33 @@ fn check_empty_collection_map_fields(fixture: &Value) {
     assert!(fields.rust_map.is_empty());
 }
 
+/// The deepest value becomes an application's type and a payload again, on a
+/// thread with half of Tokio's default stack.
+fn check_deepest_own_type(fixture: &Value) {
+    if fixture["nested"].is_null() {
+        return;
+    }
+    let envelope = PayloadEnvelope {
+        codec: DEFAULT_CODEC.to_string(),
+        blob: fixture["framing"]["wire_base64"]
+            .as_str()
+            .unwrap()
+            .to_owned(),
+    };
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(move || {
+            let value: Value = durable_workflow::decode_payload(&envelope).expect("decode");
+            assert_eq!(
+                encode_payload(&value, DEFAULT_CODEC).expect("encode").blob,
+                envelope.blob
+            );
+        })
+        .expect("spawn")
+        .join()
+        .expect("convert the deepest value");
+}
+
 fn check_json_number_encoding(fixture: &Value) {
     if fixture["value"]["serde_input"] != "serde_json/arbitrary_precision" {
         return;
@@ -592,6 +619,9 @@ fn check_corpus() {
         if let Some(count) = fixture["repeat"].as_u64() {
             value = AvroValue::Array(vec![value; count as usize]); // too long to be written out
         }
+        for _ in 0..fixture["nested"].as_u64().unwrap_or(0) {
+            value = AvroValue::Map(BTreeMap::from([("k".to_string(), value)])); // too deep to be written out
+        }
         let wire = fixture["framing"]["wire_base64"].as_str();
         let operation = fixture["failure_policy"]["operation"]
             .as_str()
@@ -634,6 +664,7 @@ fn check_corpus() {
         }
 
         check_empty_collection_map_fields(&fixture);
+        check_deepest_own_type(&fixture);
         check_json_number_encoding(&fixture);
         check_task_boundary(&fixture);
         check_recorded_payload_binding(&fixture);

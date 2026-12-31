@@ -3597,7 +3597,7 @@ impl PayloadEnvelope {
 }
 
 /// Native adapter for the fixed language-neutral Avro Value schema.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub enum AvroValue {
     Null,
     Boolean(bool),
@@ -3609,6 +3609,21 @@ pub enum AvroValue {
     Map(BTreeMap<String, AvroValue>),
 }
 
+impl Clone for AvroValue {
+    fn clone(&self) -> Self {
+        match self {
+            Self::Null => Self::Null,
+            Self::Boolean(value) => Self::Boolean(*value),
+            Self::Long(value) => Self::Long(*value),
+            Self::Double(value) => Self::Double(*value),
+            Self::Bytes(value) => Self::Bytes(value.clone()),
+            Self::String(value) => Self::String(value.clone()),
+            Self::Array(values) => avro_decode::on_enough_stack(|| Self::Array(values.clone())),
+            Self::Map(values) => avro_decode::on_enough_stack(|| Self::Map(values.clone())),
+        }
+    }
+}
+
 impl PartialEq for AvroValue {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -3618,8 +3633,10 @@ impl PartialEq for AvroValue {
             (Self::Double(left), Self::Double(right)) => left.to_bits() == right.to_bits(),
             (Self::Bytes(left), Self::Bytes(right)) => left == right,
             (Self::String(left), Self::String(right)) => left == right,
-            (Self::Array(left), Self::Array(right)) => left == right,
-            (Self::Map(left), Self::Map(right)) => left == right,
+            (Self::Array(left), Self::Array(right)) => {
+                avro_decode::on_enough_stack(|| left == right)
+            }
+            (Self::Map(left), Self::Map(right)) => avro_decode::on_enough_stack(|| left == right),
             _ => false,
         }
     }
@@ -3754,6 +3771,10 @@ impl AvroValue {
     }
 
     fn into_json(self) -> Result<Value> {
+        avro_decode::with_stack_for(self, Self::json)
+    }
+
+    fn json(self) -> Result<Value> {
         match self {
             Self::Null => Ok(Value::Null),
             Self::Boolean(value) => Ok(Value::Bool(value)),
@@ -3772,12 +3793,12 @@ impl AvroValue {
             Self::String(value) => Ok(Value::String(value)),
             Self::Array(values) => values
                 .into_iter()
-                .map(Self::into_json)
+                .map(Self::json)
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Array),
             Self::Map(values) => values
                 .into_iter()
-                .map(|(key, value)| Ok((key, value.into_json()?)))
+                .map(|(key, value)| Ok((key, value.json()?)))
                 .collect::<Result<serde_json::Map<_, _>>>()
                 .map(Value::Object),
         }
@@ -3790,7 +3811,7 @@ impl AvroValue {
     fn deserialize_binding<T: DeserializeOwned>(
         self,
     ) -> std::result::Result<T, serde_value::DeserializerError> {
-        T::deserialize(avro_value_de::Decode(self))
+        avro_decode::with_stack_for(self, |value| T::deserialize(avro_value_de::Decode(value)))
     }
 }
 
