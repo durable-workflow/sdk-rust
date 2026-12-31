@@ -98,7 +98,7 @@ impl Native {
     fn route(&mut self, path: &str, request: Value) -> (u16, Value) {
         self.requests.push((path.to_string(), request.clone()));
         if path.ends_with("/cluster/info") {
-            return (200, json!({"version": "3.82.0"}));
+            return (200, json!({"version": "3.83.0"}));
         }
         if path == "/api/worker/register" {
             let worker = &request["worker_id"];
