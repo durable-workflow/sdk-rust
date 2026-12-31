@@ -814,7 +814,7 @@ fn payload_paths(
             | ["worker", "workflow-tasks", _, "cancellation-scopes", "checkpoint"] => {
                 let commands = body["commands"].as_array().into_iter().flatten();
                 for (index, command) in commands.enumerate() {
-                    command_payload_paths(index, command, protection_enabled, &mut paths);
+                    command_payload_paths(index, command, &mut paths);
                 }
             }
             ["worker", "activity-tasks", _, "complete"] => {
@@ -857,17 +857,11 @@ fn payload_paths(
     paths
 }
 
-fn command_payload_paths(
-    index: usize,
-    command: &Value,
-    protection_enabled: bool,
-    paths: &mut Vec<(String, Slot)>,
-) {
+fn command_payload_paths(index: usize, command: &Value, paths: &mut Vec<(String, Slot)>) {
     let kind = command["type"].as_str().unwrap_or_default();
     if let Some(field) = workflow_command_payload_field(kind) {
         let slot = match kind {
-            "start_child_workflow" | "continue_as_new" if !protection_enabled => Slot::Inline,
-            external_signal::COMMAND | "complete_update" => Slot::Inline,
+            "complete_update" => Slot::Inline,
             _ => Slot::Any,
         };
         paths.push((format!("/commands/{index}/{field}"), slot));

@@ -37,16 +37,11 @@ pub(crate) const MESSAGE_STREAM_INPUT: &str = "avro_json_message_stream_input_v1
 pub(crate) const ACTIVITY_WORKER_INPUT: &str = "avro_json_activity_worker_input_v1";
 pub(crate) const WORKFLOW_WORKER_INPUT: &str = "avro_json_workflow_worker_input_v1";
 /// The registration flag and descriptor for Avro JSON workflow-task
-/// responses, version 1.
-pub(crate) const WORKFLOW_TASK_RESPONSES: &str = "avro_json_workflow_task_responses_v1";
-/// The same projection, version 2 (server#1794): maps arrive in their stored
-/// order and Avro JSON input keeps member order.
-pub(crate) const WORKFLOW_TASK_RESPONSES_V2: &str = "avro_json_workflow_task_responses_v2";
+/// responses. Maps arrive in their stored order.
+pub(crate) const WORKFLOW_TASK_RESPONSES: &str = "avro_json_workflow_task_responses_v2";
 /// The registration flag and descriptor for Avro JSON arguments on
-/// provisional activity polls, version 1.
-pub(crate) const ACTIVITY_ARGUMENTS: &str = "avro_json_activity_arguments_v1";
-/// The same projection, version 2 (server#1794).
-pub(crate) const ACTIVITY_ARGUMENTS_V2: &str = "avro_json_activity_arguments_v2";
+/// provisional activity polls.
+pub(crate) const ACTIVITY_ARGUMENTS: &str = "avro_json_activity_arguments_v2";
 /// The discovery member a request was converted under, and its binary body.
 pub(crate) type BinaryResend = (&'static str, Vec<u8>);
 
@@ -259,10 +254,10 @@ pub(crate) fn refused_codec(status: reqwest::StatusCode, body: &[u8]) -> bool {
 }
 
 /// The descriptor version the SDK reads for a discovery member: 2 for the
-/// version 2 response descriptors, 1 for every other member.
+/// response descriptors, 1 for every other member.
 fn member_version(member: &str) -> u64 {
     match member {
-        WORKFLOW_TASK_RESPONSES_V2 | ACTIVITY_ARGUMENTS_V2 => 2,
+        WORKFLOW_TASK_RESPONSES | ACTIVITY_ARGUMENTS => 2,
         _ => 1,
     }
 }
@@ -278,22 +273,6 @@ pub(crate) fn advertised(member: &str, descriptor: Option<&Value>) -> bool {
                 .get("version")
                 .is_some_and(|version| version.as_u64() == Some(expected) && !version.is_f64())
     })
-}
-
-/// The flag of a projection to list: version 2 where its descriptor is
-/// advertised, else version 1 where that one is.
-///
-/// Falling back to version 1 is safe for this SDK. A Server that advertises
-/// only version 1 (up to Native 3.56.0) sorts the maps of Avro JSON input,
-/// but this SDK sends Avro JSON only for its canonical frames, whose maps
-/// are already sorted, and reads every map as a `BTreeMap`. Sorting changes
-/// neither the bytes it stores nor the values it reads.
-fn preferred_flag(
-    advertised: impl Fn(&str) -> bool,
-    v2: &'static str,
-    v1: &'static str,
-) -> Option<&'static str> {
-    [v2, v1].into_iter().find(|flag| advertised(flag))
 }
 
 /// The registration a Server confirmed for Avro JSON answers.
@@ -433,12 +412,9 @@ impl State {
             });
         let grant = token.map(|token| Grant {
             token: token.to_owned(),
-            // Either version of a flag grants the same projection.
-            workflow_task_responses: confirmed(WORKFLOW_TASK_RESPONSES_V2)
-                || confirmed(WORKFLOW_TASK_RESPONSES),
+            workflow_task_responses: confirmed(WORKFLOW_TASK_RESPONSES),
             // Avro JSON arguments ride only on provisional delivery.
-            activity_arguments: (confirmed(ACTIVITY_ARGUMENTS_V2) || confirmed(ACTIVITY_ARGUMENTS))
-                && confirmed(PROVISIONAL_DELIVERY),
+            activity_arguments: confirmed(ACTIVITY_ARGUMENTS) && confirmed(PROVISIONAL_DELIVERY),
         });
         let mut inner = self.inner();
         match grant.filter(|grant| grant.workflow_task_responses || grant.activity_arguments) {
@@ -544,9 +520,7 @@ impl Client {
     /// The registration flags an opted-in worker lists: Avro JSON
     /// workflow-task responses when it runs workflows, and Avro JSON activity
     /// arguments when it runs activities and discovery also offers
-    /// provisional delivery. Each is listed once, as version 2 where
-    /// discovery advertises that descriptor and otherwise as version 1 where
-    /// that one is advertised (see [`preferred_flag`]).
+    /// provisional delivery. The Server can have each of them switched off.
     pub(crate) async fn avro_json_registration_flags(
         &self,
         workflows: bool,
@@ -563,24 +537,17 @@ impl Client {
         let Some(state) = self.avro_json.as_ref() else {
             return Vec::new();
         };
-        let advertised = |flag: &str| state.worker_advertised(flag);
-        let responses = workflows
-            .then(|| {
-                preferred_flag(
-                    advertised,
-                    WORKFLOW_TASK_RESPONSES_V2,
-                    WORKFLOW_TASK_RESPONSES,
-                )
-            })
-            .flatten();
-        let arguments = (provisional_activities && advertised(PROVISIONAL_DELIVERY))
-            .then(|| preferred_flag(advertised, ACTIVITY_ARGUMENTS_V2, ACTIVITY_ARGUMENTS))
-            .flatten();
-        [responses, arguments]
-            .into_iter()
-            .flatten()
-            .map(str::to_owned)
-            .collect()
+        let mut flags = Vec::new();
+        if workflows && state.worker_advertised(WORKFLOW_TASK_RESPONSES) {
+            flags.push(WORKFLOW_TASK_RESPONSES.to_owned());
+        }
+        if provisional_activities
+            && state.worker_advertised(PROVISIONAL_DELIVERY)
+            && state.worker_advertised(ACTIVITY_ARGUMENTS)
+        {
+            flags.push(ACTIVITY_ARGUMENTS.to_owned());
+        }
+        flags
     }
 
     pub(crate) fn remember_avro_json_registration(

@@ -121,7 +121,7 @@ impl Client {
             }
             if let Err(error) = project_history_event(self, event) {
                 if disposition == Some(SettledArguments::ProtectedFailure) {
-                    // Older Native releases erase the specific protected failure code.
+                    // The Server doesn't say which protected failure it was.
                     // Keep readable arguments visible and avoid revisiting unreadable
                     // input for an update that already reached terminal failure.
                     if let Some(payload) = event.payload.as_object_mut() {

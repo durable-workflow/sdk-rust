@@ -90,7 +90,6 @@ fn answer(state: &mut State, path: &str) -> (u16, Value) {
         return server_fields::unanswered(path);
     }
     if path.contains("/workflow-tasks/") && !path.ends_with("/poll") {
-        // As Servers since 3.76.0 answer.
         let request = path.rsplit('/').next().unwrap();
         state.task_requests.push(request.to_owned());
         state.known &= state.forget_at != Some(request);
@@ -109,7 +108,7 @@ fn answer(state: &mut State, path: &str) -> (u16, Value) {
         return (404, json!({"reason": "task_not_found"}));
     }
     if path.ends_with("/query-tasks/poll") && (state.stale_queries || !state.known) {
-        // As Servers before 3.76.0 answer.
+        // A poll for queries says it this way.
         state.stale_query_polls += 1;
         return (
             200,

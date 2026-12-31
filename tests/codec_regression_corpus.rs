@@ -240,10 +240,10 @@ fn check_task_boundary(fixture: &Value) {
             let invalid_key = boundary["invalid_key"]
                 .as_str()
                 .expect("invalid search-attribute key");
-            assert!(matches!(
-                SearchAttributeUpdate::new().keyword(invalid_key, "waiting"),
-                Err(SearchAttributeUpdateError::InvalidKey(_))
-            ));
+            // The Server refuses this key, and then the run waits for corrected code.
+            assert!(SearchAttributeUpdate::new()
+                .keyword(invalid_key, "waiting")
+                .is_ok());
             let non_finite_key = boundary["non_finite_key"]
                 .as_str()
                 .expect("non-finite search-attribute key");

@@ -4,8 +4,7 @@
 //! or `none`. A Server that supports the digest answers with each copy of its
 //! current capabilities either tagged with a `digest` member, which is kept
 //! here for later requests, or replaced by the digest string, which is
-//! restored here before any reader sees the answer. Older Servers ignore the
-//! header and answer in full, so readers always observe complete capabilities.
+//! restored here before any reader sees the answer.
 //!
 //! The Server only ever replaces copies with the digest that request sent, so
 //! an answer is resolved against the pair captured when its request was sent,
@@ -172,30 +171,22 @@ pub(crate) fn is_well_formed_digest(digest: &str) -> bool {
 
 /// Read the capabilities object a digest string names from `GET /api/cluster/info`.
 ///
-/// Prefers `worker_protocol.answer_capabilities` with its well-formed
-/// `answer_capabilities_digest` (Native 3.72.0 and later). Falls back to
-/// `worker_protocol.server_capabilities` with no digest on older Servers.
+/// They are in `worker_protocol.answer_capabilities`, with their
+/// `answer_capabilities_digest`.
 pub(crate) fn extract_named_capabilities(
     info: &Value,
 ) -> Option<(Option<String>, Map<String, Value>)> {
     let protocol = info.get("worker_protocol")?;
-    if let Some(answer) = protocol
+    let capabilities = protocol
         .get("answer_capabilities")
         .and_then(Value::as_object)
-        .filter(|capabilities| !capabilities.contains_key("digest"))
-    {
-        let digest = protocol
-            .get("answer_capabilities_digest")
-            .and_then(Value::as_str)
-            .filter(|digest| is_well_formed_digest(digest))
-            .map(str::to_owned);
-        return Some((digest, answer.clone()));
-    }
-    let full = protocol
-        .get("server_capabilities")
-        .and_then(Value::as_object)
         .filter(|capabilities| !capabilities.contains_key("digest"))?;
-    Some((None, full.clone()))
+    let digest = protocol
+        .get("answer_capabilities_digest")
+        .and_then(Value::as_str)
+        .filter(|digest| is_well_formed_digest(digest))
+        .map(str::to_owned);
+    Some((digest, capabilities.clone()))
 }
 
 fn contains(haystack: &[u8], needle: &[u8]) -> bool {
@@ -299,7 +290,7 @@ mod tests {
     }
 
     #[test]
-    fn full_answers_from_older_servers_are_unchanged() {
+    fn full_answers_without_a_digest_are_unchanged() {
         let digest = Digest::default();
         let captured = digest.capture();
         assert_eq!(Digest::header(&captured), "none");

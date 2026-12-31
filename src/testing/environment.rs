@@ -386,6 +386,21 @@ fn validate_terminal(
                 ),
             ))
         })?;
+    if recorded.event_type == "WorkflowFailed" {
+        // The message and the details can hold an ID or a number, or be
+        // written better by now.
+        let old = recorded.payload["exception_type"].as_str();
+        let new = command["exception_type"].as_str();
+        if old.is_some() && old != new {
+            return Err(Error::NonDeterministicReplay(ReplayFailure::new(
+                "workflow_failure_mismatch",
+                Some(sequence),
+                old.map(str::to_owned),
+                new.map(str::to_owned),
+                "workflow failure has another type than the recorded one",
+            )));
+        }
+    }
     if expected == "complete_workflow" {
         let old = encode_avro_value(&decode_wire_avro_value(
             &recorded.payload["output"],
