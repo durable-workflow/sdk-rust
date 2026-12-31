@@ -60,7 +60,7 @@ async fn race(ctx: WorkflowContext, input: Value) -> Result<Value> {
 pub fn register(worker: &mut Worker) {
     worker.register_workflow(WORKFLOW_TYPE, race);
     worker
-        .declare_workflow_signals(WORKFLOW_TYPE, &["approve"])
+        .declare_workflow_signal::<Vec<Value>>(WORKFLOW_TYPE, "approve")
         .unwrap();
 }
 

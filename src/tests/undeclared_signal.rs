@@ -46,10 +46,10 @@ fn wait_signal_fails_task_when_signal_is_undeclared() {
     assert!(workflow_task_integrity_error(&error));
     let message = error.to_string();
     assert!(message.contains("approve"), "{message}");
-    assert!(message.contains("declare_workflow_signals"), "{message}");
+    assert!(message.contains("declare_workflow_signal"), "{message}");
 
     worker
-        .declare_workflow_signals("orders", &["approve"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "approve")
         .unwrap();
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 1);
@@ -71,7 +71,7 @@ fn next_signal_fails_task_when_signal_is_undeclared() {
     assert!(error.to_string().contains("vote"));
 
     worker
-        .declare_workflow_signals("orders", &["vote"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "vote")
         .unwrap();
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 1);
@@ -97,7 +97,7 @@ fn signals_read_inside_new_condition_fails_task_when_signal_is_undeclared() {
     assert!(error.to_string().contains("approve"));
 
     worker
-        .declare_workflow_signals("orders", &["approve"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "approve")
         .unwrap();
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 1);
@@ -116,7 +116,7 @@ fn signal_in_select_fails_task_when_signal_is_undeclared() {
         Ok(json!("ok"))
     });
     worker
-        .declare_workflow_signals("orders", &["done"])
+        .declare_workflow_signal::<Vec<Value>>("orders", "done")
         .unwrap();
     let error = worker
         .execute_workflow_task(fresh_task("orders"))
@@ -124,9 +124,11 @@ fn signal_in_select_fails_task_when_signal_is_undeclared() {
     assert!(matches!(error, Error::UndeclaredSignal { .. }), "{error}");
     assert!(error.to_string().contains("approve"));
 
-    worker
-        .declare_workflow_signals("orders", &["done", "approve"])
-        .unwrap();
+    for name in ["done", "approve"] {
+        worker
+            .declare_workflow_signal::<Vec<Value>>("orders", name)
+            .unwrap();
+    }
     let commands = worker.execute_workflow_task(fresh_task("orders")).unwrap();
     assert_eq!(commands.len(), 2);
 }
@@ -273,25 +275,21 @@ fn handling_the_error_does_not_let_the_run_go_on() {
 /// Otherwise each new try of the failed task would run the activity again.
 #[tokio::test]
 async fn a_local_activity_before_the_refused_wait_is_recorded_first() {
-    let (_server, mut worker, task) = local_activity::setup("slow");
+    let (server, mut worker, task) = local_activity::setup("slow");
     worker.register_workflow("local.workflow", |ctx, _| async move {
         ctx.local_activity("charge", json!([])).await?;
         ctx.wait_signal("approve").await?;
         Ok(json!("ok"))
     });
     worker.register_activity("charge", |_, _| async { Ok(json!("done")) });
-    let turn = worker
-        .execute_workflow_turn(task.clone(), None, None)
-        .await
-        .unwrap();
-    let crate::local_activity::WorkflowTurn::Decided(decision) = turn else {
-        panic!("the outcome was dropped");
-    };
-    assert_eq!(decision.commands.len(), 1);
-    assert_eq!(decision.commands[0]["type"], "record_local_activity");
+    let error = worker.execute_workflow_turn(task.clone(), None, None).await;
+    assert!(matches!(error, Err(Error::UndeclaredSignal { .. })));
+    let sent = local_activity::checkpoints(&server, "slow");
+    assert_eq!((sent.len(), sent[0].len()), (1, 1));
+    assert_eq!(sent[0][0]["type"], "record_local_activity");
 
     let mut next = task;
-    next.history_events = local_activity::committed_local_history(&decision.commands[0]);
+    next.history_events = local_activity::committed_local_history(&sent[0][0]);
     let error = worker.execute_workflow_turn(next, None, None).await;
     assert!(matches!(error, Err(Error::UndeclaredSignal { .. })));
 }

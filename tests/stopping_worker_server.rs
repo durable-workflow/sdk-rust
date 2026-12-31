@@ -70,7 +70,7 @@ impl Deployment {
             }
         });
         worker
-            .declare_workflow_signals("stopping", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("stopping", "finish")
             .unwrap();
         let begins = begin.clone();
         worker.register_activity("held", move |ctx, _| {

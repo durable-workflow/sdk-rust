@@ -91,7 +91,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     AvroValue::Long(*quantity),
                 ]))
             });
-            worker.declare_workflow_signals(ORDER_TYPE, &["approve"])?;
+            worker.declare_workflow_signal::<(i64,)>(ORDER_TYPE, "approve")?;
             worker
                 .run_until(async {
                     let _ = tokio::signal::ctrl_c().await;

@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.21.0] - 2026-12-31
 
 **This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the
 workers with this release. A worker doesn't start with an older Server and says which version it found:
@@ -9,12 +9,51 @@ workers with this release. A worker doesn't start with an older Server and says 
 This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 is 3.82.0.
 ```
 
+### Changed
+
+- **A workflow declares a signal with the types of its arguments** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  `Worker::declare_workflow_signal` takes the same tuple that `wait_signal_as` reads, and replaces
+  `Worker::declare_workflow_signals`, which took only names. The Server now refuses a signal of another type when it's sent, so
+  the sender learns of it. A worker also checks an encrypted signal before the workflow goes on.
+
+  ```rust
+  worker.declare_workflow_signal::<(bool, String)>("orders", "approve")?;
+  ```
+
+  Declare one signal per call, and use `()` for a signal without arguments. `Vec<Value>` takes any arguments.
+
 ### Fixed
 
 - **A run that waits for an activity to stop doesn't hold up other runs**
   ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
   cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
   ends at once, and the Server wakes the run.
+- **With external payload storage, `Client::append_workflow_stream` works for every item up to the limit.** It sent an item
+  over the storage's threshold as a reference, and the Server refused it with `501 rust_capability_not_implemented`. Items
+  stay inline now. An append can have as many bytes as one payload, 2 MB by default, and more is an error that names the
+  limit.
+- **Values that are too large no longer stop a run or end it**
+  ([.github#1060](https://github.com/durable-workflow/.github/issues/1060)). The Server takes at most 2 MB for one encoded
+  payload if it isn't configured otherwise, and one step above that used to run again and again, or the run failed.
+  - The result of an activity fails it once with the type `ActivityResultTooLarge`, also for a local activity.
+  - A value of the workflow's own code fails only the workflow task, with `payload_encode_failed` as the reason. A
+    local activity with too large arguments never runs.
+  - The answer to an update may have 262,144 bytes encoded. Above that, the update fails with `UpdateResultTooLarge`, and a
+    query gets an error at once.
+  - Details of a failure that are too large are left out, and the log says so.
+  - Every message names the size and the limit.
+- **A workflow task records what it did before it goes on or fails**
+  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). It uses a checkpoint in the same task.
+  - When the task has done more than 2 MB that isn't recorded yet, or its steps make more than 1,000 events, the worker
+    records it before the next local activity runs. Before, all results of one workflow task had to fit into 1 MiB. The
+    Server writes at most 5,000 events at once by default.
+  - When the task fails, or a large value can't be stored, the local activities that ran are recorded first. Before, each
+    new try ran them again.
+- **A local activity can send any number of heartbeats.** The Server takes 1,000 for all its attempts, and the 1,001st made
+  it fail for good. Now the newest one then takes the place of the attempt's last one.
+- **If the external payload storage can't be reached, everything that fits inline goes inline**, after one attempt of at
+  most 5 seconds. Before, the run stood still, and local activities ran again until the storage was back. Storage that is
+  set up while a worker runs is used without a restart.
 - **A signal for the wait that lost a race no longer stops a run at the next race.** If the signal came before the task
   ended that opened a second race, and that race took it, every try failed with `selection_operation_identity_mismatch`.
   Now the run goes on.
@@ -27,8 +66,8 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
   because the worker sent no failure.
 - **An activity whose heartbeat is above the Server's payload limit fails with `ActivityCodecError`**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
-  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
-  failure didn't fit into its report, and the run stood still.
+  without end before. The heartbeats of a local activity hold at most 16 MiB of details in all; with more, the activity's
+  failure might not fit into its report.
 - **The details of a heartbeat nest at most 16 levels**, because the Server refuses requests with much deeper JSON. More are
   an `Error::Codec`.
 - **In a worker session, a heartbeat that can't be sent no longer ends the session.** The activity gets the error, as
@@ -54,8 +93,8 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
 - **A signal that the workflow can't read doesn't stop its run** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
   A signal with arguments of the wrong type, one that isn't encrypted although the worker requires it, or one that can't be
   decrypted made every workflow task fail until a worker with other code came. Now the Server withdraws it, the worker logs a
-  warning with its name, its ID and the reason, and the run goes on as if it hadn't come. The first typed read decides
-  whether a signal fits. If a key or a stored payload is missing, the run waits, and only when it reads that signal.
+  warning with its name, its ID and the reason, and the run goes on as if it hadn't come. If a key or a stored
+  payload is missing, the run waits, and only when it reads that signal.
 - **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
   The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
   the request names its update. This needs Server 3.83.0.

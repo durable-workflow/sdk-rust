@@ -87,6 +87,7 @@ pub use pagination::{
 pub use worker_list::{
     TaskQueueDescription, TaskQueueListPage, WorkerDescription, WorkerListOptions, WorkerListPage,
 };
+mod signal_types;
 mod task_containment;
 mod terminal_failure_detail;
 mod timeout_cleanup;
@@ -197,6 +198,7 @@ use serde::{
 };
 pub use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+pub use signal_types::SignalTypes;
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 pub use stop_signal::stop_signal;
@@ -411,7 +413,6 @@ impl JsonPayloads {
         resolve: false,
         externalize: true,
     };
-    #[cfg(feature = "payload-protection")]
     const PREPARED: Self = Self {
         resolve: true,
         externalize: false,
@@ -700,7 +701,7 @@ pub enum Error {
     UpdateValidationUnavailable(String),
     /// Workflow code waited for or read a signal that its worker did not declare.
     #[error(
-        "signal {signal_name:?} is not declared for workflow {workflow_type:?}; declare it with worker.declare_workflow_signals({workflow_type:?}, &[...])"
+        "signal {signal_name:?} is not declared for workflow {workflow_type:?}; declare it with worker.declare_workflow_signal::<(...)>({workflow_type:?}, {signal_name:?})"
     )]
     UndeclaredSignal {
         workflow_type: String,
@@ -4212,6 +4213,7 @@ fn workflow_command_payload_field(command_type: &str) -> Option<&'static str> {
     match command_type {
         "complete_workflow" | "complete_update" | "record_side_effect" => Some("result"),
         "schedule_activity" | "start_child_workflow" | "continue_as_new" => Some("arguments"),
+        external_signal::COMMAND => Some("arguments"),
         "start_service_operation" => Some("request_payload"),
         "upsert_memo" => Some("entries"),
         _ => None,
@@ -4736,7 +4738,7 @@ impl Client {
     }
 
     pub async fn cluster_info(&self) -> Result<Value> {
-        let discovery: Value = self
+        let info = self
             .request_json(
                 reqwest::Method::GET,
                 "/cluster/info",
@@ -4744,8 +4746,8 @@ impl Client {
                 Option::<&Value>::None,
             )
             .await?;
-        self.observe_failure_request_limit(&discovery);
-        Ok(discovery)
+        self.note_payload_limits(&info);
+        Ok(info)
     }
 
     /// A handle to an existing workflow, built from its ID without contacting
@@ -5745,7 +5747,8 @@ impl Client {
         })
     }
 
-    /// Append inline Avro envelopes or opaque external payload references.
+    /// Append items. They stay inline, also with external payload storage, so the
+    /// whole request has the Server's limit for one payload, 2 MB by default.
     pub async fn append_workflow_stream(
         &self,
         workflow_id: &str,
@@ -6199,7 +6202,6 @@ impl Client {
             query_task_id,
             lease_owner,
             query_task_attempt,
-            typed_result.into_json()?,
             result_envelope,
         )
         .await
@@ -6210,13 +6212,11 @@ impl Client {
         query_task_id: &str,
         lease_owner: &str,
         query_task_attempt: u64,
-        result: Value,
         result_envelope: Value,
     ) -> Result<Value> {
         let body = json!({
             "lease_owner": lease_owner,
             "query_task_attempt": query_task_attempt,
-            "result": self.worker_query_projection(result),
             "result_envelope": result_envelope,
         });
         let path = format!("/worker/query-tasks/{query_task_id}/complete");
@@ -6456,7 +6456,7 @@ impl Client {
         workflow_task_attempt: u64,
         commands: Vec<Value>,
     ) -> Result<Value> {
-        self.complete_workflow_task_with_message_streams(
+        let mut completion = self.workflow_completion(
             task_id,
             lease_owner,
             workflow_task_attempt,
@@ -6465,12 +6465,15 @@ impl Client {
             Vec::new(),
             None,
             None,
-        )
-        .await
+        )?;
+        self.place_workflow_payloads(&mut completion, false).await?;
+        self.send_workflow_completion(completion).await
     }
 
+    /// The request that completes a workflow task. Its payloads have to be
+    /// placed before it's sent.
     #[allow(clippy::too_many_arguments)]
-    async fn complete_workflow_task_with_message_streams(
+    fn workflow_completion(
         &self,
         task_id: &str,
         lease_owner: &str,
@@ -6480,7 +6483,7 @@ impl Client {
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
         workflow_protocol: Option<&'static str>,
-    ) -> Result<Value> {
+    ) -> Result<WorkflowCompletion> {
         let mut continuation = false;
         for command in &commands {
             let is_continuation = command["type"] == "continue_as_new";
@@ -6554,12 +6557,45 @@ impl Client {
         if let Some(claim) = sticky_cache {
             body["sticky_cache"] = claim;
         }
-        let path = format!("/worker/workflow-tasks/{task_id}/complete");
-        self.request_json(
+        Ok(WorkflowCompletion {
+            path: format!("/worker/workflow-tasks/{task_id}/complete"),
+            protocol: RequestProtocol::Worker(workflow_protocol.unwrap_or(protocol_version)),
+            body,
+        })
+    }
+
+    /// Moves payloads into the external storage as needed. While it's away, this
+    /// tries again as long as the task is leased, unless `once`.
+    async fn place_workflow_payloads(
+        &self,
+        completion: &mut WorkflowCompletion,
+        once: bool,
+    ) -> Result<()> {
+        let WorkflowCompletion {
+            path,
+            protocol,
+            body,
+        } = completion;
+        let mut tries = 0;
+        while let Err(error) = self
+            .externalize_runtime_payloads(body, path, *protocol)
+            .await
+        {
+            if once || !self.try_workflow_task_again(&error, path, &mut tries).await {
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    async fn send_workflow_completion(&self, completion: WorkflowCompletion) -> Result<Value> {
+        self.metrics_request(
             reqwest::Method::POST,
-            &path,
-            RequestProtocol::Worker(workflow_protocol.unwrap_or(protocol_version)),
-            Some(&body),
+            &completion.path,
+            completion.protocol,
+            Some(&completion.body),
+            Duration::from_secs(60),
+            JsonPayloads::PREPARED,
         )
         .await
     }
@@ -6949,9 +6985,12 @@ impl Client {
         )
         .map_err(|error| match &error {
             // The next attempt would send the same.
-            Error::ActivityTaskRejected(refusal) if refusal.status == 413 => Error::Codec(
-                "payload_too_large: the heartbeat exceeds the Server's payload limit".into(),
-            ),
+            Error::ActivityTaskRejected(refusal) if refusal.status == 413 => {
+                runtime_uploads::heartbeat_too_large(
+                    failure_reporting::encoded_size(&body["details"]).unwrap_or_default(),
+                    self.known_payload_limit(RequestProtocol::DefaultWorker),
+                )
+            }
             _ => error,
         })?;
         if let Some(authority) = &self.activity_lease_authority {
@@ -7126,17 +7165,7 @@ impl Client {
                 self.attach_avro_json_token(&method, path, &mut body);
             }
             self.check_activity_lease_request(path, Some(&body))?;
-            let mut report = failure_reporting::Prepared::new(
-                &mut body,
-                path,
-                failure_reporting::REQUEST_BYTES,
-            )?;
-            if let Some(report) = report.as_mut().filter(|report| report.can_reduce()) {
-                let limit = self
-                    .discover_failure_request_limit(&body, path, protocol)
-                    .await?;
-                report.encode(&mut body, limit)?;
-            }
+            let mut report = failure_reporting::Prepared::new(&mut body, path)?;
             if matches!(
                 method,
                 reqwest::Method::POST | reqwest::Method::PUT | reqwest::Method::PATCH
@@ -7164,8 +7193,13 @@ impl Client {
             // After payload storage, so external references stay as they are.
             // Boxed: this future is part of every request's state.
             let converted = Box::pin(self.avro_json_request(&method, path, protocol, &body)).await;
-            let (sent, binary) =
-                self.encode_avro_json_request(report.as_mut(), &mut body, converted, protocol)?;
+            let (sent, binary) = self.encode_avro_json_request(
+                report.as_mut(),
+                &mut body,
+                converted,
+                path,
+                protocol,
+            )?;
             request = request.body(sent);
             avro_json_binary = binary;
         }
@@ -8586,14 +8620,7 @@ fn activity_result_too_large(error: &Error) -> bool {
         Error::ActivityTaskRejected(rejection) => {
             rejection.status == 413 && rejection.reason == "payload_too_large"
         }
-        Error::Codec(message) => [
-            "external_payload_oversized:",
-            "external_payload_unavailable:",
-            "payload_too_large:",
-        ]
-        .iter()
-        .any(|prefix| message.starts_with(prefix)),
-        _ => false,
+        _ => runtime_uploads::is_too_large(error),
     }
 }
 
@@ -10213,6 +10240,15 @@ struct WorkflowTaskDecision {
     cancellation_delivery: Option<CancellationDelivery>,
     cancellation_scope_opening: Option<cancellation_scope::CancellationScopeOpening>,
     cancellation_scope_delivery: Option<cancellation_scope_replay::ScopeDeliveryIntent>,
+    /// The first new step, if a local activity ran in the task.
+    ran_from: Option<u64>,
+}
+
+/// The request that completes a workflow task.
+struct WorkflowCompletion {
+    path: String,
+    protocol: RequestProtocol,
+    body: Value,
 }
 
 enum PreparedWorkflowTask {
@@ -10233,6 +10269,7 @@ impl WorkflowTaskDecision {
             cancellation_delivery: None,
             cancellation_scope_opening: None,
             cancellation_scope_delivery: None,
+            ran_from: None,
         }
     }
 }
@@ -10381,7 +10418,7 @@ pub struct Worker {
     workflows: HashMap<String, RegisteredWorkflow>,
     activities: HashMap<String, ActivityHandler>,
     queries: HashMap<String, HashMap<String, RegisteredQuery>>,
-    signals: HashMap<String, Vec<String>>,
+    signals: HashMap<String, BTreeMap<String, signal_types::SignalDeclaration>>,
     enforce_declared_signals: bool,
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
@@ -10956,39 +10993,51 @@ impl Worker {
         );
     }
 
-    /// Declare the signal names consumed by a registered workflow.
+    /// Declare a signal that a registered workflow reads, with the types of its
+    /// arguments.
     ///
-    /// Call this after registering the workflow and before starting the worker.
-    /// Names read through `wait_signal` or `signals` need a declaration for
-    /// Server command admission. Arguments remain arbitrary positional values,
-    /// including lossless Avro values. This replaces the previous declaration;
-    /// an empty slice declares no signals. Names are sorted and deduplicated.
-    /// Existing runs retain the declarations captured when they started.
-    pub fn declare_workflow_signals(
+    /// Call this after registering the workflow and before starting the worker,
+    /// once for each signal. Declare the same tuple that
+    /// [`wait_signal_as`](WorkflowContext::wait_signal_as) reads:
+    ///
+    /// ```
+    /// # fn declare(worker: &mut durable_workflow::Worker) -> durable_workflow::Result<()> {
+    /// worker.declare_workflow_signal::<(i64, Option<String>)>("expense", "approve")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The Server refuses a signal of another type when it's sent. It checks the
+    /// number of arguments and the kind of each: an integer, a float, a string, a
+    /// boolean, or a list or map. The worker checks the rest, such as the fields
+    /// of a struct, and all of an encrypted signal. The run goes on without a
+    /// signal that can't be read as declared. `Vec<Value>` declares a signal with
+    /// any arguments.
+    ///
+    /// Declaring a signal again replaces its types. A run keeps the declarations
+    /// of the time when it started.
+    pub fn declare_workflow_signal<T: SignalTypes>(
         &mut self,
         workflow_type: &str,
-        signal_names: &[&str],
+        signal_name: &str,
     ) -> Result<()> {
         if !self.workflows.contains_key(workflow_type) {
             return Err(Error::Codec(format!(
                 "workflow type {workflow_type:?} is not registered"
             )));
         }
-        if signal_names
-            .iter()
-            .any(|name| name.is_empty() || *name != name.trim())
-        {
+        if signal_name.is_empty() || signal_name != signal_name.trim() {
             return Err(Error::Codec(
-                "signal names must be non-empty and have no surrounding whitespace".into(),
+                "a signal's name must not be empty or have surrounding whitespace".into(),
             ));
         }
-        let mut names = signal_names
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        self.signals.insert(workflow_type.to_string(), names);
+        self.signals
+            .entry(workflow_type.to_owned())
+            .or_default()
+            .insert(
+                signal_name.to_owned(),
+                signal_types::SignalDeclaration::new::<T>(),
+            );
         Ok(())
     }
 
@@ -11497,13 +11546,11 @@ impl Worker {
             // Without this name, the Server hands out one waiting message of a
             // stream with each task, and not all of them with the next one.
             let mut signals = vec![MESSAGE_STREAM_SIGNAL.to_owned()];
-            signals.extend(
-                self.signals
-                    .get(workflow_type)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
+            let mut signal_contracts = argument_vector_contracts(&signals);
+            for (name, declaration) in self.signals.get(workflow_type).into_iter().flatten() {
+                signals.push(name.clone());
+                signal_contracts.push(declaration.contract(name));
+            }
             let mut update_validators = self
                 .update_validators
                 .get(workflow_type)
@@ -11516,7 +11563,7 @@ impl Worker {
                     "queries": queries,
                     "query_contracts": argument_vector_contracts(&queries),
                     "signals": signals,
-                    "signal_contracts": argument_vector_contracts(&signals),
+                    "signal_contracts": signal_contracts,
                     "updates": updates,
                     "update_contracts": argument_vector_contracts(&updates),
                     "update_validators": update_validators,
@@ -12310,6 +12357,50 @@ impl Worker {
         }
     }
 
+    /// The request that completes the task with `decision`. If a payload can't be
+    /// stored, the local activities that ran are recorded first, or each new
+    /// try would run them again. The completion then has the rest.
+    async fn workflow_completion(
+        &self,
+        decision: &mut WorkflowTaskDecision,
+        claim: (&str, &str, u64),
+        mut snapshot: Option<&sticky_worker::StickySnapshot>,
+        protocol: Option<&'static str>,
+    ) -> Result<WorkflowCompletion> {
+        let (task_id, lease_owner, attempt) = claim;
+        loop {
+            let mut completion = self.client.workflow_completion(
+                task_id,
+                lease_owner,
+                attempt,
+                decision.commands.clone(),
+                decision.message_stream_cursors.clone(),
+                decision.message_stream_waits.clone(),
+                self.sticky_claim(snapshot, &decision.commands)?,
+                protocol,
+            )?;
+            let ran_from = decision.ran_from.take();
+            let Err(error) = self
+                .client
+                .place_workflow_payloads(&mut completion, ran_from.is_some())
+                .await
+            else {
+                return Ok(completion);
+            };
+            let recorded = match ran_from {
+                Some(start) => self.record_ran(claim, start, &decision.commands).await,
+                None => None,
+            };
+            match recorded {
+                Some(recorded) if !runtime_uploads::is_too_large(&error) => {
+                    decision.commands.drain(..recorded);
+                    self.discard_sticky_snapshot(snapshot.take())?;
+                }
+                _ => return Err(error),
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn settle_workflow_task_decision(
         &self,
@@ -12337,25 +12428,33 @@ impl Worker {
                     )
                     .await
             }
-            Ok(decision) => {
+            Ok(mut decision) => {
+                let completion = self.workflow_completion(
+                    &mut decision,
+                    (task_id, lease_owner, attempt),
+                    snapshot.as_ref(),
+                    protocol,
+                );
+                let completion = match completion.await {
+                    Ok(completion) => completion,
+                    Err(error) if runtime_uploads::is_too_large(&error) => {
+                        self.discard_sticky_snapshot(snapshot.as_ref())?;
+                        return Box::pin(self.settle_workflow_task_decision(
+                            task_id,
+                            lease_owner,
+                            attempt,
+                            run_id,
+                            Err(unencodable::too_large(error)),
+                            snapshot,
+                        ))
+                        .await;
+                    }
+                    Err(error) => return Err(error),
+                };
                 let promoting = decision.commands.iter().any(|command| {
                     command["type"] == "continue_as_new" && command["target_build"] == "promoted"
                 });
-                let sticky_claim = self.sticky_claim(snapshot.as_ref(), &decision.commands)?;
-                match self
-                    .client
-                    .complete_workflow_task_with_message_streams(
-                        task_id,
-                        lease_owner,
-                        attempt,
-                        decision.commands,
-                        decision.message_stream_cursors,
-                        decision.message_stream_waits,
-                        sticky_claim,
-                        protocol,
-                    )
-                    .await
-                {
+                match self.client.send_workflow_completion(completion).await {
                     Err(error) if is_child_workflow_id_conflict(&error) => {
                         // Fail the task rather than the worker: the run stays
                         // open and its retried task meets the same conflict
@@ -13098,37 +13197,53 @@ impl Worker {
             };
             match execution {
                 Ok(value) => {
-                    let result_envelope =
-                        match self
-                            .client
-                            .seal_worker_payload(&value, &codec, Boundary::QueryResult)
-                        {
-                            Ok(result_envelope) => result_envelope,
-                            Err(error) => {
-                                let failure = query_authority::Authority::protect(
-                                    authority.as_ref(),
-                                    self,
-                                    self.client.fail_query_task(
-                                        &query_task_id,
-                                        &lease_owner,
-                                        attempt,
-                                        error.to_string(),
-                                        "query_result_encode_failed",
-                                        "QueryResultEncodeFailed",
-                                    ),
-                                )
-                                .await;
-                                let Ok(failure) = failure else {
-                                    return Ok(ManagedPollOutcome::Handled);
-                                };
-                                if let Err(error) = failure {
-                                    if !query_task_rejection_is_final(&error) {
-                                        return Err(error);
-                                    }
-                                }
-                                return Ok(ManagedPollOutcome::Handled);
+                    let sealed = self
+                        .client
+                        .seal_worker_payload(&value, &codec, Boundary::QueryResult)
+                        .map_err(|error| {
+                            (
+                                error.to_string(),
+                                "query_result_encode_failed",
+                                "QueryResultEncodeFailed",
+                            )
+                        })
+                        .and_then(|result| {
+                            match runtime_uploads::answer_too_large("the query's result", &result) {
+                                None => Ok(result),
+                                Some(message) => Err((
+                                    message,
+                                    "query_result_exceeds_budget",
+                                    "QueryResultTooLarge",
+                                )),
                             }
-                        };
+                        });
+                    let result_envelope = match sealed {
+                        Ok(result_envelope) => result_envelope,
+                        Err((message, reason, failure_type)) => {
+                            let failure = query_authority::Authority::protect(
+                                authority.as_ref(),
+                                self,
+                                self.client.fail_query_task(
+                                    &query_task_id,
+                                    &lease_owner,
+                                    attempt,
+                                    message,
+                                    reason,
+                                    failure_type,
+                                ),
+                            )
+                            .await;
+                            let Ok(failure) = failure else {
+                                return Ok(ManagedPollOutcome::Handled);
+                            };
+                            if let Err(error) = failure {
+                                if !query_task_rejection_is_final(&error) {
+                                    return Err(error);
+                                }
+                            }
+                            return Ok(ManagedPollOutcome::Handled);
+                        }
+                    };
 
                     let completion = query_authority::Authority::protect(
                         authority.as_ref(),
@@ -13137,7 +13252,6 @@ impl Worker {
                             &query_task_id,
                             &lease_owner,
                             attempt,
-                            value.clone().into_json()?,
                             result_envelope,
                         ),
                     )
@@ -13915,7 +14029,8 @@ impl Worker {
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         unfit_signals::leave_out_withdrawn(&mut task.history_events);
-        if let Some(unfit) = self.client.open_signals(&mut task) {
+        let declared = self.signals.get(&task.workflow_type);
+        if let Some(unfit) = self.client.open_signals(&mut task, declared) {
             return Err(Error::UnfitSignal(unfit));
         }
         self.client.project_workflow_claim(&mut task)?;
@@ -14015,7 +14130,7 @@ impl Worker {
                 task.workflow_type.clone(),
                 self.signals
                     .get(&task.workflow_type)
-                    .cloned()
+                    .map(|declared| declared.keys().cloned().collect())
                     .unwrap_or_default(),
             ));
         }
@@ -14233,6 +14348,7 @@ impl Worker {
             cancellation_delivery: state.cancellation_delivery_intent.clone(),
             cancellation_scope_opening: state.cancellation_scope_opening.clone(),
             cancellation_scope_delivery: scope_delivery,
+            ran_from: None,
         })
     }
 
@@ -14287,11 +14403,23 @@ impl Worker {
             // Server records each at the next authored sequence.
             Poll::Ready(Ok(result)) => {
                 let mut commands = scope_requests.take(update_id);
-                commands.push(json!({
-                    "type": "complete_update",
-                    "update_id": update_id,
-                    "result": encode_typed_envelope(&result, &task.payload_codec)?,
-                }));
+                let result = encode_typed_envelope(&result, &task.payload_codec)?;
+                commands.push(
+                    match runtime_uploads::answer_too_large("the update's result", &result) {
+                        None => json!({
+                            "type": "complete_update",
+                            "update_id": update_id,
+                            "result": result,
+                        }),
+                        Some(message) => json!({
+                            "type": "fail_update",
+                            "update_id": update_id,
+                            "message": message,
+                            "exception_type": "UpdateResultTooLarge",
+                            "non_retryable": true,
+                        }),
+                    },
+                );
                 Ok(commands)
             }
             Poll::Ready(Err(Error::UpdateArgumentDecode)) => {
@@ -16791,7 +16919,7 @@ struct WorkflowState {
     /// It fails the task however the workflow handled the error.
     payload_binding_fault: Option<PayloadBindingFault>,
     /// The workflow type and signal names declared on the worker running this
-    /// task, if enforced (`Worker::declare_workflow_signals`).
+    /// task, if enforced (`Worker::declare_workflow_signal`).
     declared_signals: Option<(String, Vec<String>)>,
     /// True while re-evaluating a previously recorded pending condition wait.
     evaluating_recorded_wait: bool,
@@ -21032,14 +21160,12 @@ impl ActivityCall {
                 let result = Arc::new(Mutex::new(None));
                 let command_index = state.commands.len();
                 let shielded = state.cancellation_shield_depth > 0 || !state.outside_every_scope();
-                let read = state.stream_positions();
                 state.local_activity_requests.push(local_activity::Request {
                     command_index,
                     shielded,
                     options,
                     arguments: args,
                     result: result.clone(),
-                    read,
                 });
                 self.local_result = Some(result);
             }
@@ -25089,6 +25215,7 @@ mod tests {
     mod server_history_events;
     mod shielded_await;
     mod signal_clock;
+    mod signal_types;
     mod started_steps;
     mod static_credentials;
     mod task_containment;
@@ -37422,9 +37549,11 @@ mod tests {
         worker.register_query_avro_value("orders", "a-avro", |_ctx, args| async move { Ok(args) });
         worker.register_update("orders", "z-json", |_ctx, args| async move { Ok(args) });
         worker.register_update_avro_value("orders", "a-avro", |_ctx, args| async move { Ok(args) });
-        worker
-            .declare_workflow_signals("orders", &["z-json", "a-avro", "z-json"])
-            .expect("declare workflow signals");
+        for name in ["z-json", "a-avro", "z-json"] {
+            worker
+                .declare_workflow_signal::<Vec<Value>>("orders", name)
+                .expect("declare workflow signals");
+        }
 
         worker.register().await.expect("register handler contracts");
 
@@ -37469,26 +37598,21 @@ mod tests {
         let mut worker = Worker::new(client, "rust-workers");
         worker.register_workflow("orders", |_ctx, args| async move { Ok(args) });
         assert!(worker
-            .declare_workflow_signals("missing", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("missing", "finish")
             .is_err());
         worker
-            .declare_workflow_signals("orders", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("orders", "finish")
             .unwrap();
-        for names in [&[""][..], &[" finish"][..], &["finish "][..]] {
-            assert!(worker.declare_workflow_signals("orders", names).is_err());
+        for name in ["", " finish", "finish "] {
+            assert!(worker
+                .declare_workflow_signal::<()>("orders", name)
+                .is_err());
         }
         worker.register().await.unwrap();
         assert_eq!(
             server.request_body("/api/worker/register")["workflow_command_contracts"]["orders"]
                 ["signals"],
             json!([MESSAGE_STREAM_SIGNAL, "finish"])
-        );
-        worker.declare_workflow_signals("orders", &[]).unwrap();
-        worker.register().await.unwrap();
-        let registrations = server.request_bodies("/api/worker/register");
-        assert_eq!(
-            registrations[1]["workflow_command_contracts"]["orders"]["signals"],
-            json!([MESSAGE_STREAM_SIGNAL])
         );
     }
 
@@ -39121,7 +39245,7 @@ mod tests {
         });
         worker.register_update("snapshot", "replace", |_ctx, args| async move { Ok(args) });
         worker
-            .declare_workflow_signals("snapshot", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("snapshot", "finish")
             .expect("declare finish signal");
 
         worker
@@ -39225,7 +39349,10 @@ mod tests {
 
         let query_completion =
             server.request_body("/api/worker/query-tasks/snapshot-current/complete");
-        assert_eq!(query_completion["result"], json!(8));
+        assert_eq!(
+            decode_wire_value(&query_completion["result_envelope"], DEFAULT_CODEC).unwrap(),
+            json!(8)
+        );
 
         let terminal_path = "/api/worker/workflow-tasks/snapshot-finish/complete";
         assert_eq!(

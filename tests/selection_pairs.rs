@@ -142,7 +142,7 @@ fn swapped_worker(queue: &str) -> Worker {
         }
     });
     worker
-        .declare_workflow_signals(support::PAIR, &["approve"])
+        .declare_workflow_signal::<Vec<Value>>(support::PAIR, "approve")
         .unwrap();
     worker.register_workflow(support::CHILD, |_, _| async { Ok(Value::Null) });
     worker

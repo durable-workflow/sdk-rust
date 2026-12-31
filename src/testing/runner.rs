@@ -275,27 +275,19 @@ impl WorkflowEnvironment {
                 .map(|message| crate::failure_reporting::LocalText::new(message))
                 .enumerate()
                 .collect();
-            let mut body = json!({"commands":[{"type":"record_local_activity","message":failure.message,"attempts":local_attempts}]});
-            crate::failure_reporting::fit_local(
-                &mut body,
-                0,
-                &local_messages,
-                crate::failure_reporting::REQUEST_BYTES,
-            )?;
+            let mut command = json!({"message":failure.message,"attempts":local_attempts});
+            crate::failure_reporting::fit_local(&mut command, &local_messages)?;
             payload["message"] = json!(crate::failure_reporting::committed_message(
-                body["commands"][0]["message"]
-                    .as_str()
-                    .expect("local failure message")
+                command["message"].as_str().expect("local failure message")
             ));
         } else {
             let mut body = json!({"failure":{"message":failure.message,"type":failure.exception_type,"non_retryable":failure.non_retryable}});
             let mut report = crate::failure_reporting::Prepared::new(
                 &mut body,
                 "/worker/activity-tasks/offline/fail",
-                crate::failure_reporting::REQUEST_BYTES,
             )?
             .expect("activity report");
-            report.encode(&mut body, crate::failure_reporting::REQUEST_BYTES)?;
+            report.encode(&mut body, crate::runtime_uploads::DEFAULT_PAYLOAD_BYTES)?;
             payload["message"] = json!(crate::failure_reporting::committed_message(
                 body["failure"]["message"]
                     .as_str()

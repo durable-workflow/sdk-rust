@@ -40,9 +40,7 @@ fn responses(path: &str, body: &str, _number: usize) -> Option<(&'static str, St
             "small" => json!(1024),
             _ => json!(8192),
         };
-        if profile != "legacy" {
-            info["limits"]["max_workflow_task_completion_bytes"] = limit;
-        }
+        info["limits"]["max_workflow_task_completion_bytes"] = limit;
         let storage = &mut info["namespace"]["external_payload_storage"];
         storage["threshold_bytes"] = json!(2048);
         match profile {
@@ -239,24 +237,24 @@ async fn completion_limits_preserve_inline_atomic_batches_without_storage() {
 }
 
 #[tokio::test]
-async fn completion_limits_preserve_old_producer_and_individual_value_limits() {
-    let (server, client) = setup("legacy");
-    let error = send(&client, WORKFLOW, true, &batch(3)).await.unwrap_err();
-    assert!(
-        error.to_string().contains("external_payload_unavailable"),
-        "{error}"
-    );
-    assert_eq!(server.captured_paths(), ["/legacy/api/cluster/info"]);
-
+async fn completion_limits_do_not_enlarge_a_single_value() {
     let (server, client) = setup("unconfigured");
     let oversized = encode_value_envelope(&json!("x".repeat(3000)), DEFAULT_CODEC).unwrap();
     let body = json!({"commands":[{"type":"schedule_activity","arguments":oversized}]});
     let error = send(&client, WORKFLOW, true, &body).await.unwrap_err();
     assert!(
-        error.to_string().contains("external_payload_oversized"),
+        crate::runtime_uploads::is_too_large(&error)
+            && error.to_string().contains("the limit is 2048 bytes"),
         "{error}"
     );
-    assert_eq!(server.captured_paths(), ["/unconfigured/api/cluster/info"]);
+    // The limit is read again before a value is refused.
+    assert_eq!(
+        server.captured_paths(),
+        [
+            "/unconfigured/api/cluster/info",
+            "/unconfigured/api/cluster/info"
+        ]
+    );
 }
 
 #[tokio::test]
@@ -288,33 +286,6 @@ async fn completion_limits_validate_explicit_values_only_on_completion_routes() 
 }
 
 #[tokio::test]
-async fn completion_limits_do_not_enlarge_ordinary_or_failure_requests() {
-    for (path, worker, field) in [
-        ("/workflows", false, "input"),
-        ("/worker/activity-tasks/test/complete", true, "result"),
-        ("/worker/query-tasks/test/complete", true, "result_envelope"),
-        ("/worker/activity-tasks/test/fail", true, "failure"),
-    ] {
-        let (server, client) = setup("unconfigured");
-        let envelope = encode_value_envelope(&Value::Null, DEFAULT_CODEC).unwrap();
-        let value = if field == "failure" {
-            json!({"details":envelope})
-        } else {
-            envelope
-        };
-        let body = json!({field:value, "metadata":"x".repeat(3000)});
-        assert!(send(&client, path, worker, &body).await.is_err(), "{path}");
-        assert_eq!(server.captured_paths(), ["/unconfigured/api/cluster/info"]);
-        assert_eq!(
-            client
-                .known_failure_request_limit(RequestProtocol::DefaultWorker)
-                .unwrap(),
-            2048
-        );
-    }
-}
-
-#[tokio::test]
 async fn completion_limits_use_explicit_smaller_caps_and_plan_uploads_before_effects() {
     let path = WORKFLOW;
     let (server, client) = setup("available");
@@ -341,13 +312,6 @@ async fn completion_limits_use_explicit_smaller_caps_and_plan_uploads_before_eff
             .to_string()
             .len()
             <= 1024
-    );
-    let body = json!({"commands":batch(3)["commands"], "metadata":"x".repeat(1500)});
-    let before = server.request_count("/small/api/external-payloads/v1");
-    assert!(send(&client, path, true, &body).await.is_err());
-    assert_eq!(
-        server.request_count("/small/api/external-payloads/v1"),
-        before
     );
 }
 

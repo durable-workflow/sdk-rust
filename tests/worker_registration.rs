@@ -178,10 +178,10 @@ fn distinct_names_worker_instances_and_handler_scopes_are_valid() {
     query_adapters()[0].1(&mut worker, "other-workflow", "shared");
     update_adapters()[0].1(&mut worker, "other-workflow", "shared");
     worker
-        .declare_workflow_signals("shared", &["finish", "finish"])
+        .declare_workflow_signal::<Vec<Value>>("shared", "finish")
         .expect("signal set");
     worker
-        .declare_workflow_signals("shared", &["changed"])
+        .declare_workflow_signal::<Vec<Value>>("shared", "changed")
         .expect("explicit declaration replacement");
     worker
         .validate_registration()

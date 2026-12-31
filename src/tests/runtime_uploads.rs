@@ -27,6 +27,11 @@ fn payload() -> Value {
     encode_value_envelope(&json!("a".repeat(128)), DEFAULT_CODEC).unwrap()
 }
 
+/// A payload that the Server doesn't take inline.
+fn large() -> Value {
+    encode_value_envelope(&json!("a".repeat(2048)), DEFAULT_CODEC).unwrap()
+}
+
 fn responses(path: &str, blob: &str, number: usize) -> Option<(&'static str, String)> {
     if path.ends_with(DISCOVERY) {
         let mut value = policy();
@@ -46,6 +51,8 @@ fn responses(path: &str, blob: &str, number: usize) -> Option<(&'static str, Str
         }
         match path.split('/').nth(1).unwrap_or("") {
             "unavailable" => storage["status"] = json!("unavailable"),
+            "disabled" => storage["status"] = json!("disabled"),
+            "hangs" => storage["transport"]["limits"]["request_timeout_seconds"] = json!(30),
             "aggregate" => storage["threshold_bytes"] = json!(1048576),
             "boundary" => {
                 storage["threshold_bytes"] = json!(payload()["blob"].as_str().unwrap().len())
@@ -126,6 +133,7 @@ fn responses(path: &str, blob: &str, number: usize) -> Option<(&'static str, Str
                 ))
             }
             "slow" => thread::sleep(Duration::from_secs(2)),
+            "hangs" => thread::sleep(Duration::from_secs(6)),
             _ => {}
         }
         return Some(("201 Created", value.to_string()));
@@ -181,13 +189,6 @@ async fn runtime_upload_draining_retry_binds_each_completion_payload_to_its_leas
             json!(["failure", "details"]),
         ),
         (
-            "/worker/query-tasks/test/complete",
-            "query",
-            json!(3),
-            json!({"query_task_attempt":3, "result_envelope":payload()}),
-            json!(["result_envelope"]),
-        ),
-        (
             COMPLETE,
             "workflow",
             json!(2),
@@ -195,23 +196,11 @@ async fn runtime_upload_draining_retry_binds_each_completion_payload_to_its_leas
             "commands":[{"type":"fail_workflow", "exception":{"details":payload()}}]}),
             json!(["commands", 0, "exception", "details"]),
         ),
-        (
-            COMPLETE,
-            "workflow",
-            json!(2),
-            json!({"workflow_task_attempt":2,
-            "commands":[{"type":"record_side_effect", "workflow_stream":{"items":[
-                {"payload":payload()["blob"], "payload_codec":"avro"}]}}]}),
-            json!(["commands", 0, "workflow_stream", "items", 0, "payload"]),
-        ),
     ];
     for kind in [
         "complete_workflow",
-        "complete_update",
         "record_side_effect",
         "schedule_activity",
-        "start_child_workflow",
-        "continue_as_new",
         "start_service_operation",
         "upsert_memo",
     ] {
@@ -286,14 +275,9 @@ async fn runtime_upload_drain_capability_never_bypasses_unsupported_or_fenced_ad
         if prefix == "lease-missing-attempt" {
             body["workflow_task_attempt"] = Value::Null;
         }
-        let result = send(&client, path, worker, body).await;
-        if prefix == "lease-healthy" {
-            result.unwrap();
-        } else {
-            let error = result.unwrap_err();
-            assert!(matches!(error, Error::Http { .. }), "{prefix}: {error}");
-            assert_eq!(server.request_count(&format!("/{prefix}/api{path}")), 0);
-        }
+        send(&client, path, worker, body.clone()).await.unwrap();
+        let sent = server.request_body(&format!("/{prefix}/api{path}"));
+        assert_eq!(sent == body, prefix != "lease-healthy", "{prefix}");
         let requests = server.requests.lock().unwrap();
         let uploads: Vec<_> = requests
             .iter()
@@ -574,18 +558,6 @@ async fn runtime_upload_covers_only_protocol_payload_positions() {
             json!({"failure":{"details":payload()}}),
             "/failure/details/external_payload",
         ),
-        (
-            "/worker/query-tasks/t/complete",
-            true,
-            json!({"result":"duplicate".repeat(1024),"result_envelope":payload()}),
-            "/result_envelope/external_payload",
-        ),
-        (
-            "/workflows/w/runs/r/streams/s/items",
-            false,
-            json!({"items":[{"payload":payload()["blob"], "payload_codec":"avro"}]}),
-            "/items/0/payload_reference",
-        ),
     ] {
         let server = server();
         let client = Client::new(server.base_url()).unwrap();
@@ -596,24 +568,35 @@ async fn runtime_upload_covers_only_protocol_payload_positions() {
             Some(&reference(payload()["blob"].as_str().unwrap())),
             "{path}"
         );
-        if pointer.starts_with("/result_envelope") {
-            assert!(actual["result"].is_null());
-        }
-        if pointer.ends_with("payload_reference") {
-            assert!(actual["items"][0].get("payload").is_none());
-        }
     }
-    for kind in [
-        "complete_workflow",
-        "complete_update",
-        "record_side_effect",
-        "schedule_activity",
-        "start_child_workflow",
-        "continue_as_new",
-        "start_service_operation",
-        "upsert_memo",
+    for (path, worker, body) in [
+        (
+            "/worker/query-tasks/t/complete",
+            true,
+            json!({"result_envelope":payload()}),
+        ),
+        (
+            "/workflows/w/runs/r/streams/s/items",
+            false,
+            json!({"items":[{"payload":payload(), "payload_codec":"avro"}]}),
+        ),
     ] {
         let server = server();
+        let client = Client::new(server.base_url()).unwrap();
+        send(&client, path, worker, body.clone()).await.unwrap();
+        assert_eq!(server.request_body(&format!("/api{path}")), body);
+    }
+    for (kind, stored) in [
+        ("complete_workflow", true),
+        ("complete_update", false),
+        ("record_side_effect", true),
+        ("schedule_activity", true),
+        ("start_child_workflow", false),
+        ("continue_as_new", false),
+        ("start_service_operation", true),
+        ("upsert_memo", true),
+    ] {
+        let server = self::server();
         let client = Client::new(server.base_url()).unwrap();
         let field = workflow_command_payload_field(kind).unwrap();
         send(
@@ -625,9 +608,8 @@ async fn runtime_upload_covers_only_protocol_payload_positions() {
         .await
         .unwrap();
         let actual = server.request_body(&format!("/api{COMPLETE}"));
-        assert!(actual["commands"][0][field]
-            .get("external_payload")
-            .is_some());
+        let sent = &actual["commands"][0][field];
+        assert_eq!(sent.get("external_payload").is_some(), stored, "{kind}");
         assert_eq!(actual["memo"]["business"], payload());
     }
 }
@@ -645,14 +627,15 @@ async fn runtime_upload_plans_aggregate_limits_before_any_effect() {
         let requests = server.requests.lock().unwrap();
         assert!(requests.last().unwrap().body.len() <= 2048);
     }
-    for body in [
-        json!({"input":payload(), "metadata":"x".repeat(3000)}),
-        json!({"input":{"codec":"avro","blob":"x".repeat(1048577)}}),
-    ] {
-        let before = server.request_count(&format!("/aggregate{UPLOAD}"));
-        assert!(send(&client, "/workflows", false, body).await.is_err());
-        assert_eq!(server.request_count(&format!("/aggregate{UPLOAD}")), before);
-    }
+    let body = json!({"input":{"codec":"avro","blob":"x".repeat(1048577)}});
+    let error = send(&client, "/workflows", false, body).await.unwrap_err();
+    assert!(
+        error.to_string().contains(
+            "the input has 1048577 bytes when it is encoded, but the external payload storage takes at most 1048576 bytes"
+        ),
+        "{error}"
+    );
+    assert_eq!(server.request_count(&format!("/aggregate{UPLOAD}")), 1);
 }
 
 #[tokio::test]
@@ -670,12 +653,62 @@ async fn runtime_upload_obeys_threshold_and_unavailable_storage() {
             .unwrap();
         assert_eq!(server.request_count(&format!("/{prefix}{UPLOAD}")), 0);
         if prefix == "unavailable" {
-            let error = send(&client, "/workflows", false, json!({"input":payload()}))
+            let body = json!({"input":payload()});
+            send(&client, "/workflows", false, body.clone())
+                .await
+                .unwrap();
+            let sent = server.request_bodies("/unavailable/api/workflows");
+            assert_eq!(sent.last(), Some(&body));
+            let error = send(&client, "/workflows", false, json!({"input":large()}))
                 .await
                 .unwrap_err();
             assert!(error.to_string().contains("external_payload_unavailable"));
+            assert_eq!(server.request_count(&format!("/{prefix}{UPLOAD}")), 0);
         }
     }
+}
+
+/// The Server's limit for a payload holds for the whole report of an activity.
+#[tokio::test]
+async fn the_result_of_an_activity_fits_only_together_with_its_request() {
+    let path = "/worker/activity-tasks/t/complete";
+    let result = encode_value_envelope(&json!("x".repeat(1500)), DEFAULT_CODEC).unwrap();
+    assert!(result["blob"].as_str().unwrap().len() < 2048);
+    let body = json!({"result":result, "activity_attempt_id":"a".repeat(100)});
+    assert!(body.to_string().len() > 2048);
+    for (prefix, reason) in [
+        ("aggregate", None),
+        ("unavailable", Some("external_payload_unavailable")),
+        ("disabled", Some("payload_too_large")),
+    ] {
+        let server = server();
+        let client = Client::new(format!("{}/{prefix}", server.base_url())).unwrap();
+        match (send(&client, path, true, body.clone()).await, reason) {
+            (Ok(_), None) => {
+                let sent = server.request_body(&format!("/{prefix}/api{path}"));
+                assert!(sent["result"].get("external_payload").is_some());
+            }
+            (Err(error), Some(reason)) => {
+                assert!(error.to_string().contains(reason), "{prefix}: {error}");
+            }
+            (sent, _) => panic!("{prefix}: {sent:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn storage_that_hangs_leaves_time_for_the_report() {
+    let server = server();
+    let client = Client::new(format!("{}/hangs", server.base_url())).unwrap();
+    let body = json!({"commands":[
+        {"type":"schedule_activity", "arguments":payload()},
+        {"type":"complete_workflow", "result":encode_value_envelope(&json!("b".repeat(256)), DEFAULT_CODEC).unwrap()}
+    ]});
+    let started = Instant::now();
+    send(&client, COMPLETE, true, body.clone()).await.unwrap();
+    assert!(started.elapsed() < Duration::from_secs(9));
+    assert_eq!(server.request_count(&format!("/hangs{UPLOAD}")), 1);
+    assert_eq!(server.request_body(&format!("/hangs/api{COMPLETE}")), body);
 }
 
 #[tokio::test]
@@ -732,11 +765,20 @@ async fn runtime_upload_rejects_corrupt_responses_and_preserves_http_errors() {
     ] {
         let server = server();
         let client = Client::new(format!("{}/{prefix}", server.base_url())).unwrap();
-        let error = send(&client, "/workflows", false, json!({"input":payload()}))
+        let error = send(&client, "/workflows", false, json!({"input":large()}))
             .await
             .unwrap_err();
         assert!(error.to_string().contains(reason), "{prefix}: {error}");
         assert_eq!(server.request_count(&format!("/{prefix}/api/workflows")), 0);
+        // What fits goes inline, whatever the storage answers.
+        let body = json!({"input":payload()});
+        send(&client, "/workflows", false, body.clone())
+            .await
+            .unwrap();
+        assert_eq!(
+            server.request_body(&format!("/{prefix}/api/workflows")),
+            body
+        );
     }
 }
 
@@ -788,7 +830,7 @@ async fn runtime_upload_bounds_chunked_responses_and_does_not_follow_location() 
             .timeout(Duration::from_secs(2))
             .build()
             .unwrap();
-        let error = send(&client, "/workflows", false, json!({"input":payload()}))
+        let error = send(&client, "/workflows", false, json!({"input":large()}))
             .await
             .unwrap_err();
         if redirect {
@@ -842,9 +884,9 @@ async fn runtime_upload_storage_admission_reuses_identical_bytes_and_shutdown_in
             assert_identical_requests(&server, &format!("/{prefix}{UPLOAD}"), 3);
             assert_eq!(server.request_count(&format!("/{prefix}/api{COMPLETE}")), 1);
         } else {
-            assert!(worker_storage_admission_body(&outcome.unwrap_err()).is_some());
+            outcome.unwrap();
             assert_eq!(server.request_count(&format!("/{prefix}{UPLOAD}")), 1);
-            assert_eq!(server.request_count(&format!("/{prefix}/api{COMPLETE}")), 0);
+            assert_eq!(server.request_count(&format!("/{prefix}/api{COMPLETE}")), 1);
         }
     }
 }

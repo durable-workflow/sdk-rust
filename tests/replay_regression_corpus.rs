@@ -38,6 +38,8 @@ mod argument_too_large;
 mod caught_refusals;
 #[path = "replay_regression_corpus/cleanup_timers.rs"]
 mod cleanup_timers;
+#[path = "replay_regression_corpus/many_steps.rs"]
+mod many_steps;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
 mod server_fields;
@@ -684,6 +686,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == argument_too_large::WORKFLOW_TYPE {
         return argument_too_large::execute(fixture);
     }
+    if workflow_type == many_steps::WORKFLOW_TYPE {
+        return many_steps::execute(fixture).await;
+    }
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
     }
@@ -762,6 +767,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.schedule-origin-window"
             | update_beside_a_delivery::WORKFLOW_TYPE
             | "corpus.nexus-cancellation"
+            | "corpus.declared-signal"
             | "corpus.run-closed-selection"
             | "corpus.run-closed-all-failure"
             | "corpus.signal-external"
@@ -983,20 +989,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 Ok(json!("charged"))
             });
         }
-        "corpus.cancels-its-scope" => {
-            worker.register_workflow(workflow_type, |ctx, _input| async move {
-                ctx.sleep(Duration::from_secs(2)).await?;
-                let first = ctx.open_cancellation_scope(false).await?;
-                first.cancel(Some("stop"))?;
-                ctx.cancellation_scope(false, |at| async move {
-                    at.activity("step", json!(["after"])).await
-                })
-                .await
-            });
-            worker.register_update(workflow_type, "ask", |_ctx, _arguments| async move {
-                Ok(json!(1))
-            });
-        }
         "corpus.scope-cancel-reaches-the-loser" => {
             worker.register_workflow(workflow_type, |ctx, _input| async move {
                 let race = |at: WorkflowContext| async move {
@@ -1010,6 +1002,20 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                 let scope = ctx.cancellation_scope(false, race).await?;
                 scope.cancel(Some("stop"))?;
                 ctx.activity("after", json!([true])).await
+            });
+        }
+        "corpus.cancels-its-scope" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                ctx.sleep(Duration::from_secs(2)).await?;
+                let first = ctx.open_cancellation_scope(false).await?;
+                first.cancel(Some("stop"))?;
+                ctx.cancellation_scope(false, |at| async move {
+                    at.activity("step", json!(["after"])).await
+                })
+                .await
+            });
+            worker.register_update(workflow_type, "ask", |_ctx, _arguments| async move {
+                Ok(json!(1))
             });
         }
         "corpus.parallel-propagate" => {
@@ -1055,6 +1061,14 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     .result
                     .deserialize::<Value>()
             });
+        }
+        "corpus.declared-signal" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                Ok(json!(ctx.wait_signal("go").await?))
+            });
+            worker
+                .declare_workflow_signal::<(i64,)>(workflow_type, "go")
+                .expect("declare the signal");
         }
         "corpus.nexus-cancellation" => {
             worker.register_workflow(workflow_type, |ctx, _| async move {
@@ -1828,6 +1842,28 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     &observed,
                     &format!("{fixture_id}.expected"),
                 )?;
+                return Ok(observed);
+            }
+            if workflow_type == "corpus.undeclared-signal" {
+                // The task fails at the wait, after it recorded what ran before.
+                let checkpoint = server
+                    .request_body(&format!(
+                        "/api/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint"
+                    ))
+                    .ok_or_else(|| format!("{fixture_id} recorded nothing"))?;
+                let observed = json!({"command_sequence": checkpoint["commands"]});
+                fixture_matches(&fixture["expected"], &observed, fixture_id)?;
+                return Ok(observed);
+            }
+            if workflow_type == "corpus.declared-signal" {
+                let failure = server
+                    .request_body(&failure_path)
+                    .ok_or_else(|| format!("{fixture_id} didn't report the signal"))?;
+                let observed = json!({"command_sequence": [{
+                    "type": "workflow_task_request", "route": "fail",
+                    "failure": failure["failure"],
+                }]});
+                fixture_matches(&fixture["expected"], &observed, fixture_id)?;
                 return Ok(observed);
             }
             let detail = server

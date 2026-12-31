@@ -1432,9 +1432,9 @@ mod tests {
         .unwrap();
         let commands = vec![json!({"type":"upsert_memo","entries":entries})];
         let claim = worker.sticky_claim(Some(&snapshot), &commands).unwrap();
-        worker
-            .client
-            .complete_workflow_task_with_message_streams(
+        let client = &worker.client;
+        let mut completion = client
+            .workflow_completion(
                 "task-now",
                 "worker",
                 7,
@@ -1444,8 +1444,12 @@ mod tests {
                 claim,
                 None,
             )
+            .unwrap();
+        client
+            .place_workflow_payloads(&mut completion, false)
             .await
             .unwrap();
+        client.send_workflow_completion(completion).await.unwrap();
         let requests = requests.await.unwrap();
         assert_eq!(requests[0].0, "/api/cluster/info");
         assert_eq!(requests[1].1, "1.20");

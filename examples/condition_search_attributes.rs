@@ -33,6 +33,6 @@ async fn main() -> Result<()> {
         Ok(json!({"status": status}))
     });
 
-    worker.declare_workflow_signals("approve-order", &["approve"])?;
+    worker.declare_workflow_signal::<()>("approve-order", "approve")?;
     worker.run_until(durable_workflow::stop_signal()).await
 }

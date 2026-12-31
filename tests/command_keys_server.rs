@@ -30,9 +30,11 @@ fn fixture(client: Client, queue: &str) -> Worker {
                 Ok(input)
             }
         });
-        worker
-            .declare_workflow_signals(name, &["finish", "touch", "other"])
-            .unwrap();
+        for signal in ["finish", "touch", "other"] {
+            worker
+                .declare_workflow_signal::<Vec<Value>>(name, signal)
+                .unwrap();
+        }
         for update in ["mutate", "other"] {
             worker.register_update(name, update, |_, arguments| async move { Ok(arguments) });
         }
