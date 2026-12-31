@@ -6919,7 +6919,8 @@ impl Client {
         lease_owner: &str,
         details: T,
     ) -> Result<Value> {
-        let details = AvroValue::from_serialize(&details)?.into_json()?;
+        // Nothing is sent that the next attempt couldn't read.
+        let details = unencodable::checked(AvroValue::from_serialize(&details)?)?.into_json()?;
         let details = self.heartbeat_details(details);
         let body = json!({
             "activity_attempt_id": activity_attempt_id,
