@@ -117,7 +117,7 @@ async fn installed_transport_retry_emits_one_counter_and_histogram_observation()
 async fn installed_backpressure_keeps_http_error_and_worker_outcome_distinct() {
     let server = Server::start(|path| {
         Some(match path {
-            "/api/cluster/info" => (200, json!({"version":"3.82.0"})),
+            "/api/cluster/info" => (200, json!({"version":"3.83.0"})),
             "/api/worker/register" => (200, json!({"worker_id":"bounded-worker","registered":true})),
             _ => (429, json!({"poll_status":"long_poll_capacity_exhausted","retryable":true,"retry_after_seconds":0})),
         })

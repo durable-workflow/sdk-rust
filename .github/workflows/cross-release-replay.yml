@@ -28,7 +28,7 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: durable-workflow/.github
-          ref: 841738759ce1a4312a9fde51ff913ca83617f39b
+          ref: 6622bf7d964881b4bcfed97f68a875fe21e1c6dc
           path: replay-corpus
           sparse-checkout: conformance/cross-release-replay
           persist-credentials: false

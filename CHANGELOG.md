@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+**This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the
+workers with this release. A worker doesn't start with an older Server and says which version it found:
+
+```text
+This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 is 3.82.0.
+```
+
 ### Fixed
 
 - **A signal for the wait that lost a race no longer stops a run at the next race.** If the signal came before the task
@@ -35,6 +42,9 @@
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
   everything before them, and the next try fails at the same place without running them.
+- **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
+  The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
+  the request names its update. This needs Server 3.83.0.
 - **`cancel` of a scope reaches every step that was started in it** ([#783](https://github.com/durable-workflow/sdk-rust/issues/783),
   [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that nobody awaited,
   that had lost a race, or whose group had failed ran on, even after the workflow had ended. Now it's cancelled when the
