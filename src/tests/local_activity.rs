@@ -33,7 +33,9 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
         ));
     }
     if path.contains("/workflow-tasks/") && path.ends_with("/heartbeat") {
-        if path.starts_with("/closed/") && number > 1 {
+        if path.starts_with("/closed/") && number > 1
+            || path.starts_with("/closed-late/") && number > 2
+        {
             return Some((
                 "409 Conflict",
                 json!({"reason":"workflow_run_closed"}).to_string(),
@@ -858,10 +860,77 @@ async fn a_running_local_activity_renews_its_claim_once_a_second() {
     assert_eq!(heartbeats(&server), 5);
 }
 
+/// Runs up to `most` local activities that take `each`. Returns what became of the turn, how many
+/// commands it has, how often the activity ran, how often the claim was renewed, and the time.
+async fn many_local_activities(
+    case: &str,
+    most: usize,
+    each: Duration,
+) -> (&'static str, usize, usize, usize, Duration) {
+    let (server, mut worker, task) = setup(case);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let counted = Arc::clone(&ran);
+    worker.register_workflow("local.workflow", move |ctx, _| async move {
+        for _ in 0..most {
+            ctx.local_activity("one", json!([])).await?;
+        }
+        Ok(json!("done"))
+    });
+    worker.register_activity("one", move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async move {
+            tokio::time::sleep(each).await;
+            Ok(json!("done"))
+        }
+    });
+    let started = Instant::now();
+    let turn = worker.execute_workflow_turn(task, None, None).await;
+    let (what, commands) = match turn.unwrap() {
+        crate::local_activity::WorkflowTurn::Decided(decision) => {
+            ("decided", decision.commands.len())
+        }
+        crate::local_activity::WorkflowTurn::Record(prefix) => ("record", prefix.commands().len()),
+        crate::local_activity::WorkflowTurn::ClaimLost => ("lost", 0),
+        crate::local_activity::WorkflowTurn::CancellationRequested(_) => ("cancelled", 0),
+    };
+    let ran = ran.load(Ordering::SeqCst);
+    (what, commands, ran, heartbeats(&server), started.elapsed())
+}
+
+#[tokio::test]
+async fn short_local_activities_share_a_renewal() {
+    let (what, commands, ran, renewals, took) =
+        many_local_activities("many", 100, Duration::ZERO).await;
+    assert_eq!((what, commands, ran), ("decided", 101, 100));
+    assert!(renewals <= 1 + took.as_secs() as usize, "{renewals}");
+}
+
+/// The renewal during the activity was only a moment ago, but the worker asks again after it.
+#[tokio::test]
+async fn no_local_activity_starts_on_a_claim_that_a_long_one_lost() {
+    let long = Duration::from_millis(1100);
+    let (what, _, ran, renewals, _) = many_local_activities("closed-late", 2, long).await;
+    assert_eq!((what, ran, renewals), ("lost", 1, 3));
+}
+
+/// The cancellation arrives right after the first renewal. What starts before the next one runs
+/// once and is recorded.
+#[tokio::test]
+async fn a_cancellation_reaches_short_local_activities_within_about_a_second() {
+    let short = Duration::from_millis(50);
+    let (what, commands, ran, _, took) = many_local_activities("cancelled", 1, short).await;
+    assert_eq!((what, commands, ran), ("decided", 2, 1));
+    assert!(took < Duration::from_secs(1));
+    let (what, commands, ran, _, took) = many_local_activities("cancelled", 100, short).await;
+    assert_eq!((what, commands), ("record", ran));
+    assert!((2..100).contains(&ran), "{ran}");
+    assert!(took < Duration::from_secs(3), "{took:?}");
+}
+
 #[tokio::test]
 async fn a_local_activity_starts_only_while_the_lease_lasts_by_the_workers_clock() {
     // A worker that stood still after the renewal's answer asks once more.
-    for (case, renewals, runs) in [("frozen", 3, 1), ("frozen-again", 2, 0)] {
+    for (case, renewals, runs) in [("frozen", 2, 1), ("frozen-again", 2, 0)] {
         let (server, mut worker, task) = setup(case);
         worker.client.workflow_lease = workflow_lease::WorkflowLease::read(
             &json!({"server_time": LEASE_START, "task": {"lease_expires_at": LEASE_START}}),
@@ -939,6 +1008,10 @@ async fn turn_cancelled_during(
                     tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
+            // The worker asks the Server again after a second.
+            if !matches!(first, "heeds" | "ignores" | "sleeps") {
+                tokio::time::sleep(Duration::from_millis(1100)).await;
+            }
             match first {
                 "heeds" => ctx.heartbeat(json!({})).await.map(|_| json!(null)),
                 "fails" | "retried" => Err(Error::WorkerLoop("no".into())),
@@ -1005,7 +1078,10 @@ async fn an_outcome_is_kept_beside_a_group_that_is_still_open() {
         let _group = ctx.start(ctx.parallel(vec![child(), child()]));
         ctx.local_activity("ends", json!([])).await
     });
-    worker.register_activity("ends", |_, _| async { Ok(json!("done")) });
+    worker.register_activity("ends", |_, _| async {
+        tokio::time::sleep(Duration::from_millis(1100)).await;
+        Ok(json!("done"))
+    });
     let turn = worker
         .execute_workflow_turn(task, None, None)
         .await
