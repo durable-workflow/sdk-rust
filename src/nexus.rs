@@ -394,7 +394,7 @@ impl WorkflowContext {
             service_name: service_name.into(),
             operation_name: operation_name.into(),
             options,
-            arguments: Some(AvroValue::from_serialize(&arguments)),
+            arguments: Some(self.encodable(AvroValue::from_serialize(&arguments))),
             suspended: false,
         }
     }
@@ -587,11 +587,11 @@ impl Future for NexusServiceCall {
         }
         let arguments = match self.arguments.take().unwrap_or(Ok(AvroValue::Null)) {
             Ok(arguments) => arguments,
-            Err(error) => return Poll::Ready(Err(error)),
+            Err(error) => return state.end_step(error),
         };
         let request_payload = match encode_typed_envelope(&arguments, &state.payload_codec) {
             Ok(payload) => payload,
-            Err(error) => return Poll::Ready(Err(error)),
+            Err(error) => return state.end_step(error),
         };
         let payload_codec = state.payload_codec.clone();
         state.commands.push(json!({
