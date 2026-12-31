@@ -1,0 +1,707 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "unfit-signals-in-a-scope",
+  "description": "Live history from a Server with durable-workflow/server#2333 (durable-workflow/server#2331). Two signals don't fit the type that the workflow reads and are withdrawn from an open wait in a cancellation scope. The third one ends the wait. Python recorded it.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "supersedes": [
+    "rust-signal-committed-decode-condition-wake",
+    "rust-signal-null-json-codec-rejected"
+  ],
+  "fixture_revision": 2,
+  "workflow": {
+    "type": "corpus.unfit-signals",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "id": "01MB47GS0XC0NYJKW8DN0DA3NJ",
+      "sequence": 1,
+      "type": "StartAccepted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB47GS0XC0NYJKW8DN0DA3NH",
+      "recorded_at": "2026-12-30T19:41:02.877000Z",
+      "payload": {
+        "workflow_instance_id": "regression-corpus-unfit-signals-in-a-scope",
+        "workflow_run_id": "regression-corpus-run",
+        "workflow_type": "unfit-typed",
+        "workflow_class": "unfit-typed",
+        "workflow_command_id": "01MB47GS0XC0NYJKW8DN0DA3NH",
+        "memo": null,
+        "business_key": null,
+        "visibility_labels": null,
+        "search_attributes": null,
+        "outcome": "started_new",
+        "command": {
+          "id": "01MB47GS0XC0NYJKW8DN0DA3NH",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgpzY29wZQowdW5maXQtc2lnbmFscy1pbi1hLXNjb3BlAA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:b101fdd1ba83f065b210449747f706456442b0dc9fd9541b1a9390f1facac26b",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-30T19:41:02.877000Z",
+          "applied_at": "2026-12-30T19:41:02.877000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS0XC0NYJKW8DN0DA3NK",
+      "sequence": 2,
+      "type": "WorkflowStarted",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB47GS0XC0NYJKW8DN0DA3NH",
+      "recorded_at": "2026-12-30T19:41:02.877000Z",
+      "payload": {
+        "workflow_instance_id": "regression-corpus-unfit-signals-in-a-scope",
+        "workflow_run_id": "regression-corpus-run",
+        "workflow_type": "unfit-typed",
+        "workflow_class": "unfit-typed",
+        "workflow_command_id": "01MB47GS0XC0NYJKW8DN0DA3NH",
+        "command": {
+          "id": "01MB47GS0XC0NYJKW8DN0DA3NH",
+          "sequence": 1,
+          "type": "start",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNwwECgpzY29wZQowdW5maXQtc2lnbmFscy1pbi1hLXNjb3BlAA=="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows",
+          "request_fingerprint": "sha256:b101fdd1ba83f065b210449747f706456442b0dc9fd9541b1a9390f1facac26b",
+          "status": "accepted",
+          "outcome": "started_new",
+          "accepted_at": "2026-12-30T19:41:02.877000Z",
+          "applied_at": "2026-12-30T19:41:02.877000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS1HDR2C6FE3QYV2MG8B",
+      "sequence": 3,
+      "type": "CancellationScopeOpened",
+      "workflow_task_id": "01MB47GS0XC0NYJKW8DN0DA3NM",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T19:41:02.897000Z",
+      "payload": {
+        "schema": "durable-workflow.cancellation-scope/v1",
+        "workflow_run_id": "regression-corpus-run",
+        "sequence": 1,
+        "scope_id": "01MB47GS1HDR2C6FE3QYV2MG8A",
+        "parent_scope_id": "root",
+        "shield_parent": false,
+        "task": {
+          "id": "01MB47GS0XC0NYJKW8DN0DA3NM",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:02.877000Z",
+          "leased_at": "2026-12-30T19:41:02.887000Z",
+          "lease_expires_at": "2026-12-30T19:42:02.887000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:02.877000Z",
+          "last_dispatched_at": "2026-12-30T19:41:02.877000Z",
+          "lease_owner": "py-worker-73e00bfccf80"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS1YM6N7A0P42PS338H2",
+      "sequence": 4,
+      "type": "ConditionWaitOpened",
+      "workflow_task_id": "01MB47GS0XC0NYJKW8DN0DA3NM",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T19:41:02.910000Z",
+      "payload": {
+        "cancellation_scope_id": "01MB47GS1HDR2C6FE3QYV2MG8A",
+        "condition_key": "in a scope",
+        "condition_definition_fingerprint": "dwpy2:sha256:4b7956778926751ea9f6c7548b663994cf189d4e907120fde5a2cd25ede9b0d8",
+        "condition_wait_id": "01MB47GS1YM6N7A0P42PS338H1",
+        "sequence": 2,
+        "task": {
+          "id": "01MB47GS0XC0NYJKW8DN0DA3NM",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:02.877000Z",
+          "leased_at": "2026-12-30T19:41:02.887000Z",
+          "lease_expires_at": "2026-12-30T19:42:02.887000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:02.877000Z",
+          "last_dispatched_at": "2026-12-30T19:41:02.877000Z",
+          "lease_owner": "py-worker-73e00bfccf80"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS4K8NMWVVPSFWMNJ962",
+      "sequence": 5,
+      "type": "SignalReceived",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB47GS4J85WF79T6WDTZ7TR7",
+      "recorded_at": "2026-12-30T19:41:02.995000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS4J85WF79T6WDTZ7TR7",
+        "signal_id": "01MB47GS4J85WF79T6WDTZ7TR8",
+        "workflow_instance_id": "regression-corpus-unfit-signals-in-a-scope",
+        "workflow_run_id": "regression-corpus-run",
+        "signal_name": "go",
+        "signal_wait_id": "signal-command:01MB47GS4J85WF79T6WDTZ7TR7",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgICbgoYbm90IGEgbnVtYmVyAAA="
+        },
+        "payload_codec": "avro",
+        "command": {
+          "id": "01MB47GS4J85WF79T6WDTZ7TR7",
+          "sequence": 2,
+          "message_sequence": 1,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "target_name": "go",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgICbgoYbm90IGEgbnVtYmVyAAAIbmFtZQoEZ28idmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/unfit-signals-in-a-scope/signal/go",
+          "request_fingerprint": "sha256:fdf71258548866b31135f41ce5858a889d8145e4552d3ca8c5fa88fb87be7e7d",
+          "request_id": "signal-v1:8f88c61f81ed1021387af34f0ce15906314774978d346dfb165332230d02975e",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-30T19:41:02.994000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS4XKTX3KDF6WDAZ3WJT",
+      "sequence": 6,
+      "type": "SignalApplied",
+      "workflow_task_id": "01MB47GS4MJNQTGYAVACWGB1VS",
+      "workflow_command_id": "01MB47GS4J85WF79T6WDTZ7TR7",
+      "recorded_at": "2026-12-30T19:41:03.005000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS4J85WF79T6WDTZ7TR7",
+        "signal_id": "01MB47GS4J85WF79T6WDTZ7TR8",
+        "signal_name": "go",
+        "task": {
+          "id": "01MB47GS4MJNQTGYAVACWGB1VS",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:02.996000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:02.996000Z",
+          "last_dispatched_at": "2026-12-30T19:41:02.996000Z"
+        },
+        "command": {
+          "id": "01MB47GS4J85WF79T6WDTZ7TR7",
+          "sequence": 2,
+          "message_sequence": 1,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "target_name": "go",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgICbgoYbm90IGEgbnVtYmVyAAAIbmFtZQoEZ28idmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/unfit-signals-in-a-scope/signal/go",
+          "request_fingerprint": "sha256:fdf71258548866b31135f41ce5858a889d8145e4552d3ca8c5fa88fb87be7e7d",
+          "request_id": "signal-v1:8f88c61f81ed1021387af34f0ce15906314774978d346dfb165332230d02975e",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-30T19:41:02.994000Z",
+          "applied_at": "2026-12-30T19:41:03.004000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS4YBC5QYP20XK4ZC6K0",
+      "sequence": 7,
+      "type": "MessageCursorAdvanced",
+      "workflow_task_id": "01MB47GS4MJNQTGYAVACWGB1VS",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T19:41:03.006000Z",
+      "payload": {
+        "stream_key": "instance:unfit-signals-in-a-scope",
+        "previous_position": 0,
+        "new_position": 1,
+        "task": {
+          "id": "01MB47GS4MJNQTGYAVACWGB1VS",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:02.996000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:02.996000Z",
+          "last_dispatched_at": "2026-12-30T19:41:02.996000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS524RKNW4PYFQE6T7BT",
+      "sequence": 8,
+      "type": "SignalReceived",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB47GS524RKNW4PYFQE6T7BR",
+      "recorded_at": "2026-12-30T19:41:03.010000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS524RKNW4PYFQE6T7BR",
+        "signal_id": "01MB47GS524RKNW4PYFQE6T7BS",
+        "workflow_instance_id": "regression-corpus-unfit-signals-in-a-scope",
+        "workflow_run_id": "regression-corpus-run",
+        "signal_name": "go",
+        "signal_wait_id": "signal-command:01MB47GS524RKNW4PYFQE6T7BR",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgICbgoYbm90IGEgbnVtYmVyAAA="
+        },
+        "payload_codec": "avro",
+        "command": {
+          "id": "01MB47GS524RKNW4PYFQE6T7BR",
+          "sequence": 3,
+          "message_sequence": 2,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "target_name": "go",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgICbgoYbm90IGEgbnVtYmVyAAAIbmFtZQoEZ28idmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/unfit-signals-in-a-scope/signal/go",
+          "request_fingerprint": "sha256:404964cf2ba4581166f5a5b7820879e253e1751d34186ce36a6586aa22eb8554",
+          "request_id": "signal-v1:6b558dffb35ec0ee0620beafeee7aee89d2e2f2bfbef16cd54674a9afd532975",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-30T19:41:03.010000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS5MSGXBVJ6X0X0WWHHM",
+      "sequence": 9,
+      "type": "SignalRejected",
+      "workflow_task_id": "01MB47GS4MJNQTGYAVACWGB1VS",
+      "workflow_command_id": "01MB47GS4J85WF79T6WDTZ7TR7",
+      "recorded_at": "2026-12-30T19:41:03.028000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS4J85WF79T6WDTZ7TR7",
+        "signal_id": "01MB47GS4J85WF79T6WDTZ7TR8",
+        "signal_name": "go",
+        "signal_wait_id": "signal-command:01MB47GS4J85WF79T6WDTZ7TR7",
+        "command_sequence": 2,
+        "rejection_reason": "invalid_signal_arguments",
+        "withdrawn_history_sequences": [
+          5,
+          6
+        ]
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS67P909EDR29V0RJMFY",
+      "sequence": 10,
+      "type": "SignalApplied",
+      "workflow_task_id": "01MB47GS5N4ZVB4A02HX04W236",
+      "workflow_command_id": "01MB47GS524RKNW4PYFQE6T7BR",
+      "recorded_at": "2026-12-30T19:41:03.047000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS524RKNW4PYFQE6T7BR",
+        "signal_id": "01MB47GS524RKNW4PYFQE6T7BS",
+        "signal_name": "go",
+        "task": {
+          "id": "01MB47GS5N4ZVB4A02HX04W236",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:03.029000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:03.029000Z",
+          "last_dispatched_at": "2026-12-30T19:41:03.029000Z"
+        },
+        "command": {
+          "id": "01MB47GS524RKNW4PYFQE6T7BR",
+          "sequence": 3,
+          "message_sequence": 2,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "target_name": "go",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgICbgoYbm90IGEgbnVtYmVyAAAIbmFtZQoEZ28idmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/unfit-signals-in-a-scope/signal/go",
+          "request_fingerprint": "sha256:404964cf2ba4581166f5a5b7820879e253e1751d34186ce36a6586aa22eb8554",
+          "request_id": "signal-v1:6b558dffb35ec0ee0620beafeee7aee89d2e2f2bfbef16cd54674a9afd532975",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-30T19:41:03.010000Z",
+          "applied_at": "2026-12-30T19:41:03.046000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS696HZJF0P9WMC7R1RY",
+      "sequence": 11,
+      "type": "MessageCursorAdvanced",
+      "workflow_task_id": "01MB47GS5N4ZVB4A02HX04W236",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T19:41:03.047000Z",
+      "payload": {
+        "stream_key": "instance:unfit-signals-in-a-scope",
+        "previous_position": 1,
+        "new_position": 2,
+        "task": {
+          "id": "01MB47GS5N4ZVB4A02HX04W236",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:03.029000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:03.029000Z",
+          "last_dispatched_at": "2026-12-30T19:41:03.029000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS7NPAK09H1HZQCRWKCF",
+      "sequence": 12,
+      "type": "SignalRejected",
+      "workflow_task_id": "01MB47GS5N4ZVB4A02HX04W236",
+      "workflow_command_id": "01MB47GS524RKNW4PYFQE6T7BR",
+      "recorded_at": "2026-12-30T19:41:03.093000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS524RKNW4PYFQE6T7BR",
+        "signal_id": "01MB47GS524RKNW4PYFQE6T7BS",
+        "signal_name": "go",
+        "signal_wait_id": "signal-command:01MB47GS524RKNW4PYFQE6T7BR",
+        "command_sequence": 3,
+        "rejection_reason": "invalid_signal_arguments",
+        "withdrawn_history_sequences": [
+          8,
+          10
+        ]
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS926Q0SYH2XJ32W0EPN",
+      "sequence": 13,
+      "type": "SignalReceived",
+      "workflow_task_id": null,
+      "workflow_command_id": "01MB47GS91GV68R0D611V8YT5C",
+      "recorded_at": "2026-12-30T19:41:03.138000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS91GV68R0D611V8YT5C",
+        "signal_id": "01MB47GS91GV68R0D611V8YT5D",
+        "workflow_instance_id": "regression-corpus-unfit-signals-in-a-scope",
+        "workflow_run_id": "regression-corpus-run",
+        "signal_name": "go",
+        "signal_wait_id": "signal-command:01MB47GS91GV68R0D611V8YT5C",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCDgICbgQOAAA="
+        },
+        "payload_codec": "avro",
+        "command": {
+          "id": "01MB47GS91GV68R0D611V8YT5C",
+          "sequence": 4,
+          "message_sequence": 3,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "target_name": "go",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgICbgQOAAAIbmFtZQoEZ28idmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/unfit-signals-in-a-scope/signal/go",
+          "request_fingerprint": "sha256:f7486dc100bef88c405bbf6e223f3511ae4581e5b9b5bd3cb0c938b32f9803fe",
+          "request_id": "signal-v1:1fa0aca9a72913753b898b101a6df3c0f7b694e3d769bcf09d7e63376074799e",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-30T19:41:03.137000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS98D514Z856NJXM05SX",
+      "sequence": 14,
+      "type": "SignalApplied",
+      "workflow_task_id": "01MB47GS926Q0SYH2XJ32W0EPP",
+      "workflow_command_id": "01MB47GS91GV68R0D611V8YT5C",
+      "recorded_at": "2026-12-30T19:41:03.143000Z",
+      "payload": {
+        "workflow_command_id": "01MB47GS91GV68R0D611V8YT5C",
+        "signal_id": "01MB47GS91GV68R0D611V8YT5D",
+        "signal_name": "go",
+        "task": {
+          "id": "01MB47GS926Q0SYH2XJ32W0EPP",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:03.138000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:03.138000Z",
+          "last_dispatched_at": "2026-12-30T19:41:03.138000Z"
+        },
+        "command": {
+          "id": "01MB47GS91GV68R0D611V8YT5C",
+          "sequence": 4,
+          "message_sequence": 3,
+          "type": "signal",
+          "target_scope": "instance",
+          "resolved_run_id": "regression-corpus-run",
+          "target_name": "go",
+          "payload_codec": "avro",
+          "payload": {
+            "codec": "avro",
+            "blob": "wwHioz3/VYAiNw4GEmFyZ3VtZW50cwwCDgICbgQOAAAIbmFtZQoEZ28idmFsaWRhdGlvbl9lcnJvcnMMAAA="
+          },
+          "source": "control_plane",
+          "context": {
+            "principal": {
+              "type": "auth:token",
+              "id": "legacy-token",
+              "label": "Admin"
+            }
+          },
+          "caller_label": "Standalone Server",
+          "principal_type": "auth:token",
+          "principal_id": "legacy-token",
+          "principal_label": "Admin",
+          "auth_status": "authorized",
+          "auth_method": "token",
+          "request_method": "POST",
+          "request_path": "/api/workflows/unfit-signals-in-a-scope/signal/go",
+          "request_fingerprint": "sha256:f7486dc100bef88c405bbf6e223f3511ae4581e5b9b5bd3cb0c938b32f9803fe",
+          "request_id": "signal-v1:1fa0aca9a72913753b898b101a6df3c0f7b694e3d769bcf09d7e63376074799e",
+          "status": "accepted",
+          "outcome": "signal_received",
+          "accepted_at": "2026-12-30T19:41:03.137000Z",
+          "applied_at": "2026-12-30T19:41:03.143000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS98D514Z856NJXM05SY",
+      "sequence": 15,
+      "type": "MessageCursorAdvanced",
+      "workflow_task_id": "01MB47GS926Q0SYH2XJ32W0EPP",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T19:41:03.144000Z",
+      "payload": {
+        "stream_key": "instance:unfit-signals-in-a-scope",
+        "previous_position": 2,
+        "new_position": 3,
+        "task": {
+          "id": "01MB47GS926Q0SYH2XJ32W0EPP",
+          "type": "workflow",
+          "status": "ready",
+          "attempt_count": 0,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:03.138000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:03.138000Z",
+          "last_dispatched_at": "2026-12-30T19:41:03.138000Z"
+        }
+      },
+      "namespace": "default"
+    },
+    {
+      "id": "01MB47GS9RVTHAMH16JFJYAM2X",
+      "sequence": 16,
+      "type": "ConditionWaitSatisfied",
+      "workflow_task_id": "01MB47GS926Q0SYH2XJ32W0EPP",
+      "workflow_command_id": null,
+      "recorded_at": "2026-12-30T19:41:03.160000Z",
+      "payload": {
+        "condition_wait_id": "01MB47GS1YM6N7A0P42PS338H1",
+        "condition_key": "in a scope",
+        "condition_definition_fingerprint": "dwpy2:sha256:4b7956778926751ea9f6c7548b663994cf189d4e907120fde5a2cd25ede9b0d8",
+        "sequence": 2,
+        "history_sequence": 15,
+        "resolved_at": "2026-12-30T19:41:03.144000Z",
+        "task": {
+          "id": "01MB47GS926Q0SYH2XJ32W0EPP",
+          "type": "workflow",
+          "status": "leased",
+          "attempt_count": 1,
+          "repair_count": 0,
+          "queue": "regression-corpus-unfit-signals-in-a-scope",
+          "connection": "sqlite",
+          "available_at": "2026-12-30T19:41:03.138000Z",
+          "leased_at": "2026-12-30T19:41:03.142000Z",
+          "lease_expires_at": "2026-12-30T19:42:03.142000Z",
+          "last_dispatch_attempt_at": "2026-12-30T19:41:03.138000Z",
+          "last_dispatched_at": "2026-12-30T19:41:03.138000Z",
+          "lease_owner": "py-worker-73e00bfccf80"
+        }
+      },
+      "namespace": "default"
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "complete_workflow",
+        "result": [
+          7
+        ]
+      }
+    ]
+  }
+}
