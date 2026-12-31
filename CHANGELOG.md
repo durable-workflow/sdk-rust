@@ -63,6 +63,9 @@ has them is refused with an error that says so.
   with corrected code. Some mistakes used to end the run with an error of the SDK, and others didn't.
 - **A replay test also compares why a failed run failed.** If the workflow now fails with an error of another type,
   `WorkflowEnvironment::replay` reports it. The message may differ.
+- **A query decodes a signal's arguments when it reads them.** `QuerySignal::arguments` and `arguments_avro_value()` are now
+  methods that return a `Result`: write `signal.arguments()?` instead of `signal.arguments`. A signal that no handler
+  reads costs nothing, and one that the worker can't read fails only the queries that read it.
 
 ## [6.24.0] - 2026-12-31
 
