@@ -6,9 +6,9 @@
 //! keep their own stack of open arrays and maps, and reserve no memory for the
 //! items that a datum claims to have.
 //!
-//! Encoding goes through Apache Avro, which recurses once per nested value. So
-//! the encoder measures a value's nesting with [`value_depth`], which doesn't
-//! recurse, and encodes a deep value on a stack sized for it (sdk-rust#579).
+//! The encoder keeps to the same limits with [`Check`]. Serde recurses once per
+//! nested value, so a deep one is converted on a stack sized for it
+//! (sdk-rust#579).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -153,14 +153,14 @@ pub fn avro_decode_limits() -> AvroDecodeLimits {
 }
 
 // Union branch indexes of the Value schema, in schema order.
-const BRANCH_NULL: i64 = 0;
-const BRANCH_BOOLEAN: i64 = 1;
-const BRANCH_LONG: i64 = 2;
-const BRANCH_DOUBLE: i64 = 3;
-const BRANCH_BYTES: i64 = 4;
-const BRANCH_STRING: i64 = 5;
-const BRANCH_ARRAY: i64 = 6;
-const BRANCH_MAP: i64 = 7;
+pub(crate) const BRANCH_NULL: i64 = 0;
+pub(crate) const BRANCH_BOOLEAN: i64 = 1;
+pub(crate) const BRANCH_LONG: i64 = 2;
+pub(crate) const BRANCH_DOUBLE: i64 = 3;
+pub(crate) const BRANCH_BYTES: i64 = 4;
+pub(crate) const BRANCH_STRING: i64 = 5;
+pub(crate) const BRANCH_ARRAY: i64 = 6;
+pub(crate) const BRANCH_MAP: i64 = 7;
 
 fn framing(message: impl std::fmt::Display) -> Error {
     Error::Codec(format!("invalid_payload_framing: {message}"))
@@ -423,6 +423,26 @@ pub(crate) fn check_datum(datum: &[u8], limits: AvroDecodeLimits) -> Result<()> 
     read::<false>(datum, limits).map(drop)
 }
 
+/// Reads a record of a number and `N` fields of bytes or text.
+#[cfg(feature = "payload-protection")]
+pub(crate) fn read_fields<const N: usize>(datum: &[u8]) -> Result<(i64, [&[u8]; N])> {
+    let mut reader = Reader::<false> {
+        data: datum,
+        pos: 0,
+        values: 0,
+        limits: AvroDecodeLimits::new(),
+    };
+    let number = reader.long()?;
+    let mut fields = [&datum[..0]; N];
+    for field in &mut fields {
+        *field = reader.bytes()?;
+    }
+    if reader.remaining() > 0 {
+        return Err(framing("bytes after the last field"));
+    }
+    Ok((number, fields))
+}
+
 fn read<const BUILD: bool>(datum: &[u8], limits: AvroDecodeLimits) -> Result<AvroValue> {
     let mut reader = Reader::<BUILD> {
         data: datum,
@@ -440,15 +460,14 @@ fn read<const BUILD: bool>(datum: &[u8], limits: AvroDecodeLimits) -> Result<Avr
     Ok(value)
 }
 
-/// Nesting that is encoded or converted without more stack. Each level costs a
+/// Nesting that is converted without more stack. Each level costs a
 /// few kilobytes of stack in an optimized build and tens of kilobytes in a
 /// debug build, so this stays well within the 2 MiB stack of a Tokio worker or
 /// a test thread.
 const INLINE_DEPTH: usize = if cfg!(debug_assertions) { 8 } else { 32 };
 
-/// Stack for each level of nesting, with room to spare over what each level
-/// was measured to need. Encoding a 1,024-level value measured about 5 KiB a
-/// level in an optimized build and 60 KiB in a debug build (sdk-rust#579).
+/// Stack for each level of nesting, with room to spare: an application's own
+/// type can have large frames. The memory is reserved, not used.
 const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
     192 * 1024
 } else {
@@ -458,8 +477,8 @@ const STACK_PER_LEVEL: usize = if cfg!(debug_assertions) {
 const STACK_BASE: usize = 2 * 1024 * 1024;
 
 /// Runs `work`, which handles a value with `depth` levels of nesting and
-/// recurses once per level: Apache Avro does to write a value, and Serde to
-/// convert it to an application's type. A deep value gets a stack of its own,
+/// recurses once per level, as Serde does to convert it to an application's
+/// type. A deep value gets a stack of its own,
 /// sized for it. On the caller's stack a value within the 1,024 level limit
 /// could overflow, which ends the whole process.
 pub(crate) fn on_stack_for_depth<T>(depth: usize, work: impl FnOnce() -> T) -> T {
@@ -480,50 +499,55 @@ pub(crate) fn on_enough_stack<T>(work: impl FnOnce() -> T) -> T {
 pub(crate) const NESTING_EXCEEDED: &str =
     "invalid_payload_framing: Avro Value nesting exceeds 1024 levels";
 
+/// What [`walk`] comes to.
+pub(crate) enum Step<'a> {
+    /// A value and the number of arrays and maps around it.
+    Value(&'a AvroValue, usize),
+    /// The key of the map entry whose value comes next.
+    Key(&'a str),
+    /// The end of the innermost open array or map.
+    End,
+}
+
 /// The items still to walk in an open array or map.
 enum Unread<'a> {
     Array(std::slice::Iter<'a, AvroValue>),
-    Map(std::collections::btree_map::Values<'a, String, AvroValue>),
+    Map(std::collections::btree_map::Iter<'a, String, AvroValue>),
 }
 
-impl<'a> Iterator for Unread<'a> {
-    type Item = &'a AvroValue;
-
-    fn next(&mut self) -> Option<&'a AvroValue> {
-        match self {
-            Self::Array(items) => items.next(),
-            Self::Map(values) => values.next(),
-        }
-    }
-}
-
-/// Visits `value` and everything nested in it with the number of arrays and
-/// maps around each. The walk keeps its own stack of open arrays and maps, so
-/// it never recurses however deep the value is.
-fn walk<'a>(
+/// Visits `value` and everything nested in it. The walk keeps its own stack of
+/// open arrays and maps, so it never recurses however deep the value is.
+pub(crate) fn walk<'a>(
     mut value: &'a AvroValue,
-    mut visit: impl FnMut(&'a AvroValue, usize) -> Result<()>,
+    mut visit: impl FnMut(Step<'a>) -> Result<()>,
 ) -> Result<()> {
     let mut open: Vec<Unread<'_>> = Vec::new();
     loop {
-        visit(value, open.len())?;
+        visit(Step::Value(value, open.len()))?;
         match value {
             AvroValue::Array(items) => open.push(Unread::Array(items.iter())),
-            AvroValue::Map(entries) => open.push(Unread::Map(entries.values())),
+            AvroValue::Map(entries) => open.push(Unread::Map(entries.iter())),
             _ => {}
         }
         // The next value is the next item of the innermost open array or
         // map, after closing every one that has ended.
         value = loop {
-            let Some(items) = open.last_mut() else {
-                return Ok(());
+            let item = match open.last_mut() {
+                None => return Ok(()),
+                Some(Unread::Array(items)) => items.next(),
+                Some(Unread::Map(entries)) => match entries.next() {
+                    Some((key, item)) => {
+                        visit(Step::Key(key))?;
+                        Some(item)
+                    }
+                    None => None,
+                },
             };
-            match items.next() {
-                Some(item) => break item,
-                None => {
-                    open.pop();
-                }
+            if let Some(item) = item {
+                break item;
             }
+            visit(Step::End)?;
+            open.pop();
         };
     }
 }
@@ -536,28 +560,36 @@ fn nesting(value: &AvroValue, around: usize) -> usize {
 /// Runs `work`, which converts `value`, with enough stack for its nesting.
 pub(crate) fn with_stack_for<T>(value: AvroValue, work: impl FnOnce(AvroValue) -> T) -> T {
     let mut deepest = 0;
-    let _ = walk(&value, |value, around| {
-        deepest = deepest.max(nesting(value, around));
+    let _ = walk(&value, |step| {
+        if let Step::Value(value, around) = step {
+            deepest = deepest.max(nesting(value, around));
+        }
         Ok(())
     });
     on_stack_for_depth(deepest, || work(value))
 }
 
-/// Returns the deepest nesting of arrays and maps in `value`, counted as the
-/// decoder counts it, before the value is encoded (sdk-rust#579).
+/// Whether a payload can hold a value, counted as the decoder counts.
 ///
 /// A value that exceeds [`avro_decode_limits`] is refused with the decoder's
 /// error, since a worker couldn't read it back and its run would stand still.
 /// A double that isn't finite is refused too: these are the only values that
 /// no payload can hold.
-pub(crate) fn value_depth(value: &AvroValue) -> Result<usize> {
-    let limits = avro_decode_limits();
-    let mut deepest = 0;
-    let mut values = 1;
-    walk(value, |value, around| {
+pub(crate) struct Check {
+    limits: AvroDecodeLimits,
+    values: usize,
+}
+
+impl Check {
+    pub(crate) fn new(limits: AvroDecodeLimits) -> Self {
+        Self { limits, values: 1 }
+    }
+
+    /// Takes the next value of a [`walk`].
+    pub(crate) fn value(&mut self, value: &AvroValue, around: usize) -> Result<()> {
         match value {
-            AvroValue::Array(items) => values += items.len(),
-            AvroValue::Map(entries) => values += 2 * entries.len(),
+            AvroValue::Array(items) => self.values += items.len(),
+            AvroValue::Map(entries) => self.values += 2 * entries.len(),
             AvroValue::Double(number) if !number.is_finite() => {
                 return Err(Error::Codec(
                     "non_finite_float: Avro Value doubles must be finite".to_string(),
@@ -565,14 +597,21 @@ pub(crate) fn value_depth(value: &AvroValue) -> Result<usize> {
             }
             _ => {}
         }
-        if values > limits.max_values {
-            return Err(limits.too_many_values());
+        if self.values > self.limits.max_values {
+            return Err(self.limits.too_many_values());
         }
-        deepest = deepest.max(nesting(value, around));
-        if deepest > limits.max_depth {
-            return Err(limits.nested_too_deeply());
+        if nesting(value, around) > self.limits.max_depth {
+            return Err(self.limits.nested_too_deeply());
         }
         Ok(())
-    })?;
-    Ok(deepest)
+    }
+}
+
+/// The error of [`Check`] for `value`, if a payload can't hold it.
+pub(crate) fn check_value(value: &AvroValue) -> Result<()> {
+    let mut check = Check::new(avro_decode_limits());
+    walk(value, |step| match step {
+        Step::Value(value, around) => check.value(value, around),
+        Step::Key(_) | Step::End => Ok(()),
+    })
 }

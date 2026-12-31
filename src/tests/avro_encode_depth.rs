@@ -1,9 +1,9 @@
-//! Encoding deeply nested values (sdk-rust#579). Apache Avro recurses once
-//! per level to write a datum, so the SDK measures a value's nesting without
-//! recursing and encodes a deep one on a stack sized for it, as it decodes a
-//! deep payload (sdk-rust#573).
+//! Encoding deeply nested values (sdk-rust#579). The encoder and the decoder
+//! don't recurse. Serde does, so a deep value is converted on a stack sized
+//! for it.
 
 use super::*;
+use crate::avro_decode::{walk, Check, Step};
 
 const NESTING: &str = "invalid_payload_framing: Avro Value nesting exceeds 1024 levels";
 const TWO_MEBIBYTES: usize = 2 * 1024 * 1024;
@@ -159,7 +159,7 @@ fn deepest_typed_values_encode_on_a_two_mebibyte_thread() {
 }
 
 /// Deep values are written exactly as the wire format lays them out, on
-/// either side of the depth that moves the encode to its own thread.
+/// either side of the depth from which Serde gets a larger stack.
 #[test]
 fn deep_values_encode_byte_for_byte() {
     for levels in [0, 1, 7, 8, 9, 31, 32, 33, 64, 65, 200, 1023, 1024] {
@@ -207,7 +207,7 @@ fn very_deep_values_are_refused_without_recursion() {
     let value = std::thread::Builder::new()
         .stack_size(64 * 1024)
         .spawn(move || {
-            assert_nesting_refused(crate::avro_decode::value_depth(&value));
+            assert_nesting_refused(crate::avro_decode::check_value(&value));
             assert_nesting_refused(encode_avro_value(&value));
             value
         })
@@ -231,16 +231,22 @@ fn very_deep_values_are_refused_without_recursion() {
     }
 }
 
+/// How deep `value` nests: the lowest limit that lets it through.
+fn depth(value: &AvroValue) -> usize {
+    (1..=AvroDecodeLimits::MAX_DEPTH)
+        .find(|levels| {
+            let mut check = Check::new(AvroDecodeLimits::new().with_max_depth(*levels));
+            walk(value, |step| match step {
+                Step::Value(value, around) => check.value(value, around),
+                Step::Key(_) | Step::End => Ok(()),
+            })
+            .is_ok()
+        })
+        .expect("a depth within the limit")
+}
+
 #[test]
-fn value_depth_counts_arrays_and_maps_as_the_decoder_does() {
-    let depth = |value: &AvroValue| crate::avro_decode::value_depth(value).unwrap();
-    assert_eq!(depth(&AvroValue::Null), 0);
-    assert_eq!(depth(&AvroValue::String("s".into())), 0);
-    assert_eq!(depth(&AvroValue::Array(vec![])), 1);
-    assert_eq!(depth(&AvroValue::Map(BTreeMap::new())), 1);
-    assert_eq!(depth(&nested_arrays(40)), 40);
-    assert_eq!(depth(&nested_maps(9)), 9);
-    assert_eq!(depth(&nested_mixed(17)), 17);
+fn the_encoder_counts_levels_as_the_decoder_does() {
     // The deepest branch counts, wherever it is.
     let value = AvroValue::Map(BTreeMap::from([
         ("a".to_string(), nested_arrays(3)),
@@ -248,17 +254,25 @@ fn value_depth_counts_arrays_and_maps_as_the_decoder_does() {
         ("c".to_string(), nested_arrays(5)),
         ("d".to_string(), nested_arrays(2)),
     ]));
-    assert_eq!(depth(&value), 6);
-
-    // The decoder counts the same.
-    for value in [nested_mixed(33), value] {
+    for (value, levels) in [
+        (AvroValue::Array(vec![nested_arrays(1)]), 2),
+        (
+            AvroValue::Map(BTreeMap::from([("k".into(), nested_maps(1))])),
+            2,
+        ),
+        (nested_arrays(40), 40),
+        (nested_maps(9), 9),
+        (nested_mixed(33), 33),
+        (value, 6),
+    ] {
+        assert_eq!(depth(&value), levels);
         let frame = frame_bytes(&encode_avro_value(&value).unwrap());
         let read = |levels| {
             let limits = AvroDecodeLimits::new().with_max_depth(levels);
             crate::avro_decode::read_datum(&frame[10..], limits)
         };
-        assert_eq!(read(depth(&value)).unwrap(), value);
-        assert!(read(depth(&value) - 1).is_err());
+        assert_eq!(read(levels).unwrap(), value);
+        assert!(read(levels - 1).is_err());
     }
     assert_eq!(
         NESTING,
@@ -316,7 +330,7 @@ fn typed_nesting_counts_enum_variants() {
     #[track_caller]
     fn check<T: Serialize>(value: &T, levels: usize) {
         let converted = AvroValue::from_serialize(value).expect("within the limit");
-        assert_eq!(crate::avro_decode::value_depth(&converted).unwrap(), levels);
+        assert_eq!(depth(&converted), levels);
         encode_avro_value(&converted).expect("encodes");
     }
 

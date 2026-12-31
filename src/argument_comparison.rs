@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 use crate::{
-    decode_wire_avro_value, normalize_avro_arguments, AvroValue, Error, HistoryEvent,
+    avro_decode, decode_wire_avro_value, normalize_avro_arguments, AvroValue, Error, HistoryEvent,
     ReplayFailure, Result,
 };
 
@@ -332,7 +332,7 @@ fn write_value(text: &mut String, value: &AvroValue) {
                 if index > 0 {
                     text.push_str(", ");
                 }
-                write_value(text, item);
+                avro_decode::on_enough_stack(|| write_value(text, item));
             }
             write!(text, "]")
         }
@@ -343,7 +343,7 @@ fn write_value(text: &mut String, value: &AvroValue) {
                     text.push_str(", ");
                 }
                 let _ = write!(text, "{key:?}: ");
-                write_value(text, item);
+                avro_decode::on_enough_stack(|| write_value(text, item));
             }
             write!(text, "}}")
         }
@@ -367,12 +367,10 @@ fn differences(
     let same = match (recorded, current) {
         (AvroValue::Map(left), AvroValue::Map(right)) => {
             for key in left.keys().chain(right.keys()).collect::<BTreeSet<_>>() {
-                differences(
-                    left.get(key).unwrap_or(&AvroValue::Null),
-                    right.get(key).unwrap_or(&AvroValue::Null),
-                    format!("{path}{}", path_step(key)),
-                    found,
-                );
+                let left = left.get(key).unwrap_or(&AvroValue::Null);
+                let right = right.get(key).unwrap_or(&AvroValue::Null);
+                let here = format!("{path}{}", path_step(key));
+                avro_decode::on_enough_stack(|| differences(left, right, here, found));
             }
             true
         }
@@ -380,7 +378,9 @@ fn differences(
             for index in 0..left.len().max(right.len()) {
                 let here = format!("{path}[{index}]");
                 match (left.get(index), right.get(index)) {
-                    (Some(left), Some(right)) => differences(left, right, here, found),
+                    (Some(left), Some(right)) => {
+                        avro_decode::on_enough_stack(|| differences(left, right, here, found));
+                    }
                     (left, right) => found.push(Difference {
                         path: here,
                         recorded: left.cloned(),
@@ -451,6 +451,32 @@ mod tests {
                 assert_eq!(json!(found), case["differences"], "{}", case["name"]);
             }
         }
+    }
+
+    #[test]
+    fn the_deepest_arguments_fit_on_a_workers_stack() {
+        fn nested(wrap: fn(AvroValue) -> AvroValue, innermost: i64) -> AvroValue {
+            (1..crate::AvroDecodeLimits::MAX_DEPTH).fold(
+                AvroValue::Array(vec![AvroValue::Long(innermost)]),
+                |inside, _| wrap(inside),
+            )
+        }
+        let list: fn(AvroValue) -> AvroValue = |inside| AvroValue::Array(vec![inside]);
+        let map: fn(AvroValue) -> AvroValue =
+            |inside| AvroValue::Map([("a".to_owned(), inside)].into());
+        std::thread::Builder::new()
+            .stack_size(1024 * 1024)
+            .spawn(move || {
+                for wrap in [list, map] {
+                    let (recorded, current) = (nested(wrap, 1), nested(wrap, 2));
+                    assert!(argument_differences(&recorded, &recorded).is_empty());
+                    assert_eq!(argument_differences(&recorded, &current).len(), 1);
+                    assert_eq!(shown(Some(&recorded)).chars().count(), SHOWN_VALUE + 1);
+                }
+            })
+            .unwrap()
+            .join()
+            .unwrap();
     }
 
     #[test]

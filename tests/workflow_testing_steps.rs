@@ -5,8 +5,8 @@ use durable_workflow::{
     testing::{TestingError, WorkflowEnvironment},
     ActivityError, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions,
     Client, ConditionWaitOptions, ConditionWaitResult, Error, ExternalSignalOutcome, FailureCause,
-    ParallelFailurePolicy, ParallelOperation, ParallelResult, ParallelSettledResult,
-    ParentClosePolicy, Result, SelectionKey, Value, Worker, WorkflowContext,
+    ParallelOperation, ParallelResult, ParallelSettledResult, ParentClosePolicy, Result,
+    SelectionKey, Value, Worker, WorkflowContext,
 };
 use std::{
     future::Future,

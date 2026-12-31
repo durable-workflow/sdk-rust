@@ -9,6 +9,7 @@ mod activity_retry;
 mod applied_messages;
 mod argument_comparison;
 mod avro_decode;
+mod avro_encode;
 mod avro_json;
 mod avro_json_numbers;
 mod avro_value_de;
@@ -182,7 +183,6 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-use apache_avro::{to_avro_datum, types::Value as AvroDatum, Schema};
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use futures_util::{future::OptionFuture, task::noop_waker_ref, FutureExt as _};
 /// The timestamp library behind every public time value, such as
@@ -382,9 +382,6 @@ pub const AVRO_VALUE_SCHEMA_JSON: &str =
 pub const AVRO_VALUE_SCHEMA_FINGERPRINT_HEX: &str = "e2a33dff55802237";
 pub const AVRO_VALUE_SCHEMA_FINGERPRINT: [u8; 8] = [0xe2, 0xa3, 0x3d, 0xff, 0x55, 0x80, 0x22, 0x37];
 const AVRO_SINGLE_OBJECT_MAGIC: [u8; 2] = [0xc3, 0x01];
-
-static AVRO_VALUE_ORDERED_MAP_ENCODING_SCHEMA: OnceLock<std::result::Result<Schema, String>> =
-    OnceLock::new();
 
 #[derive(Clone, Copy)]
 enum RequestProtocol {
@@ -3848,24 +3845,9 @@ impl Serialize for AvroValue {
 }
 
 pub fn encode_avro_value(value: &AvroValue) -> Result<PayloadEnvelope> {
-    // Building, writing and dropping the datum recurse once per level, so a
-    // deep value is encoded on a stack sized for it, and one deeper than any
-    // SDK decodes is refused (sdk-rust#579).
-    let depth = avro_decode::value_depth(value)?;
-    let datum = avro_decode::on_stack_for_depth(depth, || {
-        to_avro_datum(
-            avro_value_ordered_map_encoding_schema()?,
-            avro_value_to_datum(value),
-        )
-        .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))
-    })?;
-    let mut bytes = Vec::with_capacity(datum.len() + 10);
-    bytes.extend_from_slice(&AVRO_SINGLE_OBJECT_MAGIC);
-    bytes.extend_from_slice(&AVRO_VALUE_SCHEMA_FINGERPRINT);
-    bytes.extend_from_slice(&datum);
     Ok(PayloadEnvelope {
         codec: DEFAULT_CODEC.to_string(),
-        blob: BASE64.encode(bytes),
+        blob: BASE64.encode(avro_encode::frame(value)?),
     })
 }
 
@@ -4313,106 +4295,6 @@ fn avro_value_frame(blob: &str) -> Result<Vec<u8>> {
     }
 
     Ok(bytes)
-}
-
-/// The datum of a value that [`avro_decode::value_depth`] accepts.
-fn avro_value_to_datum(value: &AvroValue) -> AvroDatum {
-    let branch = match value {
-        AvroValue::Null => AvroDatum::Union(0, Box::new(AvroDatum::Null)),
-        AvroValue::Boolean(value) => AvroDatum::Union(
-            1,
-            Box::new(AvroDatum::Record(vec![(
-                "boolean".to_string(),
-                AvroDatum::Boolean(*value),
-            )])),
-        ),
-        AvroValue::Long(value) => AvroDatum::Union(
-            2,
-            Box::new(AvroDatum::Record(vec![(
-                "long".to_string(),
-                AvroDatum::Long(*value),
-            )])),
-        ),
-        AvroValue::Double(value) => AvroDatum::Union(
-            3,
-            Box::new(AvroDatum::Record(vec![(
-                "double".to_string(),
-                AvroDatum::Double(*value),
-            )])),
-        ),
-        AvroValue::Bytes(value) => AvroDatum::Union(
-            4,
-            Box::new(AvroDatum::Record(vec![(
-                "bytes".to_string(),
-                AvroDatum::Bytes(value.clone()),
-            )])),
-        ),
-        AvroValue::String(value) => AvroDatum::Union(
-            5,
-            Box::new(AvroDatum::Record(vec![(
-                "string".to_string(),
-                AvroDatum::String(value.clone()),
-            )])),
-        ),
-        AvroValue::Array(values) => AvroDatum::Union(
-            6,
-            Box::new(AvroDatum::Record(vec![(
-                "items".to_string(),
-                AvroDatum::Array(values.iter().map(avro_value_to_datum).collect()),
-            )])),
-        ),
-        AvroValue::Map(values) => AvroDatum::Union(
-            7,
-            Box::new(AvroDatum::Record(vec![(
-                "entries".to_string(),
-                AvroDatum::Array(
-                    values
-                        .iter()
-                        .map(|(key, value)| {
-                            AvroDatum::Record(vec![
-                                ("key".to_string(), AvroDatum::String(key.clone())),
-                                ("value".to_string(), avro_value_to_datum(value)),
-                            ])
-                        })
-                        .collect(),
-                ),
-            )])),
-        ),
-    };
-    AvroDatum::Record(vec![("value".to_string(), branch)])
-}
-
-fn avro_value_ordered_map_encoding_schema() -> Result<&'static Schema> {
-    match AVRO_VALUE_ORDERED_MAP_ENCODING_SCHEMA.get_or_init(|| {
-        // Apache Avro's Value::Map uses a randomized HashMap. Arrays and maps
-        // have the same block representation when each ordered array record
-        // contains the map key followed by its value, so this encoding-only
-        // adaptation lets the official encoder retain BTreeMap wire order.
-        let mut schema: Value = serde_json::from_str(AVRO_VALUE_SCHEMA_JSON)
-            .map_err(|err| format!("could not read packaged Avro Value schema: {err}"))?;
-        let entries_schema = schema
-            .pointer_mut("/fields/0/type/7/fields/0/type")
-            .ok_or_else(|| "packaged Avro Value map schema is missing".to_string())?;
-        if *entries_schema != json!({"type": "map", "values": "Value"}) {
-            return Err("packaged Avro Value map schema changed unexpectedly".to_string());
-        }
-        *entries_schema = json!({
-            "type": "array",
-            "items": {
-                "type": "record",
-                "name": "MapEntry",
-                "fields": [
-                    {"name": "key", "type": "string"},
-                    {"name": "value", "type": "Value"}
-                ]
-            }
-        });
-        Schema::parse_str(&schema.to_string())
-            .map_err(|err| format!("could not parse ordered-map Avro Value schema: {err}"))
-    }) {
-        Ok(schema) => Ok(schema),
-        Err(message) => Err(Error::Codec(message.clone())),
-    }
 }
 
 /// A Server client.

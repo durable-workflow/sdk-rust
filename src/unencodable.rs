@@ -8,7 +8,7 @@ use super::*;
 /// `value`, if a payload can hold it: it isn't nested too deeply, and its
 /// doubles are finite.
 pub(super) fn checked(value: AvroValue) -> Result<AvroValue> {
-    avro_decode::value_depth(&value)?;
+    avro_decode::check_value(&value)?;
     Ok(value)
 }
 

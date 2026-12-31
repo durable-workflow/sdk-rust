@@ -1,6 +1,6 @@
 [package]
 name = "durable-workflow"
-version = "6.23.0"
+version = "6.24.0"
 edition = "2021"
 description = "Write long-running processes as ordinary Rust code that survives crashes, restarts and deployments. SDK for the self-hosted Durable Workflow Server."
 license = "MIT"
@@ -34,7 +34,7 @@ include = [
 ]
 
 [package.metadata.durable-workflow]
-product-train = "6.23.0"
+product-train = "6.24.0"
 compatibility-authority = "protocol-manifests"
 worker-protocol-version = "1.20"
 portable-worker-affinity-minimum-worker-protocol-version = "1.18"
@@ -137,7 +137,6 @@ opentelemetry = { version = "0.33", optional = true, default-features = false, f
 opentelemetry_sdk = { version = "0.33", optional = true, default-features = false, features = ["trace"] }
 # Always present so security-relevant client settings can warn (#180).
 tracing = { version = "0.1", default-features = false, features = ["std"] }
-apache-avro = { version = "0.21", default-features = false }
 base64 = "0.22"
 chacha20poly1305 = { version = "0.10.1", default-features = false, features = ["alloc"], optional = true }
 futures-util = "0.3"
@@ -166,6 +165,8 @@ uuid = { version = "1.26.1", features = ["serde", "v4"] }
 zeroize = { version = "1.8", optional = true }
 
 [dev-dependencies]
+# A second implementation to compare with.
+apache-avro = { version = "0.21", default-features = false }
 opentelemetry_sdk = { version = "0.33", default-features = false, features = ["trace", "logs", "testing", "internal-logs"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 serde_bytes = "0.11"

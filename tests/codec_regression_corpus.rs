@@ -9,7 +9,7 @@ use std::{
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    decode_avro_value, encode_avro_value, encode_payload, ActivityTask, AvroValue, Client, Error,
+    decode_avro_value, encode_avro_value, encode_payload, ActivityTask, AvroValue, Client,
     ParallelGroupMetadata, PayloadEnvelope, QueryTask, SearchAttributeUpdate,
     SearchAttributeUpdateError, Worker, WorkflowStreamAppendItem, WorkflowTask,
     AVRO_VALUE_SCHEMA_FINGERPRINT_HEX, DEFAULT_CODEC, MESSAGE_STREAM_SCHEMA,
@@ -670,7 +670,14 @@ fn check_corpus() {
         match operation {
             "round_trip" => {
                 let wire = wire.expect("round-trip wire");
+                let held = HELD.get();
+                MOST.set(held);
                 let encoded = encode_avro_value(&value).expect("encode fixture");
+                let most = (MOST.get() - held) as u64;
+                let limit = fixture["most_memory_to_encode"]
+                    .as_u64()
+                    .unwrap_or(u64::MAX);
+                assert!(most <= limit, "{name}: {most} bytes to encode it");
                 assert_eq!(encoded.blob, wire, "{name}");
                 let envelope = PayloadEnvelope {
                     codec: DEFAULT_CODEC.to_string(),
