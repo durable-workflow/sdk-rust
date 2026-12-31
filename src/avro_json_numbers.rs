@@ -25,7 +25,7 @@ impl<'a, T: ?Sized> Preserve<'a, T> {
 
 impl<T: Serialize + ?Sized> Serialize for Preserve<'_, T> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        avro_decode::on_enough_stack(self.1, || self.0.serialize(Numbers(serializer, self.1)))
+        avro_decode::on_enough_stack(|| self.0.serialize(Numbers(serializer, self.1)))
     }
 }
 

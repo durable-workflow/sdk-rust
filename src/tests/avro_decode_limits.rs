@@ -490,6 +490,49 @@ fn deepest_values_live_and_die_on_a_small_stack() {
         .expect("no overflow");
 }
 
+/// A workflow gets the deepest value from an activity, and once more from its
+/// history. The SDK copies recorded results on the way. A worker has less than
+/// Tokio's 2 MiB left when it does so, hence half of that in every build.
+#[test]
+fn deepest_values_replay_on_a_small_stack() {
+    fn environment() -> crate::testing::WorkflowEnvironment {
+        let mut environment = crate::testing::WorkflowEnvironment::new().expect("environment");
+        environment.register_workflow("deepest", |ctx, _| async move {
+            let result = ctx.activity("deepest", json!([])).await?;
+            let mut value = &result;
+            let mut levels = 0;
+            while let Some(inner) = value.get("k") {
+                value = inner;
+                levels += 1;
+            }
+            Ok(json!(levels))
+        });
+        environment.register_activity("deepest", |_, _| async {
+            Ok((0..1024).fold(Value::Null, |inner, _| {
+                Value::Object([("k".to_string(), inner)].into_iter().collect())
+            }))
+        });
+        environment
+    }
+    std::thread::Builder::new()
+        .stack_size(1024 * 1024)
+        .spawn(|| {
+            let mut first = environment();
+            let ran = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(first.run_workflow("deepest", ()))
+                .expect("run");
+            assert_eq!(ran, json!(1024));
+            let history = first.last_history().expect("history");
+            assert!(environment().replay(history).expect("replay").completed);
+        })
+        .expect("spawn")
+        .join()
+        .expect("replay the deepest value");
+}
+
 #[test]
 fn scan_reports_the_deepest_nesting() {
     let limits = AvroDecodeLimits::new();

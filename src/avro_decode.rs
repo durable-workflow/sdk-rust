@@ -487,14 +487,10 @@ pub(crate) fn with_stack_for<T>(value: AvroValue, work: impl FnOnce(AvroValue) -
     stacker::grow(STACK_BASE + depth * STACK_PER_LEVEL, || work(value))
 }
 
-/// Runs `work`, which writes one value with `depth` arrays and maps around it.
-/// How deep an application's type is shows only while it is written, so a deep
-/// one continues on more stack whenever little is left.
-pub(crate) fn on_enough_stack<T>(depth: usize, work: impl FnOnce() -> T) -> T {
-    if depth <= INLINE_DEPTH {
-        return work();
-    }
-    stacker::maybe_grow(512 * 1024, STACK_BASE, work)
+/// Runs `work`, which handles one array or map of a value and comes back here
+/// for each one in it. It continues on more stack whenever little is left.
+pub(crate) fn on_enough_stack<T>(work: impl FnOnce() -> T) -> T {
+    stacker::maybe_grow(256 * 1024, STACK_BASE, work)
 }
 
 /// The deepest nesting of arrays and maps in `value`, without recursing.
