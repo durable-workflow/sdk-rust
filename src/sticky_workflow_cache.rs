@@ -13,12 +13,6 @@ pub(crate) struct CacheKey {
     pub build_id: String,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct ResumeCursor {
-    pub token: String,
-    pub offset: usize,
-}
-
 /// Replay counters and retained encoded history. Decoding/replay memory is additional.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
 #[non_exhaustive]
@@ -36,7 +30,6 @@ struct Entry {
     key: CacheKey,
     encoded: Box<[u8]>,
     expires_at: Instant,
-    resume: Option<ResumeCursor>,
 }
 
 #[derive(Debug)]
@@ -86,10 +79,14 @@ pub(crate) fn complete_history(history: &[Value]) -> bool {
             && history
                 .get(1)
                 .is_some_and(|event| event["event_type"] == "WorkflowStarted"));
-    starts_workflow
-        && history.iter().enumerate().all(|(index, event)| {
-            event.is_object() && event["sequence"].as_u64() == u64::try_from(index + 1).ok()
-        })
+    starts_workflow && contiguous(history)
+}
+
+/// Whether the events are numbered 1, 2, 3 and so on.
+pub(crate) fn contiguous(history: &[Value]) -> bool {
+    history.iter().enumerate().all(|(index, event)| {
+        event.is_object() && event["sequence"].as_u64() == u64::try_from(index + 1).ok()
+    })
 }
 
 impl StickyWorkflowCache {
@@ -133,28 +130,17 @@ impl StickyWorkflowCache {
         }
     }
 
-    pub fn lookup(
-        &mut self,
-        key: &CacheKey,
-        now: Instant,
-    ) -> Option<(Vec<Value>, Option<ResumeCursor>)> {
+    pub fn lookup(&mut self, key: &CacheKey, now: Instant) -> Option<Vec<Value>> {
         self.expire(now);
         let index = self.entries.iter().position(|entry| &entry.key == key)?;
         let entry = self.entries.remove(index)?;
         let history =
             serde_json::from_slice(&entry.encoded).expect("cache encodes its own history");
-        let resume = entry.resume.clone();
         self.entries.push_back(entry);
-        Some((history, resume))
+        Some(history)
     }
 
-    pub fn remember(
-        &mut self,
-        key: CacheKey,
-        history: &[Value],
-        resume: Option<ResumeCursor>,
-        now: Instant,
-    ) -> bool {
+    pub fn remember(&mut self, key: CacheKey, history: &[Value], now: Instant) -> bool {
         self.expire(now);
         self.discard(&key);
         if !self.enabled()
@@ -162,9 +148,6 @@ impl StickyWorkflowCache {
             || key.run_id.is_empty()
             || key.build_id.is_empty()
             || !complete_history(history)
-            || resume
-                .as_ref()
-                .is_some_and(|cursor| cursor.token.is_empty() || cursor.offset > history.len())
         {
             return false;
         }
@@ -188,7 +171,6 @@ impl StickyWorkflowCache {
             key,
             encoded: encoded.into_boxed_slice(),
             expires_at: now + self.ttl,
-            resume,
         });
         true
     }
@@ -261,18 +243,13 @@ mod tests {
     }
 
     #[test]
-    fn replay_mutations_cannot_change_retained_history_or_cursor() {
+    fn replay_mutations_cannot_change_retained_history() {
         let now = Instant::now();
         let mut cache = cache(2, 10_000);
-        let cursor = Some(ResumeCursor {
-            token: "opaque/lease-token".into(),
-            offset: 1,
-        });
-        assert!(cache.remember(key("run"), &history(), cursor.clone(), now));
-        let (mut replay, mut replay_cursor) = cache.lookup(&key("run"), now).unwrap();
+        assert!(cache.remember(key("run"), &history(), now));
+        let mut replay = cache.lookup(&key("run"), now).unwrap();
         replay[1]["payload"]["value"][0] = json!(999);
-        replay_cursor.as_mut().unwrap().token.clear();
-        assert_eq!(cache.lookup(&key("run"), now), Some((history(), cursor)));
+        assert_eq!(cache.lookup(&key("run"), now), Some(history()));
     }
 
     #[test]
@@ -280,10 +257,10 @@ mod tests {
         let now = Instant::now();
         let mut cache = cache(2, 10_000);
         for run in ["a", "b"] {
-            assert!(cache.remember(key(run), &history(), None, now));
+            assert!(cache.remember(key(run), &history(), now));
         }
         assert!(cache.lookup(&key("a"), now).is_some());
-        assert!(cache.remember(key("c"), &history(), None, now));
+        assert!(cache.remember(key("c"), &history(), now));
         assert!(cache.lookup(&key("b"), now).is_none());
         assert!(cache.lookup(&key("a"), now).is_some());
         assert!(cache.lookup(&key("c"), now).is_some());
@@ -295,8 +272,8 @@ mod tests {
         let now = Instant::now();
         let bytes = serde_json::to_vec(&history()).unwrap().len();
         let mut cache = cache(10, bytes);
-        assert!(cache.remember(key("a"), &history(), None, now));
-        assert!(cache.remember(key("b"), &history(), None, now));
+        assert!(cache.remember(key("a"), &history(), now));
+        assert!(cache.remember(key("b"), &history(), now));
         assert!(cache.lookup(&key("a"), now).is_none());
         assert_eq!(cache.metrics(now).history_bytes, bytes);
         assert_eq!(cache.metrics(now).entries, 1);
@@ -308,14 +285,14 @@ mod tests {
         let now = Instant::now();
         let mut cache = cache(2, 1000);
         for run in ["a", "b"] {
-            assert!(cache.remember(key(run), &history(), None, now));
+            assert!(cache.remember(key(run), &history(), now));
         }
         let mut oversized = history();
         oversized[1]["payload"] = json!("x".repeat(1000));
-        assert!(!cache.remember(key("a"), &oversized, None, now));
+        assert!(!cache.remember(key("a"), &oversized, now));
         assert!(cache.lookup(&key("a"), now).is_none());
         assert!(cache.lookup(&key("b"), now).is_some());
-        assert!(!cache.remember(key("b"), &[], None, now));
+        assert!(!cache.remember(key("b"), &[], now));
         assert_eq!(cache.metrics(now).history_bytes, 0);
         assert_eq!(cache.metrics(now).eviction, 0);
     }
@@ -324,7 +301,7 @@ mod tests {
     fn expiry_uses_original_admission_time_and_releases_bytes() {
         let now = Instant::now();
         let mut cache = cache(1, 10_000);
-        assert!(cache.remember(key("a"), &history(), None, now));
+        assert!(cache.remember(key("a"), &history(), now));
         assert!(cache
             .lookup(&key("a"), now + Duration::from_millis(999))
             .is_some());
@@ -339,7 +316,7 @@ mod tests {
     fn workflow_run_and_build_identity_are_all_part_of_the_key() {
         let now = Instant::now();
         let mut cache = cache(1, 10_000);
-        assert!(cache.remember(key("a"), &history(), None, now));
+        assert!(cache.remember(key("a"), &history(), now));
         for different in [
             CacheKey {
                 workflow_id: "other".into(),
@@ -361,13 +338,13 @@ mod tests {
         let now = Instant::now();
         let mut cache = cache(0, 10_000);
         assert!(!cache.enabled());
-        assert!(!cache.remember(key("a"), &history(), None, now));
+        assert!(!cache.remember(key("a"), &history(), now));
         assert!(cache.lookup(&key("a"), now).is_none());
         assert_eq!(cache.metrics(now).entries, 0);
     }
 
     #[test]
-    fn invalid_limits_identity_and_cursors_are_refused() {
+    fn invalid_limits_and_identity_are_refused() {
         assert!(StickyWorkflowCache::new(1, 0, Duration::from_secs(1)).is_err());
         assert!(StickyWorkflowCache::new(1, 1, Duration::from_millis(999)).is_err());
         assert!(StickyWorkflowCache::new(1, 1, Duration::from_secs(3601)).is_err());
@@ -387,19 +364,7 @@ mod tests {
                 ..key("a")
             },
         ] {
-            assert!(!cache.remember(invalid, &history(), None, now));
-        }
-        for cursor in [
-            ResumeCursor {
-                token: "".into(),
-                offset: 0,
-            },
-            ResumeCursor {
-                token: "opaque".into(),
-                offset: 3,
-            },
-        ] {
-            assert!(!cache.remember(key("a"), &history(), Some(cursor), now));
+            assert!(!cache.remember(invalid, &history(), now));
         }
     }
 
@@ -408,7 +373,7 @@ mod tests {
         let now = Instant::now();
         let mut cache = cache(2, 10_000);
         for run in ["a", "b"] {
-            assert!(cache.remember(key(run), &history(), None, now));
+            assert!(cache.remember(key(run), &history(), now));
         }
         cache.record_replay(true, false);
         cache.record_replay(false, true);

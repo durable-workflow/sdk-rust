@@ -1,11 +1,13 @@
 use super::{portable_history, TestingError};
 use crate::{
-    decode_wire_avro_value, encode_typed_envelope, enrich_query_history_from_export,
-    hydrate_query_history_from_export, json, normalize_avro_arguments, path_segment,
-    validate_query_task_payloads, AvroValue, Client, HistoryEvent, QueryTask, RequestProtocol,
-    Result, Value, WorkflowTask, DEFAULT_CODEC,
+    declared_payload_codec, decode_wire_avro_value, encode_typed_envelope, json,
+    normalize_avro_arguments, path_segment, validate_history_payloads,
+    validate_optional_inbound_payload, validate_payload_codec, validate_query_task_payloads,
+    value_as_u64, AvroValue, Client, HistoryEvent, QueryTask, RequestProtocol, Result, Value,
+    WorkflowTask, DEFAULT_CODEC,
 };
 use serde::Serialize;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 const HISTORY_EXPORT_SCHEMA: &str = "durable-workflow.v2.history-export";
@@ -251,11 +253,11 @@ impl WorkflowHistory {
         let mut query: QueryTask = serde_json::from_value(json!({
             "query_task_id":"offline", "workflow_type":workflow_type, "query_name":"offline",
             "payload_codec":codec, "workflow_arguments":encode_typed_envelope(&normalize_avro_arguments(input),codec)?,
-            "history_events":events, "history_export":export,
+            "history_events":events,
         }))?;
         validate_query_task_payloads(&query)?;
-        hydrate_query_history_from_export(&mut query)?;
-        enrich_query_history_from_export(&mut query)?;
+        validate_export_payloads(export, &query.payload_codec)?;
+        enrich_from_export(&mut query, export)?;
         for event in &mut query.history_events {
             if event.event_type == "WorkflowCompleted"
                 && event.payload.get("output").is_none_or(Value::is_null)
@@ -520,5 +522,180 @@ impl Client {
             }
         }
         Ok(bundle)
+    }
+}
+
+fn validate_export_payloads(export: &Value, fallback_codec: &str) -> Result<()> {
+    let export_codec = match export.get("payloads") {
+        Some(payloads) => declared_payload_codec(payloads, "codec")?,
+        None => None,
+    }
+    .unwrap_or(fallback_codec);
+    validate_payload_codec(export_codec)?;
+
+    if let Some(events) = export.get("history_events").and_then(Value::as_array) {
+        for event in events {
+            let event_type = event
+                .get("event_type")
+                .or_else(|| event.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or_default();
+            if let Some(payload) = event.get("payload") {
+                validate_history_payloads(event_type, payload, export_codec)?;
+            }
+        }
+    }
+    for activity in export
+        .get("activities")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        let codec = declared_payload_codec(activity, "payload_codec")?.unwrap_or(export_codec);
+        validate_payload_codec(codec)?;
+        validate_optional_inbound_payload(activity.get("arguments"), codec)?;
+        validate_optional_inbound_payload(activity.get("result"), codec)?;
+    }
+    Ok(())
+}
+
+fn enrich_from_export(task: &mut QueryTask, export: &Value) -> Result<()> {
+    let signals = export
+        .get("signals")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let activities = export
+        .get("activities")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let export_codec = export
+        .get("payloads")
+        .and_then(|payloads| payloads.get("codec"))
+        .and_then(Value::as_str)
+        .unwrap_or(&task.payload_codec)
+        .to_string();
+    let mut signal_name_offsets: HashMap<String, usize> = HashMap::new();
+
+    for event in &mut task.history_events {
+        if event.event_type == "ActivityCompleted" {
+            let sequence = event
+                .payload
+                .get("sequence")
+                .or_else(|| event.payload.get("workflow_sequence"))
+                .and_then(value_as_u64);
+            let Some(activity) = sequence.and_then(|sequence| {
+                activities.iter().find(|activity| {
+                    activity.get("sequence").and_then(value_as_u64) == Some(sequence)
+                })
+            }) else {
+                continue;
+            };
+            let Some(payload) = event.payload.as_object_mut() else {
+                continue;
+            };
+            if missing_payload(payload.get("result")) {
+                if let Some(result) = activity
+                    .get("result")
+                    .filter(|value| !missing_payload(Some(value)))
+                {
+                    payload.insert("result".to_string(), result.clone());
+                }
+            }
+            for field in ["payload_codec", "activity_type"] {
+                if payload
+                    .get(field)
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .is_empty()
+                {
+                    if let Some(value) = activity.get(field) {
+                        payload.insert(field.to_string(), value.clone());
+                    }
+                }
+            }
+            continue;
+        }
+
+        if event.event_type != "SignalReceived" && event.event_type != "SignalApplied" {
+            continue;
+        }
+        let signal_id = event.payload.get("signal_id").and_then(Value::as_str);
+        let command_id = event
+            .payload
+            .get("workflow_command_id")
+            .or_else(|| event.raw.get("workflow_command_id"))
+            .and_then(Value::as_str);
+        let signal_name = event
+            .payload
+            .get("signal_name")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let matched = signals
+            .iter()
+            .find(|signal| {
+                signal_id.is_some() && signal.get("id").and_then(Value::as_str) == signal_id
+            })
+            .or_else(|| {
+                signals.iter().find(|signal| {
+                    command_id.is_some()
+                        && signal.get("command_id").and_then(Value::as_str) == command_id
+                })
+            })
+            .or_else(|| {
+                let offset = signal_name_offsets.entry(signal_name.clone()).or_default();
+                let signal = signals
+                    .iter()
+                    .filter(|signal| {
+                        signal.get("name").and_then(Value::as_str) == Some(signal_name.as_str())
+                    })
+                    .nth(*offset);
+                if signal.is_some() {
+                    *offset += 1;
+                }
+                signal
+            });
+        let Some(signal) = matched else {
+            continue;
+        };
+        let signal_codec = signal
+            .get("payload_codec")
+            .and_then(Value::as_str)
+            .unwrap_or(&export_codec);
+        let Some(payload) = event.payload.as_object_mut() else {
+            continue;
+        };
+        if missing_payload(payload.get("arguments")) {
+            if let Some(arguments) = signal
+                .get("arguments")
+                .filter(|value| !missing_payload(Some(value)))
+            {
+                let envelope = match arguments {
+                    Value::String(blob) => json!({"codec": signal_codec, "blob": blob}),
+                    other => other.clone(),
+                };
+                payload.insert("arguments".to_string(), envelope);
+            }
+        }
+        if payload
+            .get("payload_codec")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .is_empty()
+        {
+            payload.insert("payload_codec".to_string(), json!(signal_codec));
+        }
+    }
+
+    Ok(())
+}
+
+fn missing_payload(value: Option<&Value>) -> bool {
+    match value {
+        None | Some(Value::Null) => true,
+        Some(Value::String(value)) => value.is_empty(),
+        Some(_) => false,
     }
 }

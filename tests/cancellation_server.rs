@@ -184,6 +184,11 @@ fn worker(client: Client, queue: &str, case: &'static str) -> (Worker, Count, Co
                     }
                     Ok(json!("done"))
                 }
+                "local-before-another" => {
+                    // The worker asks the Server at most once a second whether the run goes on.
+                    sleep(Duration::from_millis(1100)).await;
+                    Ok(json!("done"))
+                }
                 _ => Ok(json!("done")),
             }
         }

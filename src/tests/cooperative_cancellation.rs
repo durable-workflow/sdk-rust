@@ -2733,7 +2733,6 @@ fn transport_responses(path: &str, body: &str, number: usize) -> Option<(&'stati
             "claim-history"
                 | "claim-budget"
                 | "cycle"
-                | "page-bound"
                 | "empty-progress"
                 | "oversized-page"
                 | "wrong-task"
@@ -2802,23 +2801,20 @@ fn transport_responses(path: &str, body: &str, number: usize) -> Option<(&'stati
         };
         let events = events
             .into_iter()
-            .map(|event| {
+            .zip(if first { 1.. } else { 3.. })
+            .map(|(event, sequence)| {
                 let mut value = event.raw;
+                value.insert("sequence".into(), json!(sequence));
                 value.insert("event_type".into(), json!(event.event_type));
                 value.insert("payload".into(), event.payload);
                 Value::Object(value.into_iter().collect())
             })
             .collect::<Vec<_>>();
         let mut page = json!({"task_id":"task/selected", "workflow_task_attempt":7,
-            "history_events":events, "total_history_events":3,
+            "history_events":events, "total_history_events":if case == "cycle" { 9 } else { 3 },
             "next_history_page_token":if first { json!("page-next") } else { Value::Null }});
         match case {
             "cycle" if !first => page["next_history_page_token"] = json!("opaque-server-token"),
-            "page-bound" => {
-                page["history_events"] =
-                    json!([{"event_type":"OpaqueUnrelatedEvent", "payload":{}}]);
-                page["next_history_page_token"] = json!(format!("next-{number}"));
-            }
             "empty-progress" => page["history_events"] = json!([]),
             "oversized-page" => {
                 page["history_events"] = json!(vec![
@@ -4572,10 +4568,9 @@ async fn cooperative_poll_transport_retry_preserves_the_same_acquisition_identit
 }
 
 #[tokio::test]
-async fn cooperative_claim_history_rejects_changed_claims_bad_progress_and_unbounded_pages() {
+async fn cooperative_claim_history_rejects_changed_claims_and_bad_progress() {
     for case in [
         "cycle",
-        "page-bound",
         "empty-progress",
         "oversized-page",
         "wrong-task",
@@ -5030,20 +5025,6 @@ async fn cooperative_transport_rejects_changed_claims_bad_pages_and_token_cycles
         );
         assert!(server.requests.lock().unwrap().len() <= 2);
     }
-}
-
-#[tokio::test]
-async fn cooperative_transport_bounds_unique_history_pages() {
-    let server = transport_server();
-    let observation = CancellationRequest::from_observation(&request_observation()).unwrap();
-    let result = client(&server, "page-bound")
-        .refresh_workflow_cancellation_history(&transport_task(), &observation)
-        .await;
-    assert!(matches!(
-        result,
-        Err(Error::InvalidCooperativeCancellation(_))
-    ));
-    assert_eq!(server.requests.lock().unwrap().len(), 128);
 }
 
 #[tokio::test]

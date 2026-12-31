@@ -177,7 +177,7 @@ pub(super) fn context(
         })
         .cloned()
         .collect();
-    let signal_events = history_signal_events(&applied, None, &task.payload_codec)?;
+    let signal_events = history_signal_events(&applied, &task.payload_codec)?;
     Ok(QueryContext {
         workflow_id: task.workflow_id.clone(),
         run_id: task.run_id.clone(),

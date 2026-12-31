@@ -1,13 +1,13 @@
 //! Managed-worker caching is separate from the public full-history client API.
 
 use super::*;
-use sticky_workflow_cache::{complete_history, CacheKey, ResumeCursor, StickyWorkflowCache};
+use history_loader::{HistoryClaim, HistoryView};
+use sticky_workflow_cache::{CacheKey, StickyWorkflowCache};
 
 #[derive(Clone, Debug)]
 pub(super) struct StickySnapshot {
     key: CacheKey,
     history: Vec<Value>,
-    resume: Option<ResumeCursor>,
 }
 
 pub(super) struct ClearCacheOnDrop(pub Option<Arc<Mutex<StickyWorkflowCache>>>);
@@ -22,13 +22,6 @@ impl Drop for ClearCacheOnDrop {
 }
 
 /// Whether `events` run gap-free from `after + 1` (and, when given, end at `last`).
-fn suffix_continues(events: &[Value], after: u64, last: Option<u64>) -> bool {
-    let contiguous = events.iter().enumerate().all(|(index, event)| {
-        event.is_object() && event["sequence"].as_u64() == Some(after + index as u64 + 1)
-    });
-    contiguous && last.is_none_or(|last| last == after + events.len() as u64)
-}
-
 fn invalid(message: &str) -> Error {
     Error::Codec(format!("sticky_history_invalid: {message}"))
 }
@@ -97,12 +90,7 @@ impl Worker {
             cache.discard(&snapshot.key);
             return Ok(None);
         }
-        if !cache.remember(
-            snapshot.key.clone(),
-            &snapshot.history,
-            snapshot.resume.clone(),
-            Instant::now(),
-        ) {
+        if !cache.remember(snapshot.key.clone(), &snapshot.history, Instant::now()) {
             return Ok(None);
         }
         let metrics = cache.metrics(Instant::now());
@@ -151,13 +139,13 @@ impl Client {
         let key = self
             .sticky_cache
             .as_ref()
-            .map(|_| self.sticky_key(task))
+            .map(|_| self.sticky_key(task.workflow_id.as_deref(), task.run_id.as_deref()))
             .transpose()?;
         let prefix: Vec<HistoryEvent> = match (&self.sticky_cache, key.as_ref()) {
             (Some(cache), Some(key)) if after > 0 => {
                 let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
                 match cache.lookup(key, Instant::now()) {
-                    Some((history, _)) if history.len() as u64 == after => {
+                    Some(history) if history.len() as u64 == after => {
                         serde_json::from_value(Value::Array(history))?
                     }
                     _ => Vec::new(),
@@ -186,25 +174,21 @@ impl Client {
                     .map(|events| StickySnapshot {
                         key,
                         history: events,
-                        resume: None,
                     })
             })
             .transpose()?;
         Ok((history, snapshot))
     }
 
-    fn sticky_key(&self, task: &WorkflowTask) -> Result<CacheKey> {
+    pub(super) fn sticky_key(
+        &self,
+        workflow_id: Option<&str>,
+        run_id: Option<&str>,
+    ) -> Result<CacheKey> {
+        let named = |id: Option<&str>| id.filter(|id| !id.is_empty()).map(str::to_owned);
         Ok(CacheKey {
-            workflow_id: task
-                .workflow_id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| invalid("workflow ID is missing"))?,
-            run_id: task
-                .run_id
-                .clone()
-                .filter(|id| !id.is_empty())
-                .ok_or_else(|| invalid("run ID is missing"))?,
+            workflow_id: named(workflow_id).ok_or_else(|| invalid("workflow ID is missing"))?,
+            run_id: named(run_id).ok_or_else(|| invalid("run ID is missing"))?,
             build_id: self
                 .worker_build_id
                 .clone()
@@ -244,270 +228,28 @@ impl Client {
         {
             return Err(invalid("poll changed the worker's actual owner or attempt"));
         }
-        let key = self.sticky_key(task)?;
-        let inline: Vec<Value> =
-            serde_json::from_value(serde_json::to_value(&task.history_events)?)?;
-        let mode = wire["sticky_replay_mode"].as_str();
-        if let Some(after) = wire["history_after_sequence"]
-            .as_u64()
-            .filter(|after| *after > 0)
-        {
-            return self
-                .load_sticky_suffix(task, wire, key, inline, mode, after)
-                .await;
-        }
+        let key = self.sticky_key(task.workflow_id.as_deref(), task.run_id.as_deref())?;
         let cache = self
             .sticky_cache
             .as_ref()
             .ok_or_else(|| invalid("cache profile is disabled"))?;
-        let cached = if mode == Some("sticky_hit_expected") {
-            let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-            cache.lookup(&key, Instant::now())
-        } else {
-            None
-        };
-        let last_sequence = wire
-            .get("last_history_sequence")
-            .or_else(|| wire.get("total_history_events"))
-            .and_then(Value::as_u64);
-        if let Some((prefix, resume)) = cached {
-            let overlap = inline.len().min(prefix.len());
-            if complete_history(&inline)
-                && inline[..overlap] == prefix[..overlap]
-                && last_sequence.is_some_and(|last| last >= prefix.len() as u64)
-            {
-                let warmed = if let Some(cursor) = resume
-                    .filter(|cursor| cursor.offset >= inline.len() && inline.len() < prefix.len())
-                {
-                    let tail = match self
-                        .fetch_sticky_pages(task, Vec::new(), Some(cursor.token), cursor.offset)
-                        .await
-                    {
-                        Ok(value) => Some(value),
-                        Err(Error::Codec(_)) => None,
-                        Err(Error::Http { status, body })
-                            if status == reqwest::StatusCode::BAD_REQUEST
-                                && serde_json::from_str::<Value>(&body).ok().is_some_and(
-                                    |value| value["reason"] == "invalid_page_token",
-                                ) =>
-                        {
-                            None
-                        }
-                        Err(error) => return Err(error),
-                    };
-                    tail.and_then(|(tail, resume)| {
-                        let overlap = prefix.len() - cursor.offset;
-                        if tail.get(..overlap) != Some(&prefix[cursor.offset..]) {
-                            return None;
-                        }
-                        let mut history = prefix[..cursor.offset].to_vec();
-                        history.extend(tail);
-                        Some((history, resume))
-                    })
-                } else {
-                    let next = task.next_history_page_token.clone();
-                    let (history, resume) = self
-                        .fetch_sticky_pages(task, inline.clone(), next, 0)
-                        .await?;
-                    (history.get(..prefix.len()) == Some(prefix.as_slice()))
-                        .then_some((history, resume))
-                };
-                if let Some((history, resume)) = warmed.filter(|(history, _)| {
-                    complete_history(history)
-                        && last_sequence.is_some_and(|last| history.len() as u64 >= last)
-                }) {
-                    cache
-                        .lock()
-                        .map_err(|_| Error::WorkflowStatePoisoned)?
-                        .record_replay(true, false);
-                    task.history_events = serde_json::from_value(Value::Array(history.clone()))?;
-                    task.next_history_page_token = None;
-                    return Ok(StickySnapshot {
-                        key,
-                        history,
-                        resume,
-                    });
-                }
-            }
-            cache
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
-                .discard(&key);
-        }
-        cache
+        let view = HistoryView::read(wire)?;
+        let continues = view.continues_a_kept_run();
+        let kept = cache
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?
-            .record_replay(
-                false,
-                matches!(mode, Some("sticky_hit_expected" | "forced_cold_replay")),
-            );
-        let (seed, token) = if !complete_history(&inline)
-            && matches!(mode, Some("sticky_hit_expected" | "forced_cold_replay"))
-        {
-            (Vec::new(), Some("MA==".into()))
-        } else {
-            (inline, task.next_history_page_token.clone())
-        };
-        let (history, resume) = self.fetch_sticky_pages(task, seed, token, 0).await?;
-        if !complete_history(&history)
-            || last_sequence.is_some_and(|last| (history.len() as u64) < last)
-        {
-            return Err(invalid("cold replay lacks complete canonical history"));
-        }
-        task.history_events = serde_json::from_value(Value::Array(history.clone()))?;
-        task.next_history_page_token = None;
-        Ok(StickySnapshot {
-            key,
-            history,
-            resume,
-        })
-    }
-
-    /// Replay a sticky_history_suffix v1 answer (server#1017) or refetch full history.
-    ///
-    /// A suffix is used only on a sticky hit whose cached history ends at exactly
-    /// `after` and whose events run gap-free from `after + 1` to
-    /// `history_last_sequence`. It is never treated as a complete history.
-    async fn load_sticky_suffix(
-        &self,
-        task: &mut WorkflowTask,
-        wire: &Value,
-        key: CacheKey,
-        mut suffix: Vec<Value>,
-        mode: Option<&str>,
-        after: u64,
-    ) -> Result<StickySnapshot> {
-        let cache = self
-            .sticky_cache
-            .as_ref()
-            .ok_or_else(|| invalid("cache profile is disabled"))?;
-        let last = wire["history_last_sequence"].as_u64();
-        let usable = mode == Some("sticky_hit_expected");
-        if usable && suffix_continues(&suffix, after, None) {
-            if let Some(next) = task.next_history_page_token.clone() {
-                let offset =
-                    usize::try_from(after).map_err(|_| invalid("suffix boundary is too large"))?;
-                suffix = self
-                    .fetch_sticky_pages(task, suffix, Some(next), offset)
-                    .await?
-                    .0;
-            }
-        }
-        let cached = if usable {
-            let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-            cache
-                .lookup(&key, Instant::now())
-                .map(|(history, _)| history)
-        } else {
-            None
-        };
-        if let Some(mut history) = cached {
-            if history.last().and_then(|event| event["sequence"].as_u64()) == Some(after)
-                && last.is_some_and(|last| suffix_continues(&suffix, after, Some(last)))
-            {
-                history.extend(suffix);
-                if complete_history(&history) {
-                    cache
-                        .lock()
-                        .map_err(|_| Error::WorkflowStatePoisoned)?
-                        .record_replay(true, false);
-                    task.history_events = serde_json::from_value(Value::Array(history.clone()))?;
-                    task.next_history_page_token = None;
-                    return Ok(StickySnapshot {
-                        key,
-                        history,
-                        resume: None,
-                    });
-                }
-            }
-        }
+            .lookup(&key, Instant::now());
+        let claim = HistoryClaim::workflow_task(task, worker_id);
+        let (history, hit) = self.load_history(&claim, view, kept).await?;
         {
             let mut cache = cache.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-            cache.discard(&key);
-            cache.record_replay(false, true);
+            if !hit {
+                cache.discard(&key);
+            }
+            cache.record_replay(hit, continues && !hit);
         }
-        let (history, resume) = self
-            .fetch_sticky_pages(task, Vec::new(), Some("MA==".into()), 0)
-            .await?;
-        if !complete_history(&history) || last.is_some_and(|last| (history.len() as u64) < last) {
-            return Err(invalid("cold replay lacks complete canonical history"));
-        }
-        task.history_events = serde_json::from_value(Value::Array(history.clone()))?;
-        task.next_history_page_token = None;
-        Ok(StickySnapshot {
-            key,
-            history,
-            resume,
-        })
-    }
-
-    async fn fetch_sticky_pages(
-        &self,
-        task: &mut WorkflowTask,
-        mut history: Vec<Value>,
-        mut token: Option<String>,
-        offset: usize,
-    ) -> Result<(Vec<Value>, Option<ResumeCursor>)> {
-        let mut seen = BTreeSet::new();
-        let mut resume = None;
-        while let Some(current) = token.take() {
-            if current.is_empty() || !seen.insert(current.clone()) {
-                return Err(invalid("history cursor did not advance"));
-            }
-            let body = json!({"lease_owner":task.lease_owner,"workflow_task_attempt":task.workflow_task_attempt,
-                "next_history_page_token":current,"history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
-            let page: Value = self
-                .request_json(
-                    reqwest::Method::POST,
-                    &format!(
-                        "/worker/workflow-tasks/{}/history",
-                        percent_encode_path_segment(&task.task_id)
-                    ),
-                    RequestProtocol::DefaultWorker,
-                    Some(&body),
-                )
-                .await?;
-            if page["task_id"].as_str() != Some(task.task_id.as_str())
-                || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
-            {
-                return Err(invalid("history page changed the current task or attempt"));
-            }
-            let events = page["history_events"]
-                .as_array()
-                .ok_or_else(|| invalid("history page has no event array"))?;
-            if events.len() > WORKFLOW_HISTORY_PAGE_SIZE
-                || events.iter().enumerate().any(|(index, event)| {
-                    !event.is_object()
-                        || event["sequence"].as_u64()
-                            != Some((offset + history.len() + index + 1) as u64)
-                })
-            {
-                return Err(invalid("history page is oversized or not contiguous"));
-            }
-            token = match page.get("next_history_page_token") {
-                Some(Value::Null) => None,
-                Some(Value::String(next)) if !next.is_empty() && !events.is_empty() => {
-                    Some(next.clone())
-                }
-                _ => return Err(invalid("history page has an invalid cursor or no progress")),
-            };
-            resume = Some(ResumeCursor {
-                token: current,
-                offset: offset + history.len(),
-            });
-            history.extend_from_slice(events);
-            if token.is_none()
-                && page["total_history_events"]
-                    .as_u64()
-                    .is_some_and(|total| ((offset + history.len()) as u64) < total)
-            {
-                return Err(invalid("final history page omitted advertised events"));
-            }
-            if let Some(total) = page["total_history_events"].as_u64() {
-                task.total_history_events = Some(total);
-            }
-        }
-        Ok((history, resume))
+        task.take_history(history.clone())?;
+        Ok(StickySnapshot { key, history })
     }
 }
 
@@ -1254,89 +996,6 @@ mod tests {
             build_id: SDK_VERSION.into(),
         }
     }
-    fn remember(worker: &Worker, prefix: Vec<Value>) {
-        assert!(worker
-            .client
-            .sticky_cache
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .remember(
-                key(),
-                &prefix,
-                Some(ResumeCursor {
-                    token: "resume:1000".into(),
-                    offset: 1000
-                }),
-                Instant::now()
-            ));
-    }
-
-    #[tokio::test]
-    async fn warm_reuse_fetches_only_tail_with_the_current_lease() {
-        let authoritative = history(1002);
-        let (url, requests) = server(vec![(200, page(authoritative[1000..].to_vec(), None))]).await;
-        let worker = worker(url, 1_000_000);
-        remember(&worker, authoritative[..1001].to_vec());
-        let wire = wire(authoritative[..500].to_vec(), 1002, "sticky_hit_expected");
-        let mut task = serde_json::from_value(wire.clone()).unwrap();
-        let snapshot = worker
-            .client
-            .load_sticky_history(&mut task, &wire, "worker")
-            .await
-            .unwrap();
-        assert_eq!(snapshot.history, authoritative);
-        assert_eq!(snapshot.resume.unwrap().offset, 1000);
-        assert_eq!(task.history_events.len(), 1002);
-        assert_eq!(worker.sticky_cache_metrics().unwrap().hit, 1);
-        let requests = requests.await.unwrap();
-        assert_eq!(requests.len(), 1);
-        assert_eq!(requests[0].0, "/api/worker/workflow-tasks/task-now/history");
-        assert_eq!(requests[0].2["workflow_task_attempt"], 7);
-        assert_eq!(requests[0].2["lease_owner"], "worker");
-        assert_eq!(requests[0].2["next_history_page_token"], "resume:1000");
-    }
-
-    #[tokio::test]
-    async fn stale_cursor_falls_back_to_full_current_claim_history() {
-        let authoritative = history(1002);
-        let (url, requests) = server(vec![
-            (400, json!({"reason":"invalid_page_token"})),
-            (
-                200,
-                page(authoritative[500..1000].to_vec(), Some("cold:1000")),
-            ),
-            (200, page(authoritative[1000..].to_vec(), None)),
-        ])
-        .await;
-        let worker = worker(url, 1_000_000);
-        remember(&worker, authoritative[..1001].to_vec());
-        let wire = wire(authoritative[..500].to_vec(), 1002, "sticky_hit_expected");
-        let mut task = serde_json::from_value(wire.clone()).unwrap();
-        assert_eq!(
-            worker
-                .client
-                .load_sticky_history(&mut task, &wire, "worker")
-                .await
-                .unwrap()
-                .history,
-            authoritative
-        );
-        let metrics = worker.sticky_cache_metrics().unwrap();
-        assert_eq!(metrics.hit, 0);
-        assert_eq!(metrics.miss, 1);
-        assert_eq!(metrics.forced_cold_replay, 1);
-        let requests = requests.await.unwrap();
-        assert_eq!(
-            requests
-                .iter()
-                .map(|request| request.2["next_history_page_token"].as_str().unwrap())
-                .collect::<Vec<_>>(),
-            vec!["resume:1000", "inline:500", "cold:1000"]
-        );
-    }
-
     #[tokio::test]
     async fn incomplete_inline_hint_forces_canonical_start_cursor() {
         let authoritative = history(7);
@@ -1364,7 +1023,6 @@ mod tests {
         let authoritative = history(1002);
         let (url, requests) = server(vec![(409, json!({"reason":"lease_expired"}))]).await;
         let worker = worker(url, 1_000_000);
-        remember(&worker, authoritative[..1001].to_vec());
         let wire = wire(authoritative[..500].to_vec(), 1002, "sticky_hit_expected");
         let mut task = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
@@ -1411,7 +1069,7 @@ mod tests {
         let mut task = serde_json::from_value(wire.clone()).unwrap();
         assert!(
             matches!(worker.client.load_sticky_history(&mut task, &wire, "worker").await,
-            Err(Error::Codec(message)) if message.contains("omitted advertised events"))
+            Err(Error::Codec(message)) if message.contains("doesn't reach its end"))
         );
         assert_eq!(requests.await.unwrap().len(), 1);
     }
@@ -1423,7 +1081,6 @@ mod tests {
         let snapshot = StickySnapshot {
             key: key(),
             history: history(2),
-            resume: None,
         };
         let entries = encode_typed_envelope(
             &AvroValue::from_serialize(&json!({"status":"waiting"})).unwrap(),
@@ -1459,11 +1116,10 @@ mod tests {
 
     #[tokio::test]
     async fn cooperative_profile_keeps_protocol_120_on_cached_page_reads() {
-        let authoritative = history(1002);
-        let (url, requests) = server(vec![(200, page(authoritative[1000..].to_vec(), None))]).await;
+        let authoritative = history(502);
+        let (url, requests) = server(vec![(200, page(authoritative[500..].to_vec(), None))]).await;
         let worker = worker(url, 1_000_000);
-        remember(&worker, authoritative[..1001].to_vec());
-        let wire = wire(authoritative[..500].to_vec(), 1002, "sticky_hit_expected");
+        let wire = wire(authoritative[..500].to_vec(), 502, "sticky_hit_expected");
         let mut task = serde_json::from_value(wire.clone()).unwrap();
         worker
             .client
@@ -1479,7 +1135,6 @@ mod tests {
         let snapshot = StickySnapshot {
             key: key(),
             history: history(2),
-            resume: None,
         };
         let claim = worker
             .sticky_claim(Some(&snapshot), &[json!({"type":"start_timer"})])
@@ -1531,7 +1186,7 @@ mod tests {
             .unwrap()
             .lock()
             .unwrap()
-            .remember(key(), &history(cached), None, Instant::now()));
+            .remember(key(), &history(cached), Instant::now()));
         worker
     }
     async fn load(worker: &Worker, wire: &Value) -> StickySnapshot {
@@ -1553,7 +1208,6 @@ mod tests {
         )
         .await;
         assert_eq!(snapshot.history, history(6));
-        assert!(snapshot.resume.is_none());
         assert_eq!(worker.sticky_cache_metrics().unwrap().hit, 1);
         assert!(requests.await.unwrap().is_empty());
     }
@@ -1599,7 +1253,7 @@ mod tests {
                     .unwrap()
                     .lock()
                     .unwrap()
-                    .remember(key(), &history(cached), None, Instant::now()));
+                    .remember(key(), &history(cached), Instant::now()));
             }
             let snapshot = load(
                 &worker,
@@ -1639,7 +1293,6 @@ mod tests {
         let snapshot = StickySnapshot {
             key: key(),
             history: history(5),
-            resume: None,
         };
         let claim = worker
             .sticky_claim(Some(&snapshot), &[json!({"type":"start_timer"})])

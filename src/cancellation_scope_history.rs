@@ -2074,7 +2074,6 @@ impl Client {
             "{path}/cancellation-scopes/{}",
             if delivering { "deliver" } else { "prepare" }
         );
-        let history_path = format!("{path}/history");
         let work = async {
             if !managed {
                 budget.remaining()?;
@@ -2125,53 +2124,12 @@ impl Client {
                 }
                 return Ok(Some((proved, Some(history))));
             }
-            let mut token = Some(first.to_owned());
-            let mut seen = BTreeSet::new();
-            let mut history = Vec::new();
-            while let Some(current) = token.take() {
-                if !managed {
-                    budget.remaining()?;
-                }
-                if seen.len() >= 128 || !seen.insert(current.clone()) {
-                    return Err(invalid(
-                        "scope history repeated or exceeded its opaque cursors",
-                    ));
-                }
-                let page_body = json!({"lease_owner":owner,
-                    "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
-                    "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
-                let page: Value = self
-                    .workflow_task_or_direct_post(&history_path, "1.20", &page_body, false)
-                    .await?;
-                if page["task_id"].as_str() != Some(task.task_id.as_str())
-                    || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
-                {
-                    return Err(invalid("scope history page changes its original claim"));
-                }
-                let batch = page["history_events"]
-                    .as_array()
-                    .ok_or_else(|| invalid("scope history page lacks canonical events"))?;
-                if batch.len() > WORKFLOW_HISTORY_PAGE_SIZE
-                    || batch.iter().any(|event| !event.is_object())
-                {
-                    return Err(invalid(
-                        "scope history page exceeds its bounded complete shape",
-                    ));
-                }
-                token = match page.get("next_history_page_token") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(next)) if !next.trim().is_empty() && !batch.is_empty() => {
-                        Some(next.clone())
-                    }
-                    _ => return Err(invalid("scope history page omits its terminal cursor")),
-                };
-                for event in batch {
-                    history.push(
-                        serde_json::from_value(event.clone())
-                            .map_err(|_| invalid("scope history event is malformed"))?,
-                    );
-                }
-            }
+            let claim = history_loader::HistoryClaim::workflow_task(task, owner);
+            let history = self
+                .read_history_pages(&claim, Vec::new(), Some(first.to_owned()), None, None)
+                .await?;
+            let history = serde_json::from_value(Value::Array(history))
+                .map_err(|_| invalid("scope history event is malformed"))?;
             let proved = CancellationScopeDeliveryReceipt::from_history(
                 &receipt, history, &expected, delivering,
             )?;

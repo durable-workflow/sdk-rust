@@ -879,6 +879,24 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         task["history_last_sequence"] = json!(last);
         task[AUTHORITATIVE_HISTORY] = full;
     }
+    if let Some(page) = fixture["worker_task"]["first_page_events"].as_u64() {
+        // The first page comes with the task. The worker reads the whole run, which may have gone on.
+        let page = usize::try_from(page).map_err(|error| error.to_string())?;
+        let full = task["history_events"].clone();
+        task["history_events"] = json!(full
+            .as_array()
+            .into_iter()
+            .flatten()
+            .take(page)
+            .collect::<Vec<_>>());
+        task["next_history_page_token"] = json!("next");
+        task[AUTHORITATIVE_HISTORY] = json!(full
+            .as_array()
+            .into_iter()
+            .flatten()
+            .skip(page)
+            .collect::<Vec<_>>());
+    }
     let completion_storage_refusals = fixture["worker_task"]["completion_storage_refusals"]
         .as_u64()
         .unwrap_or(0);

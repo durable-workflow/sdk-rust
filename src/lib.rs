@@ -26,6 +26,7 @@ mod external_signal;
 mod failure_causes;
 mod failure_reporting;
 pub mod guide;
+mod history_loader;
 pub mod interceptors;
 mod lease_credential;
 mod leaving_a_scope;
@@ -6389,64 +6390,37 @@ impl Client {
         worker_id: &str,
         task: &mut WorkflowTask,
     ) -> Result<()> {
-        let mut next_token = task.next_history_page_token.clone();
-        let mut seen = BTreeSet::new();
-
-        while let Some(token) = next_token.take().filter(|token| !token.is_empty()) {
-            if seen.len() >= 128 || !seen.insert(token.clone()) {
-                return Err(Error::Codec(
-                    "workflow history pagination exceeded its page bound or repeated a token"
-                        .into(),
-                ));
-            }
-            let lease_owner = task
-                .lease_owner
-                .clone()
-                .unwrap_or_else(|| worker_id.to_string());
-            let page = self
-                .workflow_task_history_page(
-                    &task.task_id,
-                    &lease_owner,
-                    task.workflow_task_attempt,
-                    &token,
-                )
-                .await?;
-
-            task.append_history_page(page);
-
-            if task.next_history_page_token.as_deref() == Some(token.as_str()) {
-                return Err(Error::Codec(
-                    "workflow history pagination returned the same page token".to_string(),
-                ));
-            }
-
-            next_token = task.next_history_page_token.clone();
-        }
-
-        Ok(())
+        let owner = task.lease_owner.as_deref().unwrap_or(worker_id);
+        let claim = history_loader::HistoryClaim::workflow_task(task, owner);
+        self.append_history_pages(&claim, task, task.total_history_events)
+            .await
     }
 
-    async fn workflow_task_history_page(
+    /// Add the pages that `task` names, under its lease, up to `last`. After a checkpoint the run
+    /// has more events than the task said, so a fresh view has no `last`.
+    async fn append_history_pages(
         &self,
-        task_id: &str,
-        lease_owner: &str,
-        workflow_task_attempt: u64,
-        next_history_page_token: &str,
-    ) -> Result<WorkflowTaskHistoryPage> {
-        let body = json!({
-            "lease_owner": lease_owner,
-            "workflow_task_attempt": workflow_task_attempt,
-            "next_history_page_token": next_history_page_token
-        });
-        let path = format!("/worker/workflow-tasks/{task_id}/history");
-
-        self.request_json(
-            reqwest::Method::POST,
-            &path,
-            RequestProtocol::DefaultWorker,
-            Some(&body),
-        )
-        .await
+        claim: &history_loader::HistoryClaim,
+        task: &mut WorkflowTask,
+        last: Option<u64>,
+    ) -> Result<()> {
+        let token = task.next_history_page_token.take();
+        if token.is_none() && last.is_none_or(|last| last <= task.history_events.len() as u64) {
+            return Ok(());
+        }
+        let first = std::mem::take(&mut task.history_events)
+            .iter()
+            .map(serde_json::to_value)
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let history = self
+            .read_history_pages(claim, first, token, last, None)
+            .await?;
+        if !sticky_workflow_cache::contiguous(&history)
+            || last.is_some_and(|last| last != history.len() as u64)
+        {
+            return Err(history_loader::incomplete());
+        }
+        task.take_history(history)
     }
 
     pub async fn complete_workflow_task(
@@ -9909,8 +9883,6 @@ pub struct QueryTask {
     #[serde(default)]
     pub history_events: Vec<HistoryEvent>,
     #[serde(default)]
-    pub history_export: Option<Value>,
-    #[serde(default)]
     pub run_status: Option<String>,
 }
 
@@ -9960,27 +9932,13 @@ pub struct WorkflowTask {
 }
 
 impl WorkflowTask {
-    fn append_history_page(&mut self, page: WorkflowTaskHistoryPage) {
-        self.history_events.extend(page.history_events);
-
-        if page.total_history_events.is_some() {
-            self.total_history_events = page.total_history_events;
-        }
-
-        self.next_history_page_token = page
-            .next_history_page_token
-            .filter(|token| !token.is_empty());
+    /// Take a whole history, in place of the first page.
+    fn take_history(&mut self, history: Vec<Value>) -> Result<()> {
+        self.total_history_events = Some(history.len() as u64);
+        self.history_events = serde_json::from_value(Value::Array(history))?;
+        self.next_history_page_token = None;
+        Ok(())
     }
-}
-
-#[derive(Clone, Debug, Deserialize)]
-struct WorkflowTaskHistoryPage {
-    #[serde(default)]
-    history_events: Vec<HistoryEvent>,
-    #[serde(default)]
-    total_history_events: Option<u64>,
-    #[serde(default)]
-    next_history_page_token: Option<String>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
@@ -13083,15 +13041,26 @@ impl Worker {
         } else {
             None
         };
-        let loading = self.client.resolve_runtime_payloads(
-            &mut wire,
-            "/worker/query-tasks/poll",
-            RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
-        );
-        match query_authority::Authority::protect(authority.as_ref(), self, loading).await {
-            Err(_) => return Ok(ManagedPollOutcome::Handled),
-            Ok(result) => result?,
-        }
+        let loading = async {
+            let history = if authority.is_some() {
+                self.client.load_observed_history(&mut wire["task"]).await
+            } else {
+                Ok(())
+            };
+            self.client
+                .resolve_runtime_payloads(
+                    &mut wire,
+                    "/worker/query-tasks/poll",
+                    RequestProtocol::Worker(WORKER_PROTOCOL_VERSION),
+                )
+                .await
+                .map(|()| history)
+        };
+        let history =
+            match query_authority::Authority::protect(authority.as_ref(), self, loading).await {
+                Err(_) => return Ok(ManagedPollOutcome::Handled),
+                Ok(result) => result?,
+            };
         // The Server attests the entry instant on query tasks.
         let replay_entry = replay_clock::entry(&wire["task"]);
         let protected_offer = self.check_protected_query_offer(&wire["task"]);
@@ -13121,11 +13090,13 @@ impl Worker {
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?
                 .clone();
-            let observed = workflow_turn_replay::observed_replay(
-                registration.as_ref(),
-                &wire["task"],
-                &task.history_events,
-            );
+            let observed = history.and_then(|()| {
+                workflow_turn_replay::observed_replay(
+                    registration.as_ref(),
+                    &wire["task"],
+                    &task.history_events,
+                )
+            });
             drop(wire);
             if let (
                 Some(registration),
@@ -13682,32 +13653,19 @@ impl Worker {
                 "QueryWorkflowStateUnavailable",
             )
         })?;
-        hydrate_query_history_from_export(&mut task).map_err(|error| {
-            QueryTaskExecutionFailure::new(
-                "query_workflow_state_unavailable",
-                format!("cannot restore query history snapshot: {error}"),
-                "QueryWorkflowStateUnavailable",
-            )
-        })?;
-        enrich_query_history_from_export(&mut task).map_err(|error| {
-            QueryTaskExecutionFailure::new(
-                "query_workflow_state_unavailable",
-                format!("cannot restore compact query history payloads: {error}"),
-                "QueryWorkflowStateUnavailable",
-            )
-        })?;
         unfit_signals::leave_out_withdrawn(&mut task.history_events);
         if let Some(replay) = self.tracked_replay.as_ref() {
             task.history_events
                 .retain(|event| !replay.defers_observation(event));
         }
-        let signal_events = query_signal_events(&task).map_err(|error| {
-            QueryTaskExecutionFailure::new(
-                "query_workflow_state_unavailable",
-                format!("cannot decode committed workflow signals: {error}"),
-                "QueryWorkflowStateUnavailable",
-            )
-        })?;
+        let signal_events = history_signal_events(&task.history_events, &task.payload_codec)
+            .map_err(|error| {
+                QueryTaskExecutionFailure::new(
+                    "query_workflow_state_unavailable",
+                    format!("cannot decode committed workflow signals: {error}"),
+                    "QueryWorkflowStateUnavailable",
+                )
+            })?;
         let history_events = Arc::new(std::mem::take(&mut task.history_events));
         let mut context = QueryContext {
             workflow_id: task.workflow_id,
@@ -22748,40 +22706,6 @@ fn validate_query_task_payloads(task: &QueryTask) -> Result<()> {
     for event in &task.history_events {
         validate_history_event_payloads(event, &task.payload_codec)?;
     }
-
-    let Some(export) = task.history_export.as_ref() else {
-        return Ok(());
-    };
-    let export_codec = match export.get("payloads") {
-        Some(payloads) => declared_payload_codec(payloads, "codec")?,
-        None => None,
-    }
-    .unwrap_or(&task.payload_codec);
-    validate_payload_codec(export_codec)?;
-
-    if let Some(events) = export.get("history_events").and_then(Value::as_array) {
-        for event in events {
-            let event_type = event
-                .get("event_type")
-                .or_else(|| event.get("type"))
-                .and_then(Value::as_str)
-                .unwrap_or_default();
-            if let Some(payload) = event.get("payload") {
-                validate_history_payloads(event_type, payload, export_codec)?;
-            }
-        }
-    }
-    for activity in export
-        .get("activities")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-    {
-        let codec = declared_payload_codec(activity, "payload_codec")?.unwrap_or(export_codec);
-        validate_payload_codec(codec)?;
-        validate_optional_inbound_payload(activity.get("arguments"), codec)?;
-        validate_optional_inbound_payload(activity.get("result"), codec)?;
-    }
     Ok(())
 }
 
@@ -24775,191 +24699,10 @@ fn decode_update_event_arguments(
     Ok(arguments)
 }
 
-fn hydrate_query_history_from_export(task: &mut QueryTask) -> Result<()> {
-    let Some(export_events) = task
-        .history_export
-        .as_ref()
-        .and_then(|export| export.get("history_events"))
-        .and_then(Value::as_array)
-    else {
-        return Ok(());
-    };
-
-    if export_events.len() > task.history_events.len() {
-        task.history_events = serde_json::from_value(Value::Array(export_events.clone()))?;
-    }
-
-    Ok(())
-}
-
-fn enrich_query_history_from_export(task: &mut QueryTask) -> Result<()> {
-    let Some(export) = task.history_export.as_ref() else {
-        return Ok(());
-    };
-    let signals = export
-        .get("signals")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let activities = export
-        .get("activities")
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let export_codec = export
-        .get("payloads")
-        .and_then(|payloads| payloads.get("codec"))
-        .and_then(Value::as_str)
-        .unwrap_or(&task.payload_codec)
-        .to_string();
-    let mut signal_name_offsets: HashMap<String, usize> = HashMap::new();
-
-    for event in &mut task.history_events {
-        if event.event_type == "ActivityCompleted" {
-            let sequence = event
-                .payload
-                .get("sequence")
-                .or_else(|| event.payload.get("workflow_sequence"))
-                .and_then(value_as_u64);
-            let Some(activity) = sequence.and_then(|sequence| {
-                activities.iter().find(|activity| {
-                    activity.get("sequence").and_then(value_as_u64) == Some(sequence)
-                })
-            }) else {
-                continue;
-            };
-            let Some(payload) = event.payload.as_object_mut() else {
-                continue;
-            };
-            if missing_payload(payload.get("result")) {
-                if let Some(result) = activity
-                    .get("result")
-                    .filter(|value| !missing_payload(Some(value)))
-                {
-                    payload.insert("result".to_string(), result.clone());
-                }
-            }
-            for field in ["payload_codec", "activity_type"] {
-                if payload
-                    .get(field)
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .is_empty()
-                {
-                    if let Some(value) = activity.get(field) {
-                        payload.insert(field.to_string(), value.clone());
-                    }
-                }
-            }
-            continue;
-        }
-
-        if event.event_type != "SignalReceived" && event.event_type != "SignalApplied" {
-            continue;
-        }
-        let signal_id = event.payload.get("signal_id").and_then(Value::as_str);
-        let command_id = event
-            .payload
-            .get("workflow_command_id")
-            .or_else(|| event.raw.get("workflow_command_id"))
-            .and_then(Value::as_str);
-        let signal_name = event
-            .payload
-            .get("signal_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .to_string();
-        let matched = signals
-            .iter()
-            .find(|signal| {
-                signal_id.is_some() && signal.get("id").and_then(Value::as_str) == signal_id
-            })
-            .or_else(|| {
-                signals.iter().find(|signal| {
-                    command_id.is_some()
-                        && signal.get("command_id").and_then(Value::as_str) == command_id
-                })
-            })
-            .or_else(|| {
-                let offset = signal_name_offsets.entry(signal_name.clone()).or_default();
-                let signal = signals
-                    .iter()
-                    .filter(|signal| {
-                        signal.get("name").and_then(Value::as_str) == Some(signal_name.as_str())
-                    })
-                    .nth(*offset);
-                if signal.is_some() {
-                    *offset += 1;
-                }
-                signal
-            });
-        let Some(signal) = matched else {
-            continue;
-        };
-        let signal_codec = signal
-            .get("payload_codec")
-            .and_then(Value::as_str)
-            .unwrap_or(&export_codec);
-        let Some(payload) = event.payload.as_object_mut() else {
-            continue;
-        };
-        if missing_payload(payload.get("arguments")) {
-            if let Some(arguments) = signal
-                .get("arguments")
-                .filter(|value| !missing_payload(Some(value)))
-            {
-                let envelope = match arguments {
-                    Value::String(blob) => json!({"codec": signal_codec, "blob": blob}),
-                    other => other.clone(),
-                };
-                payload.insert("arguments".to_string(), envelope);
-            }
-        }
-        if payload
-            .get("payload_codec")
-            .and_then(Value::as_str)
-            .unwrap_or_default()
-            .is_empty()
-        {
-            payload.insert("payload_codec".to_string(), json!(signal_codec));
-        }
-    }
-
-    Ok(())
-}
-
-fn missing_payload(value: Option<&Value>) -> bool {
-    match value {
-        None | Some(Value::Null) => true,
-        Some(Value::String(value)) => value.is_empty(),
-        Some(_) => false,
-    }
-}
-
-fn query_signal_events(task: &QueryTask) -> Result<Vec<QuerySignal>> {
-    history_signal_events(
-        &task.history_events,
-        task.history_export.as_ref(),
-        &task.payload_codec,
-    )
-}
-
 fn history_signal_events(
     history_events: &[HistoryEvent],
-    history_export: Option<&Value>,
     payload_codec: &str,
 ) -> Result<Vec<QuerySignal>> {
-    let export_signals = history_export
-        .and_then(|export| export.get("signals"))
-        .and_then(Value::as_array)
-        .cloned()
-        .unwrap_or_default();
-    let export_codec = history_export
-        .and_then(|export| export.get("payloads"))
-        .and_then(|payloads| payloads.get("codec"))
-        .and_then(Value::as_str)
-        .unwrap_or(payload_codec);
-    let mut name_offsets: HashMap<String, usize> = HashMap::new();
     let mut signals: Vec<QuerySignal> = Vec::new();
     let mut signal_indices = HashMap::new();
     let mut command_indices = HashMap::new();
@@ -24983,41 +24726,12 @@ fn history_signal_events(
             .get("workflow_command_id")
             .or_else(|| event.raw.get("workflow_command_id"))
             .and_then(Value::as_str);
-        let matched_export = export_signals
-            .iter()
-            .find(|candidate| {
-                signal_id.is_some() && candidate.get("id").and_then(Value::as_str) == signal_id
-            })
-            .or_else(|| {
-                export_signals.iter().find(|candidate| {
-                    command_id.is_some()
-                        && candidate.get("command_id").and_then(Value::as_str) == command_id
-                })
-            })
-            .or_else(|| {
-                let offset = name_offsets.entry(name.to_string()).or_default();
-                let candidate = export_signals
-                    .iter()
-                    .filter(|candidate| candidate.get("name").and_then(Value::as_str) == Some(name))
-                    .nth(*offset);
-                if candidate.is_some() {
-                    *offset += 1;
-                }
-                candidate
-            });
         let codec = event
             .payload
             .get("payload_codec")
             .and_then(Value::as_str)
-            .or_else(|| {
-                matched_export
-                    .and_then(|signal| signal.get("payload_codec"))
-                    .and_then(Value::as_str)
-            })
-            .unwrap_or(export_codec);
-        let raw_arguments = signal_history_payload(&event.payload)
-            .filter(|value| !value.is_null())
-            .or_else(|| matched_export.and_then(|signal| signal.get("arguments")));
+            .unwrap_or(payload_codec);
+        let raw_arguments = signal_history_payload(&event.payload).filter(|value| !value.is_null());
         let decoded = decode_query_signal_arguments(raw_arguments, codec);
         let unreadable = decoded
             .is_err()
@@ -25026,23 +24740,8 @@ fn history_signal_events(
         let workflow_sequence = event
             .payload
             .get("workflow_sequence")
-            .and_then(value_as_u64)
-            .or_else(|| {
-                matched_export
-                    .and_then(|signal| signal.get("workflow_sequence"))
-                    .and_then(value_as_u64)
-            });
-
-        let id = signal_id.or_else(|| {
-            matched_export
-                .and_then(|signal| signal.get("id"))
-                .and_then(Value::as_str)
-        });
-        let command_id = command_id.or_else(|| {
-            matched_export
-                .and_then(|signal| signal.get("command_id"))
-                .and_then(Value::as_str)
-        });
+            .and_then(value_as_u64);
+        let id = signal_id;
         let duplicate = id
             .and_then(|id| signal_indices.get(id))
             .or_else(|| command_id.and_then(|id| command_indices.get(id)))
@@ -25079,33 +24778,6 @@ fn history_signal_events(
         if let Some(id) = command_id {
             command_indices.insert(id.to_string(), index);
         }
-    }
-
-    if signals.is_empty() {
-        for signal in export_signals {
-            if signal.get("status").and_then(Value::as_str) == Some("rejected") {
-                continue;
-            }
-            let Some(name) = signal.get("name").and_then(Value::as_str) else {
-                continue;
-            };
-            let codec = signal
-                .get("payload_codec")
-                .and_then(Value::as_str)
-                .unwrap_or(export_codec);
-            let decoded = decode_query_signal_arguments(signal.get("arguments"), codec);
-            let unreadable = decoded.is_err().then_some(0);
-            let (arguments, avro_arguments) = decoded.unwrap_or_default();
-            signals.push(QuerySignal {
-                id: signal.get("id").and_then(Value::as_str).map(str::to_string),
-                name: name.to_string(),
-                arguments,
-                avro_arguments,
-                workflow_sequence: signal.get("workflow_sequence").and_then(value_as_u64),
-                unreadable,
-            });
-        }
-        signals.sort_by_key(|signal| signal.workflow_sequence.unwrap_or(u64::MAX));
     }
 
     Ok(signals)
@@ -25179,6 +24851,7 @@ mod tests {
     mod external_signal;
     mod finish_activities;
     mod formal_compensation;
+    mod history_pages;
     mod history_transaction_limit;
     mod interceptors;
     mod late_scope_delivery;
@@ -28732,7 +28405,6 @@ mod tests {
                     }),
                 ),
             ],
-            history_export: None,
             run_status: Some("completed".to_string()),
         };
 
@@ -28828,7 +28500,6 @@ mod tests {
             workflow_arguments: task.arguments.clone(),
             query_arguments: Some(update_envelope),
             history_events: task.history_events.clone(),
-            history_export: None,
             run_status: Some("running".into()),
         };
         assert_eq!(
@@ -28877,8 +28548,7 @@ mod tests {
             }),
         );
         let history = vec![received.clone(), applied.clone(), distinct];
-        let signals =
-            history_signal_events(&history, None, DEFAULT_CODEC).expect("signal snapshot");
+        let signals = history_signal_events(&history, DEFAULT_CODEC).expect("signal snapshot");
         assert_eq!(signals.len(), 2);
         assert_eq!(signals[0].id.as_deref(), Some("signal-first"));
         assert_eq!(signals[1].id.as_deref(), Some("signal-second"));
@@ -28890,14 +28560,14 @@ mod tests {
             .as_object_mut()
             .expect("payload")
             .remove("signal_id");
-        let signals = history_signal_events(&[command_only, applied.clone()], None, DEFAULT_CODEC)
+        let signals = history_signal_events(&[command_only, applied.clone()], DEFAULT_CODEC)
             .expect("command identity");
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].id.as_deref(), Some("signal-first"));
         let mut conflicting = received.clone();
         conflicting.payload["arguments"] =
             encode_value_envelope(&json!([8]), DEFAULT_CODEC).expect("different input");
-        assert!(history_signal_events(&[received, conflicting], None, DEFAULT_CODEC).is_err());
+        assert!(history_signal_events(&[received, conflicting], DEFAULT_CODEC).is_err());
     }
 
     #[tokio::test]
@@ -29010,7 +28680,6 @@ mod tests {
             ),
             query_arguments: Some(envelope.clone()),
             history_events: Vec::new(),
-            history_export: None,
             run_status: Some("running".to_string()),
         };
         assert_eq!(
@@ -29223,7 +28892,6 @@ mod tests {
                     "arguments": signal_arguments,
                 }),
             )],
-            history_export: None,
             run_status: Some("completed".to_string()),
         };
 
@@ -29626,50 +29294,25 @@ mod tests {
         );
         assert_eq!(commands[1]["type"], "complete_workflow");
 
-        let query: QueryTask = serde_json::from_value(json!({
-            "query_task_id": "query-invalid-codec",
-            "workflow_type": "codec.workflow",
-            "query_name": "known",
-            "payload_codec": DEFAULT_CODEC,
-            "workflow_arguments": null,
-            "query_arguments": null,
-            "history_export": {
-                "payloads": {"codec": DEFAULT_CODEC},
-                "signals": [{
-                    "name": "empty",
-                    "payload_codec": "json",
-                    "arguments": null
-                }]
-            }
-        }))
-        .expect("query task");
-        worker
-            .execute_query_task(query)
-            .await
-            .expect("the query doesn't read the signal");
-
-        let exported_history: QueryTask = serde_json::from_value(json!({
+        let history: QueryTask = serde_json::from_value(json!({
             "query_task_id": "query-invalid-history-codec",
             "workflow_type": "codec.workflow",
             "query_name": "known",
             "payload_codec": DEFAULT_CODEC,
-            "history_export": {
-                "payloads": {"codec": DEFAULT_CODEC},
-                "history_events": [{
-                    "type": "ActivityCompleted",
-                    "payload": {"payload_codec": "unknown", "result": null}
-                }]
-            }
+            "history_events": [{
+                "event_type": "ActivityCompleted",
+                "payload": {"payload_codec": "unknown", "result": null}
+            }]
         }))
         .expect("query task");
         let failure = worker
-            .execute_query_task(exported_history)
+            .execute_query_task(history)
             .await
-            .expect_err("exported history codec must be checked before query invocation");
+            .expect_err("the history's codec is checked before the query");
         assert_eq!(failure.reason, "query_payload_decode_failed");
         assert!(failure.message.contains("unsupported_payload_codec"));
-        // The workflow, after the answer to the update, and the query.
-        assert_eq!(handler_calls.load(Ordering::SeqCst), 2);
+        // The workflow, after the answer to the update.
+        assert_eq!(handler_calls.load(Ordering::SeqCst), 1);
 
         let mut unknown_workflow = workflow_task("missing", Vec::new(), DEFAULT_CODEC);
         unknown_workflow.arguments = None;
@@ -33350,71 +32993,6 @@ mod tests {
         );
     }
 
-    #[test]
-    fn workflow_task_appends_paginated_history_events() {
-        let mut task = WorkflowTask {
-            task_id: "wft-rust-pages-1".to_string(),
-            observability_context: None,
-            dispatch_observability_context: None,
-            observability_links: None,
-            workflow_command_id: None,
-            workflow_id: Some("wf-rust-pages".to_string()),
-            run_id: Some("run-rust-pages".to_string()),
-            workflow_type: "rust.hello_workflow".to_string(),
-            cancel_requested: false,
-            payload_codec: DEFAULT_CODEC.to_string(),
-            arguments: Some(encode_value_envelope(&json!([]), DEFAULT_CODEC).expect("input")),
-            history_events: vec![HistoryEvent {
-                event_type: "WorkflowStarted".to_string(),
-                payload: json!({}),
-                raw: HashMap::new(),
-            }],
-            total_history_events: Some(3),
-            history_size_bytes: None,
-            continue_as_new_recommended: None,
-            history_budget_pressure: None,
-            next_history_page_token: Some("MQ==".to_string()),
-            workflow_task_attempt: 1,
-            lease_owner: Some("rust-worker".to_string()),
-        };
-
-        task.append_history_page(WorkflowTaskHistoryPage {
-            history_events: vec![
-                HistoryEvent {
-                    event_type: "SignalReceived".to_string(),
-                    payload: json!({
-                        "signal_id": "sig-rust-1",
-                        "signal_name": "start",
-                        "arguments": encode_value_envelope(&json!(["Rust"]), DEFAULT_CODEC)
-                            .expect("signal arguments")
-                    }),
-                    raw: HashMap::new(),
-                },
-                HistoryEvent {
-                    event_type: "MarkerRecorded".to_string(),
-                    payload: json!({"sequence": 3}),
-                    raw: HashMap::new(),
-                },
-            ],
-            total_history_events: Some(3),
-            next_history_page_token: None,
-        });
-
-        assert_eq!(task.history_events.len(), 3);
-        assert_eq!(task.total_history_events, Some(3));
-        assert_eq!(task.next_history_page_token, None);
-
-        let signal = task
-            .history_events
-            .iter()
-            .find(|event| event.event_type == "SignalReceived")
-            .expect("signal event");
-        assert_eq!(
-            decode_signal_event_arguments(signal, DEFAULT_CODEC).expect("signal arguments"),
-            vec![AvroValue::String("Rust".to_string())]
-        );
-    }
-
     #[tokio::test]
     async fn query_handler_reads_ordered_cross_codec_signals_without_commands() {
         let client = Client::new("http://127.0.0.1:8080").expect("client");
@@ -33490,7 +33068,6 @@ mod tests {
                     raw: HashMap::new(),
                 },
             ],
-            history_export: None,
             run_status: Some("completed".to_string()),
         };
 
@@ -33589,9 +33166,6 @@ mod tests {
             "payload_codec": DEFAULT_CODEC,
             "workflow_arguments": empty_arguments.clone(),
             "query_arguments": empty_arguments,
-            "history_events": [],
-            "history_export": {
-                "payloads": {"codec": DEFAULT_CODEC},
                 "history_events": [
                     {
                         "type": "ActivityCompleted",
@@ -33599,7 +33173,7 @@ mod tests {
                             "sequence": 1,
                             "activity_type": "load-counter",
                             "payload_codec": DEFAULT_CODEC,
-                            "result": null
+                            "result": loaded_result
                         }
                     },
                     {
@@ -33614,7 +33188,8 @@ mod tests {
                         "payload": {
                             "signal_id": "signal-3",
                             "signal_name": "increment",
-                            "workflow_sequence": 2
+                            "payload_codec": DEFAULT_CODEC,
+                            "arguments": signal_three
                         }
                     },
                     {
@@ -33637,7 +33212,8 @@ mod tests {
                         "payload": {
                             "signal_id": "signal-5",
                             "signal_name": "increment",
-                            "workflow_sequence": 4
+                            "payload_codec": DEFAULT_CODEC,
+                            "arguments": signal_five
                         }
                     },
                     {
@@ -33649,29 +33225,6 @@ mod tests {
                         }
                     }
                 ],
-                "activities": [{
-                    "sequence": 1,
-                    "activity_type": "load-counter",
-                    "payload_codec": DEFAULT_CODEC,
-                    "result": loaded_result
-                }],
-                "signals": [
-                    {
-                        "id": "signal-3",
-                        "name": "increment",
-                        "workflow_sequence": 2,
-                        "payload_codec": DEFAULT_CODEC,
-                        "arguments": signal_three
-                    },
-                    {
-                        "id": "signal-5",
-                        "name": "increment",
-                        "workflow_sequence": 4,
-                        "payload_codec": DEFAULT_CODEC,
-                        "arguments": signal_five
-                    }
-                ]
-            },
             "run_status": "completed"
         }))
         .expect("cold replay query task");
@@ -33710,46 +33263,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_task_restores_compact_history_from_export() {
-        let client = Client::new("http://127.0.0.1:8080").expect("client");
-        let mut worker = Worker::new(client, "rust-workers");
-        worker.register_workflow("counter", |_ctx, _input| async move { Ok(Value::Null) });
-        worker.register_query("counter", "current", |ctx, _args| async move {
-            Ok(json!(ctx.signals("increment")[0][0]))
-        });
-        let empty_arguments = fixture_envelope(json!([]));
-        let exported_signal = fixture_blob(json!([9]));
-        let task: QueryTask = serde_json::from_value(json!({
-            "query_task_id": "query-export",
-            "workflow_type": "counter",
-            "query_name": "current",
-            "payload_codec": DEFAULT_CODEC,
-            "workflow_arguments": empty_arguments.clone(),
-            "query_arguments": empty_arguments,
-            "history_events": [],
-            "history_export": {
-                "payloads": {"codec": DEFAULT_CODEC},
-                "history_events": [{
-                    "type": "SignalReceived",
-                    "payload": {"signal_id": "signal-export", "signal_name": "increment"}
-                }],
-                "signals": [{
-                    "id": "signal-export",
-                    "name": "increment",
-                    "status": "applied",
-                    "workflow_sequence": 1,
-                    "payload_codec": DEFAULT_CODEC,
-                    "arguments": exported_signal
-                }]
-            }
-        }))
-        .expect("query task");
-
-        let result = worker.execute_query_task(task).await.expect("query result");
-        assert_eq!(result.into_json().expect("query projection"), json!(9));
-    }
-
-    #[tokio::test]
     async fn query_task_failures_have_stable_reasons() {
         let client = Client::new("http://127.0.0.1:8080").expect("client");
         let mut worker = Worker::new(client, "rust-workers");
@@ -33775,7 +33288,6 @@ mod tests {
             workflow_arguments: Some(fixture_envelope(json!([]))),
             query_arguments: Some(fixture_envelope(json!([]))),
             history_events: Vec::new(),
-            history_export: None,
             run_status: Some("running".to_string()),
         };
 
