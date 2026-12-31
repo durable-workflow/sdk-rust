@@ -127,6 +127,7 @@ impl fmt::Debug for Error {
             TaskPanicked(a);
             ContinueAsNew(a);
             UndeclaredSignal { workflow_type, signal_name };
+            UnencodableValue(a);
             UnfitSignal(a);
         }
     }

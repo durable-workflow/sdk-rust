@@ -101,10 +101,10 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
     if path.ends_with("/worker/activity-tasks/poll") {
         return Some((
             "200 OK",
-            if (path.starts_with("/task/") || path.starts_with("/heartbeat-renew/") || path.starts_with("/expire/")) && number == 1 {
+            if (path.starts_with("/task/") || path.starts_with("/too-large/") || path.starts_with("/heartbeat-renew/") || path.starts_with("/expire/")) && number == 1 {
                 json!({"task":{"task_id":"session-task","activity_attempt_id":"session-attempt",
                 "activity_type":"render","payload_codec":"avro","attempt_number":1,
-                    "lease_owner":"session-worker","worker_session":if path.starts_with("/task/") {affinity()} else if path.starts_with("/expire/") {expiring_affinity()} else {near_expiry_affinity()}}})
+                    "lease_owner":"session-worker","worker_session":if path.starts_with("/task/") || path.starts_with("/too-large/") {affinity()} else if path.starts_with("/expire/") {expiring_affinity()} else {near_expiry_affinity()}}})
             } else {
                 json!({"task":null})
             }
@@ -112,6 +112,12 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
         ));
     }
     if path.ends_with("/worker/activity-tasks/session-task/heartbeat") {
+        if path.starts_with("/too-large/") && request["details"] == "large" {
+            return Some((
+                "413 Payload Too Large",
+                json!({"reason":"payload_too_large","limit":1}).to_string(),
+            ));
+        }
         return Some(("200 OK", json!({"task_id":"session-task","activity_attempt_id":"session-attempt",
             "lease_owner":"session-worker","heartbeat_recorded":true,"can_continue":true,"cancel_requested":false,
             "worker_session":affinity()}).to_string()));
@@ -365,6 +371,42 @@ async fn worker_session_activity_heartbeat_updates_local_session_lease() {
         server.request_count("/heartbeat-renew/api/worker/activity-tasks/session-task/complete"),
         1
     );
+}
+
+/// No other attempt would do better, and the claim and the session still hold.
+#[tokio::test]
+async fn a_heartbeat_that_is_not_recorded_fails_the_activity_for_good_unless_it_handles_the_error()
+{
+    for (large, handles) in [(true, true), (true, false), (false, true), (false, false)] {
+        let (server, mut worker) = setup("too-large");
+        worker.register_activity("render", move |ctx, _| async move {
+            let refused = if large {
+                ctx.heartbeat("large").await
+            } else {
+                ctx.heartbeat(f64::NAN).await
+            };
+            // A list with 17 levels, one more than a heartbeat may have.
+            let deep = (0..17).fold(json!(1), |inner, _| json!([inner]));
+            assert!(matches!(ctx.heartbeat(&deep).await, Err(Error::Codec(_))));
+            ctx.heartbeat(&deep[0]).await?;
+            assert!(ctx.worker_session().unwrap().active());
+            if !handles {
+                refused?;
+            }
+            ctx.heartbeat("small").await?;
+            Ok(json!(42))
+        });
+        worker.register().await.unwrap();
+        worker.poll_activity_once().await.unwrap();
+        let task = "/too-large/api/worker/activity-tasks/session-task";
+        if handles {
+            assert_eq!(server.request_count(&format!("{task}/complete")), 1);
+        } else {
+            let failure = &server.request_body(&format!("{task}/fail"))["failure"];
+            assert_eq!(failure["type"], "ActivityCodecError");
+            assert_eq!(failure["non_retryable"], true);
+        }
+    }
 }
 
 #[tokio::test]
