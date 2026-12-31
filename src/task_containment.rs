@@ -321,6 +321,9 @@ impl Worker {
         if !self.contains(error) {
             return;
         }
+        if let Error::UnfitSignal(unfit) = error {
+            return unfit.log();
+        }
         tracing::error!(
             target: "durable_workflow::worker",
             worker_id = %self.worker_id,
