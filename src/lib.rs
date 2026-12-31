@@ -59,6 +59,7 @@ pub mod payload_protection {
 mod constructors;
 mod query_authority;
 mod raw_request;
+mod recorded_value;
 mod refused_token;
 mod register_again;
 mod replay_clock;
@@ -154,6 +155,7 @@ pub use interceptors::{
     PassthroughWorkerInterceptor, QueryTaskFailure, UpdateValidationOutcome, WorkerInterceptor,
     WorkflowTaskFailure,
 };
+use recorded_value::{MemberResult, RecordedChild, RecordedValue};
 pub use run_activities::{
     WorkflowActivity, WorkflowActivityAttempt, WorkflowActivityList, WorkflowActivityMetadataError,
 };
@@ -4106,6 +4108,14 @@ fn wire_blob<'a>(value: &'a Value, fallback_codec: &str) -> Result<Option<&'a st
     }
 
     value.as_str().map(Some).ok_or_else(untagged_payload_value)
+}
+
+fn argument_list(value: AvroValue) -> Vec<AvroValue> {
+    match value {
+        AvroValue::Null => Vec::new(),
+        AvroValue::Array(arguments) => arguments,
+        other => vec![other],
+    }
 }
 
 fn normalize_avro_arguments(value: AvroValue) -> AvroValue {
@@ -13900,7 +13910,7 @@ impl Worker {
 
     fn prepare_projected_workflow_task_execution(
         &self,
-        task: WorkflowTask,
+        mut task: WorkflowTask,
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
@@ -13966,7 +13976,8 @@ impl Worker {
             .or_else(|| (!task.task_id.is_empty()).then(|| task.task_id.clone()))
             .unwrap_or_default();
         let mut workflow_state = WorkflowState::new_with_identity_and_scope_delivery(
-            task.history_events.clone(),
+            // From here on, only the workflow's state needs the history.
+            std::mem::take(&mut task.history_events),
             task.workflow_id.clone(),
             task.run_id.clone(),
             self.task_queue.clone(),
@@ -15614,6 +15625,13 @@ impl WorkflowContext {
             .collect()
     }
 
+    /// The history that this workflow replays.
+    fn replayed_history(&self) -> Result<Arc<Vec<HistoryEvent>>> {
+        let state = self.state.lock();
+        let state = state.map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(Arc::clone(&state.history_events))
+    }
+
     fn visible_arguments(
         &self,
         kind: applied_messages::MessageKind,
@@ -15865,11 +15883,13 @@ impl WorkflowContext {
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
-                    RecordedCommand::SideEffect { sequence, value }
-                        if applied_messages::taken_id(&value).is_none() =>
-                    {
+                    RecordedCommand::SideEffect {
+                        sequence,
+                        value,
+                        taken_signal: None,
+                    } => {
                         state.command_cursor += 1;
-                        value.deserialize().map_err(|error| {
+                        value.read(&state.history_events)?.deserialize().map_err(|error| {
                             Error::NonDeterministicReplay(ReplayFailure::new(
                                 "side_effect_type_mismatch",
                                 Some(sequence),
@@ -15911,11 +15931,13 @@ impl WorkflowContext {
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             if let Some(recorded) = state.recorded_commands.get(state.command_cursor).cloned() {
                 return match recorded {
-                    RecordedCommand::SideEffect { value, .. }
-                        if applied_messages::taken_id(&value).is_none() =>
-                    {
+                    RecordedCommand::SideEffect {
+                        value,
+                        taken_signal: None,
+                        ..
+                    } => {
                         state.command_cursor += 1;
-                        Ok(value)
+                        value.read(&state.history_events)
                     }
                     other => Err(command_mismatch(&other, "side effect")),
                 };
@@ -16501,17 +16523,21 @@ impl WorkflowContext {
         let mut call = self.start_child_workflow(workflow_type, options, arguments);
         let (child, sequence) =
             std::future::poll_fn(|cx| Pin::new(&mut call).poll_recorded_result(cx)).await?;
-        child.result.deserialize_binding().map_err(|error| {
-            let value_kind_mismatch = is_avro_kind_mismatch(&error);
-            self.record_payload_binding_fault(PayloadBindingFault::Child {
-                sequence,
-                value_kind_mismatch,
-            });
-            Error::ChildResultReplayFault {
-                sequence,
-                value_kind_mismatch,
-            }
-        })
+        child
+            .result
+            .read(&self.replayed_history()?)?
+            .deserialize_binding()
+            .map_err(|error| {
+                let value_kind_mismatch = is_avro_kind_mismatch(&error);
+                self.record_payload_binding_fault(PayloadBindingFault::Child {
+                    sequence,
+                    value_kind_mismatch,
+                });
+                Error::ChildResultReplayFault {
+                    sequence,
+                    value_kind_mismatch,
+                }
+            })
     }
 
     fn take_commands(&self) -> Result<Vec<Value>> {
@@ -17350,7 +17376,9 @@ enum RecordedCommand {
     },
     SideEffect {
         sequence: u64,
-        value: AvroValue,
+        value: RecordedValue,
+        /// The ID of the signal that was taken, if the worker recorded that here.
+        taken_signal: Option<String>,
     },
     VersionMarker {
         sequence: u64,
@@ -17976,25 +18004,31 @@ fn unreadable_signal(sequence: Option<u64>) -> PayloadBindingFault {
 /// The arguments of a signal or an update.
 #[derive(Clone, Debug)]
 struct SignalArguments {
-    /// `None` if this worker can't read them. Only a read of them fails.
-    values: Option<Vec<AvroValue>>,
+    /// If this worker can't read them, only a read of them fails.
+    values: RecordedValue,
     history_sequence: Option<u64>,
 }
 
 impl SignalArguments {
-    fn from_event(event: &HistoryEvent, codec: &str, history_sequence: Option<u64>) -> Self {
+    /// The arguments of the signal in the event at this position of the history.
+    fn of_signal(history: &[HistoryEvent], event: usize, history_sequence: Option<u64>) -> Self {
+        let place = match history[event].payload.get("input") {
+            Some(_) => "/input",
+            None => "/arguments",
+        };
         Self {
-            values: decode_signal_event_arguments(event, codec).ok(),
+            values: RecordedValue::InHistory { event, place },
             history_sequence,
         }
     }
 
     fn read(self, context: &WorkflowContext) -> Result<Vec<AvroValue>> {
-        if self.values.is_none() {
-            context.record_payload_binding_fault(unreadable_signal(self.history_sequence));
-        }
-        self.values
-            .ok_or_else(|| unreadable_signal(self.history_sequence).into())
+        let history = context.replayed_history()?;
+        self.values.read(&history).map(argument_list).map_err(|_| {
+            let sequence = self.history_sequence;
+            context.record_payload_binding_fault(unreadable_signal(sequence));
+            unreadable_signal(sequence).into()
+        })
     }
 
     fn bind<T: DeserializeOwned>(self, context: &WorkflowContext) -> Result<T> {
@@ -18505,23 +18539,23 @@ fn parallel_leaf_call(
 }
 
 impl ParallelLeafCall {
-    fn poll_avro_value(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<ParallelAvroResult>> {
+    fn poll_result(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<MemberResult>> {
         match self {
             Self::Activity(call) => Pin::new(call)
-                .poll_avro_value(cx)
-                .map_ok(ParallelAvroResult::Activity),
+                .poll_recorded_result(cx)
+                .map_ok(|(value, _)| MemberResult::Activity(value)),
             Self::ChildWorkflow(call) => Pin::new(call)
-                .poll_avro_value(cx)
-                .map_ok(ParallelAvroResult::ChildWorkflow),
+                .poll_recorded_result(cx)
+                .map_ok(|(child, _)| MemberResult::ChildWorkflow(child)),
             Self::Timer(call) => Pin::new(call)
                 .poll(cx)
-                .map_ok(|()| ParallelAvroResult::Timer),
+                .map_ok(|()| MemberResult::Other(ParallelAvroResult::Timer)),
             Self::Signal(call) => Pin::new(call)
                 .poll_avro_value(cx)
-                .map_ok(ParallelAvroResult::Signal),
+                .map_ok(|values| MemberResult::Other(ParallelAvroResult::Signal(values))),
             Self::Condition(call) => Pin::new(call)
                 .poll(cx)
-                .map_ok(ParallelAvroResult::Condition),
+                .map_ok(|result| MemberResult::Other(ParallelAvroResult::Condition(result))),
         }
     }
 }
@@ -18531,7 +18565,7 @@ struct ParallelLeaf {
     sequence: u64,
     member_path: Vec<usize>,
     group_path: Vec<ParallelGroupMetadata>,
-    result: Option<ParallelAvroResult>,
+    result: Option<MemberResult>,
     failure: Option<Error>,
 }
 
@@ -18712,7 +18746,7 @@ impl ParallelCall {
             if leaf.result.is_some() || leaf.failure.is_some() {
                 continue;
             }
-            match leaf.call.poll_avro_value(cx) {
+            match leaf.call.poll_result(cx) {
                 Poll::Ready(Ok(result)) => leaf.result = Some(result),
                 Poll::Ready(Err(error)) => failures.push((index, error)),
                 Poll::Pending => pending = true,
@@ -18839,6 +18873,7 @@ impl ParallelCall {
             .filter_map(|leaf| {
                 leaf.result
                     .clone()
+                    .and_then(|result| result.read(&state.history_events).ok())
                     .and_then(|result| result.into_json_result().ok())
                     .map(|result| ParallelCompletion {
                         member_path: leaf.member_path.clone(),
@@ -18884,11 +18919,17 @@ impl ParallelCall {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Vec<ParallelAvroResult>>> {
         std::task::ready!(self.poll_members(cx))?;
+        let history = self.ctx.replayed_history()?;
         let mut flat_results = self
             .leaves
             .iter_mut()
-            .map(|leaf| leaf.result.take().expect("completed parallel leaf"))
-            .collect::<Vec<_>>()
+            .map(|leaf| {
+                leaf.result
+                    .take()
+                    .expect("completed parallel leaf")
+                    .read(&history)
+            })
+            .collect::<Result<Vec<_>>>()?
             .into_iter();
         let results = parallel_results_for_shape(
             self.shape.as_ref().expect("initialized parallel shape"),
@@ -18979,16 +19020,22 @@ impl SettledParallelCall {
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<Vec<ParallelSettledResult<ParallelAvroResult>>>> {
         std::task::ready!(self.0.poll_members(cx))?;
+        let history = self.0.ctx.replayed_history()?;
         let mut leaves = self
             .0
             .leaves
             .iter_mut()
             .map(|leaf| match leaf.failure.take() {
-                Some(error) => ParallelSettledResult::Failed(error),
-                None => ParallelSettledResult::Succeeded(
-                    leaf.result.take().expect("settled parallel leaf"),
-                ),
-            });
+                Some(error) => Ok(ParallelSettledResult::Failed(error)),
+                None => leaf
+                    .result
+                    .take()
+                    .expect("settled parallel leaf")
+                    .read(&history)
+                    .map(ParallelSettledResult::Succeeded),
+            })
+            .collect::<Result<Vec<_>>>()?
+            .into_iter();
         let ParallelShape::Group(children) =
             self.0.shape.as_ref().expect("initialized parallel shape")
         else {
@@ -19242,7 +19289,7 @@ fn selection_descriptors(
 
 struct SelectionLeaf {
     call: ParallelLeafCall,
-    outcome: Option<Result<ParallelAvroResult>>,
+    outcome: Option<Result<MemberResult>>,
 }
 
 /// Stable reference to one member of a durable selection group.
@@ -19504,7 +19551,7 @@ impl SelectCall {
                 if let ParallelLeafCall::Condition(condition) = &mut leaf.call {
                     condition.lost |= won.is_some();
                 }
-                if let Poll::Ready(outcome) = leaf.call.poll_avro_value(cx) {
+                if let Poll::Ready(outcome) = leaf.call.poll_result(cx) {
                     if outcome
                         .as_ref()
                         .err()
@@ -19697,9 +19744,10 @@ impl SelectCall {
                 }
             }
         } else {
+            let history = self.ctx.replayed_history()?;
             for leaf in &mut self.leaves[member.leaf_start..member.leaf_start + member.size] {
                 match leaf.outcome.take() {
-                    Some(Ok(result)) => flat_results.push(result),
+                    Some(Ok(result)) => flat_results.push(result.read(&history)?),
                     Some(Err(_)) => {
                         return Poll::Ready(Err(invalid_recorded_history(
                             "selection_winner_outcome_mismatch",
@@ -19763,7 +19811,10 @@ impl SelectCall {
         let handles = self.handles(&state, identities, &group_id);
         let mut results = self.leaves[member.leaf_start..member.leaf_start + member.size]
             .iter_mut()
-            .filter_map(|leaf| leaf.outcome.take()?.ok());
+            .filter_map(|leaf| leaf.outcome.take()?.ok())
+            .map(|result| result.read(&state.history_events))
+            .collect::<Result<Vec<_>>>()?
+            .into_iter();
         let value = parallel_results_for_shape(&member.shape, &mut results).into_json_result()?;
         state.consume_turn_condition(&[]);
         state.consume_replay_selection(&group_id, Some(sequence));
@@ -20087,7 +20138,7 @@ fn recorded_selection_member_outcome(
         };
         let result = match command {
             RecordedCommand::Activity { outcome, .. } => match outcome {
-                Some(Ok(value)) => ParallelAvroResult::Activity(value.clone()),
+                Some(Ok(value)) => MemberResult::Activity(value.clone()),
                 Some(Err(failure)) => return Err(Error::ActivityFailed(failure.clone())),
                 None => return Ok(None),
             },
@@ -20095,23 +20146,25 @@ fn recorded_selection_member_outcome(
                 if !fired {
                     return Ok(None);
                 }
-                ParallelAvroResult::Timer
+                MemberResult::Other(ParallelAvroResult::Timer)
             }
             RecordedCommand::ChildWorkflow { outcome, .. } => match outcome {
-                Some(Ok(value)) => ParallelAvroResult::ChildWorkflow(value.clone()),
+                Some(Ok(child)) => MemberResult::ChildWorkflow(child.clone()),
                 Some(Err(failure)) => return Err(Error::ChildWorkflowFailed(failure.clone())),
                 None => return Ok(None),
             },
             RecordedCommand::SignalWait { value, .. } => match value {
-                Some(value) => match &value.values {
-                    Some(values) => ParallelAvroResult::Signal(values.clone()),
-                    None => return Err(unreadable_signal(value.history_sequence).into()),
+                Some(signal) => match signal.values.clone().read(&state.history_events) {
+                    Ok(values) => {
+                        MemberResult::Other(ParallelAvroResult::Signal(argument_list(values)))
+                    }
+                    Err(_) => return Err(unreadable_signal(signal.history_sequence).into()),
                 },
                 None => return Ok(None),
             },
             RecordedCommand::ConditionWait { result, .. } => {
                 match waited.get(&sequence).or(result.as_ref()) {
-                    Some(result) => ParallelAvroResult::Condition(*result),
+                    Some(result) => MemberResult::Other(ParallelAvroResult::Condition(*result)),
                     None => return Ok(None),
                 }
             }
@@ -20124,7 +20177,10 @@ fn recorded_selection_member_outcome(
         };
         results.push(result);
     }
-    let mut results = results.into_iter();
+    let results = results
+        .into_iter()
+        .map(|result| result.read(&state.history_events));
+    let mut results = results.collect::<Result<Vec<_>>>()?.into_iter();
     parallel_results_for_shape(&handle.shape, &mut results)
         .into_json_result()
         .map(Some)
@@ -20672,16 +20728,19 @@ impl ActivityCall {
         })
     }
 
-    fn poll_avro_value(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<AvroValue>> {
-        self.poll_recorded_result(cx)
-            .map(|result| result.map(|(value, _)| value))
+    fn poll_avro_value(
+        mut self: Pin<&mut Self>,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<AvroValue>> {
+        let recorded = self.as_mut().poll_recorded_result(cx);
+        recorded.map(|result| result?.0.read(&self.ctx.replayed_history()?))
     }
 
     /// The result and, for a recorded remote result, its history sequence.
     fn poll_recorded_result(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
+    ) -> Poll<Result<(RecordedValue, Option<u64>)>> {
         let this = self.get_mut();
         let outcome = Pin::new(&mut *this).poll_step(cx);
         if !this.parallel_group_path.is_empty() {
@@ -20693,7 +20752,7 @@ impl ActivityCall {
     fn poll_step(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
+    ) -> Poll<Result<(RecordedValue, Option<u64>)>> {
         let source = self.source;
         self.poll_history(cx)
             .map(|result| result.map_err(|error| replay_error_at(error, source)))
@@ -20703,13 +20762,13 @@ impl ActivityCall {
     async fn bound_result<O: DeserializeOwned>(&mut self) -> Result<O> {
         let (result, sequence) =
             std::future::poll_fn(|cx| Pin::new(&mut *self).poll_recorded_result(cx)).await?;
-        self.bind_result(result, sequence)
+        self.bind_result(result.read(&self.ctx.replayed_history()?)?, sequence)
     }
 
     fn poll_history(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(AvroValue, Option<u64>)>> {
+    ) -> Poll<Result<(RecordedValue, Option<u64>)>> {
         if !self.scheduled {
             self.ctx.leave_cancelled_scope();
         }
@@ -21779,17 +21838,17 @@ pub struct ChildWorkflowCall {
 
 impl ChildWorkflowCall {
     fn poll_avro_value(
-        self: Pin<&mut Self>,
+        mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<ChildWorkflowAvroResult>> {
-        self.poll_recorded_result(cx)
-            .map(|outcome| outcome.map(|(child, _)| child))
+        let recorded = self.as_mut().poll_recorded_result(cx);
+        recorded.map(|child| child?.0.read(&self.ctx.replayed_history()?))
     }
 
     fn poll_recorded_result(
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
+    ) -> Poll<Result<(RecordedChild, Option<u64>)>> {
         let this = self.get_mut();
         let outcome = Pin::new(&mut *this).poll_step(cx);
         if !this.parallel_group_path.is_empty() {
@@ -21801,7 +21860,7 @@ impl ChildWorkflowCall {
     fn poll_step(
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<(ChildWorkflowAvroResult, Option<u64>)>> {
+    ) -> Poll<Result<(RecordedChild, Option<u64>)>> {
         if self.matched_pending {
             return self
                 .ctx
@@ -22127,9 +22186,13 @@ impl SignalCall {
         let cursor = state.command_cursor;
         // History doesn't say in which scope the workflow took an early signal.
         let taken = self.takes_early_signals()
-            && matches!(state.recorded_commands.get(cursor),
-                Some(RecordedCommand::SideEffect { value, .. })
-                    if applied_messages::taken_id(value).is_some());
+            && matches!(
+                state.recorded_commands.get(cursor),
+                Some(RecordedCommand::SideEffect {
+                    taken_signal: Some(_),
+                    ..
+                })
+            );
         if !taken {
             if let Err(error) = ctx.validate_scope_membership(&mut state, cursor) {
                 return state.end_step(error);
@@ -22230,10 +22293,12 @@ impl SignalCall {
                     return Poll::Pending;
                 }
                 other => {
-                    if let RecordedCommand::SideEffect { value, .. } = &other {
-                        if let Some(id) =
-                            applied_messages::taken_id(value).filter(|_| self.takes_early_signals())
-                        {
+                    if let RecordedCommand::SideEffect {
+                        taken_signal: Some(id),
+                        ..
+                    } = &other
+                    {
+                        if self.takes_early_signals() {
                             if let Some(signal) = state.untaken_signal(&self.signal_name, id)? {
                                 state.command_cursor += 1;
                                 return Poll::Ready(self.take_early(&mut state, signal.arguments));
@@ -23201,12 +23266,12 @@ fn recorded_commands(
             }
 
             if !external_signal_events.is_empty() {
-                return external_signal::recorded(&external_signal_events, sequence, fallback_codec);
+                return external_signal::recorded(events, &external_signal_events, sequence, fallback_codec);
             }
 
             if !service_events.is_empty() {
                 return Ok(RecordedCommand::ServiceOperation {
-                    sequence, call: nexus::recorded_call(&service_events, sequence, fallback_codec, &parent)?,
+                    sequence, call: nexus::recorded_call(events, &service_events, sequence, fallback_codec, &parent)?,
                 });
             }
 
@@ -23278,7 +23343,7 @@ fn recorded_commands(
                 }
                 let outcome = terminal
                     .first()
-                    .map(|event| activity_outcome(event, fallback_codec, activity_type.clone()))
+                    .map(|event| activity_outcome(events, event, fallback_codec, activity_type.clone()))
                     .transpose()?;
                 let result_history_sequence = terminal
                     .first()
@@ -23347,7 +23412,8 @@ fn recorded_commands(
                     ));
                 }
                 let mut outcomes = child_workflow_outcomes(
-                    &child_events.iter().map(|event| (*event).clone()).collect::<Vec<_>>(),
+                    events,
+                    &child_events,
                     fallback_codec,
                     parent.clone(),
                 )?;
@@ -23440,9 +23506,9 @@ fn recorded_commands(
                             .as_str()
                             .and_then(|id| received_signals.get(id).copied())
                             .unwrap_or(event);
-                        SignalArguments::from_event(
-                            received,
-                            fallback_codec,
+                        SignalArguments::of_signal(
+                            events,
+                            recorded_value::position(events, received),
                             recorded_history_sequence(received),
                         )
                     });
@@ -23553,7 +23619,14 @@ fn recorded_commands(
                         "side-effect history payload cannot be decoded with its recorded codec",
                     )
                 })?;
-                return Ok(RecordedCommand::SideEffect { sequence, value });
+                return Ok(RecordedCommand::SideEffect {
+                    sequence,
+                    value: RecordedValue::InHistory {
+                        event: recorded_value::position(events, event),
+                        place: "/result",
+                    },
+                    taken_signal: applied_messages::taken_id(value),
+                });
             }
 
             if !version_marker_events.is_empty() {
@@ -24047,9 +24120,10 @@ fn invalid_recorded_history(
     ))
 }
 
-type ActivityOutcome = std::result::Result<AvroValue, Box<ActivityFailure>>;
+type ActivityOutcome = std::result::Result<RecordedValue, Box<ActivityFailure>>;
 
 fn activity_outcome(
+    history: &[HistoryEvent],
     event: &HistoryEvent,
     fallback_codec: &str,
     recorded_activity_type: Option<String>,
@@ -24060,12 +24134,15 @@ fn activity_outcome(
             .get("payload_codec")
             .and_then(Value::as_str)
             .unwrap_or(fallback_codec);
-        return Ok(Ok(decode_wire_avro_value(
-            event.payload.get("result").unwrap_or(&Value::Null),
-            codec,
-        )?));
+        return RecordedValue::checked(history, event, "/result", codec).map(Ok);
     }
+    Ok(Err(activity_failure(event, recorded_activity_type)))
+}
 
+fn activity_failure(
+    event: &HistoryEvent,
+    recorded_activity_type: Option<String>,
+) -> Box<ActivityFailure> {
     let payload = &event.payload;
     let (kind, fallback_reason, fallback_message) = match event.event_type.as_str() {
         "ActivityFailed" => (ActivityFailureKind::Failed, "activity", "activity failed"),
@@ -24079,7 +24156,7 @@ fn activity_outcome(
             "timeout",
             "activity timed out",
         ),
-        _ => unreachable!("activity_outcome is called only for terminal activity events"),
+        _ => unreachable!("activity_failure is called only for terminal activity events"),
     };
     let exception = payload
         .get("exception")
@@ -24104,7 +24181,7 @@ fn activity_outcome(
         })
         .unwrap_or_else(|| fallback_message.to_string());
 
-    Ok(Err(Box::new(ActivityFailure {
+    Box::new(ActivityFailure {
         kind,
         reason,
         message,
@@ -24139,13 +24216,14 @@ fn activity_outcome(
         failure_reason: payload_string(payload, "failure_reason"),
         class_from_exception: payload_string(payload, "exception_class").is_none(),
         exception,
-    })))
+    })
 }
 
-type ChildWorkflowOutcome = std::result::Result<ChildWorkflowAvroResult, Box<ChildWorkflowFailure>>;
+type ChildWorkflowOutcome = std::result::Result<RecordedChild, Box<ChildWorkflowFailure>>;
 
 fn child_workflow_outcomes(
-    events: &[HistoryEvent],
+    history: &[HistoryEvent],
+    events: &[&HistoryEvent],
     fallback_codec: &str,
     parent: WorkflowIdentity,
 ) -> Result<Vec<ChildWorkflowOutcome>> {
@@ -24228,18 +24306,18 @@ fn child_workflow_outcomes(
             .get("payload_codec")
             .and_then(Value::as_str)
             .unwrap_or(fallback_codec);
-        let result = payload
-            .get("result")
-            .or_else(|| payload.get("output"))
-            .unwrap_or(&Value::Null);
-        outcomes.push(Ok(ChildWorkflowAvroResult {
+        let place = match payload.get("result") {
+            Some(_) => "/result",
+            None => "/output",
+        };
+        outcomes.push(Ok(RecordedChild {
             parent: parent.clone(),
             child: WorkflowIdentity {
                 workflow_id: child_workflow_id,
                 run_id: child_workflow_run_id,
             },
             child_workflow_type,
-            result: decode_wire_avro_value(result, codec)?,
+            result: RecordedValue::checked(history, event, place, codec)?,
         }));
     }
 
@@ -24575,30 +24653,7 @@ fn decode_signal_event_arguments(
         Some(value) => decode_wire_avro_value(value, codec)?,
         None => AvroValue::Array(Vec::new()),
     };
-    let AvroValue::Array(arguments) = normalize_avro_arguments(decoded) else {
-        unreachable!("normalize_avro_arguments always returns an array");
-    };
-    Ok(arguments)
-}
-
-fn decode_update_event_arguments(
-    event: &HistoryEvent,
-    fallback_codec: &str,
-) -> Result<Vec<AvroValue>> {
-    let codec = declared_payload_codec(&event.payload, "payload_codec")?.unwrap_or(fallback_codec);
-    validate_payload_codec(codec)?;
-    let decoded = match event
-        .payload
-        .get("arguments")
-        .filter(|value| !value.is_null())
-    {
-        Some(value) => decode_wire_avro_value(value, codec)?,
-        None => AvroValue::Array(Vec::new()),
-    };
-    let AvroValue::Array(arguments) = normalize_avro_arguments(decoded) else {
-        unreachable!("normalize_avro_arguments always returns an array");
-    };
-    Ok(arguments)
+    Ok(argument_list(decoded))
 }
 
 fn history_signal_events(
@@ -24694,9 +24749,7 @@ fn decode_query_signal_arguments(
         Some(value) => decode_wire_avro_value(value, codec)?,
         None => AvroValue::Array(Vec::new()),
     };
-    let AvroValue::Array(avro_arguments) = normalize_avro_arguments(decoded) else {
-        unreachable!("normalize_avro_arguments always returns an array");
-    };
+    let avro_arguments = argument_list(decoded);
     let arguments = avro_arguments
         .iter()
         .cloned()

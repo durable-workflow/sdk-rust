@@ -8,10 +8,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::{
-    cancelled_scope::UncoveredStep, command_mismatch, decode_wire_avro_value,
-    encode_typed_envelope, invalid_recorded_history, payload_string, AvroValue,
-    CancellationCallKind, Error, HistoryEvent, RecordedCommand, Result, WorkflowContext,
-    WorkflowIdentity,
+    cancelled_scope::UncoveredStep, command_mismatch, encode_typed_envelope,
+    invalid_recorded_history, payload_string, AvroValue, CancellationCallKind, Error, HistoryEvent,
+    RecordedCommand, RecordedValue, Result, WorkflowContext, WorkflowIdentity,
 };
 
 /// The workflow-task command an authored Nexus call sends.
@@ -90,9 +89,11 @@ pub(super) struct RecordedServiceCall {
     pub wait_for: NexusWaitFor,
     pub idempotency_key: Option<String>,
     pub target_namespace: Option<String>,
-    pub request: Option<AvroValue>,
+    pub request: Option<RecordedValue>,
     pub admission: Option<NexusOperationResult>,
-    pub outcome: Option<std::result::Result<NexusOperationResult, NexusOperationFailure>>,
+    /// The result's own value is still in history.
+    pub outcome:
+        Option<std::result::Result<(NexusOperationResult, RecordedValue), NexusOperationFailure>>,
 }
 
 fn history_error(sequence: u64, detail: &str) -> Error {
@@ -151,28 +152,13 @@ fn validate_caller(event: &HistoryEvent, sequence: u64, parent: &WorkflowIdentit
     Ok(())
 }
 
-fn service_result(
-    payload: &Value,
-    codec: &str,
-    sequence: u64,
-    status: &str,
-) -> Result<NexusOperationResult> {
+fn service_result(payload: &Value, sequence: u64, status: &str) -> Result<NexusOperationResult> {
     let service_call_id = service_text(payload, "service_call_id")
         .ok_or_else(|| history_error(sequence, "service_call_id is missing"))?;
-    let result = if status == "completed" {
-        let envelope = payload
-            .get("response_payload")
-            .filter(|value| !value.is_null())
-            .or_else(|| payload["service_call"].get("result_envelope"))
-            .unwrap_or(&Value::Null);
-        decode_wire_avro_value(envelope, codec)?
-    } else {
-        AvroValue::Null
-    };
     Ok(NexusOperationResult {
         service_call_id,
         status: status.to_string(),
-        result,
+        result: AvroValue::Null,
         target_namespace: service_text(payload, "target_namespace"),
         linked_workflow_instance_id: service_text(payload, "linked_workflow_instance_id"),
         linked_workflow_run_id: service_text(payload, "linked_workflow_run_id"),
@@ -190,6 +176,7 @@ pub(super) fn is_service_event(event: &HistoryEvent) -> bool {
 }
 
 pub(super) fn recorded_call(
+    history: &[HistoryEvent],
     events: &[&HistoryEvent],
     sequence: u64,
     codec: &str,
@@ -268,14 +255,14 @@ pub(super) fn recorded_call(
     let admission = if starts.is_empty() {
         None
     } else {
-        Some(service_result(&start.payload, codec, sequence, "started")?)
+        Some(service_result(&start.payload, sequence, "started")?)
     };
     let target_namespace = service_text(&start.payload, "target_namespace");
     let request = start
         .payload
         .get("request_payload")
         .filter(|value| !value.is_null())
-        .map(|value| decode_wire_avro_value(value, codec))
+        .map(|_| RecordedValue::checked(history, start, "/request_payload", codec))
         .transpose()?;
     let terminals: Vec<_> = events
         .iter()
@@ -300,7 +287,7 @@ pub(super) fn recorded_call(
                 ));
             }
             if event.event_type == "ServiceCallCompleted" {
-                let mut result = service_result(&event.payload, codec, sequence, "completed")?;
+                let mut result = service_result(&event.payload, sequence, "completed")?;
                 if let Some(admission) = &admission {
                     result.target_namespace = result
                         .target_namespace
@@ -312,7 +299,12 @@ pub(super) fn recorded_call(
                         .linked_workflow_run_id
                         .or_else(|| admission.linked_workflow_run_id.clone());
                 }
-                return Ok(Ok(result));
+                let place = match event.payload.get("response_payload") {
+                    Some(value) if !value.is_null() => "/response_payload",
+                    _ => "/service_call/result_envelope",
+                };
+                let value = RecordedValue::checked(history, event, place, codec)?;
+                return Ok(Ok((result, value)));
             }
             let status = if event.event_type == "ServiceCallCancelled" {
                 "cancelled"
@@ -401,7 +393,12 @@ impl WorkflowContext {
 }
 
 impl NexusServiceCall {
-    fn validate_recorded_call(&mut self, call: &RecordedServiceCall, sequence: u64) -> Result<()> {
+    fn validate_recorded_call(
+        &mut self,
+        history: &[HistoryEvent],
+        call: &mut RecordedServiceCall,
+        sequence: u64,
+    ) -> Result<()> {
         for (field, expected, actual) in [
             (
                 "endpoint_name",
@@ -447,9 +444,9 @@ impl NexusServiceCall {
                 "original service routing, idempotency or waiting policy changed",
             ));
         }
-        if let Some(original) = &call.request {
+        if let Some(original) = call.request.take() {
             let arguments = self.arguments.take().unwrap_or(Ok(AvroValue::Null))?;
-            if *original != arguments {
+            if original.read(history)? != arguments {
                 return Err(history_error(sequence, "original service request changed"));
             }
         }
@@ -516,10 +513,12 @@ impl Future for NexusServiceCall {
             self.validate_identity()?;
         }
         if let Some(recorded) = recorded {
-            let RecordedCommand::ServiceOperation { sequence, call } = recorded else {
+            let RecordedCommand::ServiceOperation { sequence, mut call } = recorded else {
                 return Poll::Ready(Err(command_mismatch(&recorded, "service operation")));
             };
-            if let Err(error) = self.validate_recorded_call(&call, sequence) {
+            if let Err(error) =
+                self.validate_recorded_call(&state.history_events, &mut call, sequence)
+            {
                 return Poll::Ready(Err(error));
             }
             if self.options.completion_wait() {
@@ -559,9 +558,13 @@ impl Future for NexusServiceCall {
                     ],
                 );
                 state.consume_replay_sequence(sequence, &[]);
-                return Poll::Ready(
-                    outcome.map_err(|error| Error::NexusOperationFailed(Box::new(error))),
-                );
+                return Poll::Ready(match outcome {
+                    Ok((mut result, value)) => value.read(&state.history_events).map(|value| {
+                        result.result = value;
+                        result
+                    }),
+                    Err(error) => Err(Error::NexusOperationFailed(Box::new(error))),
+                });
             }
             state.matched_recorded_pending = true;
             state.observation_pending = true;

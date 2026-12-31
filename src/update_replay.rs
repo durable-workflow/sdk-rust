@@ -1,8 +1,8 @@
 use crate::{
-    applied_messages, decode_task_avro_arguments, decode_update_event_arguments,
-    durable_event_sequence, history_signal_events, json, recorded_history_sequence, replay_clock,
-    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, Result, SignalArguments,
-    UpdateHandler, Value, WorkflowTask,
+    applied_messages, declared_payload_codec, decode_task_avro_arguments, durable_event_sequence,
+    history_signal_events, json, recorded_history_sequence, replay_clock, value_as_u64, AvroValue,
+    Error, HistoryEvent, QueryContext, RecordedValue, Result, SignalArguments, UpdateHandler,
+    Value, WorkflowTask,
 };
 use futures_util::task::noop_waker_ref;
 use std::{
@@ -79,6 +79,7 @@ pub(super) fn accepted_argument_disposition(
 /// The arguments that the workflow sees of an update, or `None` if the update
 /// was refused, or this task refuses it.
 pub(super) fn visible_arguments(
+    history: &[HistoryEvent],
     event: &HistoryEvent,
     codec: &str,
     settled: &HashMap<String, SettledArguments>,
@@ -89,9 +90,12 @@ pub(super) fn visible_arguments(
     {
         return Ok(None);
     }
-    match decode_update_event_arguments(event, codec) {
+    let checked = declared_payload_codec(&event.payload, "payload_codec")
+        .map(|declared| declared.unwrap_or(codec))
+        .and_then(|codec| RecordedValue::checked(history, event, "/arguments", codec));
+    match checked {
         Ok(values) => Ok(Some(SignalArguments {
-            values: Some(values),
+            values,
             history_sequence: recorded_history_sequence(event),
         })),
         Err(_) if disposition == Some(SettledArguments::Unanswered) => Ok(None),
@@ -171,9 +175,10 @@ pub(super) fn context(
     let applied: Vec<HistoryEvent> = history
         .iter()
         .filter(|event| {
-            event.payload["signal_id"]
-                .as_str()
-                .is_none_or(|id| !unapplied.contains(id))
+            event.event_type.starts_with("Signal")
+                && event.payload["signal_id"]
+                    .as_str()
+                    .is_none_or(|id| !unapplied.contains(id))
         })
         .cloned()
         .collect();

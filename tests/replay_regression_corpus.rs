@@ -38,6 +38,8 @@ mod argument_too_large;
 mod caught_refusals;
 #[path = "replay_regression_corpus/cleanup_timers.rs"]
 mod cleanup_timers;
+#[path = "replay_regression_corpus/many_results.rs"]
+mod many_results;
 #[path = "replay_regression_corpus/many_steps.rs"]
 mod many_steps;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
@@ -685,6 +687,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == argument_too_large::WORKFLOW_TYPE {
         return argument_too_large::execute(fixture);
+    }
+    if workflow_type == many_results::WORKFLOW_TYPE {
+        return many_results::execute(fixture);
     }
     if workflow_type == many_steps::WORKFLOW_TYPE {
         return many_steps::execute(fixture).await;

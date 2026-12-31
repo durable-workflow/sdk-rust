@@ -89,9 +89,7 @@ fn records(ctx: &WorkflowContext) -> Vec<String> {
                 return command["type"].as_str().unwrap().to_owned();
             }
             let value = decode_wire_avro_value(&command["result"], DEFAULT_CODEC).unwrap();
-            crate::applied_messages::taken_id(&value)
-                .unwrap()
-                .to_owned()
+            crate::applied_messages::taken_id(value).unwrap()
         })
         .collect()
 }

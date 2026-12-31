@@ -50,9 +50,9 @@ struct MessagesOfOneName {
     all: Vec<usize>,
     /// A wait has returned all signals before this one, or later ones.
     unread: usize,
-    /// The arguments of the first messages, as far as the workflow read them.
-    decoded: Vec<Option<SignalArguments>>,
-    /// Positions in `decoded` whose entry is `Some(_)` (non-refused updates).
+    /// The first messages, as far as the workflow asked for them.
+    checked: Vec<Option<SignalArguments>>,
+    /// Positions in `checked` whose entry is `Some(_)` (non-refused updates).
     valid: Vec<usize>,
 }
 
@@ -373,8 +373,8 @@ impl WorkflowState {
         Ok(())
     }
 
-    /// The arguments of the visible signals or updates of this name. Each one is
-    /// decoded once in a replay. `None` stands for an update that was refused.
+    /// The arguments of the visible signals or updates of this name. `None`
+    /// stands for an update that was refused.
     pub(super) fn visible_arguments(
         &mut self,
         kind: MessageKind,
@@ -394,16 +394,17 @@ impl WorkflowState {
         let visible = named
             .all
             .partition_point(|position| next.is_none_or(|next| applied(position) < next));
-        while named.decoded.len() < visible {
-            let message = list[named.all[named.decoded.len()]];
+        while named.checked.len() < visible {
+            let message = list[named.all[named.checked.len()]];
             let event = &self.history_events[message.event];
             let arguments = match kind {
-                MessageKind::Signal => {
-                    let place = message.received;
-                    let codec = &self.payload_codec;
-                    Ok(Some(SignalArguments::from_event(event, codec, place)))
-                }
+                MessageKind::Signal => Ok(Some(SignalArguments::of_signal(
+                    &self.history_events,
+                    message.event,
+                    message.received,
+                ))),
                 MessageKind::Update => update_replay::visible_arguments(
+                    &self.history_events,
                     event,
                     &self.payload_codec,
                     &messages.settled_updates,
@@ -411,11 +412,11 @@ impl WorkflowState {
             };
             let arguments = arguments?;
             if arguments.is_some() {
-                named.valid.push(named.decoded.len());
+                named.valid.push(named.checked.len());
             }
-            named.decoded.push(arguments);
+            named.checked.push(arguments);
         }
-        Ok(&named.decoded[..visible])
+        Ok(&named.checked[..visible])
     }
 
     /// How many signals or non-refused updates of this name are visible here.
@@ -459,7 +460,7 @@ impl WorkflowState {
             MessageKind::Signal => (index < visible).then_some(index),
             MessageKind::Update => named.valid.get(index).copied().filter(|&pos| pos < visible),
         };
-        Ok(position.and_then(|pos| named.decoded[pos].clone()))
+        Ok(position.and_then(|pos| named.checked[pos].clone()))
     }
 
     /// Whether the wait that took this signal still counted for the workflow.
@@ -492,9 +493,9 @@ impl WorkflowState {
         let returned = match first {
             Some(position) => {
                 let message = self.messages.signals[position];
-                Some(SignalArguments::from_event(
-                    &self.history_events[message.event],
-                    &self.payload_codec,
+                Some(SignalArguments::of_signal(
+                    &self.history_events,
+                    message.event,
                     message.received,
                 ))
             }
@@ -537,18 +538,20 @@ impl WorkflowState {
     /// The received signal `id`, if no earlier `wait_signal` has returned it or
     /// a later one of the same name.
     pub(super) fn untaken_signal(&self, name: &str, id: &str) -> Result<Option<EarlySignal>> {
-        let receipt = self.messages.receipts.get(id);
-        let receipt = receipt.map(|receipt| &self.history_events[*receipt]);
-        let Some(event) = receipt.filter(|event| text(event, "signal_name") == Some(name)) else {
+        let receipt =
+            self.messages.receipts.get(id).copied().filter(|receipt| {
+                text(&self.history_events[*receipt], "signal_name") == Some(name)
+            });
+        let Some(receipt) = receipt else {
             return Ok(None);
         };
-        let sequence = recorded_history_sequence(event);
+        let sequence = recorded_history_sequence(&self.history_events[receipt]);
         if sequence.is_none() || sequence <= self.taken_signals.get(name).copied() {
             return Ok(None);
         }
         Ok(Some(EarlySignal {
             id: id.to_owned(),
-            arguments: SignalArguments::from_event(event, &self.payload_codec, sequence),
+            arguments: SignalArguments::of_signal(&self.history_events, receipt, sequence),
         }))
     }
 
@@ -604,12 +607,12 @@ pub(super) struct EarlySignal {
 const TAKEN: &str = "durable_workflow.signal_taken";
 
 /// The ID of the signal that a recorded side effect says was taken.
-pub(super) fn taken_id(value: &AvroValue) -> Option<&str> {
-    let AvroValue::Map(entries) = value else {
+pub(super) fn taken_id(value: AvroValue) -> Option<String> {
+    let AvroValue::Map(mut entries) = value else {
         return None;
     };
-    match entries.get(TAKEN) {
-        Some(AvroValue::String(id)) if entries.len() == 1 => Some(id),
+    match entries.remove(TAKEN) {
+        Some(AvroValue::String(id)) if entries.is_empty() => Some(id),
         _ => None,
     }
 }

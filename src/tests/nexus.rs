@@ -367,8 +367,10 @@ fn partial_terminal_projection_preserves_original_target() {
         }
     }))
     .unwrap();
+    let history = [start, terminal];
     let call = crate::nexus::recorded_call(
-        &[&start, &terminal],
+        &history,
+        &history.iter().collect::<Vec<_>>(),
         1,
         DEFAULT_CODEC,
         &WorkflowIdentity {
@@ -377,7 +379,7 @@ fn partial_terminal_projection_preserves_original_target() {
         },
     )
     .unwrap();
-    let result = call.outcome.unwrap().unwrap();
+    let (result, _) = call.outcome.unwrap().unwrap();
     assert_eq!(result.target_namespace.as_deref(), Some("shared"));
     assert_eq!(
         result.linked_workflow_instance_id.as_deref(),
