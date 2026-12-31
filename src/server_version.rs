@@ -5,7 +5,7 @@
 
 use super::*;
 
-pub(super) const MINIMUM: &str = "3.82.0";
+pub(super) const MINIMUM: &str = "3.83.0";
 
 fn numbers(version: &str) -> Option<[u64; 3]> {
     let release = version.split(['-', '+']).next()?;
@@ -62,16 +62,16 @@ mod tests {
     #[test]
     fn an_older_server_is_named_with_its_version() {
         for version in [
-            "3.81.0",
+            "3.82.0",
             "3.77.1",
-            "3.81.12",
+            "3.82.12",
             "2.99.0",
             "3.9.0",
-            "3.81.0-rc.1",
+            "3.82.0-rc.1",
         ] {
             assert_eq!(
                 problem(&json!({"version": version}), URL).unwrap(),
-                format!("This SDK needs Durable Workflow Server 3.82.0 or later. The Server at http://localhost:8080 is {version}.")
+                format!("This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 is {version}.")
             );
         }
     }
@@ -79,11 +79,11 @@ mod tests {
     #[test]
     fn a_newer_server_and_one_built_from_source_pass() {
         for version in [
-            "3.82.0",
             "3.83.0",
+            "3.84.0",
             "3.100.0",
             "4.0.0",
-            "3.82.0+build",
+            "3.83.0+build",
             "0.0.0",
         ] {
             assert_eq!(
@@ -101,13 +101,13 @@ mod tests {
             json!({"version": null}),
             json!({"version": 3}),
             json!({"version": "latest"}),
-            json!({"version": "3.82"}),
-            json!({"version": "3.82.0.1"}),
-            json!({"version": "+3.82.0"}),
+            json!({"version": "3.83"}),
+            json!({"version": "3.83.0.1"}),
+            json!({"version": "+3.83.0"}),
         ] {
             assert_eq!(
                 problem(&info, URL).unwrap(),
-                "This SDK needs Durable Workflow Server 3.82.0 or later. The Server at http://localhost:8080 didn't say which version it is.",
+                "This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 didn't say which version it is.",
                 "{info}"
             );
         }
