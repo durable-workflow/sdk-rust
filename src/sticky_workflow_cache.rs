@@ -59,6 +59,8 @@ impl StickyCacheOptions {
             ttl: Duration::from_secs(300),
         }
     }
+    /// Limit the encoded history of all retained runs. A workflow task holds more copies of its
+    /// run's history while it works, so it can need several times this much memory.
     pub fn max_history_bytes(mut self, bytes: usize) -> Self {
         self.max_bytes = bytes;
         self

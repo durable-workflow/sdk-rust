@@ -1077,8 +1077,7 @@ impl Worker {
                     payload,
                     raw: HashMap::new(),
                 };
-                let result =
-                    activity_outcome(&event, &task.payload_codec, Some(activity_type.clone()))?;
+                let result = Err(activity_failure(&event, Some(activity_type.clone())));
                 return Ok(LocalOutcome::Ended(Box::new((wire, result))));
             }
             report["outcome"] = json!("completed");
@@ -1089,7 +1088,8 @@ impl Worker {
             if !claim.is_active_now_and_then().await {
                 return Ok(LocalOutcome::ClaimLost);
             }
-            return Ok(LocalOutcome::Ended(Box::new((wire, Ok(result.unwrap())))));
+            let result = RecordedValue::Here(result.unwrap());
+            return Ok(LocalOutcome::Ended(Box::new((wire, Ok(result)))));
         }
         unreachable!("validated local retry budget includes at least one attempt")
     }

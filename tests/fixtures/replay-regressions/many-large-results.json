@@ -1,0 +1,29 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-many-large-results",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "description": "Each run records 20 large values and reads them one after the other, or not at all while its group is open. A replay that decodes them all before the workflow starts runs out of memory with larger ones (durable-workflow/sdk-rust#810).",
+  "workflow": {
+    "type": "corpus.many-results",
+    "input": [
+      {
+        "runs": [
+          "activities",
+          "local activities",
+          "children",
+          "side effects",
+          "signals",
+          "open group"
+        ]
+      }
+    ],
+    "payload_codec": "avro"
+  },
+  "expected": {
+    "holding": []
+  }
+}

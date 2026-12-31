@@ -1267,9 +1267,7 @@ fn failure_from(payload: Value) -> ActivityFailure {
         payload,
         raw: HashMap::new(),
     };
-    *activity_outcome(&event, DEFAULT_CODEC, None)
-        .unwrap()
-        .unwrap_err()
+    *activity_failure(&event, None)
 }
 
 #[test]
@@ -1329,9 +1327,7 @@ fn other_activity_failures_have_no_lease_loss_reason() {
         payload: json!({"timeout_kind":"start_to_close","failure_reason":"lease_expired"}),
         raw: HashMap::new(),
     };
-    let timed_out = activity_outcome(&event, DEFAULT_CODEC, None)
-        .unwrap()
-        .unwrap_err();
+    let timed_out = activity_failure(&event, None);
     assert_eq!(timed_out.lease_loss_reason(), None);
 }
 

@@ -66,9 +66,11 @@ impl UnstartedMember {
             };
         }
         let outcome = match &mut *member {
-            Member::Leaf(call) => call
-                .poll_avro_value(cx)
-                .map(|outcome| outcome.and_then(ParallelAvroResult::into_json_result)),
+            Member::Leaf(call) => call.poll_result(cx).map(|outcome| {
+                outcome?
+                    .read(&handle.ctx.replayed_history()?)?
+                    .into_json_result()
+            }),
             Member::Group(call) => Pin::new(call.as_mut())
                 .poll(cx)
                 .map_ok(ParallelResult::Group)
@@ -193,9 +195,9 @@ impl SelectCall {
             })
         };
         let (key, identity, size) = match uncovered(next) {
-            RecordedCommand::SideEffect { value, .. } => {
-                let name =
-                    applied_messages::taken_id(value).and_then(|id| state.received_signal_name(id));
+            RecordedCommand::SideEffect { taken_signal, .. } => {
+                let id = taken_signal.as_deref();
+                let name = id.and_then(|id| state.received_signal_name(id));
                 return Ok(name.and_then(named));
             }
             RecordedCommand::SignalWait {

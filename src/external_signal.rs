@@ -8,9 +8,9 @@
 //! signal again.
 
 use super::{
-    cancelled_scope::UncoveredStep, command_mismatch, decode_wire_avro_value,
-    encode_typed_envelope, invalid_recorded_history, normalize_avro_arguments, AvroValue, Error,
-    HistoryEvent, RecordedCommand, ReplayFailure, Result, Value, WorkflowContext,
+    cancelled_scope::UncoveredStep, command_mismatch, encode_typed_envelope,
+    invalid_recorded_history, normalize_avro_arguments, AvroValue, Error, HistoryEvent,
+    RecordedCommand, RecordedValue, ReplayFailure, Result, Value, WorkflowContext,
 };
 use serde::Serialize;
 use std::{
@@ -113,7 +113,7 @@ pub(super) struct RecordedRequest {
     target_workflow_id: String,
     target_run_id: Option<String>,
     signal_name: String,
-    arguments: Option<AvroValue>,
+    arguments: Option<RecordedValue>,
 }
 
 pub(super) fn is_event(event: &HistoryEvent) -> bool {
@@ -144,6 +144,7 @@ fn required_string(event: &HistoryEvent, field: &str, sequence: u64) -> Result<S
 /// Build the recorded command for one sequence from its external-signal
 /// events.
 pub(super) fn recorded(
+    history: &[HistoryEvent],
     events: &[&HistoryEvent],
     sequence: u64,
     fallback_codec: &str,
@@ -190,8 +191,8 @@ pub(super) fn recorded(
         .get("arguments")
         .filter(|value| !value.is_null())
     {
-        Some(envelope) => Some(normalize_avro_arguments(
-            decode_wire_avro_value(envelope, codec).map_err(|error| {
+        Some(_) => Some(
+            RecordedValue::checked(history, requested, "/arguments", codec).map_err(|error| {
                 if error.to_string().contains("unsupported_payload_codec") {
                     return error;
                 }
@@ -203,7 +204,7 @@ pub(super) fn recorded(
                     "external-signal history arguments cannot be decoded with their recorded codec",
                 )
             })?,
-        )),
+        ),
         None => None,
     };
     let request = RecordedRequest {
@@ -505,6 +506,8 @@ impl Future for ExternalSignalCall {
                 );
             }
             if let Some(recorded_args) = request.arguments {
+                let recorded_args =
+                    normalize_avro_arguments(recorded_args.read(&state.history_events)?);
                 if let Err(error) = crate::argument_comparison::Check::signal(
                     state.argument_check.as_ref(),
                     &self.signal_name,
