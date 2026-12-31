@@ -35,8 +35,6 @@ const WORKFLOW_POLL_PATH: &str = "/worker/workflow-tasks/poll";
 const TASK_KINDS: [&str; 2] = ["workflow", "update_validation"];
 const COMMAND_REFUSED_TYPE: &str = "UpdateValidatorCommandRefused";
 const VALIDATOR_ERROR_TYPE: &str = "UpdateValidatorError";
-const INVALID_SIGNAL_ARGUMENTS: &str = "invalid_signal_arguments";
-const PROTECTED_SIGNAL_VALIDATION_FAILED: &str = "protected_signal_validation_failed";
 
 /// Completion refusals that mean another attempt or worker owns the task now.
 const FENCED_REASONS: [&str; 7] = [
@@ -321,8 +319,6 @@ impl Client {
     fn validation_failure(&self, reason: &str, rejection: &UpdateRejection) -> Value {
         if self.protection_enabled() {
             let message = match reason {
-                INVALID_SIGNAL_ARGUMENTS => "Protected signal argument validation failed.",
-                PROTECTED_SIGNAL_VALIDATION_FAILED => "Protected signal validation failed.",
                 "invalid_update_arguments" => "Protected update argument validation failed.",
                 _ => "Protected update validation failed.",
             };
@@ -639,14 +635,10 @@ impl Worker {
             Ok(replay) => {
                 let mut worker = self.clone();
                 worker.tracked_replay = replay;
-                if task.get("protected_signal").is_some() {
-                    worker.decide_update_validation(task).await
-                } else {
-                    let context = worker.update_validation_interceptor_context(&task);
-                    worker
-                        .intercept_update_validation(context, worker.decide_update_validation(task))
-                        .await
-                }
+                let context = worker.update_validation_interceptor_context(&task);
+                worker
+                    .intercept_update_validation(context, worker.decide_update_validation(task))
+                    .await
             }
             Err(Error::UnsupportedStagedWorkflowPatch {
                 change_id,
@@ -729,7 +721,7 @@ impl Worker {
         match completed {
             Ok(_) => task_metrics.outcome(match &decision {
                 Ok(()) => "approved",
-                Err((UPDATE_VALIDATOR_REJECTED | INVALID_SIGNAL_ARGUMENTS, _)) => "rejected",
+                Err((UPDATE_VALIDATOR_REJECTED, _)) => "rejected",
                 Err(_) => "failed",
             }),
             Err(error) => match (fenced(&error), authentication_status(&error)) {
@@ -783,27 +775,6 @@ impl Worker {
                 UpdateRejection::new(message),
             )
         };
-        let signal_failed = || {
-            (
-                PROTECTED_SIGNAL_VALIDATION_FAILED,
-                UpdateRejection::new("Protected signal validation failed."),
-            )
-        };
-        if task.get("protected_signal").is_some() {
-            let task = self
-                .resolve_validation_payloads(task)
-                .await
-                .map_err(|_| signal_failed())?;
-            return self
-                .check_protected_signal_offer(&task)
-                .map_err(|error| match error {
-                    Error::Codec(_) => (
-                        INVALID_SIGNAL_ARGUMENTS,
-                        UpdateRejection::new("Protected signal argument validation failed."),
-                    ),
-                    _ => signal_failed(),
-                });
-        }
         let workflow_type = task["workflow_type"]
             .as_str()
             .filter(|value| !value.is_empty());

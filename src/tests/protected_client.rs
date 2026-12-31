@@ -693,6 +693,7 @@ fn typed_protected_signal_binding_reports_a_fixed_fenced_fault() {
     ));
     let mut incompatible = Worker::new(client(&server, NAMESPACE, true), "queue");
     incompatible.register_workflow(WORKFLOW, |context, _| async move {
+        context.signals_as::<(String,)>("adjust")?;
         context.signals_as::<(i64,)>("adjust")?;
         Ok(json!("unreachable"))
     });
@@ -913,78 +914,5 @@ fn protected_update_decode_errors_differ_before_and_after_the_answer() {
         let reported = failure.to_string();
         assert!(!reported.contains("private fixture"));
         assert!(!reported.contains("other-key"));
-    }
-}
-
-#[tokio::test]
-async fn protected_signal_validation_authenticates_its_offer_without_entering_the_workflow() {
-    struct UpdateOnly;
-
-    impl WorkerInterceptor for UpdateOnly {
-        fn execute_update_validation_task<'a>(
-            &'a self,
-            _context: &'a crate::interceptors::UpdateValidationInterceptorContext,
-            _next: crate::interceptors::UpdateValidationNext<'a>,
-        ) -> crate::interceptors::InterceptorFuture<'a, Result<UpdateValidationOutcome>> {
-            panic!("signal argument validation must not enter the update interceptor")
-        }
-    }
-
-    let approve_path = "/api/worker/update-validation-tasks/claim/approve";
-    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-        request_override: Some(|path, _, _| {
-            (path == "/api/worker/update-validation-tasks/claim/approve")
-                .then(|| ("200 OK", json!({"outcome":"approved"}).to_string()))
-        }),
-        ..Default::default()
-    });
-    let mut worker = Worker::new(client(&server, NAMESPACE, true), "queue")
-        .worker_id("validator")
-        .interceptor(UpdateOnly);
-    worker.register_workflow_avro_value("protected", |_, _| async move {
-        panic!("validation must not enter the workflow")
-    });
-    worker
-        .declare_workflow_signals("protected", &["wake"])
-        .unwrap();
-    let valid = json!({
-        "namespace":NAMESPACE,"lease_owner":"validator","workflow_type":"protected",
-        "update_validation_task_id":"claim","update_validation_attempt":2,
-        "signal_name":"wake","payload_codec":DEFAULT_CODEC,
-        "signal_arguments":protected(&AvroValue::Array(vec![AvroValue::Long(i64::MAX)]), Boundary::SignalInput),
-        "protected_signal":{"contract":argument_vector_contracts(&["wake".into()])[0]},
-    });
-    assert!(worker.decide_update_validation(valid.clone()).await.is_ok());
-    worker.execute_update_validation_task(valid.clone()).await;
-    assert_eq!(
-        server.request_body(approve_path),
-        json!({"lease_owner":"validator","update_validation_attempt":2})
-    );
-    let private = AvroValue::String("private scalar signal".into());
-    let mut scalar = valid.clone();
-    scalar["signal_arguments"] = protected(&private, Boundary::SignalInput);
-    let (reason, rejection) = worker.decide_update_validation(scalar).await.unwrap_err();
-    assert_eq!(reason, "invalid_signal_arguments");
-    assert!(!rejection.to_string().contains("private scalar signal"));
-    for (field, changed) in [
-        ("namespace", json!("other")),
-        ("lease_owner", json!("other")),
-        ("signal_name", json!("undeclared")),
-        ("protected_signal", json!({"contract":null})),
-        (
-            "signal_arguments",
-            protected(&AvroValue::Array(vec![]), Boundary::UpdateInput),
-        ),
-    ] {
-        let mut invalid = valid.clone();
-        invalid[field] = changed;
-        assert_eq!(
-            worker
-                .decide_update_validation(invalid)
-                .await
-                .unwrap_err()
-                .0,
-            "protected_signal_validation_failed"
-        );
     }
 }

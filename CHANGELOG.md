@@ -44,6 +44,11 @@
   that had lost a race, or whose group had failed ran on, even after the workflow had ended. Now it's cancelled when the
   workflow waits for its next step, or before the run ends. An awaited handle of such a step returns
   `Error::CancellationScopeRequested`.
+- **A signal that the workflow can't read doesn't stop its run** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  A signal with arguments of the wrong type, one that isn't encrypted although the worker requires it, or one that can't be
+  decrypted made every workflow task fail until a worker with other code came. Now the Server withdraws it, the worker logs a
+  warning with its name, its ID and the reason, and the run goes on as if it hadn't come. The first typed read decides
+  whether a signal fits. If a key or a stored payload is missing, the run waits, and only when it reads that signal.
 - **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
   The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
   the request names its update. This needs Server 3.83.0.
