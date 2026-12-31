@@ -92,6 +92,7 @@ mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
 pub mod tracked_history;
+mod unencodable;
 mod update_outcome;
 mod update_replay;
 mod update_scope;
@@ -699,6 +700,10 @@ pub enum Error {
         workflow_type: String,
         signal_name: String,
     },
+    /// No payload can hold a value that workflow code gave to a step. The
+    /// workflow task fails, and the run goes on with corrected code.
+    #[error("a value of the workflow can't be encoded: {0}")]
+    UnencodableValue(String),
     #[error("{primary}; worker deregistration also failed: {deregistration}")]
     WorkerShutdown {
         primary: Box<Error>,
@@ -3827,10 +3832,11 @@ pub fn encode_avro_value(value: &AvroValue) -> Result<PayloadEnvelope> {
     // decoded, and one deeper than any SDK decodes is refused (sdk-rust#579).
     let depth = avro_decode::value_depth(value)?;
     let datum = avro_decode::on_stack_for_depth(depth, avro_decode::Direction::Encode, || {
-        let datum = avro_value_to_datum(value)?;
-        let datum = to_avro_datum(avro_value_ordered_map_encoding_schema()?, datum)
-            .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))?;
-        Ok(datum)
+        to_avro_datum(
+            avro_value_ordered_map_encoding_schema()?,
+            avro_value_to_datum(value),
+        )
+        .map_err(|err| Error::Codec(format!("avro_value_encode_failed: {err}")))
     })?;
     let mut bytes = Vec::with_capacity(datum.len() + 10);
     bytes.extend_from_slice(&AVRO_SINGLE_OBJECT_MAGIC);
@@ -3896,11 +3902,14 @@ fn encode_caller_arguments<T: Serialize>(
     operation: &'static str,
     name: &str,
 ) -> Result<AvroValue> {
-    AvroValue::from_serialize(value).map_err(|source| Error::ArgumentEncoding {
-        operation,
-        name: name.to_owned(),
-        source: Box::new(source),
-    })
+    AvroValue::from_serialize(value)
+        .map(normalize_avro_arguments)
+        .and_then(unencodable::checked)
+        .map_err(|source| Error::ArgumentEncoding {
+            operation,
+            name: name.to_owned(),
+            source: Box::new(source),
+        })
 }
 
 fn handler_type_error<T>(
@@ -4333,7 +4342,8 @@ impl Read for StrictAvroDatumReader<'_> {
     }
 }
 
-fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
+/// The datum of a value that [`avro_decode::value_depth`] accepts.
+fn avro_value_to_datum(value: &AvroValue) -> AvroDatum {
     let branch = match value {
         AvroValue::Null => AvroDatum::Union(0, Box::new(AvroDatum::Null)),
         AvroValue::Boolean(value) => AvroDatum::Union(
@@ -4350,20 +4360,13 @@ fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
                 AvroDatum::Long(*value),
             )])),
         ),
-        AvroValue::Double(value) => {
-            if !value.is_finite() {
-                return Err(Error::Codec(
-                    "non_finite_float: Avro Value doubles must be finite".to_string(),
-                ));
-            }
-            AvroDatum::Union(
-                3,
-                Box::new(AvroDatum::Record(vec![(
-                    "double".to_string(),
-                    AvroDatum::Double(*value),
-                )])),
-            )
-        }
+        AvroValue::Double(value) => AvroDatum::Union(
+            3,
+            Box::new(AvroDatum::Record(vec![(
+                "double".to_string(),
+                AvroDatum::Double(*value),
+            )])),
+        ),
         AvroValue::Bytes(value) => AvroDatum::Union(
             4,
             Box::new(AvroDatum::Record(vec![(
@@ -4382,12 +4385,7 @@ fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
             6,
             Box::new(AvroDatum::Record(vec![(
                 "items".to_string(),
-                AvroDatum::Array(
-                    values
-                        .iter()
-                        .map(avro_value_to_datum)
-                        .collect::<Result<Vec<_>>>()?,
-                ),
+                AvroDatum::Array(values.iter().map(avro_value_to_datum).collect()),
             )])),
         ),
         AvroValue::Map(values) => AvroDatum::Union(
@@ -4398,17 +4396,17 @@ fn avro_value_to_datum(value: &AvroValue) -> Result<AvroDatum> {
                     values
                         .iter()
                         .map(|(key, value)| {
-                            Ok(AvroDatum::Record(vec![
+                            AvroDatum::Record(vec![
                                 ("key".to_string(), AvroDatum::String(key.clone())),
-                                ("value".to_string(), avro_value_to_datum(value)?),
-                            ]))
+                                ("value".to_string(), avro_value_to_datum(value)),
+                            ])
                         })
-                        .collect::<Result<Vec<_>>>()?,
+                        .collect(),
                 ),
             )])),
         ),
     };
-    Ok(AvroDatum::Record(vec![("value".to_string(), branch)]))
+    AvroDatum::Record(vec![("value".to_string(), branch)])
 }
 
 fn avro_value_from_datum(datum: AvroDatum) -> Result<AvroValue> {
@@ -5751,6 +5749,9 @@ impl Client {
         max_pending_items: Option<u64>,
     ) -> Result<WorkflowStreamAppendResult> {
         self.refuse_unsupported_protected_boundary()?;
+        if let Some(error) = unencodable::stream_item(items) {
+            return Err(error);
+        }
         if items.is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_items_empty: append requires at least one item".to_string(),
@@ -9331,14 +9332,26 @@ pub struct WorkflowStreamAppendItem {
     pub item_type: Option<String>,
     pub content_type: Option<String>,
     pub idempotency_key: Option<String>,
+    /// Why [`new`](Self::new) couldn't encode the payload. The append fails with it.
+    pub encode_error: Option<String>,
 }
 
 impl WorkflowStreamAppendItem {
     /// Encode an inline payload with the SDK's fixed Avro Value envelope.
+    ///
+    /// This always returns an item. If its payload can't be encoded, the append
+    /// fails: [`Client::append_workflow_stream`] returns the error, and
+    /// [`WorkflowContext::append_workflow_stream`] fails the workflow task.
     pub fn new<T: Serialize>(payload: T) -> Result<Self> {
-        let value = AvroValue::from_serialize(&payload)?;
+        let envelope = AvroValue::from_serialize(&payload)
+            .and_then(|value| encode_typed_envelope(&value, DEFAULT_CODEC));
+        let (payload_envelope, encode_error) = match envelope {
+            Ok(envelope) => (Some(envelope), None),
+            Err(error) => (None, Some(error.to_string())),
+        };
         Ok(Self {
-            payload_envelope: Some(encode_typed_envelope(&value, DEFAULT_CODEC)?),
+            payload_envelope,
+            encode_error,
             ..Self::default()
         })
     }
@@ -10661,15 +10674,17 @@ impl Worker {
         ) {
             return;
         }
+        let handler_name = workflow_type.clone();
         let handler = Arc::new(handler);
         self.workflows.insert(
             workflow_type,
             RegisteredWorkflow {
                 execute: Arc::new(move |ctx, input| {
                     let handler = Arc::clone(&handler);
+                    let handler_name = handler_name.clone();
                     Ok(Box::pin(async move {
                         let result = handler(ctx, input.into_json()?).await?;
-                        AvroValue::from_serialize(&result)
+                        encode_handler_result(&result, HandlerKind::Workflow, &handler_name)
                     }))
                 }),
                 replay: None,
@@ -10793,12 +10808,15 @@ impl Worker {
 
         let execute_factory = Arc::clone(&state_factory);
         let execute_handler = Arc::clone(&handler);
+        let handler_name = workflow_type.clone();
+        let execute_name = handler_name.clone();
         let execute = Arc::new(move |ctx: WorkflowContext, input: AvroValue| {
             let state = WorkflowInstance::new(execute_factory());
             let handler = Arc::clone(&execute_handler);
+            let handler_name = execute_name.clone();
             Ok(Box::pin(async move {
                 let result = handler(ctx, input.into_json()?, state).await?;
-                AvroValue::from_serialize(&result)
+                encode_handler_result(&result, HandlerKind::Workflow, &handler_name)
             }) as WorkflowFuture)
         });
 
@@ -10808,9 +10826,10 @@ impl Worker {
             let snapshot: WorkflowStateSnapshot =
                 Arc::new(move || Ok(Arc::new(snapshot_state.snapshot()?) as ErasedWorkflowState));
             let replay_handler = Arc::clone(&handler);
+            let handler_name = handler_name.clone();
             let future = async move {
                 let result = replay_handler(ctx, input.into_json()?, state).await?;
-                AvroValue::from_serialize(&result)
+                encode_handler_result(&result, HandlerKind::Workflow, &handler_name)
             };
             Ok(ReplayedWorkflowInvocation {
                 future: Box::pin(future),
@@ -12371,8 +12390,9 @@ impl Worker {
             }
             Err(error) => {
                 self.discard_sticky_snapshot(snapshot.as_ref())?;
-                if let Some(failure) =
-                    payload_replay_task_failure(&error, self.client.protection_enabled())
+                let protection = self.client.protection_enabled();
+                if let Some(failure) = payload_replay_task_failure(&error, protection)
+                    .or_else(|| unencodable::task_failure(&error, protection))
                 {
                     self.client
                         .fail_workflow_task_with_failure(task_id, lease_owner, attempt, failure)
@@ -14054,6 +14074,8 @@ impl Worker {
         match outcome {
             Poll::Ready(Ok(result)) => {
                 ctx.ensure_history_consumed()?;
+                let result = unencodable::checked(result)
+                    .map_err(|error| Error::UnencodableValue(error.to_string()))?;
                 let result = encode_typed_envelope(&result, &task.payload_codec)?;
                 let mut commands = ctx.take_commands()?;
                 commands.push(json!({
@@ -15101,7 +15123,8 @@ impl WorkflowContext {
     ) -> Result<Value> {
         options.validate()?;
         Err(Error::ContinueAsNew(ContinueAsNewRequest {
-            arguments: normalize_avro_arguments(AvroValue::from_serialize(&args)?),
+            arguments: self
+                .encodable(AvroValue::from_serialize(&args).map(normalize_avro_arguments))?,
             options,
             target_build,
         }))
@@ -15187,7 +15210,7 @@ impl WorkflowContext {
         source: Option<&'static Location<'static>>,
     ) -> ActivityCall {
         let activity_type = activity_type.into();
-        let args = encode_caller_arguments(&args, "activity", &activity_type);
+        let args = self.encodable(encode_caller_arguments(&args, "activity", &activity_type));
         ActivityCall {
             source,
             ctx: self.clone(),
@@ -15262,7 +15285,7 @@ impl WorkflowContext {
         O: DeserializeOwned,
     {
         let activity_type = activity_type.into();
-        let encoded = encode_caller_arguments(&args, "activity", &activity_type);
+        let encoded = self.encodable(encode_caller_arguments(&args, "activity", &activity_type));
         let mut call = ActivityCall {
             source: None,
             ctx: self.clone(),
@@ -15820,7 +15843,7 @@ impl WorkflowContext {
         }
 
         let value = callback();
-        let avro_value = AvroValue::from_serialize(&value)?;
+        let avro_value = self.encodable(AvroValue::from_serialize(&value))?;
         let mut state = self
             .state
             .lock()
@@ -15857,7 +15880,7 @@ impl WorkflowContext {
             self.stop_observation_at_side_effect(&mut state)?;
         }
 
-        let value = callback();
+        let value = self.encodable(Ok(callback()))?;
         let mut state = self
             .state
             .lock()
@@ -15881,6 +15904,10 @@ impl WorkflowContext {
         items: &[WorkflowStreamAppendItem],
         max_pending_items: Option<u64>,
     ) -> Result<()> {
+        if let Some(error) = unencodable::stream_item(items) {
+            self.refuse_value(&error);
+            return Err(error);
+        }
         if items.is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_items_empty: append requires at least one item".to_string(),
@@ -16321,7 +16348,8 @@ impl WorkflowContext {
     /// Avro `null` deletes a key. The SDK encodes the complete patch in the
     /// public Avro payload envelope consumed by Server and Cloud runtimes.
     pub fn upsert_memo<T: Serialize>(&self, entries: T) -> Result<()> {
-        let entries = canonical_memo_entries(AvroValue::from_serialize(&entries)?, true)?;
+        let entries =
+            canonical_memo_entries(self.encodable(AvroValue::from_serialize(&entries))?, true)?;
         let mut state = self
             .state
             .lock()
@@ -16390,7 +16418,11 @@ impl WorkflowContext {
         args: T,
     ) -> ChildWorkflowCall {
         let workflow_type = workflow_type.into();
-        let args = encode_caller_arguments(&args, "child workflow", &workflow_type);
+        let args = self.encodable(encode_caller_arguments(
+            &args,
+            "child workflow",
+            &workflow_type,
+        ));
         ChildWorkflowCall {
             ctx: self.clone(),
             workflow_type,
@@ -18481,6 +18513,7 @@ impl ParallelCall {
             session.to_wire()?;
         }
         let operations = self.operations.take().unwrap_or_default();
+        self.ctx.encodable_members(&operations);
         validate_parallel_operations(&operations, &mut Vec::new(), true)?;
         self.shape = Some(parallel_shape(&operations));
         if operations.is_empty() {
@@ -19299,6 +19332,8 @@ impl SelectCall {
                 None => state.next_sequence().ok_or(Error::TimerDurationOverflow)?,
             }
         };
+        self.ctx
+            .encodable_members(operations.iter().map(|(_, operation)| operation));
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
         if let Some(index) = self.recorded_member(&descriptors, &members)? {
             self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
@@ -20474,7 +20509,9 @@ impl Saga {
             ));
         }
         options.validate().map_err(Error::InvalidActivityOptions)?;
-        let arguments = encode_caller_arguments(&args, "activity", &activity_type)?;
+        let arguments =
+            self.ctx
+                .encodable(encode_caller_arguments(&args, "activity", &activity_type))?;
         let registration_order = self.compensations.len() + 1;
         self.compensations.push(SagaCompensation {
             activity_type,
@@ -20753,7 +20790,7 @@ impl ActivityCall {
                                 &self.activity_type,
                                 sequence,
                             ),
-                            &normalize_avro_arguments(args.clone()),
+                            args,
                         );
                         state.argument_check = Some(check);
                         if let Err(error) = compared {
@@ -20842,12 +20879,11 @@ impl ActivityCall {
         if !self.scheduled {
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
-            let arguments = normalize_avro_arguments(args);
-            let envelope = match encode_typed_envelope(&arguments, &state.payload_codec) {
+            let envelope = match encode_typed_envelope(&args, &state.payload_codec) {
                 Ok(envelope) => envelope,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
 
             let mut command = serde_json::Map::from_iter([
@@ -20927,7 +20963,7 @@ impl ActivityCall {
                     command_index,
                     shielded,
                     options,
-                    arguments,
+                    arguments: args,
                     result: result.clone(),
                     read,
                 });
@@ -21778,7 +21814,7 @@ impl ChildWorkflowCall {
                             &state.history_events,
                             (state.workflow_id.as_deref(), state.run_id.as_deref()),
                             (&self.workflow_type, sequence),
-                            &normalize_avro_arguments(args.clone()),
+                            args,
                         );
                         state.argument_check = Some(check);
                         if let Err(error) = compared {
@@ -21833,14 +21869,11 @@ impl ChildWorkflowCall {
         if !self.scheduled {
             let args = match self.args.take().unwrap_or(Ok(AvroValue::Null)) {
                 Ok(args) => args,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
-            let arguments = match encode_typed_envelope(
-                &normalize_avro_arguments(args),
-                &state.payload_codec,
-            ) {
+            let arguments = match encode_typed_envelope(&args, &state.payload_codec) {
                 Ok(arguments) => arguments,
-                Err(error) => return Poll::Ready(Err(error)),
+                Err(error) => return state.end_step(error),
             };
             let mut command = json!({
                 "type": "start_child_workflow",
@@ -24481,6 +24514,12 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
             | Error::MissingWorkflowCommandIdentity
             | Error::WorkflowStatePoisoned
             | Error::UndeclaredSignal { .. }
+            | Error::UnencodableValue(_)
+            | Error::HandlerType {
+                handler_kind: HandlerKind::Workflow,
+                value_kind: HandlerValueKind::Result,
+                ..
+            }
     )
 }
 
@@ -24970,6 +25009,7 @@ mod tests {
     mod typed_signal_readers;
     mod unanswered_control_request;
     mod undeclared_signal;
+    mod unencodable_values;
     mod update_replay_faults;
     mod update_validation;
     mod version_marker_contract;
