@@ -15807,13 +15807,15 @@ impl WorkflowContext {
         max_supported: i32,
     ) -> Result<i32> {
         let change_id = change_id.into();
-        if change_id.trim().is_empty() {
+        // The Server refuses these too.
+        let named = change_id.trim_matches(|end: char| end.is_whitespace() || end == '\0');
+        if named.is_empty() || named != change_id {
             return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                 "version_change_id_invalid",
                 None,
-                Some("non-empty change ID".to_string()),
+                Some("a change ID without spaces around it".to_string()),
                 Some(change_id),
-                "version markers require a stable non-empty change ID",
+                "a version marker needs a change ID, without spaces at its beginning or end",
             )));
         }
         if min_supported > max_supported {
@@ -21179,17 +21181,23 @@ impl WorkflowState {
             .then_some(read)
     }
 
-    /// The commands to record before a local activity runs, if one of them ends a
-    /// condition whose race, group or time limit can have ended meanwhile. If the
-    /// Server refused that only with the task's completion, the next task would
-    /// run the activity a second time.
-    fn ends_to_record(&self, before: usize) -> Option<cooperative_cancellation::ScopePrefix> {
-        let ends = &self.contested_ends;
-        let last = *ends.iter().rfind(|index| **index < before)?;
-        cooperative_cancellation::ScopePrefix::before_code(
-            self.max_recorded_sequence() + 1,
-            &self.commands[..=last],
-        )
+    /// Whether the Server can refuse one of these commands. No local activity
+    /// runs behind it before the Server has recorded it: the outcome would be
+    /// lost with the refusal, and the activity would run again on every try.
+    fn can_be_refused(&self, mut commands: std::ops::Range<usize>) -> bool {
+        commands.any(|index| {
+            let command = &self.commands[index];
+            match command["type"].as_str() {
+                Some(
+                    "record_local_activity"
+                    | "record_version_marker"
+                    | "cancel_selection_operation",
+                ) => false,
+                Some("resolve_condition_wait") => self.contested_ends.contains(&index),
+                Some("record_side_effect") => command.get("workflow_stream").is_some(),
+                _ => true,
+            }
+        })
     }
 
     /// End the wait of a condition that is true, and go on with the workflow.
@@ -29890,11 +29898,7 @@ mod tests {
             assert!(workflow.as_mut().poll(&mut task_context).is_pending());
             let state = ctx.state.lock().unwrap();
             let before = state.local_activity_requests[0].command_index;
-            let prefix = state.ends_to_record(before);
-            assert_eq!(
-                prefix.map(|prefix| (prefix.start, prefix.boundary, prefix.commands)),
-                limit.map(|_| (2, 2, vec![resolved(1)])),
-            );
+            assert_eq!(state.can_be_refused(0..before), limit.is_some());
         }
     }
 

@@ -76,14 +76,26 @@ async fn a_local_activity_that_ran_is_recorded_before_the_delivery() {
     });
     worker.register_activity("near", |_, _| async { Ok(json!("near")) });
     let turn = worker
+        .execute_workflow_turn(task.clone(), asked.as_ref(), None)
+        .await
+        .unwrap();
+    let WorkflowTurn::Record(prefix) = turn else {
+        panic!("the timer was not recorded before the activity");
+    };
+    assert_eq!(prefix.commands().len(), 1);
+    assert_eq!(prefix.commands()[0]["type"], "start_timer");
+    let timer = json!({"sequence": prefix.start, "timer_id": "timer", "delay_seconds": 600});
+    task.history_events
+        .push(history_event("TimerScheduled", timer));
+    let turn = worker
         .execute_workflow_turn(task, asked.as_ref(), None)
         .await
         .unwrap();
     let WorkflowTurn::Decided(decision) = turn else {
         panic!("the outcome was dropped");
     };
-    assert_eq!(kinds(&decision), ["start_timer", "record_local_activity"]);
-    assert_eq!(decision.commands[1]["outcome"], "completed");
+    assert_eq!(kinds(&decision), ["record_local_activity"]);
+    assert_eq!(decision.commands[0]["outcome"], "completed");
 }
 
 /// A step that a shield starts really starts, though the run is cancelled. The
