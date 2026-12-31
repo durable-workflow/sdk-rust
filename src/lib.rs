@@ -12613,7 +12613,11 @@ impl Worker {
             .clone()
             .unwrap_or_else(|| self.worker_id.clone());
         let codec = task.payload_codec.clone();
-        let result = self.execute_session_activity_task(task, invocation).await;
+        // A result that no payload can hold is the activity's failure.
+        let result = self
+            .execute_session_activity_task(task, invocation)
+            .await
+            .and_then(unencodable::checked);
         let mut task_outcome = if result.is_ok() {
             "completed"
         } else {

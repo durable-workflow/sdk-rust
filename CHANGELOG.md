@@ -7,9 +7,10 @@
 - **A payload with too many values no longer stops a run for good**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
   map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
-  limits, those of `set_avro_decode_limits` included. An activity with such a result fails. A value of the workflow's code
-  fails the workflow task with `payload_encode_failed`, and the run goes on with corrected code. A client's call returns
-  the error.
+  limits, those of `set_avro_decode_limits` included. A value of the workflow's code fails the workflow task with
+  `payload_encode_failed`, and the run goes on with corrected code. A client's call returns the error.
+- **An activity whose result can't be encoded fails with `ActivityCodecError`.** The activity ran again and again before,
+  because the worker sent no failure.
 - **A value that can't be encoded no longer ends a run, and no step runs twice because of it**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). If the arguments of a step, a side effect's
   value or the workflow's own result couldn't be encoded, the run failed for good. A workflow that handled the error went
