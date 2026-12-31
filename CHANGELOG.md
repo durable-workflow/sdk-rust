@@ -2,13 +2,15 @@
 
 ## [Unreleased]
 
+## [6.23.0] - 2026-12-31
+
 ### Fixed
 
-- **A run with many large results no longer uses up the worker's memory** ([#810](https://github.com/durable-workflow/sdk-rust/issues/810)).
-  The worker decoded every recorded result at the start of each workflow task and kept them all until its end. With
-  results of 1.6 MB, fewer than 40 were enough to use up 2 GB. The worker now decodes a value when the workflow reads it. The
-  same holds for the results of local activities, child workflows and side effects, for signals and updates, and for the
-  members of a group that is still open.
+- **A worker could run out of memory with many large results in one run**
+  ([#810](https://github.com/durable-workflow/sdk-rust/issues/810)). It decoded every recorded result at the start of
+  each workflow task and kept them all until its end. With results of 1.6 MB, fewer than 40 were enough to use up 2 GB.
+  The worker now decodes a value when the workflow reads it. The same holds for the results of local activities, child
+  workflows, side effects and service calls, for signals and updates, and for the members of a group that is still open.
 
 ### Changed
 
