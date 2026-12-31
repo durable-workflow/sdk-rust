@@ -587,7 +587,10 @@ fn check_corpus() {
             AVRO_VALUE_SCHEMA_FINGERPRINT_HEX
         );
 
-        let value = tagged_value(&fixture["value"]);
+        let mut value = tagged_value(&fixture["value"]);
+        if let Some(count) = fixture["repeat"].as_u64() {
+            value = AvroValue::Array(vec![value; count as usize]); // too long to be written out
+        }
         let wire = fixture["framing"]["wire_base64"].as_str();
         let operation = fixture["failure_policy"]["operation"]
             .as_str()
