@@ -36,6 +36,30 @@ impl UpdateScopeRequests {
     }
 }
 
+/// Whether a scope's delivery is prepared at a step that isn't scheduled yet.
+/// Until it's made, the Server keeps that place and records no other command there.
+pub(crate) fn delivery_waits_for_the_next_step(history: &[HistoryEvent]) -> bool {
+    let has = |kinds: &[&str], sequence: &Value| {
+        history.iter().any(|event| {
+            kinds.contains(&event.event_type.as_str()) && event.payload["sequence"] == *sequence
+        })
+    };
+    history
+        .iter()
+        .filter(|event| event.event_type == "CancellationScopeDeliveryPrepared")
+        .map(|event| &event.payload["sequence"])
+        .any(|sequence| !has(&["CancellationScopeDelivered"], sequence) && !has(&OPENED, sequence))
+}
+
+/// Events that open an operation a scope may hold.
+const OPENED: [&str; 5] = [
+    "ActivityScheduled",
+    "TimerScheduled",
+    "ChildWorkflowScheduled",
+    "SignalWaitOpened",
+    "ConditionWaitOpened",
+];
+
 /// The first error `cancellation_scope_id` met reading the run's scope
 /// history, shared by the clones of one handler's context.
 pub(crate) type ScopeReadFailure = Arc<Mutex<Option<Error>>>;

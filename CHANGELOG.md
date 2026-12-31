@@ -11,6 +11,10 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
 
 ### Fixed
 
+- **A run that waits for an activity to stop doesn't hold up other runs**
+  ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
+  cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
+  ends at once, and the Server wakes the run.
 - **A signal for the wait that lost a race no longer stops a run at the next race.** If the signal came before the task
   ended that opened a second race, and that race took it, every try failed with `selection_operation_identity_mismatch`.
   Now the run goes on.
@@ -42,14 +46,17 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
   everything before them, and the next try fails at the same place without running them.
-- **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
-  The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
-  the request names its update. This needs Server 3.83.0.
 - **`cancel` of a scope reaches every step that was started in it** ([#783](https://github.com/durable-workflow/sdk-rust/issues/783),
   [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that nobody awaited,
   that had lost a race, or whose group had failed ran on, even after the workflow had ended. Now it's cancelled when the
   workflow waits for its next step, or before the run ends. An awaited handle of such a step returns
   `Error::CancellationScopeRequested`.
+- **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
+  The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
+  the request names its update. This needs Server 3.83.0.
+- **An update that cancels a scope no longer makes tasks fail while the cancellation of another scope waits**
+  ([server#2337](https://github.com/durable-workflow/server/pull/2337)) for a child or an activity to stop. The update is
+  answered after that cancellation, and other updates at once. This needs Server 3.83.0.
 
 ## [6.20.0] - 2026-12-30
 

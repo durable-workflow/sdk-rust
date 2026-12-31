@@ -278,9 +278,11 @@ async fn the_cleanup_time_comes_from_the_delivery() {
 
 /// The run waits like any other one, and the Server wakes it.
 #[tokio::test]
-async fn a_worker_lets_go_of_a_run_whose_activity_is_slow_to_stop() {
+async fn a_worker_lets_go_of_a_run_whose_activity_has_not_stopped() {
     let (server, worker) = started("/slow-stop");
     worker.poll_workflow_once().await.unwrap();
+    let asked = format!("/slow-stop{TASK}/cancellation-scopes/deliver");
+    assert_eq!(server.request_count(&asked), 1);
     let reports = server.request_bodies("/slow-stop/api/worker/workflow-tasks/late/fail");
     assert_eq!(reports.len(), 1);
     assert_eq!(
