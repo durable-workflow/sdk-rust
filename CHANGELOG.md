@@ -17,6 +17,9 @@
 
 ### Fixed
 
+- **A signal for the wait that lost a race no longer stops a run at the next race.** If the signal came before the task
+  ended that opened a second race, and that race took it, every try failed with `selection_operation_identity_mismatch`.
+  Now the run goes on.
 - **A run that waits for an activity to stop doesn't hold up other runs**
   ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
   cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it

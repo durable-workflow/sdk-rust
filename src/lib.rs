@@ -20019,30 +20019,25 @@ fn selection_operation_identity(
     if kind == "group" {
         return format!("group:{base_sequence}:{size}");
     }
-    let fields: &[&str] = match kind {
-        "activity" => &["activity_execution_id"],
-        "child" => &["child_workflow_run_id"],
-        "timer" => &["timer_id"],
-        "signal" => &["signal_wait_id"],
-        "condition" => &["condition_wait_id"],
-        _ => &[],
+    // Only the event that opened the step names it. A signal that came for the lost wait of an earlier
+    // race keeps that wait's ID, and the Server hands it out with this step's sequence.
+    let (opened, field) = match kind {
+        "activity" => ("ActivityScheduled", "activity_execution_id"),
+        "child" => ("ChildWorkflowScheduled", "child_workflow_run_id"),
+        "timer" => ("TimerScheduled", "timer_id"),
+        "signal" => ("SignalWaitOpened", "signal_wait_id"),
+        "condition" => ("ConditionWaitOpened", "condition_wait_id"),
+        _ => return String::new(),
     };
-    for sequence in base_sequence..base_sequence.saturating_add(size as u64) {
-        for event in state
-            .history_events
-            .iter()
-            .filter(|event| durable_event_sequence(event) == Some(sequence))
-        {
-            for field in fields {
-                if let Some(identity) = event.payload.get(*field).and_then(Value::as_str) {
-                    if !identity.is_empty() {
-                        return identity.to_string();
-                    }
-                }
-            }
-        }
-    }
-    String::new()
+    let steps = base_sequence..base_sequence.saturating_add(size as u64);
+    state
+        .history_events
+        .iter()
+        .filter(|event| event.event_type == opened)
+        .filter(|event| durable_event_sequence(event).is_some_and(|step| steps.contains(&step)))
+        .find_map(|event| event.payload[field].as_str().filter(|id| !id.is_empty()))
+        .unwrap_or_default()
+        .to_string()
 }
 
 #[derive(Clone, Copy)]
@@ -26698,6 +26693,7 @@ mod tests {
     fn selection_loser_cancellation_is_explicit_and_idempotent() {
         let history = vec![
             selection_activity_event("ActivityScheduled", 0, "slow", None),
+            selection_activity_event("ActivityScheduled", 1, "fast", None),
             selection_activity_event("ActivityCompleted", 1, "fast", Some(json!("winner"))),
             selection_winner_marker(),
         ];
@@ -26849,6 +26845,7 @@ mod tests {
     fn selection_completion_before_cancellation_remains_awaitable() {
         let history = vec![
             selection_activity_event("ActivityScheduled", 0, "slow", None),
+            selection_activity_event("ActivityScheduled", 1, "fast", None),
             selection_activity_event("ActivityCompleted", 1, "fast", Some(json!("winner"))),
             selection_winner_marker(),
             selection_activity_event(
