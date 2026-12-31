@@ -1,7 +1,7 @@
 //! durable-workflow/.github#228: native Server 3.13.0 refuses a workflow-task
 //! completion whose history transaction would exceed its budget with a typed
-//! 409. The worker fails the run once with a structural-limit failure instead
-//! of retrying the task into the same refusal.
+//! 409. The worker fails the task, and the run stays open
+//! (durable-workflow/.github#1061).
 use super::*;
 
 const LIMIT: u64 = 65_536;
@@ -16,36 +16,34 @@ fn typed_409(task: &str) -> Value {
         "message":format!("Structural limit exceeded: history_transaction_bytes: this workflow task completion would write {MEASURED} history bytes in one transaction (limit {LIMIT}).")})
 }
 
-fn refusals(path: &str, _body: &str, request: usize) -> Option<(&'static str, String)> {
+fn refusals(path: &str, _body: &str, _request: usize) -> Option<(&'static str, String)> {
+    if path == "/api/worker/workflow-tasks/untyped-budget/fail" {
+        // It has recorded local activities and put the task into its queue.
+        let body = json!({"reason":"workflow_task_attempt_mismatch","current_attempt":3});
+        return Some(("409 Conflict", body.to_string()));
+    }
+    if path.ends_with("/fail") {
+        return Some(("200 OK", json!({"recorded":true}).to_string()));
+    }
     let task = path
         .strip_prefix("/api/worker/workflow-tasks/")?
         .strip_suffix("/complete")?;
-    let recorded = json!({"outcome":"completed","recorded":true}).to_string();
-    match (task, request) {
-        ("typed-409" | "typed-409-unrecorded" | "typed-409-twice", 1) => {
-            Some(("409 Conflict", typed_409(task).to_string()))
-        }
-        ("typed-409", _) => Some(("200 OK", recorded)),
-        ("typed-409-unrecorded", _) => Some((
-            "500 Internal Server Error",
-            json!({"message":"fixture"}).to_string(),
-        )),
-        ("typed-409-twice", _) => Some(("409 Conflict", typed_409(task).to_string())),
-        ("untyped-budget", 1) => Some((
+    match task {
+        "typed-409" => Some(("409 Conflict", typed_409(task).to_string())),
+        "untyped-budget" => Some((
             "409 Conflict",
             json!({"reason":"completion_budget_exceeded","recorded":false}).to_string(),
         )),
-        ("untyped-budget", _) => Some(("200 OK", recorded)),
-        ("recorded-409", _) => {
+        "recorded-409" => {
             let mut body = typed_409(task);
             body["recorded"] = json!(true);
             Some(("409 Conflict", body.to_string()))
         }
-        ("invalid-commands-409", _) => Some((
+        "invalid-commands-409" => Some((
             "409 Conflict",
             json!({"reason":"invalid_commands","recorded":false}).to_string(),
         )),
-        ("typed-422", _) => Some(("422 Unprocessable Entity", typed_409(task).to_string())),
+        "typed-422" => Some(("422 Unprocessable Entity", typed_409(task).to_string())),
         _ => None,
     }
 }
@@ -110,97 +108,41 @@ async fn typed_history_limit_refusal_is_a_typed_error_with_the_server_measure() 
     assert_eq!(
         error.to_string(),
         format!(
-            "Structural limit exceeded: history_transaction_bytes: the workflow task completion would write {MEASURED} history bytes in one history transaction, over the server limit of {LIMIT} history bytes. Split the fan-out into smaller batches, move work into child workflows, or continue-as-new; offload large payloads with external payload storage."
+            "Structural limit exceeded: history_transaction_bytes: the workflow task completion would write {MEASURED} history bytes in one history transaction, over the server limit of {LIMIT} history bytes. Split the fan-out into smaller batches, move work into child workflows, or continue-as-new."
         )
     );
     assert!(!worker_operation_is_retryable(&error));
 }
 
 #[tokio::test]
-async fn managed_worker_fails_the_run_once_on_a_typed_history_limit_refusal() {
-    let (server, worker) = refusal_worker();
-    let outcome = settle(&worker, "typed-409")
-        .await
-        .expect("the structural-limit failure settles the task");
-    assert!(matches!(outcome, ManagedPollOutcome::Handled));
-    let sent = server.request_bodies("/api/worker/workflow-tasks/typed-409/complete");
-    assert_eq!(sent.len(), 2, "one refused completion, then one failure");
-    assert_eq!(sent[0]["commands"].as_array().unwrap().len(), 10);
-    assert_eq!(sent[1]["lease_owner"], "fan-worker");
-    assert_eq!(sent[1]["workflow_task_attempt"], 2);
-    let commands = sent[1]["commands"].as_array().unwrap();
-    assert_eq!(commands.len(), 1, "the refused commands are not resent");
-    let failure = &commands[0];
-    assert_eq!(failure["type"], "fail_workflow");
-    assert_eq!(failure["non_retryable"], true);
-    assert_eq!(failure["exception_type"], "StructuralLimitExceeded");
-    assert_eq!(
-        failure["exception_class"],
-        "durable_workflow::WorkflowTaskHistoryLimitExceeded"
-    );
-    let message = failure["message"].as_str().unwrap();
-    assert!(
-        message.starts_with("Structural limit exceeded: history_transaction_bytes: "),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!("{MEASURED} history bytes")),
-        "{message}"
-    );
-    assert!(
-        message.contains(&format!("server limit of {LIMIT} history bytes")),
-        "{message}"
-    );
-    let properties = &failure["exception"]["properties"];
-    assert_eq!(
-        properties["structural_limit_kind"],
-        "history_transaction_bytes"
-    );
-    assert_eq!(properties["structural_limit_value"], MEASURED);
-    assert_eq!(properties["structural_limit_configured"], LIMIT);
-    assert_eq!(
-        server.request_count("/api/worker/workflow-tasks/typed-409/fail"),
-        0,
-        "a failed task would be retried into the same refusal"
-    );
-}
-
-#[tokio::test]
-async fn an_untyped_budget_refusal_names_its_reason() {
-    let (server, worker) = refusal_worker();
-    settle(&worker, "untyped-budget")
-        .await
-        .expect("the structural-limit failure settles the task");
-    let sent = server.request_bodies("/api/worker/workflow-tasks/untyped-budget/complete");
-    assert_eq!(sent.len(), 2);
-    let failure = &sent[1]["commands"][0];
-    let message = failure["message"].as_str().unwrap();
-    assert!(
-        message.starts_with(
-            "Structural limit exceeded: completion_budget_exceeded: the workflow task completion would write more than the limit allows in one history transaction, over the server limit."
+async fn a_completion_with_too_much_history_fails_the_task() {
+    for (task, reason, says) in [
+        (
+            "typed-409",
+            "history_transaction_limit_exceeded",
+            format!("would write {MEASURED} history bytes in one history transaction, over the server limit of {LIMIT} history bytes."),
         ),
-        "{message}"
-    );
-    assert_eq!(
-        failure["exception"]["properties"]["structural_limit_value"],
-        Value::Null
-    );
-}
-
-#[tokio::test]
-async fn managed_worker_keeps_the_typed_refusal_when_the_failure_is_not_recorded() {
-    for task in ["typed-409-unrecorded", "typed-409-twice"] {
+        (
+            "untyped-budget",
+            "completion_budget_exceeded",
+            "would write more than the limit allows in one history transaction".to_owned(),
+        ),
+    ] {
         let (server, worker) = refusal_worker();
-        let error = settle(&worker, task)
+        let outcome = settle(&worker, task)
             .await
-            .expect_err("an unrecorded failure stays an error");
-        assert!(
-            matches!(error, Error::WorkflowTaskHistoryLimitExceeded(_)),
-            "{task}: {error:?}"
-        );
-        let sent = server.request_bodies(&format!("/api/worker/workflow-tasks/{task}/complete"));
-        assert_eq!(sent.len(), 2, "{task}: no resend and no retry loop");
-        assert_eq!(sent[1]["commands"][0]["type"], "fail_workflow", "{task}");
+            .expect("the failure settles the task");
+        assert!(matches!(outcome, ManagedPollOutcome::Handled));
+        let path = format!("/api/worker/workflow-tasks/{task}");
+        assert_eq!(server.request_count(&format!("{path}/complete")), 1);
+        let failed = server.request_bodies(&format!("{path}/fail"));
+        assert_eq!(failed.len(), 1);
+        assert_eq!(failed[0]["lease_owner"], "fan-worker");
+        assert_eq!(failed[0]["workflow_task_attempt"], 2);
+        let failure = &failed[0]["failure"];
+        assert_eq!(failure["reason"], "workflow_task_completion_refused");
+        let message = failure["message"].as_str().unwrap();
+        assert!(message.contains(reason) && message.contains(&says), "{message}");
     }
 }
 

@@ -2016,8 +2016,8 @@ fn register_history_limit_fanout(worker: &mut Worker, workflow_type: &str) {
 
 /// .github#228: native Server 3.13.0 refuses the fan-out's completion with a
 /// typed 409 over its history-transaction budget. The official worker must
-/// fail the run once, on the same fence, with a non-retryable structural-limit
-/// command and never resend the refused completion. Observes every
+/// fail the task once, on the same fence, with the reason and the limit, and
+/// never resend the refused completion (.github#1061). Observes every
 /// workflow-task request the worker sends.
 async fn execute_history_limit_refusal_fixture(fixture: &Value) -> Result<Value, String> {
     let fixture_id = fixture["id"].as_str().unwrap_or("<unnamed>");
@@ -2077,19 +2077,12 @@ async fn execute_history_limit_refusal_fixture(fixture: &Value) -> Result<Value,
             return Err(format!("{fixture_id} changed the original fence"));
         }
         let commands = body["commands"].as_array().cloned().unwrap_or_default();
-        let structural_prefix = format!(
-            "Structural limit exceeded: {}: ",
-            fixture["worker_task"]["history_limit_refusal"]["limit_kind"]
-                .as_str()
-                .unwrap_or_default()
-        );
         sequence.push(json!({
             "type": "workflow_task_request",
             "route": route,
             "command_types": commands.iter().map(|command| command["type"].clone()).collect::<Vec<_>>(),
-            "non_retryable": commands.iter().map(|command| command.get("non_retryable").cloned().unwrap_or(json!(false))).collect::<Vec<_>>(),
-            "structural_limit": commands.iter().map(|command| json!(command["message"].as_str().is_some_and(|message| message.starts_with(&structural_prefix)))).collect::<Vec<_>>(),
-            "exception_types": commands.iter().map(|command| command.get("exception_type").cloned().unwrap_or(Value::Null)).collect::<Vec<_>>(),
+            "reason": body["failure"]["reason"],
+            "message": body["failure"]["message"],
         }));
     }
     let observed = json!({"command_sequence": sequence});

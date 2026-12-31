@@ -66,11 +66,6 @@ run() {
 start_server DW_WORKFLOW_TASK_TIMEOUT=10 DW_V2_TASK_REPAIR_LOOP_THROTTLE_SECONDS=3600
 run repair_server
 
-# Needs a small limit for a history transaction.
-export DURABLE_WORKFLOW_HISTORY_TRANSACTION_BYTES=65536
-start_server DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES="$DURABLE_WORKFLOW_HISTORY_TRANSACTION_BYTES"
-run history_limit_server
-
 # Loses acknowledgements on the way back from the Server.
 start_server DW_WORKFLOW_TASK_TIMEOUT=10
 export DURABLE_WORKFLOW_LOCAL_ACK_PROXY_URL=http://127.0.0.1:3000
@@ -101,7 +96,7 @@ for path in tests/*.rs; do
   grep -q '^ *#\[ignore' "$path" || continue
   file="$(basename "$path" .rs)"
   case "$file" in
-    repair_server|history_limit_server|local_activity_server|workflow_testing_server) ;;
+    repair_server|local_activity_server|workflow_testing_server) ;;
     *) run "$file" ;;
   esac
 done
