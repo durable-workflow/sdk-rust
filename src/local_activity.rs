@@ -345,6 +345,8 @@ struct LocalClaim<'a> {
     /// Whether a cancellation request is news to this turn.
     listens: bool,
     request: Mutex<Option<CancellationRequest>>,
+    /// When `is_active_now_and_then` last asked the Server.
+    asked: Mutex<Option<Instant>>,
 }
 
 impl LocalClaim<'_> {
@@ -395,6 +397,25 @@ impl LocalClaim<'_> {
                 }
             }
         }
+    }
+
+    /// Like `is_active`, before and after a local activity, but it asks at most
+    /// once a second: many short activities don't cost two requests each. After
+    /// a long one it always asks, so that no other starts on a lost claim or in
+    /// a cancelled run.
+    async fn is_active_now_and_then(&self) -> bool {
+        let last = self.asked.lock().ok().and_then(|asked| *asked);
+        let recent = last.is_some_and(|at| at.elapsed() < LEASE_RENEWAL_INTERVAL);
+        let stops = || self.worker.local_worker_stopped().now_or_never().is_some();
+        if recent && !self.worker.client.workflow_lease_is_over() && !stops() {
+            return true;
+        }
+        let now = Instant::now();
+        let active = self.is_active().await;
+        if let Ok(mut asked) = self.asked.lock() {
+            *asked = active.then_some(now);
+        }
+        active
     }
 
     /// Renews the claim while a local activity runs. Without an answer the
@@ -499,6 +520,7 @@ impl Worker {
             task: &task,
             listens,
             request: Mutex::new(None),
+            asked: Mutex::new(None),
         };
         let start = first_new_step(&context)?;
         let mut ran = None;
@@ -797,7 +819,7 @@ impl Worker {
         let mut messages = Vec::new();
         let (mut heartbeat_count, mut heartbeat_room) = (0, MAX_HEARTBEAT_BYTES);
         for number in 1..=max_attempts {
-            if !claim.is_active().await {
+            if !claim.is_active_now_and_then().await {
                 return Ok(LocalOutcome::ClaimLost);
             }
             if claim.cancels(request) {
@@ -1024,7 +1046,7 @@ impl Worker {
                     wire["failure_details"] = details;
                 }
                 crate::failure_reporting::fit_local(&mut wire, &messages)?;
-                if !claim.is_active().await {
+                if !claim.is_active_now_and_then().await {
                     return Ok(LocalOutcome::ClaimLost);
                 }
                 // Match the terminal fields Server persists. Database-generated
@@ -1064,7 +1086,7 @@ impl Worker {
             wire["outcome"] = json!("completed");
             wire["attempts"] = json!(attempts);
             crate::failure_reporting::fit_local(&mut wire, &messages)?;
-            if !claim.is_active().await {
+            if !claim.is_active_now_and_then().await {
                 return Ok(LocalOutcome::ClaimLost);
             }
             return Ok(LocalOutcome::Ended(Box::new((wire, Ok(result.unwrap())))));

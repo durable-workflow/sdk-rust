@@ -1,5 +1,13 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **Many short local activities run faster.** The worker renews the workflow task's lease at most once a second between
+  them. Before, it did so twice for each. A cancellation that arrives between two of them reaches the workflow within
+  about a second.
+
 ## [6.21.0] - 2026-12-31
 
 **This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the
