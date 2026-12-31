@@ -76,6 +76,8 @@ mod condition_waits;
 mod error_text;
 #[path = "replay_regression_corpus/loser_then_cancelled.rs"]
 mod loser_then_cancelled;
+#[path = "replay_regression_corpus/lost_wait.rs"]
+mod lost_wait;
 #[path = "replay_regression_corpus/recording.rs"]
 mod recording;
 
@@ -669,6 +671,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == loser_then_cancelled::WORKFLOW_TYPE {
         return loser_then_cancelled::execute(fixture);
+    }
+    if workflow_type == lost_wait::WORKFLOW_TYPE {
+        return lost_wait::execute(fixture);
     }
     if workflow_type == argument_too_large::WORKFLOW_TYPE {
         return argument_too_large::execute(fixture);
