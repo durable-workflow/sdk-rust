@@ -38,6 +38,8 @@ mod argument_too_large;
 mod caught_refusals;
 #[path = "replay_regression_corpus/cleanup_timers.rs"]
 mod cleanup_timers;
+#[path = "replay_regression_corpus/many_steps.rs"]
+mod many_steps;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
 mod server_fields;
@@ -672,6 +674,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == argument_too_large::WORKFLOW_TYPE {
         return argument_too_large::execute(fixture);
+    }
+    if workflow_type == many_steps::WORKFLOW_TYPE {
+        return many_steps::execute(fixture).await;
     }
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
@@ -1813,6 +1818,17 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     &observed,
                     &format!("{fixture_id}.expected"),
                 )?;
+                return Ok(observed);
+            }
+            if workflow_type == "corpus.undeclared-signal" {
+                // The task fails at the wait, after it recorded what ran before.
+                let checkpoint = server
+                    .request_body(&format!(
+                        "/api/worker/workflow-tasks/{task_id}/cancellation-scopes/checkpoint"
+                    ))
+                    .ok_or_else(|| format!("{fixture_id} recorded nothing"))?;
+                let observed = json!({"command_sequence": checkpoint["commands"]});
+                fixture_matches(&fixture["expected"], &observed, fixture_id)?;
                 return Ok(observed);
             }
             let detail = server

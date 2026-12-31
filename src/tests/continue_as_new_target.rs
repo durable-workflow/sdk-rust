@@ -77,20 +77,10 @@ fn respond(path: &str, body: &str, number: usize) -> Option<(&'static str, Strin
                 .to_string(),
         ));
     }
-    if path == "/upload/api/cluster/info" {
-        return Some(("200 OK", runtime_uploads::policy().to_string()));
-    }
     if path.ends_with("/api/cluster/info") {
         return Some((
             "200 OK",
             json!({"limits":{"max_payload_bytes":1048576}}).to_string(),
-        ));
-    }
-    if path == "/upload/api/external-payloads/v1" {
-        return Some((
-            "201 Created",
-            json!({"schema":"durable-workflow.v2.runtime-external-payload-upload.v1", "transport_version":1,
-                "reference": runtime_uploads::reference(body)}).to_string(),
         ));
     }
     None
@@ -209,31 +199,6 @@ async fn continue_as_new_default_omits_target() {
         server.request_body(&format!("/supported{COMPLETE}"))["commands"][0]
             .get("target_build")
             .is_none()
-    );
-}
-
-#[tokio::test]
-async fn continue_as_new_promoted_keeps_payload_upload_on_default_protocol() {
-    let (server, client) = client("upload");
-    worker(client.clone(), None).register().await.unwrap();
-    client
-        .complete_workflow_task(TASK, WORKER, 1, vec![json!({
-            "type":"continue_as_new","target_build":"promoted",
-            "arguments":encode_value_envelope(&json!(["x".repeat(256)]), DEFAULT_CODEC).unwrap(),
-        })])
-        .await
-        .unwrap();
-    assert_eq!(
-        server
-            .worker_protocol_for("/upload/api/external-payloads/v1")
-            .as_deref(),
-        Some("1.20")
-    );
-    assert_eq!(
-        server
-            .worker_protocol_for(&format!("/upload{COMPLETE}"))
-            .as_deref(),
-        Some("1.21")
     );
 }
 

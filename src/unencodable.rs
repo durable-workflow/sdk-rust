@@ -79,6 +79,14 @@ impl WorkflowContext {
     }
 }
 
+/// The same for a value that is larger than the Server takes.
+pub(super) fn too_large(error: Error) -> Error {
+    match error {
+        Error::Codec(message) => Error::UnencodableValue(message),
+        error => error,
+    }
+}
+
 /// The error of the first item whose payload couldn't be encoded.
 pub(super) fn stream_item(items: &[WorkflowStreamAppendItem]) -> Option<Error> {
     let (index, reason) = items
