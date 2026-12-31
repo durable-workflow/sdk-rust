@@ -26,6 +26,9 @@
 - **If the external payload storage can't be reached, everything that fits inline goes inline**, after one attempt of at
   most 5 seconds. Before, the run stood still, and local activities ran again until the storage was back. Storage that is
   set up while a worker runs is used without a restart.
+- **A signal for the wait that lost a race no longer stops a run at the next race.** If the signal came before the task
+  ended that opened a second race, and that race took it, every try failed with `selection_operation_identity_mismatch`.
+  Now the run goes on.
 - **A payload with too many values no longer stops a run for good**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
   map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
