@@ -245,7 +245,7 @@ impl WorkflowEnvironment {
                 )
             })
         } else {
-            report.details_envelope()?
+            report.details_envelope()
         };
         let causes = crate::failure_causes::bounded(
             &report.causes,

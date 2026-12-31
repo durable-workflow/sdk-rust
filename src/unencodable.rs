@@ -12,6 +12,32 @@ pub(super) fn checked(value: AvroValue) -> Result<AvroValue> {
     Ok(value)
 }
 
+/// How deep a heartbeat's details nest, their outermost list or map included.
+/// The Server refuses requests with much deeper JSON.
+const HEARTBEAT_LEVELS: usize = 16;
+
+/// A heartbeat's `details`, if the next attempt can read them.
+pub(super) fn heartbeat_details<T: Serialize>(details: &T) -> Result<AvroValue> {
+    fn within(value: &AvroValue, levels: usize) -> bool {
+        match value {
+            AvroValue::Array(items) => {
+                levels > 0 && items.iter().all(|item| within(item, levels - 1))
+            }
+            AvroValue::Map(items) => {
+                levels > 0 && items.values().all(|item| within(item, levels - 1))
+            }
+            _ => true,
+        }
+    }
+    let details = checked(AvroValue::from_serialize(details)?)?;
+    if within(&details, HEARTBEAT_LEVELS) {
+        return Ok(details);
+    }
+    Err(Error::Codec(format!(
+        "nesting_too_deep: a heartbeat's details nest more than {HEARTBEAT_LEVELS} levels deep"
+    )))
+}
+
 impl WorkflowContext {
     /// The encoded value, once it's sure that a payload can hold it. Otherwise
     /// the task fails.

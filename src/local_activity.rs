@@ -7,6 +7,8 @@ mod failure_details;
 
 const MAX_ATTEMPTS: u64 = 100;
 const MAX_HEARTBEATS: usize = 1000;
+/// A failed activity's report holds the details of all its heartbeats, and has to fit into one request.
+const MAX_HEARTBEAT_BYTES: usize = crate::failure_reporting::REQUEST_BYTES / 2;
 const LEASE_RENEWAL_INTERVAL: Duration = Duration::from_secs(1);
 pub(super) const FAILURE_DETAILS_V1_MAX_BYTES: usize = 64 * 1024;
 
@@ -221,6 +223,8 @@ pub(super) struct Heartbeats {
     last: Instant,
     reports: Vec<Value>,
     capacity: usize,
+    /// How many bytes of details still fit.
+    room: usize,
     overflowed: bool,
     cancelled: bool,
 }
@@ -234,6 +238,7 @@ impl Heartbeats {
             last: now,
             reports: Vec::new(),
             capacity: MAX_HEARTBEATS,
+            room: MAX_HEARTBEAT_BYTES,
             overflowed: false,
             cancelled: false,
         }));
@@ -257,7 +262,14 @@ impl Heartbeats {
                     .into(),
             ));
         }
-        let details = encode_typed_envelope(&AvroValue::from_serialize(&details)?, DEFAULT_CODEC)?;
+        let details =
+            encode_typed_envelope(&unencodable::heartbeat_details(&details)?, DEFAULT_CODEC)?;
+        let size = serde_json::to_vec(&details)?.len();
+        self.room = self.room.checked_sub(size).ok_or_else(|| {
+            Error::Codec(format!(
+                "payload_too_large: the heartbeats of a local activity can't hold more than {MAX_HEARTBEAT_BYTES} bytes in all"
+            ))
+        })?;
         let now = Instant::now();
         self.reports.push(
             json!({"elapsed_ms": millis(now.duration_since(self.started)), "details": details}),
@@ -730,7 +742,7 @@ impl Worker {
             .map(|seconds| started + Duration::from_secs(seconds));
         let mut attempts = Vec::new();
         let mut messages = Vec::new();
-        let mut heartbeat_count = 0;
+        let (mut heartbeat_count, mut heartbeat_room) = (0, MAX_HEARTBEAT_BYTES);
         for number in 1..=max_attempts {
             if !claim.is_active().await {
                 return Ok(LocalOutcome::ClaimLost);
@@ -745,6 +757,7 @@ impl Worker {
                 last: attempt_started,
                 reports: Vec::new(),
                 capacity: MAX_HEARTBEATS - heartbeat_count,
+                room: heartbeat_room,
                 overflowed: false,
                 cancelled: false,
             }));
@@ -858,6 +871,7 @@ impl Worker {
             drop(close);
             let (heartbeats, overflowed) = {
                 let mut reports = reports.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+                heartbeat_room = reports.room;
                 (std::mem::take(&mut reports.reports), reports.overflowed)
             };
             heartbeat_count += heartbeats.len();
