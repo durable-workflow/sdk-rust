@@ -8,6 +8,7 @@ avro-value-v1-nesting-deeper-than-1024.json
 condition-update-arguments-avro.json
 malformed-task-payload-codecs-rejected.json
 message-stream-typed-delivery.json
+more-values-than-the-decoder-reads.json
 nested-parallel-group-history-replay.json
 official-avro-encoder-nested-boundaries.json
 protected-value-needs-keyring.json
