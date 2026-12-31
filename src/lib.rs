@@ -6920,7 +6920,7 @@ impl Client {
         details: T,
     ) -> Result<Value> {
         // Nothing is sent that the next attempt couldn't read.
-        let details = unencodable::checked(AvroValue::from_serialize(&details)?)?.into_json()?;
+        let details = unencodable::heartbeat_details(&details)?.into_json()?;
         let details = self.heartbeat_details(details);
         let body = json!({
             "activity_attempt_id": activity_attempt_id,
@@ -6940,7 +6940,14 @@ impl Client {
             "heartbeat",
             task_id,
             activity_attempt_id,
-        )?;
+        )
+        .map_err(|error| match &error {
+            // The next attempt would send the same.
+            Error::ActivityTaskRejected(refusal) if refusal.status == 413 => Error::Codec(
+                "payload_too_large: the heartbeat exceeds the Server's payload limit".into(),
+            ),
+            _ => error,
+        })?;
         if let Some(authority) = &self.activity_lease_authority {
             authority.progress(&response, started)?;
         }
@@ -22367,6 +22374,13 @@ impl ActivityContext {
     ///
     /// While payload protection is on, the heartbeat is sent without `details`,
     /// because they can't be encrypted, and the next attempt gets none.
+    ///
+    /// Details that can't be encoded, such as a `NaN`, that nest more than 16
+    /// levels or exceed the Server's payload limit are an [`Error::Codec`], and
+    /// aren't recorded. The heartbeats of a local activity hold at most 512 KiB
+    /// in all. Pass the error on with `?`, and the activity fails without
+    /// another attempt. Or handle it, and the last recorded details stay the
+    /// checkpoint.
     ///
     /// If the activity was cancelled, or the attempt is over for another reason,
     /// this returns [`Error::ActivityExecutionAbandoned`]. Clean up and return,

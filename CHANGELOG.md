@@ -11,6 +11,16 @@
   `payload_encode_failed`, and the run goes on with corrected code. A client's call returns the error.
 - **An activity whose result can't be encoded fails with `ActivityCodecError`.** The activity ran again and again before,
   because the worker sent no failure.
+- **An activity whose heartbeat is above the Server's payload limit fails with `ActivityCodecError`**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
+  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
+  failure didn't fit into its report, and the run stood still.
+- **The details of a heartbeat nest at most 16 levels**, because the Server refuses requests with much deeper JSON. More are
+  an `Error::Codec`.
+- **In a worker session, a heartbeat that can't be sent no longer ends the session.** The activity gets the error, as
+  outside of a session.
+- **An activity's failure is reported without its details if they can't be encoded**, and the log says so. The activity ran
+  again and again before, because the worker sent no failure.
 - **A value that can't be encoded no longer ends a run, and no step runs twice because of it**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). If the arguments of a step, a side effect's
   value or the workflow's own result couldn't be encoded, the run failed for good. A workflow that handled the error went
