@@ -87,6 +87,7 @@ pub use pagination::{
 pub use worker_list::{
     TaskQueueDescription, TaskQueueListPage, WorkerDescription, WorkerListOptions, WorkerListPage,
 };
+mod signal_types;
 mod task_containment;
 mod terminal_failure_detail;
 mod timeout_cleanup;
@@ -197,6 +198,7 @@ use serde::{
 };
 pub use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+pub use signal_types::SignalTypes;
 pub use signal_with_start::{ClosedRunPolicy, OpenRunPolicy, SignalWithStartOptions};
 pub use sticky_workflow_cache::{StickyCacheMetrics, StickyCacheOptions};
 pub use stop_signal::stop_signal;
@@ -700,7 +702,7 @@ pub enum Error {
     UpdateValidationUnavailable(String),
     /// Workflow code waited for or read a signal that its worker did not declare.
     #[error(
-        "signal {signal_name:?} is not declared for workflow {workflow_type:?}; declare it with worker.declare_workflow_signals({workflow_type:?}, &[...])"
+        "signal {signal_name:?} is not declared for workflow {workflow_type:?}; declare it with worker.declare_workflow_signal::<(...)>({workflow_type:?}, {signal_name:?})"
     )]
     UndeclaredSignal {
         workflow_type: String,
@@ -10381,7 +10383,7 @@ pub struct Worker {
     workflows: HashMap<String, RegisteredWorkflow>,
     activities: HashMap<String, ActivityHandler>,
     queries: HashMap<String, HashMap<String, RegisteredQuery>>,
-    signals: HashMap<String, Vec<String>>,
+    signals: HashMap<String, BTreeMap<String, signal_types::SignalDeclaration>>,
     enforce_declared_signals: bool,
     updates: HashMap<String, HashMap<String, UpdateHandler>>,
     update_validators: HashMap<String, HashMap<String, RegisteredQuery>>,
@@ -10956,39 +10958,51 @@ impl Worker {
         );
     }
 
-    /// Declare the signal names consumed by a registered workflow.
+    /// Declare a signal that a registered workflow reads, with the types of its
+    /// arguments.
     ///
-    /// Call this after registering the workflow and before starting the worker.
-    /// Names read through `wait_signal` or `signals` need a declaration for
-    /// Server command admission. Arguments remain arbitrary positional values,
-    /// including lossless Avro values. This replaces the previous declaration;
-    /// an empty slice declares no signals. Names are sorted and deduplicated.
-    /// Existing runs retain the declarations captured when they started.
-    pub fn declare_workflow_signals(
+    /// Call this after registering the workflow and before starting the worker,
+    /// once for each signal. Declare the same tuple that
+    /// [`wait_signal_as`](WorkflowContext::wait_signal_as) reads:
+    ///
+    /// ```
+    /// # fn declare(worker: &mut durable_workflow::Worker) -> durable_workflow::Result<()> {
+    /// worker.declare_workflow_signal::<(i64, Option<String>)>("expense", "approve")?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    ///
+    /// The Server refuses a signal of another type when it's sent. It checks the
+    /// number of arguments and the kind of each: an integer, a float, a string, a
+    /// boolean, or a list or map. The worker checks the rest, such as the fields
+    /// of a struct, and all of an encrypted signal. The run goes on without a
+    /// signal that can't be read as declared. `Vec<Value>` declares a signal with
+    /// any arguments.
+    ///
+    /// Declaring a signal again replaces its types. A run keeps the declarations
+    /// of the time when it started.
+    pub fn declare_workflow_signal<T: SignalTypes>(
         &mut self,
         workflow_type: &str,
-        signal_names: &[&str],
+        signal_name: &str,
     ) -> Result<()> {
         if !self.workflows.contains_key(workflow_type) {
             return Err(Error::Codec(format!(
                 "workflow type {workflow_type:?} is not registered"
             )));
         }
-        if signal_names
-            .iter()
-            .any(|name| name.is_empty() || *name != name.trim())
-        {
+        if signal_name.is_empty() || signal_name != signal_name.trim() {
             return Err(Error::Codec(
-                "signal names must be non-empty and have no surrounding whitespace".into(),
+                "a signal's name must not be empty or have surrounding whitespace".into(),
             ));
         }
-        let mut names = signal_names
-            .iter()
-            .map(|name| (*name).to_string())
-            .collect::<Vec<_>>();
-        names.sort();
-        names.dedup();
-        self.signals.insert(workflow_type.to_string(), names);
+        self.signals
+            .entry(workflow_type.to_owned())
+            .or_default()
+            .insert(
+                signal_name.to_owned(),
+                signal_types::SignalDeclaration::new::<T>(),
+            );
         Ok(())
     }
 
@@ -11497,13 +11511,11 @@ impl Worker {
             // Without this name, the Server hands out one waiting message of a
             // stream with each task, and not all of them with the next one.
             let mut signals = vec![MESSAGE_STREAM_SIGNAL.to_owned()];
-            signals.extend(
-                self.signals
-                    .get(workflow_type)
-                    .into_iter()
-                    .flatten()
-                    .cloned(),
-            );
+            let mut signal_contracts = argument_vector_contracts(&signals);
+            for (name, declaration) in self.signals.get(workflow_type).into_iter().flatten() {
+                signals.push(name.clone());
+                signal_contracts.push(declaration.contract(name));
+            }
             let mut update_validators = self
                 .update_validators
                 .get(workflow_type)
@@ -11516,7 +11528,7 @@ impl Worker {
                     "queries": queries,
                     "query_contracts": argument_vector_contracts(&queries),
                     "signals": signals,
-                    "signal_contracts": argument_vector_contracts(&signals),
+                    "signal_contracts": signal_contracts,
                     "updates": updates,
                     "update_contracts": argument_vector_contracts(&updates),
                     "update_validators": update_validators,
@@ -13915,7 +13927,8 @@ impl Worker {
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
         unfit_signals::leave_out_withdrawn(&mut task.history_events);
-        if let Some(unfit) = self.client.open_signals(&mut task) {
+        let declared = self.signals.get(&task.workflow_type);
+        if let Some(unfit) = self.client.open_signals(&mut task, declared) {
             return Err(Error::UnfitSignal(unfit));
         }
         self.client.project_workflow_claim(&mut task)?;
@@ -14015,7 +14028,7 @@ impl Worker {
                 task.workflow_type.clone(),
                 self.signals
                     .get(&task.workflow_type)
-                    .cloned()
+                    .map(|declared| declared.keys().cloned().collect())
                     .unwrap_or_default(),
             ));
         }
@@ -16791,7 +16804,7 @@ struct WorkflowState {
     /// It fails the task however the workflow handled the error.
     payload_binding_fault: Option<PayloadBindingFault>,
     /// The workflow type and signal names declared on the worker running this
-    /// task, if enforced (`Worker::declare_workflow_signals`).
+    /// task, if enforced (`Worker::declare_workflow_signal`).
     declared_signals: Option<(String, Vec<String>)>,
     /// True while re-evaluating a previously recorded pending condition wait.
     evaluating_recorded_wait: bool,
@@ -25089,6 +25102,7 @@ mod tests {
     mod server_history_events;
     mod shielded_await;
     mod signal_clock;
+    mod signal_types;
     mod started_steps;
     mod static_credentials;
     mod task_containment;
@@ -37422,9 +37436,11 @@ mod tests {
         worker.register_query_avro_value("orders", "a-avro", |_ctx, args| async move { Ok(args) });
         worker.register_update("orders", "z-json", |_ctx, args| async move { Ok(args) });
         worker.register_update_avro_value("orders", "a-avro", |_ctx, args| async move { Ok(args) });
-        worker
-            .declare_workflow_signals("orders", &["z-json", "a-avro", "z-json"])
-            .expect("declare workflow signals");
+        for name in ["z-json", "a-avro", "z-json"] {
+            worker
+                .declare_workflow_signal::<Vec<Value>>("orders", name)
+                .expect("declare workflow signals");
+        }
 
         worker.register().await.expect("register handler contracts");
 
@@ -37469,26 +37485,21 @@ mod tests {
         let mut worker = Worker::new(client, "rust-workers");
         worker.register_workflow("orders", |_ctx, args| async move { Ok(args) });
         assert!(worker
-            .declare_workflow_signals("missing", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("missing", "finish")
             .is_err());
         worker
-            .declare_workflow_signals("orders", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("orders", "finish")
             .unwrap();
-        for names in [&[""][..], &[" finish"][..], &["finish "][..]] {
-            assert!(worker.declare_workflow_signals("orders", names).is_err());
+        for name in ["", " finish", "finish "] {
+            assert!(worker
+                .declare_workflow_signal::<()>("orders", name)
+                .is_err());
         }
         worker.register().await.unwrap();
         assert_eq!(
             server.request_body("/api/worker/register")["workflow_command_contracts"]["orders"]
                 ["signals"],
             json!([MESSAGE_STREAM_SIGNAL, "finish"])
-        );
-        worker.declare_workflow_signals("orders", &[]).unwrap();
-        worker.register().await.unwrap();
-        let registrations = server.request_bodies("/api/worker/register");
-        assert_eq!(
-            registrations[1]["workflow_command_contracts"]["orders"]["signals"],
-            json!([MESSAGE_STREAM_SIGNAL])
         );
     }
 
@@ -39121,7 +39132,7 @@ mod tests {
         });
         worker.register_update("snapshot", "replace", |_ctx, args| async move { Ok(args) });
         worker
-            .declare_workflow_signals("snapshot", &["finish"])
+            .declare_workflow_signal::<Vec<Value>>("snapshot", "finish")
             .expect("declare finish signal");
 
         worker

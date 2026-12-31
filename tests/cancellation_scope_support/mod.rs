@@ -129,7 +129,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         Ok(json!({"hold": outcome(hold.await.map(|()| Value::Null)), "scope": scope.id()}))
     });
     worker
-        .declare_workflow_signals(SIGNALLED, &["withdraw"])
+        .declare_workflow_signal::<Vec<Value>>(SIGNALLED, "withdraw")
         .expect("declared signal");
     worker.register_update(SIGNALLED, "status", |_, _| async { Ok(json!("open")) });
     // The first run requests its scope's cancellation in the batch that
@@ -221,7 +221,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         Ok(json!({"wait": cancelled, "late": late, "scope": scope.id()}))
     });
     worker
-        .declare_workflow_signals(WAIT_SIGNAL, &["approve"])
+        .declare_workflow_signal::<Vec<Value>>(WAIT_SIGNAL, "approve")
         .expect("declared signal");
     // A scoped condition wait with a timeout: the scope's cancellation
     // cancels the wait and fences its timeout timer in the same transaction.
@@ -261,9 +261,11 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
             "scope": scope.id()}),
         )
     });
-    worker
-        .declare_workflow_signals(WAIT_RESOLVED, &["approve", "go"])
-        .expect("declared signals");
+    for name in ["approve", "go"] {
+        worker
+            .declare_workflow_signal::<Vec<Value>>(WAIT_RESOLVED, name)
+            .expect("declared signals");
+    }
     // Server #1882: an update cancels the scope while a signal for its open
     // wait is received. The scope's fence keeps the signal as the wait's
     // outcome, the wait returns the cancellation, and a later workflow task
@@ -282,7 +284,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         Ok(json!({"wait": wait, "received": received, "scope": scope.id()}))
     });
     worker
-        .declare_workflow_signals(WAIT_KEPT, &["approve"])
+        .declare_workflow_signal::<Vec<Value>>(WAIT_KEPT, "approve")
         .expect("declared signal");
     worker.register_update(WAIT_KEPT, "stop", |ctx, _| async move {
         let scope = ctx.cancellation_scope_id();
@@ -323,9 +325,11 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
             "scope": scope.id()}),
         )
     });
-    worker
-        .declare_workflow_signals(WAIT_SELECTED, &["approve", "reject"])
-        .expect("declared signals");
+    for name in ["approve", "reject"] {
+        worker
+            .declare_workflow_signal::<Vec<Value>>(WAIT_SELECTED, name)
+            .expect("declared signals");
+    }
     // A scoped group holds a timed condition wait and a timer. An update
     // cancels the scope while the workflow awaits the group: its delivery at
     // the group fences the wait, its timeout and the timer.
@@ -379,7 +383,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         }
     });
     worker
-        .declare_workflow_signals(ABANDON, &["finish"])
+        .declare_workflow_signal::<Vec<Value>>(ABANDON, "finish")
         .expect("declared signal");
     // The scope's cancellation is delivered at its timer, the first call
     // awaited, while the Abandon activity runs. Awaiting the activity then
@@ -404,7 +408,7 @@ pub fn scope_worker(client: &Client, queue: &str, policy: CancellationPolicy) ->
         }
     });
     worker
-        .declare_workflow_signals(ABANDON_ELSEWHERE, &["finish"])
+        .declare_workflow_signal::<Vec<Value>>(ABANDON_ELSEWHERE, "finish")
         .expect("declared signal");
     // An update cancels the scope while the run awaits a scoped Abandon
     // activity (sdk-go#424's replay fix: the activity's outcome may land

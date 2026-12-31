@@ -30,7 +30,7 @@ fn worker(queue: &str) -> Worker {
         Ok(json!([first, second, third]))
     });
     worker
-        .declare_workflow_signals(WORKFLOW, &["vote"])
+        .declare_workflow_signal::<Vec<Value>>(WORKFLOW, "vote")
         .unwrap();
     worker
 }

@@ -248,7 +248,7 @@ async fn a_run_goes_on_once_a_worker_declares_the_signal() {
             .await
             .unwrap();
         assert!(
-            debug.contains("declare_workflow_signals") && debug.contains("release"),
+            debug.contains("declare_workflow_signal") && debug.contains("release"),
             "{form}: the failed task doesn't name the signal: {debug}"
         );
         assert_eq!(
@@ -258,7 +258,8 @@ async fn a_run_goes_on_once_a_worker_declares_the_signal() {
         );
 
         let mut with = worker(&client, &queue, &charged);
-        with.declare_workflow_signals(FLOW, &["release"]).unwrap();
+        with.declare_workflow_signal::<Vec<Value>>(FLOW, "release")
+            .unwrap();
         with.register().await.unwrap();
         let running =
             tokio::spawn(async move { with.run_until(sleep(Duration::from_secs(10))).await });

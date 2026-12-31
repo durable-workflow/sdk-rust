@@ -31,7 +31,7 @@ fn register(worker: &mut Worker) {
         Ok(json!({"approved_by": args}))
     });
     worker
-        .declare_workflow_signals("g223.target", &["approve"])
+        .declare_workflow_signal::<Vec<Value>>("g223.target", "approve")
         .unwrap();
     // Two signals in separate turns, then later durable commands: each takes
     // the next authored sequence (Server #1134 counts the request).

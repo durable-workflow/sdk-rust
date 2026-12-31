@@ -9,6 +9,19 @@ workers with this release. A worker doesn't start with an older Server and says 
 This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://localhost:8080 is 3.82.0.
 ```
 
+### Changed
+
+- **A workflow declares a signal with the types of its arguments** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
+  `Worker::declare_workflow_signal` takes the same tuple that `wait_signal_as` reads, and replaces
+  `Worker::declare_workflow_signals`, which took only names. The Server now refuses a signal of another type when it's sent, so
+  the sender learns of it. A worker also checks an encrypted signal before the workflow goes on.
+
+  ```rust
+  worker.declare_workflow_signal::<(bool, String)>("orders", "approve")?;
+  ```
+
+  Declare one signal per call, and use `()` for a signal without arguments. `Vec<Value>` takes any arguments.
+
 ### Fixed
 
 - **A run that waits for an activity to stop doesn't hold up other runs**
@@ -54,8 +67,8 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
 - **A signal that the workflow can't read doesn't stop its run** ([server#2331](https://github.com/durable-workflow/server/issues/2331)).
   A signal with arguments of the wrong type, one that isn't encrypted although the worker requires it, or one that can't be
   decrypted made every workflow task fail until a worker with other code came. Now the Server withdraws it, the worker logs a
-  warning with its name, its ID and the reason, and the run goes on as if it hadn't come. The first typed read decides
-  whether a signal fits. If a key or a stored payload is missing, the run waits, and only when it reads that signal.
+  warning with its name, its ID and the reason, and the run goes on as if it hadn't come. If a key or a stored
+  payload is missing, the run waits, and only when it reads that signal.
 - **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
   The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
   the request names its update. This needs Server 3.83.0.

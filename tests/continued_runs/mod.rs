@@ -294,16 +294,16 @@ pub fn register(mut worker: Worker, changed: bool) -> Worker {
         changed_waits(ctx, changed)
     });
     worker
-        .declare_workflow_signals("rust.changed-waits", &["go"])
+        .declare_workflow_signal::<Vec<Value>>("rust.changed-waits", "go")
         .unwrap();
     worker.register_workflow("corpus.condition-cleanup", cancelled);
     worker
-        .declare_workflow_signals("corpus.condition-cleanup", &["vote"])
+        .declare_workflow_signal::<Vec<Value>>("corpus.condition-cleanup", "vote")
         .unwrap();
     worker.register_workflow("true-next", true_next);
     worker.register_workflow("shielded", shielded);
     worker
-        .declare_workflow_signals("shielded", &["never"])
+        .declare_workflow_signal::<Vec<Value>>("shielded", "never")
         .unwrap();
     worker.register_workflow("started-receive", started_receive);
     worker.register_workflow("started-in-a-cancelled-scope", started_in_a_cancelled_scope);

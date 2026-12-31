@@ -120,7 +120,9 @@ fn worker(client: Client, queue: &str) -> (Worker, Differences) {
         ctx.activity("echo", json!(["release"])).await?;
         Ok(json!("released"))
     });
-    worker.declare_workflow_signals(CLEANUP, &["vote"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>(CLEANUP, "vote")
+        .unwrap();
     worker.register_activity("slow", |_, input| async move {
         sleep(Duration::from_secs(3)).await;
         Ok(input)

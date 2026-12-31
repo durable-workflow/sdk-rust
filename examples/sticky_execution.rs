@@ -44,7 +44,8 @@ async fn main() -> Result<()> {
         ctx.wait_signal("second").await?;
         Ok(json!({"recorded_value":value}))
     });
-    worker.declare_workflow_signals("example.sticky", &["first", "second"])?;
+    worker.declare_workflow_signal::<()>("example.sticky", "first")?;
+    worker.declare_workflow_signal::<()>("example.sticky", "second")?;
     worker.register().await?;
     let handle = client
         .start_workflow("example.sticky", &queue, &queue, json!([]))

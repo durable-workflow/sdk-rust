@@ -175,7 +175,9 @@ async fn root_signal_with_start_and_child_runs_clean_up_before_timing_out() {
             Ok(json!("compensated"))
         }
     });
-    worker.declare_workflow_signals(ROOT, &["go"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>(ROOT, "go")
+        .unwrap();
     worker.register().await.unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
     let running = tokio::spawn(async move {

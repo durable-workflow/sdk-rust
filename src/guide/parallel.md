@@ -47,7 +47,7 @@ worker.register_workflow("payment", |ctx, _input| async move {
     }
     ctx.activity("charge", json!([42])).await
 });
-worker.declare_workflow_signals("payment", &["withdraw"])?;
+worker.declare_workflow_signal::<()>("payment", "withdraw")?;
 # let mut env = durable_workflow::testing::WorkflowEnvironment::from_worker(worker);
 # env.mock_activity("charge", |_, _| async { Ok(json!("charged")) });
 # assert_eq!(env.run_workflow("payment", ()).await?, json!("charged"));

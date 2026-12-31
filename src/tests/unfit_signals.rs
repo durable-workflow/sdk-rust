@@ -43,7 +43,9 @@ fn run(history: Vec<HistoryEvent>) -> Result<Vec<Value>> {
         ctx.sleep(Duration::from_secs(1)).await?;
         Ok(json!(ctx.signals_as::<(i64,)>("go")?[0].0))
     });
-    worker.declare_workflow_signals(FLOW, &["go"]).unwrap();
+    worker
+        .declare_workflow_signal::<Vec<Value>>(FLOW, "go")
+        .unwrap();
     worker.execute_workflow_task(workflow_task(FLOW, history, DEFAULT_CODEC))
 }
 
@@ -106,4 +108,27 @@ fn replay_leaves_out_a_withdrawn_signal() {
         woken.iter().any(|command| command["type"] == "start_timer"),
         "{woken:?}"
     );
+}
+
+/// Nothing reads the signal, and it's reported before the workflow runs.
+#[test]
+fn a_new_signal_that_does_not_fit_its_declaration_is_reported_without_a_read() {
+    let mut worker = Worker::new(Client::new("http://127.0.0.1:9").unwrap(), "fixture");
+    worker.register_workflow(FLOW, |ctx, _| async move {
+        ctx.sleep(Duration::from_secs(1)).await?;
+        Ok(json!(ctx.wait_signal_as::<(i64,)>("go").await?.0))
+    });
+    worker
+        .declare_workflow_signal::<(i64,)>(FLOW, "go")
+        .unwrap();
+    let run = |history: Vec<HistoryEvent>| {
+        worker.execute_workflow_task(workflow_task(FLOW, history, DEFAULT_CODEC))
+    };
+    let result = run(received(4, "signal-1", text()).into());
+    assert!(
+        matches!(&result, Err(Error::UnfitSignal(unfit)) if unfit.sequence == 4),
+        "{result:?}"
+    );
+    let result = run(received(4, "signal-1", number()).into());
+    assert!(result.is_ok(), "{result:?}");
 }

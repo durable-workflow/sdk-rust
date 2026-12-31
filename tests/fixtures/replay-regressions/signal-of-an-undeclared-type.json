@@ -1,0 +1,73 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "signal-of-an-undeclared-type",
+  "description": "A text comes for a signal that the workflow declares with a number, and the workflow reads any value. The Server refuses such a signal unless it's encrypted. The worker reports it before the workflow goes on.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.declared-signal",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "SignalWaitOpened",
+      "payload": {
+        "signal_name": "go",
+        "signal_wait_id": "wait-1",
+        "sequence": 1
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "signal-1",
+        "signal_name": "go",
+        "signal_wait_id": "wait-1",
+        "payload_codec": "avro",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNwwCCgh0ZXh0AA=="
+        }
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "SignalApplied",
+      "payload": {
+        "signal_id": "signal-1",
+        "signal_name": "go",
+        "signal_wait_id": "wait-1",
+        "sequence": 1
+      }
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "workflow_task_request",
+        "route": "fail",
+        "failure": {
+          "type": "InvalidSignalArguments",
+          "reason": "invalid_signal_arguments",
+          "sequence": 4
+        }
+      }
+    ]
+  }
+}

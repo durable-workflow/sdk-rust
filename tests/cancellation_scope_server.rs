@@ -884,7 +884,7 @@ fn queried_worker(client: &Client, queue: &str) -> Worker {
         Ok(json!(scope))
     });
     worker
-        .declare_workflow_signals(QUERIED, &["finish"])
+        .declare_workflow_signal::<Vec<Value>>(QUERIED, "finish")
         .expect("declared signal");
     worker
 }
