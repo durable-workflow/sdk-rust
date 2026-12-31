@@ -6,7 +6,7 @@
   "bindings": [
     "rust"
   ],
-  "description": "Each run records 20 large values and reads them one after the other, or not at all while its group is open. A replay that decodes them all before the workflow starts runs out of memory with larger ones (durable-workflow/sdk-rust#810).",
+  "description": "Each run records 20 large values and reads them one after the other, or not at all while its group is open. A replay that decodes them all before the workflow starts runs out of memory with larger ones (durable-workflow/sdk-rust#810). Every run except the open group ends with the number of rows that it has read.",
   "workflow": {
     "type": "corpus.many-results",
     "input": [
@@ -23,6 +23,12 @@
     ],
     "payload_codec": "avro"
   },
+  "command_sequence": [
+    {
+      "type": "complete_workflow",
+      "result": 40000
+    }
+  ],
   "expected": {
     "holding": []
   }
