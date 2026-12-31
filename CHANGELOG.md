@@ -21,7 +21,7 @@
   failure, also if a workflow task's last page is missing.
 - **A workflow task replays only the events that it was given.** If the run got a new event while the worker read the
   history's pages, the workflow saw that event too early.
-- **A run with many small history pages goes on.** The worker gave up after 128 pages while it read a cancellation.
+- **A run whose history has more than 128 pages goes on.** It stood still once the worker had to read a cancellation.
 
 ## [6.21.0] - 2026-12-31
 
