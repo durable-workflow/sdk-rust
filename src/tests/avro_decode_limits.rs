@@ -441,22 +441,49 @@ fn very_deep_frames_are_refused_without_recursion() {
     );
 }
 
-/// Apache Avro recurses once per level, so a frame at the depth limit is
-/// decoded on a stack sized for it, never on the caller's. A thread with
-/// Tokio's 2 MiB default decodes, deserializes and drops it.
+#[derive(Clone, Debug, PartialEq, serde::Deserialize, serde::Serialize)]
+#[serde(untagged)]
+enum Tree {
+    Leaf(()),
+    Items(Vec<Tree>),
+    Named { k: Box<Tree> },
+}
+
+/// Reading doesn't recurse, but everything done with a value afterwards does,
+/// also converting it to an application's own type and back. A thread with
+/// Tokio's 2 MiB default has to manage the deepest one until it is gone. An
+/// optimized build has to do so with half of that, so a lost margin shows.
 #[test]
-fn deepest_frames_decode_on_a_two_mebibyte_thread() {
-    let arrays = nested_array_frame(1024);
-    let maps = nested_map_frame(1024);
+fn deepest_values_live_and_die_on_a_small_stack() {
+    let stack = if cfg!(debug_assertions) { 2 } else { 1 } * 1024 * 1024;
+    // An array, the deepest value that still fits into it, and a branch that
+    // doesn't exist: the finished value is dropped with the error.
+    let mut damaged = nested_array_frame(1023);
+    damaged.splice(10..10, [0x0c, 0x04]);
+    damaged.push(0x7e);
     std::thread::Builder::new()
-        .stack_size(2 * 1024 * 1024)
+        .stack_size(stack)
         .spawn(move || {
-            for bytes in [arrays, maps] {
+            for bytes in [nested_array_frame(1024), nested_map_frame(1024)] {
                 let value = decode(&bytes).expect("1,024 levels decode");
-                let json: Value = value.clone().deserialize().expect("deserialize");
-                drop(json);
-                drop(value);
+                let copy = value.clone();
+                assert!(copy == value);
+                assert!(format!("{copy:?}").len() > 1024);
+                assert!(serde_json::to_string(&copy).expect("serialize").len() > 1024);
+                let json = copy.into_json().expect("JSON");
+                let typed: Value = value.deserialize().expect("deserialize");
+                assert!(typed.clone() == json);
+                let tree: Tree = decode(&bytes).unwrap().deserialize().expect("own type");
+                assert!(tree == tree.clone());
+                assert_eq!(
+                    encode_payload(&tree, DEFAULT_CODEC).expect("encode"),
+                    envelope(&bytes)
+                );
             }
+            assert_eq!(
+                decode(&damaged).expect_err("damaged").to_string(),
+                "codec error: invalid_payload_framing: invalid Value union branch 63"
+            );
         })
         .expect("spawn")
         .join()

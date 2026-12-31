@@ -3754,6 +3754,10 @@ impl AvroValue {
     }
 
     fn into_json(self) -> Result<Value> {
+        avro_decode::with_stack_for(self, Self::json)
+    }
+
+    fn json(self) -> Result<Value> {
         match self {
             Self::Null => Ok(Value::Null),
             Self::Boolean(value) => Ok(Value::Bool(value)),
@@ -3772,12 +3776,12 @@ impl AvroValue {
             Self::String(value) => Ok(Value::String(value)),
             Self::Array(values) => values
                 .into_iter()
-                .map(Self::into_json)
+                .map(Self::json)
                 .collect::<Result<Vec<_>>>()
                 .map(Value::Array),
             Self::Map(values) => values
                 .into_iter()
-                .map(|(key, value)| Ok((key, value.into_json()?)))
+                .map(|(key, value)| Ok((key, value.json()?)))
                 .collect::<Result<serde_json::Map<_, _>>>()
                 .map(Value::Object),
         }
@@ -3790,7 +3794,7 @@ impl AvroValue {
     fn deserialize_binding<T: DeserializeOwned>(
         self,
     ) -> std::result::Result<T, serde_value::DeserializerError> {
-        T::deserialize(avro_value_de::Decode(self))
+        avro_decode::with_stack_for(self, |value| T::deserialize(avro_value_de::Decode(value)))
     }
 }
 
