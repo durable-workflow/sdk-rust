@@ -103,29 +103,6 @@ async fn run_family(
     Ok(json!({"outcome": outcome}))
 }
 
-/// This file is built with the release before, too. Version 6.20.0 takes all signals of a workflow in one call, and 6.21.0
-/// one signal per call. A method of `Worker` itself comes before one of a trait. Delete both traits after 6.21.0.
-trait Since {
-    fn declare_workflow_signals(&mut self, workflow: &str, signals: &[&str]) -> Result<()>;
-}
-
-impl Since for Worker {
-    fn declare_workflow_signals(&mut self, workflow: &str, signals: &[&str]) -> Result<()> {
-        signals
-            .iter()
-            .try_for_each(|signal| self.declare_workflow_signal::<Vec<Value>>(workflow, signal))
-    }
-}
-
-#[allow(dead_code)]
-trait Before {
-    fn declare_workflow_signal<T>(&mut self, _: &str, _: &str) -> Result<()> {
-        unreachable!("6.20.0 declares all signals in one call")
-    }
-}
-
-impl Before for Worker {}
-
 fn configured_worker(
     client: Client,
     control_result: Option<Value>,
@@ -150,9 +127,11 @@ fn configured_worker(
             "signal-wait" => &["input", "resume"],
             _ => &["resume"],
         };
-        worker
-            .declare_workflow_signals(family, signals)
-            .expect("valid fixture signal declarations");
+        for signal in signals {
+            worker
+                .declare_workflow_signal::<Vec<Value>>(family, signal)
+                .expect("valid fixture signal declaration");
+        }
     }
     worker.register_update("update-wait", "record", |_, args| async move { Ok(args) });
     worker
