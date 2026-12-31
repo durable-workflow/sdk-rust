@@ -173,14 +173,15 @@ impl Client {
 
     /// Add the pages from `token` on to `events`, until there is no token.
     ///
-    /// It stops at `last`, the claim's last event: the run may have gone on since.
+    /// It stops at `last`, the claim's last event: the run may have gone on since. Without one it
+    /// reads a fresh view, for example after a checkpoint, and the first page says where that ends.
     /// `verified` keeps the external payloads that were read, for a caller that reads twice.
     pub(super) async fn read_history_pages(
         &self,
         claim: &HistoryClaim,
         mut events: Vec<Value>,
         mut token: Option<String>,
-        last: Option<u64>,
+        mut last: Option<u64>,
         mut verified: Option<&mut runtime_payloads::VerifiedPayloads>,
     ) -> Result<Vec<Value>> {
         let path = format!(
@@ -189,10 +190,9 @@ impl Client {
             percent_encode_path_segment(&claim.id)
         );
         let mut seen = BTreeSet::new();
-        let last = last.map_or(usize::MAX, |last| {
-            usize::try_from(last).unwrap_or(usize::MAX)
-        });
-        while let Some(current) = token.take().filter(|_| events.len() < last) {
+        let ends = |last: Option<u64>| last.map_or(usize::MAX, |last| last as usize);
+        let fresh = last.is_none();
+        while let Some(current) = token.take().filter(|_| events.len() < ends(last)) {
             if current.trim().is_empty() || !seen.insert(current.clone()) {
                 return Err(invalid("a page's token is empty or repeated"));
             }
@@ -239,8 +239,12 @@ impl Client {
                 _ => return Err(invalid("a page has an invalid token or doesn't go on")),
             };
             events.extend(rows);
+            last = last.or_else(|| page["total_history_events"].as_u64());
         }
-        events.truncate(last);
+        if fresh && last.is_some_and(|last| last > events.len() as u64) {
+            return Err(incomplete());
+        }
+        events.truncate(ends(last));
         Ok(events)
     }
 }

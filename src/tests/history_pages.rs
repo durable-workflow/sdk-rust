@@ -281,3 +281,36 @@ async fn a_workflow_task_starts_only_with_every_event() {
         }
     }
 }
+
+/// Its page has seven events, and says that the run has as many as the token.
+fn fresh(_: &str, body: &str, _: usize) -> Option<(&'static str, String)> {
+    let body: Value = serde_json::from_str(body).ok()?;
+    let count: u64 = body["next_history_page_token"].as_str()?.parse().ok()?;
+    let mut page = page(events(1, 7), None);
+    page["task_id"] = json!("fresh");
+    page["workflow_task_attempt"] = json!(1);
+    page["total_history_events"] = json!(count);
+    Some(("200 OK", page.to_string()))
+}
+
+/// After a checkpoint the run has more events than its task said. The first page says how many.
+#[tokio::test]
+async fn a_fresh_view_ends_where_its_first_page_says() {
+    for (token, read) in [("7", Some(7)), ("9", None)] {
+        let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+            request_override: Some(fresh),
+            ..MockWorkerBehavior::default()
+        });
+        let mut task: WorkflowTask = serde_json::from_value(json!({
+            "task_id":"fresh", "workflow_type":"Test", "payload_codec":"avro",
+            "workflow_task_attempt":1, "history_events":[], "total_history_events":3,
+        }))
+        .unwrap();
+        task.next_history_page_token = Some(token.into());
+        let claim = history_loader::HistoryClaim::workflow_task(&task, "reader");
+        let client = Client::new(server.base_url()).unwrap();
+        let done = client.append_history_pages(&claim, &mut task, None).await;
+        let count = done.ok().map(|()| task.history_events.len());
+        assert_eq!(count, read, "{token}");
+    }
+}

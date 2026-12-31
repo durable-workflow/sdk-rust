@@ -229,7 +229,7 @@ impl ScopePrefix {
                 // The legacy start token reads a fresh view under the lease.
                 task.history_events.clear();
                 task.next_history_page_token = Some(history_loader::HISTORY_START.into());
-                client.load_claim_task_history(task).await?;
+                client.load_claim_task_history(task, None).await?;
                 None
             }
         };
@@ -1954,7 +1954,8 @@ impl Client {
                             .await?,
                     );
                 } else {
-                    self.load_claim_task_history(&mut claim.task).await?;
+                    let last = claim.task.total_history_events;
+                    self.load_claim_task_history(&mut claim.task, last).await?;
                 }
                 Some(claim)
             } else {
@@ -1988,11 +1989,16 @@ impl Client {
     }
 
     /// Page the claim's history from `task.next_history_page_token` into
-    /// `task.history_events`, under the claim's lease.
-    async fn load_claim_task_history(&self, task: &mut WorkflowTask) -> Result<()> {
+    /// `task.history_events`, under the claim's lease. `last` is where the claim's history ends;
+    /// a fresh view under the same claim has none.
+    async fn load_claim_task_history(
+        &self,
+        task: &mut WorkflowTask,
+        last: Option<u64>,
+    ) -> Result<()> {
         let (owner, _) = cancellation_claim(task)?;
         let claim = history_loader::HistoryClaim::workflow_task(task, owner);
-        self.append_history_pages(&claim, task)
+        self.append_history_pages(&claim, task, last)
             .await
             .map_err(invalid_history)
     }

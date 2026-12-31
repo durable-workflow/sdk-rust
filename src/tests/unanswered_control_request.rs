@@ -142,6 +142,10 @@ fn poll_reply(now: &str, lease_end: &str, mut task: Value) -> (&'static str, Str
     task["lease_owner"] = json!("original");
     task["lease_expires_at"] = json!(lease_end);
     task["payload_codec"] = json!(DEFAULT_CODEC);
+    // Like the Server, which counts the events at the poll. A later page has more of them.
+    if let Some(events) = task["history_events"].as_array().map(Vec::len) {
+        task["total_history_events"] = json!(events);
+    }
     (
         "200 OK",
         json!({"protocol_version": "1.20", "server_time": now, "task": task}).to_string(),
@@ -154,6 +158,7 @@ fn history_reply(task_id: &str, attempt: u64, events: Vec<Value>) -> (&'static s
         json!({
             "task_id": task_id,
             "workflow_task_attempt": attempt,
+            "total_history_events": events.len(),
             "history_events": events,
             "next_history_page_token": Value::Null,
         })

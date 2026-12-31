@@ -2811,7 +2811,7 @@ fn transport_responses(path: &str, body: &str, number: usize) -> Option<(&'stati
             })
             .collect::<Vec<_>>();
         let mut page = json!({"task_id":"task/selected", "workflow_task_attempt":7,
-            "history_events":events, "total_history_events":3,
+            "history_events":events, "total_history_events":if case == "cycle" { 9 } else { 3 },
             "next_history_page_token":if first { json!("page-next") } else { Value::Null }});
         match case {
             "cycle" if !first => page["next_history_page_token"] = json!("opaque-server-token"),

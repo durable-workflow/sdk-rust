@@ -6392,16 +6392,18 @@ impl Client {
     ) -> Result<()> {
         let owner = task.lease_owner.as_deref().unwrap_or(worker_id);
         let claim = history_loader::HistoryClaim::workflow_task(task, owner);
-        self.append_history_pages(&claim, task).await
+        self.append_history_pages(&claim, task, task.total_history_events)
+            .await
     }
 
-    /// Add the pages that `task` names, under its lease.
+    /// Add the pages that `task` names, under its lease, up to `last`. After a checkpoint the run
+    /// has more events than the task said, so a fresh view has no `last`.
     async fn append_history_pages(
         &self,
         claim: &history_loader::HistoryClaim,
         task: &mut WorkflowTask,
+        last: Option<u64>,
     ) -> Result<()> {
-        let last = task.total_history_events;
         let token = task.next_history_page_token.take();
         if token.is_none() && last.is_none_or(|last| last <= task.history_events.len() as u64) {
             return Ok(());
