@@ -5388,10 +5388,6 @@ impl Client {
                     offset,
                     payload,
                     payload_envelope: envelope,
-                    payload_reference: raw
-                        .get("payload_reference")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
                     payload_codec: raw
                         .get("payload_codec")
                         .and_then(Value::as_str)
@@ -8989,7 +8985,6 @@ impl WorkflowStreamDescription {
 #[derive(Clone, Debug, Default)]
 pub struct WorkflowStreamAppendItem {
     pub payload_envelope: Option<Value>,
-    pub payload_reference: Option<String>,
     pub item_type: Option<String>,
     pub content_type: Option<String>,
     pub idempotency_key: Option<String>,
@@ -8998,7 +8993,7 @@ pub struct WorkflowStreamAppendItem {
 }
 
 impl WorkflowStreamAppendItem {
-    /// Encode an inline payload with the SDK's fixed Avro Value envelope.
+    /// Encode a payload with the SDK's fixed Avro Value envelope.
     ///
     /// This always returns an item. If its payload can't be encoded, the append
     /// fails: [`Client::append_workflow_stream`] returns the error, and
@@ -9015,14 +9010,6 @@ impl WorkflowStreamAppendItem {
             encode_error,
             ..Self::default()
         })
-    }
-
-    /// Preserve an external payload URI as an opaque service-contract reference.
-    pub fn from_reference(reference: impl Into<String>) -> Self {
-        Self {
-            payload_reference: Some(reference.into()),
-            ..Self::default()
-        }
     }
 
     pub fn item_type(mut self, item_type: impl Into<String>) -> Self {
@@ -9045,9 +9032,6 @@ impl WorkflowStreamAppendItem {
         if let Some(payload) = &self.payload_envelope {
             item.insert("payload".to_string(), payload.clone());
             item.insert("payload_codec".to_string(), json!(DEFAULT_CODEC));
-        }
-        if let Some(reference) = &self.payload_reference {
-            item.insert("payload_reference".to_string(), json!(reference));
         }
         if let Some(item_type) = &self.item_type {
             item.insert("item_type".to_string(), json!(item_type));
@@ -9072,7 +9056,6 @@ pub struct WorkflowStreamItem {
     pub offset: u64,
     pub payload: Option<Value>,
     pub payload_envelope: Option<Value>,
-    pub payload_reference: Option<String>,
     pub payload_codec: Option<String>,
     pub idempotency_key: Option<String>,
     pub item_type: Option<String>,
@@ -26637,8 +26620,9 @@ mod tests {
             state: Arc::new(Mutex::new(state)),
             cancellation_scope_id: "root".into(),
         };
-        let item =
-            WorkflowStreamAppendItem::from_reference("s3://bucket/item.avro").item_type("receipt");
+        let item = WorkflowStreamAppendItem::new("s3://bucket/item.avro")
+            .expect("item")
+            .item_type("receipt");
 
         context
             .append_workflow_stream("output", &[item], Some(10))
@@ -26678,9 +26662,7 @@ mod tests {
         replay_context
             .append_workflow_stream(
                 "output",
-                &[WorkflowStreamAppendItem::from_reference(
-                    "s3://bucket/item.avro",
-                )],
+                &[WorkflowStreamAppendItem::new("s3://bucket/item.avro").expect("item")],
                 Some(10),
             )
             .expect("replayed append");
@@ -26696,9 +26678,7 @@ mod tests {
         let error = context
             .append_workflow_stream(
                 "output",
-                &[WorkflowStreamAppendItem::from_reference(
-                    "s3://bucket/item.avro",
-                )],
+                &[WorkflowStreamAppendItem::new("s3://bucket/item.avro").expect("item")],
                 None,
             )
             .expect_err("stream append without durable command identity must fail closed");

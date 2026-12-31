@@ -29,6 +29,11 @@ public names go:
   `Client::export_workflow_history()`.
 - The last argument of `testing::WorkflowHistory::from_portable_export()` and `from_portable_export_json()`.
 
+A workflow stream's item has no payload reference any more: `payload_reference` of `WorkflowStreamAppendItem` and
+`WorkflowStreamItem`, and `WorkflowStreamAppendItem::from_reference()`, are gone. Put a reference of your own into the
+item's payload. The Server always refused the field from a client, and from version 3.84.0 on it also refuses a workflow
+task with it.
+
 Errors that nothing produces any more are gone: `Error::RunFromAnOlderRelease`, and of `SearchAttributeUpdateError` all
 except `NonFiniteFloat` and `DeleteAtStart`.
 
