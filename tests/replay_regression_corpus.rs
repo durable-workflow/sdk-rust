@@ -48,6 +48,8 @@ mod workflow_logging;
 #[path = "replay_regression_corpus/typed_children.rs"]
 mod typed_children;
 
+#[path = "replay_regression_corpus/update_beside_a_delivery.rs"]
+mod update_beside_a_delivery;
 #[path = "replay_regression_corpus/update_validation.rs"]
 mod update_validation;
 
@@ -269,7 +271,9 @@ fn handle_request(
         && path.ends_with("/complete")
         && request_number == 1
         && task.get(HISTORY_LIMIT_REFUSAL).is_some();
+    let beside_a_delivery = update_beside_a_delivery::reply(&path, &registration, task);
     let body = match path.as_str() {
+        _ if beside_a_delivery.is_some() => beside_a_delivery.as_ref().unwrap().1.to_string(),
         _ if history_limit_refused => task[HISTORY_LIMIT_REFUSAL].to_string(),
         "/api/cluster/info" if update_validation::validation_task(task) => {
             update_validation::capable_cluster_info()
@@ -414,7 +418,9 @@ fn handle_request(
         }
         _ => json!({"message": "not found"}).to_string(),
     };
-    let status = if authority_refused || history_limit_refused {
+    let status = if let Some((status, _)) = beside_a_delivery {
+        status
+    } else if authority_refused || history_limit_refused {
         "409 Conflict"
     } else if storage_refused {
         "503 Service Unavailable"
@@ -754,6 +760,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.replay-aware-nexus-pending"
             | "corpus.nexus-result"
             | "corpus.schedule-origin-window"
+            | update_beside_a_delivery::WORKFLOW_TYPE
             | "corpus.nexus-cancellation"
             | "corpus.run-closed-selection"
             | "corpus.run-closed-all-failure"
@@ -1023,6 +1030,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "corpus.replay-aware-logging" => workflow_logging::register(&mut worker, workflow_type),
         "corpus.replay-aware-nexus-pending" => {
             workflow_logging::register_nexus_pending(&mut worker, workflow_type)
+        }
+        update_beside_a_delivery::WORKFLOW_TYPE => {
+            update_beside_a_delivery::register(&mut worker);
         }
         "corpus.schedule-origin-window" => {
             // .github#243: the window comes from the recorded occurrence.
