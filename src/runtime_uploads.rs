@@ -773,19 +773,10 @@ fn replace(body: &mut Value, path: &str, reference: Value) -> Result<()> {
         .pointer_mut(parent)
         .and_then(Value::as_object_mut)
         .ok_or_else(|| unsupported("missing payload container"))?;
-    if field == "payload" {
-        object.remove("payload");
-        object.insert("payload_reference".into(), reference);
-        object.insert("payload_codec".into(), json!(DEFAULT_CODEC));
-    } else {
-        object.insert(
-            field.to_owned(),
-            json!({"codec": DEFAULT_CODEC, "external_payload": reference}),
-        );
-        if field == "result_envelope" {
-            object.insert("result".into(), Value::Null);
-        }
-    }
+    object.insert(
+        field.to_owned(),
+        json!({"codec": DEFAULT_CODEC, "external_payload": reference}),
+    );
     Ok(())
 }
 
@@ -857,7 +848,7 @@ fn payload_paths(
             }
             ["workflows", _, "runs", _, "streams", _, "items"] => {
                 for item in 0..body["items"].as_array().map_or(0, Vec::len) {
-                    paths.push((format!("/items/{item}/payload"), Slot::Any));
+                    paths.push((format!("/items/{item}/payload"), Slot::Inline));
                 }
             }
             _ => {}

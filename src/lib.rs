@@ -5747,7 +5747,8 @@ impl Client {
         })
     }
 
-    /// Append inline Avro envelopes or opaque external payload references.
+    /// Append items. They stay inline, also with external payload storage, so the
+    /// whole request has the Server's limit for one payload, 2 MB by default.
     pub async fn append_workflow_stream(
         &self,
         workflow_id: &str,

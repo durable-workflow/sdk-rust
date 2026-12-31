@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [6.21.0] - 2026-12-31
 
 **This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the
 workers with this release. A worker doesn't start with an older Server and says which version it found:
@@ -28,6 +28,10 @@ This SDK needs Durable Workflow Server 3.83.0 or later. The Server at http://loc
   ([.github#1056](https://github.com/durable-workflow/.github/issues/1056)). After a scope with a waiting activity was
   cancelled, the workflow task went on asking until the activity had stopped, and kept one of the worker's slots. Now it
   ends at once, and the Server wakes the run.
+- **With external payload storage, `Client::append_workflow_stream` works for every item up to the limit.** It sent an item
+  over the storage's threshold as a reference, and the Server refused it with `501 rust_capability_not_implemented`. Items
+  stay inline now. An append can have as many bytes as one payload, 2 MB by default, and more is an error that names the
+  limit.
 - **Values that are too large no longer stop a run or end it**
   ([.github#1060](https://github.com/durable-workflow/.github/issues/1060)). The Server takes at most 2 MB for one encoded
   payload if it isn't configured otherwise, and one step above that used to run again and again, or the run failed.

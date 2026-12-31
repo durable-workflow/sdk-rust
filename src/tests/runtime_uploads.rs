@@ -558,12 +558,6 @@ async fn runtime_upload_covers_only_protocol_payload_positions() {
             json!({"failure":{"details":payload()}}),
             "/failure/details/external_payload",
         ),
-        (
-            "/workflows/w/runs/r/streams/s/items",
-            false,
-            json!({"items":[{"payload":payload()["blob"], "payload_codec":"avro"}]}),
-            "/items/0/payload_reference",
-        ),
     ] {
         let server = server();
         let client = Client::new(server.base_url()).unwrap();
@@ -574,16 +568,24 @@ async fn runtime_upload_covers_only_protocol_payload_positions() {
             Some(&reference(payload()["blob"].as_str().unwrap())),
             "{path}"
         );
-        if pointer.ends_with("payload_reference") {
-            assert!(actual["items"][0].get("payload").is_none());
-        }
     }
-    let body = json!({"result_envelope":payload()});
-    let server = server();
-    let client = Client::new(server.base_url()).unwrap();
-    let path = "/worker/query-tasks/t/complete";
-    send(&client, path, true, body.clone()).await.unwrap();
-    assert_eq!(server.request_body(&format!("/api{path}")), body);
+    for (path, worker, body) in [
+        (
+            "/worker/query-tasks/t/complete",
+            true,
+            json!({"result_envelope":payload()}),
+        ),
+        (
+            "/workflows/w/runs/r/streams/s/items",
+            false,
+            json!({"items":[{"payload":payload(), "payload_codec":"avro"}]}),
+        ),
+    ] {
+        let server = server();
+        let client = Client::new(server.base_url()).unwrap();
+        send(&client, path, worker, body.clone()).await.unwrap();
+        assert_eq!(server.request_body(&format!("/api{path}")), body);
+    }
     for (kind, stored) in [
         ("complete_workflow", true),
         ("complete_update", false),
