@@ -728,16 +728,7 @@ impl Future for ScopeOpeningCall {
                 ))),
             };
         }
-        if state.history_events.iter().any(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "WorkflowCompleted"
-                    | "WorkflowFailed"
-                    | "WorkflowCancelled"
-                    | "WorkflowTerminated"
-                    | "WorkflowContinuedAsNew"
-            )
-        }) {
+        if state.observation_terminal {
             return Poll::Ready(Err(invalid_recorded_history(
                 "cancellation_scope_opening_changed",
                 sequence,

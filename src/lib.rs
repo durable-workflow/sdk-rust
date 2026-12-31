@@ -15911,11 +15911,7 @@ impl WorkflowContext {
             };
         }
 
-        if state
-            .history_events
-            .iter()
-            .any(|event| event.event_type == "WorkflowCompleted")
-        {
+        if state.observation_terminal {
             let version = -1;
             ensure_version_supported(&change_id, version, min_supported, max_supported, 0)?;
             state.version_markers.insert(change_id, (version, 0));

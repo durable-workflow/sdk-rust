@@ -28,6 +28,11 @@ has them is refused with an error that says so.
   version it waits without a message.
 - **If you never used it,** nothing changes for your runs.
 
+### Fixed
+
+- **A new `patched` or `select_version` in the code of a run that failed no longer breaks its replay.** It takes the old
+  code there, as in a completed run. Before, the replay test reported a step that history doesn't have.
+
 ### Changed
 
 - **The SDK needs Server 3.84.0 or later** ([#793](https://github.com/durable-workflow/sdk-rust/issues/793)). What was only

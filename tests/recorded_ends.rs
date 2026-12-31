@@ -2,7 +2,8 @@
 //! `durable-workflow/.github` holds the rule and the files for all SDKs.
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
-    json, Client, ConditionWaitOptions, Error, Result, Value, Worker, WorkflowContext,
+    json, Client, ConditionWaitOptions, Error, Result, SearchAttributeUpdate, Value, Worker,
+    WorkflowContext,
 };
 use std::time::Duration;
 
@@ -32,7 +33,15 @@ async fn ends(ctx: WorkflowContext, now: &str) -> Result<Value> {
             ctx.wait_condition(options, || Ok(true)).await?;
             Ok(json!("done"))
         }
-        "fails" => Err(Error::Codec("not on day 12".into())),
+        "records a value" => ctx.side_effect(|| json!("done")),
+        "sets an attribute" => {
+            ctx.upsert_search_attributes(SearchAttributeUpdate::new().int("Stage", 1)?)?;
+            Ok(json!("done"))
+        }
+        "is patched" if ctx.patched("later")? => Ok(json!("the new code")),
+        "is patched" => Ok(json!("done")),
+        "is patched and fails" if ctx.patched("later")? => Ok(json!("the new code")),
+        "fails" | "is patched and fails" => Err(Error::Codec("not on day 12".into())),
         result => Ok(json!(result)),
     }
 }
@@ -60,6 +69,9 @@ fn a_run_replays_if_it_still_ends_as_recorded() {
     replay(&recorded("recorded-ends/complete"), "ends", "done").unwrap();
     replay(&recorded("recorded-ends/continue"), "ends", "continues").unwrap();
     replay(&failed_in_rust(), "ends", "fails").unwrap();
+    // A patch takes the old code in a run that has ended without it.
+    replay(&recorded("recorded-ends/complete"), "ends", "is patched").unwrap();
+    replay(&failed_in_rust(), "ends", "is patched and fails").unwrap();
 }
 
 #[test]
@@ -69,6 +81,8 @@ fn a_run_that_ends_in_another_way_is_reported() {
         ("complete", "waits"),
         ("complete", "fails"),
         ("complete", "continues"),
+        ("complete", "records a value"),
+        ("complete", "sets an attribute"),
         ("fail", "fails"),
         ("fail", "done"),
         ("fail", "waits"),
