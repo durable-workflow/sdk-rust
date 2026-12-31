@@ -628,11 +628,12 @@ impl Client {
         report: Option<&mut crate::failure_reporting::Prepared>,
         body: &mut Value,
         converted: Option<(&'static str, Value, usize)>,
+        path: &str,
         protocol: RequestProtocol,
     ) -> crate::Result<(Vec<u8>, Option<BinaryResend>)> {
         let (binary, converted) = match report {
             Some(report) => {
-                let limit = self.known_failure_request_limit(protocol)?;
+                let limit = self.known_request_limit(path, protocol);
                 let binary = report.encode(body, limit)?;
                 let converted = converted.and_then(|(member, mut converted, budget)| {
                     Some((member, report.encode(&mut converted, limit).ok()?, budget))

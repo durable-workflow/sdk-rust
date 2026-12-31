@@ -5,16 +5,54 @@ pub(super) type PolicyCache = [Option<(Instant, Policy)>; 2];
 const COMPLETION_SCHEMA: &str = "durable-workflow.v2.payload-completion-context.v1";
 const COMPLETION_HEADER: &str = "x-durable-workflow-payload-completion";
 
+/// The namespace's external payload storage.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Storage {
+    Unconfigured,
+    /// It's configured, but the Server can't reach it.
+    Away,
+    Available,
+}
+
 #[derive(Clone, Debug)]
 pub(super) struct Policy {
     threshold: usize,
     max_bytes: usize,
     request_bytes: usize,
     completion_request_bytes: std::result::Result<Option<usize>, ()>,
-    inline_completion: bool,
     timeout: Duration,
-    available: bool,
+    storage: Storage,
     completion_context: bool,
+}
+
+/// How long the uploads of a request may take together if all its payloads also
+/// fit inline. The shortest lease of a workflow task lasts 10 seconds.
+const OPTIONAL_UPLOADS: Duration = Duration::from_secs(5);
+pub(super) const DEFAULT_PAYLOAD_BYTES: usize = 2 * 1024 * 1024;
+const TOO_LARGE: &str = "payload_too_large: ";
+/// The most that the answer to an update or a query may have, encoded.
+pub(super) const ANSWER_BYTES: usize = 262_144;
+
+/// A heartbeat's details that the Server doesn't take.
+pub(super) fn heartbeat_too_large(bytes: usize, limit: usize) -> Error {
+    Error::Codec(format!(
+        "{TOO_LARGE}the heartbeat's details have {bytes} bytes when they are encoded, but the limit is {limit} bytes"
+    ))
+}
+
+/// Whether a payload is larger than the Server takes, however often it is sent.
+pub(super) fn is_too_large(error: &Error) -> bool {
+    matches!(error, Error::Codec(message) if message.starts_with(TOO_LARGE))
+}
+
+/// Why the encoded answer to an update or a query can't be sent.
+pub(super) fn answer_too_large(what: &str, envelope: &Value) -> Option<String> {
+    let bytes = envelope["blob"].as_str().map_or(0, str::len);
+    (bytes > ANSWER_BYTES).then(|| {
+        format!(
+            "{what} has {bytes} bytes when it is encoded, but the limit is {ANSWER_BYTES} bytes"
+        )
+    })
 }
 
 /// How long a discovered payload policy is used before it is refreshed.
@@ -28,6 +66,16 @@ fn policy_role(protocol: RequestProtocol) -> usize {
         protocol,
         RequestProtocol::DefaultWorker | RequestProtocol::Worker(_)
     ))
+}
+
+/// An outage of the storage, after which the same request can be sent.
+fn unavailable(why: &str) -> Error {
+    Error::Http {
+        status: reqwest::StatusCode::SERVICE_UNAVAILABLE,
+        body: json!({"reason": "external_payload_unavailable", "retryable": true,
+            "message": format!("{why}, which is unavailable")})
+        .to_string(),
+    }
 }
 
 fn unsupported(message: &str) -> Error {
@@ -45,17 +93,13 @@ impl Policy {
         let request_bytes = if let Some(limit) = info.pointer("/limits/max_payload_bytes") {
             positive(limit).ok_or_else(|| unsupported("invalid ordinary request limit"))?
         } else {
-            2 * 1024 * 1024
+            DEFAULT_PAYLOAD_BYTES
         };
         let completion_request_bytes = info
             .pointer("/limits/max_workflow_task_completion_bytes")
             .map(|limit| positive(limit).ok_or(()))
             .transpose();
         let storage = &info["namespace"]["external_payload_storage"];
-        let inline_completion = matches!(
-            storage["status"].as_str(),
-            Some("unconfigured" | "disabled" | "unsupported")
-        );
         let manifest = &storage["transport"];
         if manifest.is_null() {
             return Ok(Self {
@@ -63,9 +107,8 @@ impl Policy {
                 max_bytes: request_bytes,
                 request_bytes,
                 completion_request_bytes,
-                inline_completion,
                 timeout: Duration::from_secs(30),
-                available: false,
+                storage: Storage::Unconfigured,
                 completion_context: false,
             });
         }
@@ -92,9 +135,12 @@ impl Policy {
             max_bytes,
             request_bytes,
             completion_request_bytes,
-            inline_completion,
             timeout: Duration::from_secs(timeout as u64),
-            available: storage["status"] == "available",
+            storage: match storage["status"].as_str() {
+                Some("available") => Storage::Available,
+                Some("unconfigured" | "disabled" | "unsupported") => Storage::Unconfigured,
+                _ => Storage::Away,
+            },
             completion_context: manifest["upload"]["completion_context"]["schema"]
                 == COMPLETION_SCHEMA
                 && manifest["upload"]["completion_context"]["header"]
@@ -103,93 +149,110 @@ impl Policy {
     }
 }
 
-struct Upload {
+/// A payload of a request that isn't in the storage yet.
+#[derive(Debug)]
+struct Payload {
     path: String,
-    blob: String,
-    sha256: String,
+    bytes: usize,
+    /// What the request has besides, if it has to keep the limit as a whole.
+    rest: usize,
+    slot: Slot,
+}
+
+/// How the Server takes a payload.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Slot {
+    /// Inline or as a reference.
+    Any,
+    Inline,
+    /// The details of a failure, which is reported without them if they are too
+    /// large.
+    Details,
+}
+
+impl Policy {
+    fn fits(&self, payload: &Payload) -> bool {
+        payload.bytes + payload.rest <= self.request_bytes
+    }
+
+    fn stores(&self, payload: &Payload) -> bool {
+        payload.slot != Slot::Inline
+            && self.storage == Storage::Available
+            && payload.bytes <= self.max_bytes
+    }
+
+    /// Why a payload can't be sent, neither inline nor through the storage.
+    fn refusal(&self, body: &Value, payload: &Payload) -> Option<Error> {
+        if self.fits(payload) || self.stores(payload) {
+            return None;
+        }
+        let what = describe(body, &payload.path);
+        let stored = payload.slot != Slot::Inline && self.storage != Storage::Unconfigured;
+        let bytes = payload.bytes + if stored { 0 } else { payload.rest };
+        if stored && bytes <= self.max_bytes {
+            return Some(unavailable(&format!(
+                "{what} has {bytes} bytes and has to go to the external payload storage"
+            )));
+        }
+        let limit = if stored {
+            format!(
+                "the external payload storage takes at most {} bytes",
+                self.max_bytes
+            )
+        } else {
+            format!("the limit is {} bytes", self.request_bytes)
+        };
+        let advice = if stored || payload.slot == Slot::Inline {
+            ""
+        } else {
+            ". With external payload storage, it can be larger"
+        };
+        Some(Error::Codec(format!(
+            "{TOO_LARGE}{what} has {bytes} bytes when it is encoded, but {limit}{advice}"
+        )))
+    }
+}
+
+/// Names the payload at `path` for an error message.
+fn describe(body: &Value, path: &str) -> String {
+    let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
+    let field = parts.last().copied().unwrap_or_default().replace('_', " ");
+    match parts.as_slice() {
+        ["commands", index, ..] => {
+            let command = &body["commands"][index.parse::<usize>().unwrap_or_default()]["type"];
+            format!(
+                "the {field} of the command {}",
+                command.as_str().unwrap_or_default()
+            )
+        }
+        _ => format!("the {field}"),
+    }
 }
 
 impl Client {
-    pub(super) fn observe_failure_request_limit(&self, info: &Value) {
-        if let Some(limit) = info
-            .pointer("/limits/max_payload_bytes")
-            .and_then(Value::as_u64)
-            .and_then(|limit| usize::try_from(limit).ok())
-            .filter(|limit| *limit > 0)
-        {
-            // Namespace/base URL are immutable on Client. Its clones share the
-            // conservative lower cap learned through normal discovery.
-            self.failure_reports
-                .request_limit
-                .fetch_min(limit, Ordering::Relaxed);
-        }
-    }
-    pub(super) async fn discover_failure_request_limit(
-        &self,
-        body: &Value,
-        path: &str,
-        protocol: RequestProtocol,
-    ) -> Result<usize> {
-        // Inline details already require this discovery for ordinary payload
-        // handling. Learn a lower request cap before its aggregate-size check.
-        let inline = payload_paths(body, path, protocol, self.protection_enabled())
-            .iter()
-            .any(|pointer| {
-                body.pointer(pointer).is_some_and(|value| {
-                    value.is_string()
-                        || (value["codec"] == DEFAULT_CODEC && value["blob"].is_string())
-                })
-            });
-        if inline {
-            self.runtime_upload_policy(protocol).await?;
-        }
-        self.known_failure_request_limit(protocol)
-    }
-
-    pub(super) fn known_failure_request_limit(&self, protocol: RequestProtocol) -> Result<usize> {
-        let role = usize::from(matches!(
-            protocol,
-            RequestProtocol::DefaultWorker | RequestProtocol::Worker(_)
-        ));
-        let cached = self
-            .runtime_upload_policy
-            .lock()
-            .map_err(|_| unsupported("discovery cache poisoned"))?;
-        Ok(cached[role]
-            .as_ref()
-            .map_or(crate::failure_reporting::REQUEST_BYTES, |(_, p)| {
-                p.request_bytes
-            })
-            .min(self.failure_reports.request_limit.load(Ordering::Relaxed)))
-    }
-
+    /// Moves payloads into the namespace's external storage: those above its
+    /// threshold, and the largest others if the request is too large otherwise.
+    ///
+    /// If one can't be stored, it goes inline where it fits, and so do all the
+    /// others. A payload that doesn't fit inline has to wait for the storage.
     pub(super) async fn externalize_runtime_payloads(
         &self,
         body: &mut Value,
         path: &str,
         protocol: RequestProtocol,
     ) -> Result<()> {
-        let mut payloads = Vec::new();
-        for path in payload_paths(body, path, protocol, self.protection_enabled()) {
-            let Some(value) = body.pointer(&path) else {
-                continue;
-            };
-            Reference::parse(value)?;
-            let blob = value.as_str().or_else(|| {
-                (value.as_object().is_some_and(|map| map.len() == 2)
-                    && value["codec"] == DEFAULT_CODEC)
-                    .then(|| value["blob"].as_str())
-                    .flatten()
-            });
-            if let Some(blob) = blob {
-                payloads.push((path, blob.len()));
+        let mut size = crate::failure_reporting::encoded_size(body)?;
+        let mut payloads = payloads(body, path, protocol, self.protection_enabled())?;
+        for payload in &mut payloads {
+            if path.starts_with("/worker/activity-tasks/") {
+                payload.rest = size.saturating_sub(payload.bytes);
             }
         }
         let workflow_completion = is_workflow_completion(path, protocol);
         if payloads.is_empty() && !workflow_completion {
             return Ok(());
         }
-        let policy = self.runtime_upload_policy(protocol).await?;
+        let policy = self.admitting_policy(body, &mut payloads, protocol).await?;
         let completion_bytes = if workflow_completion {
             policy
                 .completion_request_bytes
@@ -197,103 +260,184 @@ impl Client {
         } else {
             None
         };
+        let optional = payloads.iter().all(|payload| policy.fits(payload));
+        let limit = completion_bytes.unwrap_or(policy.request_bytes);
+        if policy.storage == Storage::Away && workflow_completion && size > limit {
+            return Err(unavailable(&format!(
+                "the request has {size} bytes, but only {limit} bytes go without the external payload storage"
+            )));
+        }
+        payloads.retain(|payload| policy.stores(payload));
         if payloads.is_empty() {
             return Ok(());
         }
-        let request_bytes = completion_bytes.unwrap_or(policy.request_bytes);
-        // Plan every replacement before any upload. Aggregate JSON size matters,
-        // even when each individual value is below the namespace threshold.
-        payloads.sort_by_key(|(_, size)| std::cmp::Reverse(*size));
-        if payloads.iter().any(|(_, size)| *size > policy.max_bytes) {
-            return Err(Error::Codec(
-                "external_payload_oversized: encoded payload exceeds runtime upload limit".into(),
-            ));
-        }
-        // A producer-advertised aggregate cap does not require a payload store.
-        // Preserve one inline batch when every value already meets admission.
-        // The Server owns an over-cap refusal, including its actual HTTP status.
-        if completion_bytes.is_some()
-            && policy.inline_completion
-            && !policy.available
-            && payloads
-                .iter()
-                .all(|(_, size)| *size <= policy.threshold && *size <= policy.request_bytes)
-        {
-            return Ok(());
-        }
-        let mut uploads = Vec::new();
-        for (path, size) in &payloads {
-            if *size > policy.threshold {
-                uploads.push(select(body, path)?);
-            }
-        }
-        for (path, _) in &payloads {
-            if serde_json::to_vec(body)?.len() <= request_bytes {
+        payloads.sort_by_key(|payload| std::cmp::Reverse(payload.bytes));
+        let deadline = tokio::time::Instant::now() + OPTIONAL_UPLOADS;
+        let mut stored = HashMap::<String, Value>::new();
+        for payload in payloads {
+            if payload.bytes <= policy.threshold && size <= limit {
                 break;
             }
-            if !uploads.iter().any(|upload| upload.path == *path) {
-                uploads.push(select(body, path)?);
-            }
-        }
-        if serde_json::to_vec(body)?.len() > request_bytes {
-            return Err(Error::Codec("payload_too_large: request metadata exceeds advertised request limit with payloads externalized".into()));
-        }
-        if !uploads.is_empty() && !policy.available {
-            return Err(Error::Codec(
-                "external_payload_unavailable: namespace runtime storage is not available".into(),
-            ));
-        }
-        let mut uploaded = HashMap::<(String, usize), Reference>::new();
-        for upload in uploads {
-            let identity = (upload.sha256.clone(), upload.blob.len());
-            let reference = if let Some(reference) = uploaded.get(&identity) {
-                reference.clone()
-            } else {
-                let completion = if policy.completion_context
-                    && matches!(
-                        protocol,
-                        RequestProtocol::DefaultWorker | RequestProtocol::Worker(_)
-                    ) {
-                    completion_context(body, path, &upload.path)
-                } else {
-                    None
-                };
-                let request = self
-                    .runtime_payload_request(
-                        reqwest::Method::POST,
-                        "/external-payloads/v1",
-                        protocol,
-                        false,
-                    )?
-                    .timeout(policy.timeout)
-                    .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
-                    .header("X-Durable-Workflow-Payload-Codec", DEFAULT_CODEC)
-                    .header("X-Durable-Workflow-Payload-Size", upload.blob.len())
-                    .header("X-Durable-Workflow-Payload-SHA256", &upload.sha256)
-                    .body(upload.blob)
-                    .build()
-                    .map_err(TransportError::error)?;
-                let response = self
-                    .runtime_payload_json(request, protocol, 64 * 1024, completion)
-                    .await?;
-                if response["schema"] != "durable-workflow.v2.runtime-external-payload-upload.v1"
-                    || response["transport_version"] != 1
-                {
-                    return Err(unsupported("invalid upload response"));
+            let upload = Upload::of(body, &payload.path)?;
+            let reference = match stored.get(&upload.sha256) {
+                Some(reference) => reference.clone(),
+                None => {
+                    let sending = self.upload(body, path, protocol, &policy, &upload);
+                    let sent = if optional {
+                        tokio::time::timeout_at(deadline, sending)
+                            .await
+                            .unwrap_or(Err(Error::Timeout))
+                    } else {
+                        sending.await
+                    };
+                    match sent {
+                        Ok(reference) => reference,
+                        Err(error) if policy.fits(&payload) && size <= limit => {
+                            tracing::warn!(
+                                target: "durable_workflow::worker",
+                                path,
+                                error = %error,
+                                "the external payload storage didn't take a payload; sending what fits inline"
+                            );
+                            break;
+                        }
+                        Err(error) => return Err(error),
+                    }
                 }
-                let reference = Reference::parse(
-                    &json!({"codec": DEFAULT_CODEC, "external_payload": response["reference"]}),
-                )?
-                .ok_or_else(|| unsupported("missing upload reference"))?;
-                if reference.size_bytes != identity.1 || reference.sha256 != identity.0 {
-                    return Err(Error::Codec("external_payload_integrity_mismatch: upload response differs from submitted bytes".into()));
-                }
-                uploaded.insert(identity, reference.clone());
-                reference
             };
-            replace(body, &upload.path, serde_json::to_value(reference)?)?;
+            size = size.saturating_sub(payload.bytes)
+                + crate::failure_reporting::encoded_size(&reference)?;
+            replace(body, &payload.path, reference.clone())?;
+            stored.insert(upload.sha256, reference);
         }
         Ok(())
+    }
+
+    /// The payload policy, if it admits every payload. It's read again before
+    /// one is refused, because the storage may have been set up since. Details
+    /// that are too large are left out.
+    async fn admitting_policy(
+        &self,
+        body: &mut Value,
+        payloads: &mut Vec<Payload>,
+        protocol: RequestProtocol,
+    ) -> Result<Policy> {
+        let policy = self.runtime_upload_policy(protocol).await?;
+        let admits = |payload: &Payload| policy.fits(payload) || policy.stores(payload);
+        if payloads.iter().all(admits) {
+            return Ok(policy);
+        }
+        self.expire_runtime_upload_policy(protocol);
+        let policy = self.runtime_upload_policy(protocol).await?;
+        let mut kept = Vec::new();
+        for payload in payloads.drain(..) {
+            match policy.refusal(body, &payload) {
+                None => kept.push(payload),
+                Some(error) if payload.slot == Slot::Details && is_too_large(&error) => {
+                    tracing::warn!(
+                        target: "durable_workflow::worker",
+                        error = %error,
+                        "reporting a failure without its details, because they are too large"
+                    );
+                    if let Some(details) = body.pointer_mut(&payload.path) {
+                        *details = Value::Null;
+                    }
+                }
+                Some(error) => return Err(error),
+            }
+        }
+        *payloads = kept;
+        Ok(policy)
+    }
+
+    /// Whether the Server takes these payloads of a request, without storing any.
+    pub(super) async fn check_payload_sizes(
+        &self,
+        body: &mut Value,
+        path: &str,
+        protocol: RequestProtocol,
+    ) -> Result<()> {
+        let mut payloads = payloads(body, path, protocol, self.protection_enabled())?;
+        if !payloads.is_empty() {
+            self.admitting_policy(body, &mut payloads, protocol).await?;
+        }
+        Ok(())
+    }
+
+    /// The Server's limit for one encoded payload, as it was last read.
+    pub(super) fn known_payload_limit(&self, protocol: RequestProtocol) -> usize {
+        let cached = self.runtime_upload_policy.lock();
+        cached
+            .ok()
+            .and_then(|cached| Some(cached[policy_role(protocol)].as_ref()?.1.request_bytes))
+            .unwrap_or(DEFAULT_PAYLOAD_BYTES)
+    }
+
+    /// The limit for a whole request, as it was last read.
+    pub(super) fn known_request_limit(&self, path: &str, protocol: RequestProtocol) -> usize {
+        let cached = self.runtime_upload_policy.lock().ok();
+        let completion = cached
+            .as_ref()
+            .and_then(|cached| cached[policy_role(protocol)].as_ref())
+            .and_then(|(_, policy)| policy.completion_request_bytes.ok()?);
+        drop(cached);
+        completion
+            .filter(|_| is_workflow_completion(path, protocol))
+            .unwrap_or_else(|| self.known_payload_limit(protocol))
+    }
+
+    /// Stores one payload and returns the Server's reference to it.
+    async fn upload(
+        &self,
+        body: &Value,
+        path: &str,
+        protocol: RequestProtocol,
+        policy: &Policy,
+        upload: &Upload,
+    ) -> Result<Value> {
+        let completion = if policy.completion_context
+            && matches!(
+                protocol,
+                RequestProtocol::DefaultWorker | RequestProtocol::Worker(_)
+            ) {
+            completion_context(body, path, &upload.path)
+        } else {
+            None
+        };
+        let request = self
+            .runtime_payload_request(
+                reqwest::Method::POST,
+                "/external-payloads/v1",
+                protocol,
+                false,
+            )?
+            .timeout(policy.timeout)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .header("X-Durable-Workflow-Payload-Codec", DEFAULT_CODEC)
+            .header("X-Durable-Workflow-Payload-Size", upload.blob.len())
+            .header("X-Durable-Workflow-Payload-SHA256", &upload.sha256)
+            .body(upload.blob.clone())
+            .build()
+            .map_err(TransportError::error)?;
+        let response = self
+            .runtime_payload_json(request, protocol, 64 * 1024, completion)
+            .await?;
+        if response["schema"] != "durable-workflow.v2.runtime-external-payload-upload.v1"
+            || response["transport_version"] != 1
+        {
+            return Err(unsupported("invalid upload response"));
+        }
+        let reference = Reference::parse(
+            &json!({"codec": DEFAULT_CODEC, "external_payload": response["reference"]}),
+        )?
+        .ok_or_else(|| unsupported("missing upload reference"))?;
+        if reference.size_bytes != upload.blob.len() || reference.sha256 != upload.sha256 {
+            return Err(Error::Codec(
+                "external_payload_integrity_mismatch: upload response differs from submitted bytes"
+                    .into(),
+            ));
+        }
+        Ok(serde_json::to_value(reference)?)
     }
 
     async fn runtime_upload_policy(&self, protocol: RequestProtocol) -> Result<Policy> {
@@ -346,7 +490,6 @@ impl Client {
             // outage under the running worker's rules.
             None => self.retry_cluster_info(read).await?,
         };
-        self.observe_failure_request_limit(&info);
         self.observe_avro_json_discovery(&info);
         let policy = Policy::from_info(&info)?;
         self.runtime_upload_policy
@@ -354,6 +497,30 @@ impl Client {
             .map_err(|_| unsupported("discovery cache poisoned"))?[role] =
             Some((Instant::now(), policy.clone()));
         Ok(policy)
+    }
+
+    /// Keeps the limits of `info` for a report that has no payload of its own,
+    /// until a payload policy is read.
+    pub(super) fn note_payload_limits(&self, info: &Value) {
+        let read = Instant::now().checked_sub(POLICY_TTL);
+        let (Some(read), Ok(policy)) = (read, Policy::from_info(info)) else {
+            return;
+        };
+        if let Ok(mut cache) = self.runtime_upload_policy.lock() {
+            for known in cache.iter_mut() {
+                known.get_or_insert_with(|| (read, policy.clone()));
+            }
+        }
+    }
+
+    /// Read the payload policy again before the next use. If that fails, the
+    /// last one still counts.
+    fn expire_runtime_upload_policy(&self, protocol: RequestProtocol) {
+        if let Ok(mut cache) = self.runtime_upload_policy.lock() {
+            if let Some((read, _)) = &mut cache[policy_role(protocol)] {
+                *read = read.checked_sub(POLICY_TTL).unwrap_or(*read);
+            }
+        }
     }
 
     /// Forget the cached payload policy, so the next report rediscovers it
@@ -502,12 +669,6 @@ fn completion_context(
     path: &str,
     slot: &str,
 ) -> Option<reqwest::header::HeaderValue> {
-    // Local heartbeat details use ordinary payload admission. The published
-    // Server completion allowance accepts command inputs/results, not these
-    // diagnostic slots.
-    if slot.contains("/heartbeats/") {
-        return None;
-    }
     let parts: Vec<_> = path
         .split('?')
         .next()?
@@ -552,31 +713,56 @@ fn completion_context(
     reqwest::header::HeaderValue::from_str(&context).ok()
 }
 
-fn select(body: &mut Value, path: &str) -> Result<Upload> {
-    let value = body
-        .pointer_mut(path)
-        .ok_or_else(|| unsupported("missing payload slot"))?
-        .take();
-    let blob = match value {
-        Value::String(blob) => blob,
-        Value::Object(mut map) => match map.remove("blob") {
-            Some(Value::String(blob)) => blob,
-            _ => return Err(unsupported("missing encoded blob")),
-        },
-        _ => return Err(unsupported("invalid payload slot")),
-    };
-    let sha256 = format!("{:x}", Sha256::digest(blob.as_bytes()));
-    replace(
-        body,
-        path,
-        json!({"schema": runtime_payloads::SCHEMA, "codec": DEFAULT_CODEC,
-        "reference_id": "ep_00000000000000000000000000", "size_bytes": blob.len(), "sha256": sha256}),
-    )?;
-    Ok(Upload {
-        path: path.to_owned(),
-        blob,
-        sha256,
+struct Upload {
+    path: String,
+    blob: String,
+    sha256: String,
+}
+
+impl Upload {
+    fn of(body: &Value, path: &str) -> Result<Self> {
+        let blob = body.pointer(path).and_then(blob);
+        let blob = blob.ok_or_else(|| unsupported("missing encoded blob"))?;
+        Ok(Self {
+            path: path.to_owned(),
+            blob: blob.to_owned(),
+            sha256: format!("{:x}", Sha256::digest(blob.as_bytes())),
+        })
+    }
+}
+
+/// The encoded bytes of an inline payload.
+fn blob(value: &Value) -> Option<&str> {
+    value.as_str().or_else(|| {
+        (value.as_object().is_some_and(|map| map.len() == 2) && value["codec"] == DEFAULT_CODEC)
+            .then(|| value["blob"].as_str())
+            .flatten()
     })
+}
+
+/// The payloads of a request that aren't in the storage yet.
+fn payloads(
+    body: &Value,
+    path: &str,
+    protocol: RequestProtocol,
+    protection_enabled: bool,
+) -> Result<Vec<Payload>> {
+    let mut payloads = Vec::new();
+    for (path, slot) in payload_paths(body, path, protocol, protection_enabled) {
+        let Some(value) = body.pointer(&path) else {
+            continue;
+        };
+        Reference::parse(value)?;
+        if let Some(bytes) = blob(value).map(str::len) {
+            payloads.push(Payload {
+                path,
+                bytes,
+                rest: 0,
+                slot,
+            });
+        }
+    }
+    Ok(payloads)
 }
 
 fn replace(body: &mut Value, path: &str, reference: Value) -> Result<()> {
@@ -617,87 +803,98 @@ fn is_workflow_completion(path: &str, protocol: RequestProtocol) -> bool {
         if !task.is_empty())
 }
 
+/// Where a request has payloads.
 // Only protocol-owned slots are eligible; arbitrary application maps are not envelopes.
 fn payload_paths(
     body: &Value,
     path: &str,
     protocol: RequestProtocol,
     protection_enabled: bool,
-) -> Vec<String> {
+) -> Vec<(String, Slot)> {
     let path = path.split('?').next().unwrap_or(path);
     let parts: Vec<_> = path.trim_start_matches('/').split('/').collect();
-    let mut paths = Vec::new();
+    let mut paths: Vec<(String, Slot)> = Vec::new();
     if matches!(
         protocol,
         RequestProtocol::DefaultWorker | RequestProtocol::Worker(_)
     ) {
         match parts.as_slice() {
-            ["worker", "workflow-tasks", _, "complete"] => {
-                for (index, command) in body["commands"]
-                    .as_array()
-                    .into_iter()
-                    .flatten()
-                    .enumerate()
-                {
-                    let command_type = command["type"].as_str().unwrap_or_default();
-                    if let Some(field) = workflow_command_payload_field(command_type) {
-                        paths.push(format!("/commands/{index}/{field}"));
-                    }
-                    if command_type == "record_local_activity" {
-                        paths.extend([
-                            format!("/commands/{index}/arguments"),
-                            format!("/commands/{index}/result"),
-                        ]);
-                        for (attempt, report) in command["attempts"]
-                            .as_array()
-                            .into_iter()
-                            .flatten()
-                            .enumerate()
-                        {
-                            for heartbeat in 0..report["heartbeats"].as_array().map_or(0, Vec::len)
-                            {
-                                paths.push(format!("/commands/{index}/attempts/{attempt}/heartbeats/{heartbeat}/details"));
-                            }
-                        }
-                    }
-                    if command_type == "fail_workflow" {
-                        paths.push(format!("/commands/{index}/exception/details"));
-                    }
-                    for item in 0..command["workflow_stream"]["items"]
-                        .as_array()
-                        .map_or(0, Vec::len)
-                    {
-                        paths.push(format!(
-                            "/commands/{index}/workflow_stream/items/{item}/payload"
-                        ));
-                    }
+            ["worker", "workflow-tasks", _, "complete"]
+            | ["worker", "workflow-tasks", _, "cancellation-scopes", "checkpoint"] => {
+                let commands = body["commands"].as_array().into_iter().flatten();
+                for (index, command) in commands.enumerate() {
+                    command_payload_paths(index, command, protection_enabled, &mut paths);
                 }
             }
-            ["worker", "activity-tasks", _, "complete"] => paths.push("/result".into()),
-            ["worker", "activity-tasks", _, "fail"] => paths.push("/failure/details".into()),
-            ["worker", "query-tasks", _, "complete"] => paths.push("/result_envelope".into()),
+            ["worker", "activity-tasks", _, "complete"] => {
+                paths.push(("/result".into(), Slot::Any))
+            }
+            ["worker", "activity-tasks", _, "fail"] => {
+                paths.push(("/failure/details".into(), Slot::Details));
+            }
+            ["worker", "query-tasks", _, "complete"] => {
+                paths.push(("/result_envelope".into(), Slot::Inline));
+            }
             _ => {}
         }
     } else {
         match parts.as_slice() {
             ["workflows", _, "signal-with-start", _] if protection_enabled => {
-                paths.extend(["/input".into(), "/signal_input".into()]);
+                paths.extend([
+                    ("/input".into(), Slot::Any),
+                    ("/signal_input".into(), Slot::Any),
+                ]);
             }
             ["workflows" | "activities"]
             | ["workflows", _, "signal" | "query" | "update", _]
             | ["workflows", _, "runs", _, "signal" | "query" | "update", _]
-            | ["workflows", _, "message-streams", _, "messages"] => paths.push("/input".into()),
-            ["schedules"] | ["schedules", _] => paths.push("/action/input".into()),
+            | ["workflows", _, "message-streams", _, "messages"] => {
+                paths.push(("/input".into(), Slot::Any));
+            }
+            ["schedules"] | ["schedules", _] => paths.push(("/action/input".into(), Slot::Any)),
             ["service-endpoints", _, "services", _, "operations", _, "execute"] => {
-                paths.push("/arguments".into())
+                paths.push(("/arguments".into(), Slot::Any));
             }
             ["workflows", _, "runs", _, "streams", _, "items"] => {
                 for item in 0..body["items"].as_array().map_or(0, Vec::len) {
-                    paths.push(format!("/items/{item}/payload"));
+                    paths.push((format!("/items/{item}/payload"), Slot::Any));
                 }
             }
             _ => {}
         }
     }
     paths
+}
+
+fn command_payload_paths(
+    index: usize,
+    command: &Value,
+    protection_enabled: bool,
+    paths: &mut Vec<(String, Slot)>,
+) {
+    let kind = command["type"].as_str().unwrap_or_default();
+    if let Some(field) = workflow_command_payload_field(kind) {
+        let slot = match kind {
+            "start_child_workflow" | "continue_as_new" if !protection_enabled => Slot::Inline,
+            external_signal::COMMAND | "complete_update" => Slot::Inline,
+            _ => Slot::Any,
+        };
+        paths.push((format!("/commands/{index}/{field}"), slot));
+    }
+    if kind == "record_local_activity" {
+        for field in ["arguments", "result"] {
+            paths.push((format!("/commands/{index}/{field}"), Slot::Any));
+        }
+    }
+    if kind == "fail_workflow" {
+        paths.push((
+            format!("/commands/{index}/exception/details"),
+            Slot::Details,
+        ));
+    }
+    let items = command["workflow_stream"]["items"].as_array();
+    for item in 0..items.map_or(0, Vec::len) {
+        let path = format!("/commands/{index}/workflow_stream/items/{item}/payload");
+        paths.push((path, Slot::Inline));
+    }
 }

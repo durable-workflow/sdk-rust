@@ -10,7 +10,6 @@ use thiserror::Error as ThisError;
 pub const MESSAGE_BYTES: usize = 62 * 1024;
 pub const STACK_BYTES: usize = 128 * 1024;
 pub const DIAGNOSTIC_BYTES: usize = 64 * 1024;
-pub const REQUEST_BYTES: usize = 1024 * 1024;
 const MARKER_RESERVE: usize = 8 * 1024;
 const MARKER_KEY: &str = "sdk_failure_truncation";
 const MESSAGE_MARKER: &str = "\n[truncated; see diagnostics.sdk_failure_truncation]";
@@ -26,21 +25,10 @@ pub enum FailureReportError {
 }
 
 /// A Client's shared failure-report state.
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub(super) struct ReportState {
-    /// The newest known Server request limit for failure reports.
-    pub(super) request_limit: std::sync::atomic::AtomicUsize,
     /// Server #1477 cause-list negotiation.
     pub(super) causes: crate::failure_causes::Negotiation,
-}
-
-impl Default for ReportState {
-    fn default() -> Self {
-        Self {
-            request_limit: std::sync::atomic::AtomicUsize::new(REQUEST_BYTES),
-            causes: crate::failure_causes::Negotiation::default(),
-        }
-    }
 }
 
 #[derive(Default)]
@@ -122,21 +110,14 @@ pub(super) fn committed_message(message: &str) -> &str {
     message.trim_matches(|ch| matches!(ch, '\0' | '\t' | '\n' | '\r' | '\u{000b}' | ' '))
 }
 
-/// Fit only the current, not-yet-observed local command. Previously returned
-/// local outcomes and unrelated business payloads are fixed inputs.
-pub(super) fn fit_local(
-    body: &mut Value,
-    index: usize,
-    messages: &[(usize, LocalText)],
-    limit: usize,
-) -> Result<()> {
+/// Shortens the messages of a local activity's failed attempts, so that all
+/// together keep to [`DIAGNOSTIC_BYTES`].
+pub(super) fn fit_local(command: &mut Value, messages: &[(usize, LocalText)]) -> Result<()> {
     if messages.is_empty() {
         return Ok(());
     }
-    let limit = limit.min(REQUEST_BYTES);
     let mut target = MESSAGE_BYTES;
     loop {
-        let command = &mut body["commands"][index];
         let mut diagnostic_bytes = 2_usize;
         for (attempt, original) in messages {
             let message = original.render(target);
@@ -156,16 +137,8 @@ pub(super) fn fit_local(
                 command["message"] = command["attempts"][*attempt]["message"].clone();
             }
         }
-        let size = encoded_size(body)?;
-        if size <= limit && diagnostic_bytes <= DIAGNOSTIC_BYTES {
+        if diagnostic_bytes <= DIAGNOSTIC_BYTES || target <= 128 {
             return Ok(());
-        }
-        if target <= 128 {
-            return Err(FailureReportError::RequiredFieldsTooLarge {
-                encoded_bytes: size,
-                limit,
-            }
-            .into());
         }
         target = (target / 2).max(128);
     }
@@ -265,7 +238,6 @@ impl Failure {
     fn take(
         body: &mut Value,
         pointer: String,
-        limit: usize,
         inline_diagnostics: bool,
         fallback_pointer: Option<String>,
     ) -> Result<Self> {
@@ -309,38 +281,17 @@ impl Failure {
         let mut metadata_bytes = 2_usize;
         let mut metadata_fields = 0_usize;
         let mut field_sizes = Vec::new();
-        let mut required_bytes = 2_usize;
         for (key, value) in &original {
             let size = encoded_size(key)?
                 .saturating_add(encoded_size(value)?)
                 .saturating_add(1);
             field_sizes.push(size);
-            if core(key)
-                && !matches!(key.as_str(), "message" | "stack_trace")
-                && encoded_size(value)? > limit
-            {
-                return Err(FailureReportError::RequiredFieldsTooLarge {
-                    encoded_bytes: encoded_size(value)?,
-                    limit,
-                }
-                .into());
-            }
-            if core(key) && !matches!(key.as_str(), "message" | "stack_trace") {
-                required_bytes = required_bytes.saturating_add(size).saturating_add(1);
-            }
             if !core(key) || (fallback.is_some() && key == "message") {
                 metadata_bytes = metadata_bytes
                     .saturating_add(size)
                     .saturating_add(usize::from(metadata_fields > 0));
                 metadata_fields += 1;
             }
-        }
-        if required_bytes > limit {
-            return Err(FailureReportError::RequiredFieldsTooLarge {
-                encoded_bytes: required_bytes,
-                limit,
-            }
-            .into());
         }
         Ok(Self {
             pointer,
@@ -559,7 +510,7 @@ pub(super) struct Prepared {
     mirrors: Vec<MessageMirror>,
 }
 impl Prepared {
-    pub(super) fn new(body: &mut Value, path: &str, limit: usize) -> Result<Option<Self>> {
+    pub(super) fn new(body: &mut Value, path: &str) -> Result<Option<Self>> {
         let parts: Vec<_> = path.trim_matches('/').split('/').collect();
         let mut positions = ReportPositions::default();
         match parts.as_slice() {
@@ -585,26 +536,13 @@ impl Prepared {
         if pointers.is_empty() && texts.is_empty() && !guarded {
             return Ok(None);
         }
-        if path.len() > limit {
-            return Err(FailureReportError::RequiredFieldsTooLarge {
-                encoded_bytes: path.len(),
-                limit,
-            }
-            .into());
-        }
         let mut failures = Vec::new();
         let inline_diagnostics = matches!(
             parts.as_slice(),
             ["worker", "workflow-tasks" | "query-tasks", _, "fail"]
         );
         for (pointer, fallback) in pointers {
-            failures.push(Failure::take(
-                body,
-                pointer,
-                limit,
-                inline_diagnostics,
-                fallback,
-            )?);
+            failures.push(Failure::take(body, pointer, inline_diagnostics, fallback)?);
         }
         let prepared = Self {
             failures,
@@ -650,12 +588,7 @@ impl Prepared {
         Ok(())
     }
 
-    pub(super) fn can_reduce(&self) -> bool {
-        !self.failures.is_empty() || !self.texts.is_empty()
-    }
-
     pub(super) fn encode(&mut self, body: &mut Value, limit: usize) -> Result<Vec<u8>> {
-        let limit = limit.min(REQUEST_BYTES);
         // Keep any valid reference produced by ordinary payload externalization.
         // Re-rendering must never restore its pre-upload Avro envelope.
         for failure in &mut self.failures {
@@ -699,8 +632,11 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const REQUEST_BYTES: usize = 1024 * 1024;
+
     fn encode(mut body: Value, limit: usize) -> (Value, Vec<u8>) {
-        let mut prepared = Prepared::new(&mut body, "/worker/activity-tasks/task/fail", limit)
+        let mut prepared = Prepared::new(&mut body, "/worker/activity-tasks/task/fail")
             .unwrap()
             .unwrap();
         let bytes = prepared.encode(&mut body, limit).unwrap();
@@ -748,7 +684,7 @@ mod tests {
         assert_eq!(output["lease_owner"], "exact-owner");
         let mut impossible =
             json!({"lease_owner":"x".repeat(4096),"failure":{"type":"T","message":"short"}});
-        let mut p = Prepared::new(&mut impossible, "/worker/activity-tasks/task/fail", 4096)
+        let mut p = Prepared::new(&mut impossible, "/worker/activity-tasks/task/fail")
             .unwrap()
             .unwrap();
         assert!(matches!(
@@ -820,10 +756,9 @@ mod tests {
     #[test]
     fn payload_reference_survives_final_render_without_restoring_envelope() {
         let mut body = json!({"failure":{"message":"x".repeat(3*1024*1024),"type":"T","details":{"codec":"avro","blob":"valid-inline-before-upload"}}});
-        let mut prepared =
-            Prepared::new(&mut body, "/worker/activity-tasks/task/fail", REQUEST_BYTES)
-                .unwrap()
-                .unwrap();
+        let mut prepared = Prepared::new(&mut body, "/worker/activity-tasks/task/fail")
+            .unwrap()
+            .unwrap();
         let reference = json!({"codec":"avro","external_payload":{"schema":crate::runtime_payloads::SCHEMA,"codec":"avro","reference_id":"ep_01ARZ3NDEKTSV4RRFFQ69G5FAV","sha256":"a".repeat(64),"size_bytes":10}});
         crate::runtime_payloads::Reference::parse(&reference)
             .unwrap()
@@ -848,10 +783,9 @@ mod tests {
             }
             let mut body =
                 json!({"lease_owner":"exact-owner","workflow_task_attempt":9,"commands":[command]});
-            let mut prepared =
-                Prepared::new(&mut body, "/worker/workflow-tasks/task/complete", 4096)
-                    .unwrap()
-                    .unwrap();
+            let mut prepared = Prepared::new(&mut body, "/worker/workflow-tasks/task/complete")
+                .unwrap()
+                .unwrap();
             let bytes = prepared.encode(&mut body, 4096).unwrap();
             assert!(bytes.len() <= 4096);
             assert_eq!(body["lease_owner"], "exact-owner");
@@ -882,7 +816,7 @@ mod tests {
         let original = "\u{0000}界🦀".repeat(400_000);
         let mut body = json!({"lease_owner":"owner","commands":[{"type":"fail_workflow","message":original,
             "exception":{"type":"Original","message":original,"stack_trace":"\u{0001}".repeat(3*1024*1024)}}]});
-        let mut report = Prepared::new(&mut body, "/worker/workflow-tasks/task/complete", 4096)
+        let mut report = Prepared::new(&mut body, "/worker/workflow-tasks/task/complete")
             .unwrap()
             .unwrap();
         let bytes = report.encode(&mut body, 4096).unwrap();
@@ -908,7 +842,7 @@ mod tests {
         }
         let prior = json!({"type":"record_local_activity","message":"already observed","attempts":[{"message":"already observed"}]});
         let mut body = json!({"lease_owner":"exact","commands":[prior.clone(),{"type":"record_local_activity","message":"terminal","attempts":attempts}]});
-        fit_local(&mut body, 1, &messages, REQUEST_BYTES).unwrap();
+        fit_local(&mut body["commands"][1], &messages).unwrap();
         assert_eq!(body["commands"][0], prior);
         assert_eq!(
             body["commands"][1]["message"],
@@ -928,24 +862,14 @@ mod tests {
         assert!(encoded_size(&body).unwrap() <= REQUEST_BYTES);
         assert_eq!(body["commands"][1]["attempts"][0]["backoff_seconds"], 17);
         let before = body.clone();
-        let mut prepared = Prepared::new(
-            &mut body,
-            "/worker/workflow-tasks/task/complete",
-            REQUEST_BYTES,
-        )
-        .unwrap()
-        .unwrap();
+        let mut prepared = Prepared::new(&mut body, "/worker/workflow-tasks/task/complete")
+            .unwrap()
+            .unwrap();
         prepared.encode(&mut body, REQUEST_BYTES).unwrap();
         assert_eq!(
             body, before,
             "transport cannot rewrite observed local messages"
         );
-        body["lease_owner"] = json!("x".repeat(4096));
-        assert!(matches!(
-            fit_local(&mut body, 1, &messages, 4096),
-            Err(crate::Error::FailureReporting(_))
-        ));
-        assert_eq!(body["commands"][0], prior);
     }
 
     #[test]
@@ -956,10 +880,10 @@ mod tests {
             committed_message("\u{00a0}original\u{00a0}"),
             "\u{00a0}original\u{00a0}"
         );
-        let mut body = json!({"commands":[{"type":"record_local_activity","message":message,"attempts":[{"message":message}]}]});
-        let before = body.clone();
-        fit_local(&mut body, 0, &[(0, LocalText::new(message))], REQUEST_BYTES).unwrap();
-        assert_eq!(body, before);
-        assert!(fit_local(&mut body, 0, &[(0, LocalText::new("\0 \t"))], REQUEST_BYTES).is_err());
+        let mut command = json!({"message":message,"attempts":[{"message":message}]});
+        let before = command.clone();
+        fit_local(&mut command, &[(0, LocalText::new(message))]).unwrap();
+        assert_eq!(command, before);
+        assert!(fit_local(&mut command, &[(0, LocalText::new("\0 \t"))]).is_err());
     }
 }

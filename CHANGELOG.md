@@ -4,6 +4,28 @@
 
 ### Fixed
 
+- **Values that are too large no longer stop a run or end it**
+  ([.github#1060](https://github.com/durable-workflow/.github/issues/1060)). The Server takes at most 2 MB for one encoded
+  payload if it isn't configured otherwise, and one step above that used to run again and again, or the run failed.
+  - The result of an activity fails it once with the type `ActivityResultTooLarge`, also for a local activity.
+  - A value of the workflow's own code fails only the workflow task, with `payload_encode_failed` as the reason. A
+    local activity with too large arguments never runs.
+  - The answer to an update may have 262,144 bytes encoded. Above that, the update fails with `UpdateResultTooLarge`, and a
+    query gets an error at once.
+  - Details of a failure that are too large are left out, and the log says so.
+  - Every message names the size and the limit.
+- **A workflow task records what it did before it goes on or fails**
+  ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). It uses a checkpoint in the same task.
+  - When the task has done more than 2 MB that isn't recorded yet, or its steps make more than 1,000 events, the worker
+    records it before the next local activity runs. Before, all results of one workflow task had to fit into 1 MiB. The
+    Server writes at most 5,000 events at once by default.
+  - When the task fails, or a large value can't be stored, the local activities that ran are recorded first. Before, each
+    new try ran them again.
+- **A local activity can send any number of heartbeats.** The Server takes 1,000 for all its attempts, and the 1,001st made
+  it fail for good. Now the newest one then takes the place of the attempt's last one.
+- **If the external payload storage can't be reached, everything that fits inline goes inline**, after one attempt of at
+  most 5 seconds. Before, the run stood still, and local activities ran again until the storage was back. Storage that is
+  set up while a worker runs is used without a restart.
 - **A payload with too many values no longer stops a run for good**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
   map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
@@ -13,8 +35,8 @@
   because the worker sent no failure.
 - **An activity whose heartbeat is above the Server's payload limit fails with `ActivityCodecError`**
   ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
-  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
-  failure didn't fit into its report, and the run stood still.
+  without end before. The heartbeats of a local activity hold at most 16 MiB of details in all; with more, the activity's
+  failure might not fit into its report.
 - **The details of a heartbeat nest at most 16 levels**, because the Server refuses requests with much deeper JSON. More are
   an `Error::Codec`.
 - **In a worker session, a heartbeat that can't be sent no longer ends the session.** The activity gets the error, as

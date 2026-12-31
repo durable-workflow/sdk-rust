@@ -133,7 +133,12 @@ pub(super) async fn outcomes(
             }
             let body = serde_json::from_str::<Value>(&request.body).unwrap_or(Value::Null);
             Some(match outcome {
-                "complete" => json!({"outcome": outcome, "result": body["result"]}),
+                "complete" => {
+                    let envelope: PayloadEnvelope =
+                        serde_json::from_value(body["result_envelope"].clone()).ok()?;
+                    let result: Value = decode_payload(&envelope).ok()?;
+                    json!({"outcome": outcome, "result": result})
+                }
                 _ => json!({"outcome": outcome, "reason": body["failure"]["reason"],
                     "message": body["failure"]["message"]}),
             })

@@ -29,7 +29,7 @@ async fn structured_reports_bound_stack_combined_details_and_final_escaping() {
     assert_eq!(reports.len(), 2);
     for (path, bytes, body) in reports {
         assert!(
-            bytes.len() <= MIB,
+            bytes.len() <= 2 * MIB,
             "actual body including markers/escaping {} bytes",
             bytes.len()
         );

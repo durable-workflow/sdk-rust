@@ -106,18 +106,21 @@ pub(super) fn identified(mut body: Value) -> Value {
 }
 
 impl ScopePrefix {
+    #[cfg(test)]
+    pub(super) fn commands(&self) -> &[Value] {
+        &self.commands
+    }
+
     /// The same before a local activity runs, from the first step that history
     /// doesn't have.
     pub(super) fn before_code(start: u64, commands: &[Value]) -> Option<Self> {
         if commands.iter().any(ends_run) {
             return None;
         }
-        let mut commands = commands.to_vec();
-        let boundary = start + steps(first_checkpoint(&mut commands));
         Some(Self {
             start,
-            boundary,
-            commands,
+            boundary: start + steps(commands),
+            commands: commands.to_vec(),
         })
     }
 
@@ -141,7 +144,7 @@ impl ScopePrefix {
         if !opens && decision.commands.iter().all(answers_update) {
             return None;
         }
-        let mut commands = decision.commands.clone();
+        let commands = decision.commands.clone();
         // How far the streams were read goes with the task's completion. It
         // doesn't keep a command back: without the opening, nothing might wake
         // the run again (sdk-rust#726).
@@ -151,7 +154,6 @@ impl ScopePrefix {
         let start = boundary
             .checked_sub(steps(&commands))
             .filter(|start| *start > 0)?;
-        let boundary = boundary.min(start + steps(first_checkpoint(&mut commands)));
         Some(Self {
             start,
             boundary,
@@ -159,27 +161,45 @@ impl ScopePrefix {
         })
     }
 
+    /// The checkpoint's request. If a payload can't be stored, it's tried again
+    /// only if no local activity is waiting to be recorded.
+    async fn request(
+        &self,
+        client: &Client,
+        (task_id, owner, attempt): (&str, &str, u64),
+    ) -> Result<WorkflowCompletion> {
+        let mut commands = self.commands.clone();
+        client.seal_workflow_commands(&mut commands)?;
+        let mut request = WorkflowCompletion {
+            path: format!(
+                "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
+                percent_encode_path_segment(task_id)
+            ),
+            protocol: RequestProtocol::DefaultWorker,
+            body: json!({
+                "start_sequence":self.start,
+                "lease_owner":owner, "workflow_task_attempt":attempt,
+                "commands":commands, "checkpoint_local_activities":true,
+            }),
+        };
+        let ran = self.commands.iter().any(crate::local_activity::ran);
+        client.place_workflow_payloads(&mut request, ran).await?;
+        request.body = identified(request.body);
+        Ok(request)
+    }
+
     /// Checkpoint the prefix, then read the claim's history with it.
-    pub(super) async fn checkpoint(
+    async fn checkpoint(
         &self,
         client: &Client,
         task: &mut WorkflowTask,
         tracked: Option<&CooperativeTrackedClaim>,
+        request: &WorkflowCompletion,
     ) -> Result<Option<tracked_history::TrackedWorkflowTaskHistory>> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
-        let mut commands = self.commands.clone();
-        client.seal_workflow_commands(&mut commands)?;
-        let body = identified(json!({
-            "start_sequence":self.start,
-            "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
-            "commands":commands, "checkpoint_local_activities":true,
-        }));
-        let path = format!(
-            "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
-            percent_encode_path_segment(&task.task_id)
-        );
-        let receipt = client.checkpoint_turn(&path, "1.20", &body).await?;
+        let body = &request.body;
+        let receipt = client.checkpoint_turn(&request.path, "1.20", body).await?;
         if receipt["checkpointed"] != true
             || receipt["duplicate"].as_bool().is_none()
             || receipt.get("reason") != Some(&Value::Null)
@@ -235,16 +255,6 @@ fn ends_run(command: &Value) -> bool {
         command["type"].as_str(),
         None | Some("" | "complete_workflow" | "fail_workflow" | "continue_as_new")
     )
-}
-
-/// The Server takes at most 100 commands at once. The replay after this
-/// checkpoint finds the next ones. A condition's wait and its end stay together.
-fn first_checkpoint(commands: &mut Vec<Value>) -> &[Value] {
-    if commands.len() > 100 {
-        let splits = commands[99]["type"] == "open_condition_wait";
-        commands.truncate(if splits { 99 } else { 100 });
-    }
-    commands
 }
 
 fn answers_update(command: &Value) -> bool {
@@ -2601,6 +2611,80 @@ impl Worker {
         self.contain_workflow_task(claimed_task, claimed).await
     }
 
+    /// The request for this checkpoint. If a payload can't be stored, the local
+    /// activities before it are recorded first, and `prefix` shrinks to the
+    /// rest. A payload that is too large fails the task.
+    async fn checkpoint_request(
+        &self,
+        prefix: &mut ScopePrefix,
+        task: &WorkflowTask,
+        workflow_failed: &AtomicBool,
+    ) -> Result<WorkflowCompletion> {
+        let (owner, _) = cancellation_claim(task)?;
+        let claim = (task.task_id.as_str(), owner, task.workflow_task_attempt);
+        loop {
+            let error = match prefix.request(&self.client, claim).await {
+                Ok(request) => return Ok(request),
+                Err(error) => error,
+            };
+            let recorded = self.record_ran(claim, prefix.start, &prefix.commands).await;
+            if runtime_uploads::is_too_large(&error) {
+                workflow_failed.store(true, Ordering::SeqCst);
+                return Err(unencodable::too_large(error));
+            }
+            let Some(recorded) = recorded else {
+                return Err(error);
+            };
+            prefix.start += steps(&prefix.commands[..recorded]);
+            prefix.commands.drain(..recorded);
+            if prefix.commands.is_empty() {
+                return Err(error);
+            }
+        }
+    }
+
+    /// Checkpoints `commands`, whose first step is `start`, up to the last local
+    /// activity that ran, and returns how many that are. Otherwise a task that
+    /// fails would run it again with each new try (durable-workflow/.github#1052).
+    /// If a payload can't be sent, that is what comes before it.
+    pub(super) async fn record_ran(
+        &self,
+        claim: (&str, &str, u64),
+        start: u64,
+        commands: &[Value],
+    ) -> Option<usize> {
+        for end in (1..=commands.len()).rev() {
+            if !crate::local_activity::ran(&commands[end - 1]) {
+                continue;
+            }
+            let prefix = ScopePrefix::before_code(start, &commands[..end])?;
+            let (error, sent) = match prefix.request(&self.client, claim).await {
+                Ok(request) => {
+                    let sent = self
+                        .client
+                        .checkpoint_turn(&request.path, "1.20", &request.body)
+                        .await;
+                    match sent {
+                        Ok(_) => return Some(end),
+                        Err(error) => (error, true),
+                    }
+                }
+                Err(error) => (error, false),
+            };
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                task_id = claim.0,
+                workflow_task_attempt = claim.2,
+                error = %self.client.worker_error_diagnostic(&error),
+                "the local activities that ran in a workflow task couldn't be recorded"
+            );
+            if sent {
+                break;
+            }
+        }
+        None
+    }
+
     /// Runs the workflow code of a claim, and commits what has to be in the
     /// history before the workflow can go on. Sets `workflow_failed` if the error
     /// comes from the workflow's turn and so fails the task.
@@ -2668,8 +2752,12 @@ impl Worker {
             let mut decision = match turn {
                 WorkflowTurn::Decided(decision) => decision,
                 WorkflowTurn::ClaimLost => return Ok(None),
-                WorkflowTurn::Record(prefix) => {
-                    let checkpoint = prefix.checkpoint(&self.client, &mut task, tracked.as_ref());
+                WorkflowTurn::Record(mut prefix) => {
+                    let request = self
+                        .checkpoint_request(&mut prefix, &task, workflow_failed)
+                        .await?;
+                    let checkpoint =
+                        prefix.checkpoint(&self.client, &mut task, tracked.as_ref(), &request);
                     let history = match checkpoint.await {
                         Ok(history) => history,
                         // The Server has given the task to the next claim already.
@@ -2725,9 +2813,12 @@ impl Worker {
                 }
             }
             if observation.is_none() {
-                if let Some(prefix) = ScopePrefix::before_boundary(&decision) {
+                if let Some(mut prefix) = ScopePrefix::before_boundary(&decision) {
+                    let request = self
+                        .checkpoint_request(&mut prefix, &task, workflow_failed)
+                        .await?;
                     let history = prefix
-                        .checkpoint(&self.client, &mut task, tracked.as_ref())
+                        .checkpoint(&self.client, &mut task, tracked.as_ref(), &request)
                         .await?;
                     let events = task.history_events.clone();
                     worker.apply_cooperative_refresh(
@@ -3029,6 +3120,7 @@ mod scope_prefix_tests {
                 command_count: 0,
             }),
             cancellation_scope_delivery: None,
+            ran_from: None,
         }
     }
 
@@ -3072,7 +3164,7 @@ mod scope_prefix_tests {
     }
 
     #[test]
-    fn more_commands_than_one_request_takes_go_in_several() {
+    fn a_checkpoint_takes_all_commands_before_its_boundary() {
         let effect = || json!({"type":"record_side_effect"});
         let first = |commands: Vec<Value>| {
             let boundary = 1 + steps(&commands);
@@ -3082,12 +3174,12 @@ mod scope_prefix_tests {
             (checkpoint.commands.len(), checkpoint.boundary)
         };
         assert_eq!(first(vec![effect(); 100]), (100, 101));
-        assert_eq!(first(vec![effect(); 250]), (100, 101));
-        // The wait of a condition that is true isn't sent without its end.
+        assert_eq!(first(vec![effect(); 250]), (250, 251));
+        // The wait of a condition that is true and its end are one step.
         let mut commands = vec![effect(); 99];
         commands.push(json!({"type":"open_condition_wait"}));
         commands.push(json!({"type":"resolve_condition_wait","sequence":100}));
-        assert_eq!(first(commands), (99, 100));
+        assert_eq!(first(commands), (101, 101));
     }
 
     #[test]
