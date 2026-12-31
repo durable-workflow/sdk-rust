@@ -163,7 +163,7 @@ impl ScopePrefix {
 
     /// The checkpoint's request. If a payload can't be stored, it's tried again
     /// only if no local activity is waiting to be recorded.
-    async fn request(
+    pub(super) async fn request(
         &self,
         client: &Client,
         (task_id, owner, attempt): (&str, &str, u64),
