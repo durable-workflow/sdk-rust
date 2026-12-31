@@ -303,9 +303,12 @@ async fn offline_replay_refuses_a_run_with_turns_or_behavior_flags() {
     ));
 
     export["workflow_task_turns"] = json!([]);
-    export["history_events"].as_array_mut().unwrap().push(json!({
-        "event_type": "SdkBehaviorFlagsActivated", "payload": {}
-    }));
+    export["history_events"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "event_type": "SdkBehaviorFlagsActivated", "payload": {}
+        }));
     assert!(matches!(
         WorkflowHistory::from_export(export),
         Err(Error::Testing(TestingError::InvalidHistory(reason)))

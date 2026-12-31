@@ -2269,11 +2269,7 @@ impl Worker {
         let mut observation = claim.cancellation_request.clone();
         if let Some(observation) = &observation {
             worker
-                .refresh_cooperative_history(
-                    &mut task,
-                    observation,
-                    &mut verified_payloads,
-                )
+                .refresh_cooperative_history(&mut task, observation, &mut verified_payloads)
                 .await?;
         } else {
             let canonical = CancellationHistory::from_events(&task.history_events, run_id, None)?;
@@ -2293,11 +2289,7 @@ impl Worker {
                     invalid("workflow heartbeat omitted the request that history records")
                 })?;
                 worker
-                    .refresh_cooperative_history(
-                        &mut task,
-                        &request,
-                        &mut verified_payloads,
-                    )
+                    .refresh_cooperative_history(&mut task, &request, &mut verified_payloads)
                     .await?;
                 observation = Some(request);
             }
@@ -2312,8 +2304,7 @@ impl Worker {
                     let request = self
                         .checkpoint_request(&mut prefix, &task, workflow_failed)
                         .await?;
-                    let checkpoint =
-                        prefix.checkpoint(&self.client, &mut task, &request);
+                    let checkpoint = prefix.checkpoint(&self.client, &mut task, &request);
                     match checkpoint.await {
                         Ok(()) => {}
                         // The Server has given the task to the next claim already.
@@ -2334,11 +2325,7 @@ impl Worker {
                 }
                 WorkflowTurn::CancellationRequested(request) => {
                     worker
-                        .refresh_cooperative_history(
-                            &mut task,
-                            &request,
-                            &mut verified_payloads,
-                        )
+                        .refresh_cooperative_history(&mut task, &request, &mut verified_payloads)
                         .await?;
                     observation = Some(request);
                     continue;
@@ -2349,9 +2336,7 @@ impl Worker {
                     let request = self
                         .checkpoint_request(&mut prefix, &task, workflow_failed)
                         .await?;
-                    prefix
-                        .checkpoint(&self.client, &mut task, &request)
-                        .await?;
+                    prefix.checkpoint(&self.client, &mut task, &request).await?;
                     task.forget_history_totals();
                     continue;
                 }
@@ -2455,11 +2440,7 @@ impl Worker {
                 Err(error) => Some(error),
             };
             worker
-                .refresh_cooperative_history(
-                    &mut task,
-                    observation,
-                    &mut verified_payloads,
-                )
+                .refresh_cooperative_history(&mut task, observation, &mut verified_payloads)
                 .await?;
             let canonical =
                 CancellationHistory::from_events(&task.history_events, run_id, Some(observation))?;
@@ -2658,6 +2639,10 @@ mod scope_prefix_tests {
         .is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "tests/run_with_turns.rs"]
+mod run_with_turns_tests;
 
 #[cfg(test)]
 #[path = "tests/scope_opened_after_the_request.rs"]

@@ -145,17 +145,11 @@ fn lower_hex_signature(value: &str) -> Option<[u8; 32]> {
 }
 
 fn validate_body(body: &Value) -> Result<()> {
-    if [
-        "schema",
-        "schema_version",
-        "integrity",
-    ]
-    .iter()
-    .any(|field| body.get(*field).is_some())
+    if ["schema", "schema_version", "integrity"]
+        .iter()
+        .any(|field| body.get(*field).is_some())
     {
-        return Err(invalid(
-            "portable history requires an unframed body",
-        ));
+        return Err(invalid("portable history requires an unframed body"));
     }
     let workflow = &body["workflow"];
     if ["workflow_type", "instance_id", "run_id"]

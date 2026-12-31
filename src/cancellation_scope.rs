@@ -911,13 +911,8 @@ impl Client {
         parent_scope_id: &str,
         shield_parent: bool,
     ) -> Result<CancellationScopeOpenReceipt> {
-        self.open_cancellation_scope_with_history(
-            task,
-            sequence,
-            parent_scope_id,
-            shield_parent,
-        )
-        .await
+        self.open_cancellation_scope_with_history(task, sequence, parent_scope_id, shield_parent)
+            .await
     }
 
     pub(super) async fn open_cancellation_scope_with_history(

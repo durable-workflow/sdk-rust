@@ -134,11 +134,9 @@ fn signed_envelope_checks_schema_body_and_key_before_replay() {
         *changed.pointer_mut(path).unwrap() = value;
         assert!(WorkflowHistory::from_portable_export(changed, Some(SIGNING_KEY)).is_err());
     }
-    assert!(WorkflowHistory::from_portable_export(
-        seal(envelope(), None),
-        Some(SIGNING_KEY)
-    )
-    .is_err());
+    assert!(
+        WorkflowHistory::from_portable_export(seal(envelope(), None), Some(SIGNING_KEY)).is_err()
+    );
 }
 
 #[test]
@@ -146,8 +144,7 @@ fn byte_reader_rejects_duplicate_keys_and_invalid_unicode() {
     let signed = seal(envelope(), Some(SIGNING_KEY));
     let source = serde_json::to_string(&signed).unwrap();
     let admitted =
-        WorkflowHistory::from_portable_export_json(source.as_bytes(), Some(SIGNING_KEY))
-            .unwrap();
+        WorkflowHistory::from_portable_export_json(source.as_bytes(), Some(SIGNING_KEY)).unwrap();
     assert_eq!(admitted.export(), signed);
 
     for (original, duplicate) in [
@@ -163,11 +160,10 @@ fn byte_reader_rejects_duplicate_keys_and_invalid_unicode() {
     ] {
         let changed = source.replacen(original, duplicate, 1);
         assert_ne!(changed, source);
-        assert!(WorkflowHistory::from_portable_export_json(
-            changed.as_bytes(),
-            Some(SIGNING_KEY)
-        )
-        .is_err());
+        assert!(
+            WorkflowHistory::from_portable_export_json(changed.as_bytes(), Some(SIGNING_KEY))
+                .is_err()
+        );
     }
 }
 

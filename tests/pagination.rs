@@ -1,6 +1,5 @@
 use durable_workflow::{
-    json, Client, Error, Value, WorkerListOptions,
-    WorkflowHistoryOptions, WorkflowListOptions,
+    json, Client, Error, Value, WorkerListOptions, WorkflowHistoryOptions, WorkflowListOptions,
 };
 use std::sync::{Arc, Mutex};
 use tokio::{

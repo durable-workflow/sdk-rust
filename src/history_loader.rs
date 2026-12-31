@@ -152,6 +152,12 @@ impl Client {
 
     /// Replace the first page of a query or an update validation with the whole history.
     pub(super) async fn load_observed_history(&self, task: &mut Value) -> Result<()> {
+        if task["workflow_task_turns"]
+            .as_array()
+            .is_some_and(|turns| !turns.is_empty())
+        {
+            return Err(crate::has_turns(None));
+        }
         let view = HistoryView::read(task)?;
         let kept = match (&self.sticky_cache, view.after) {
             (Some(cache), 1..) => {

@@ -17,8 +17,13 @@ public names go:
   `Client::export_workflow_history()`.
 - The last argument of `testing::WorkflowHistory::from_portable_export()` and `from_portable_export_json()`.
 
-The worker doesn't offer logical turns and SDK behavior flags to the Server any more. An export, a history or a workflow
-task that has them is refused with an error that says so.
+The worker doesn't offer logical turns and SDK behavior flags to the Server any more. An export, a history or a task that
+has them is refused with an error that says so.
+
+- **If you used `Worker::supported_patch_ids()`,** let the open runs of that task queue finish before you update. If the
+  Server has `DW_WORKFLOW_TURN_ENROLLMENT` on, it gives a run with turns only to workers that offer them, so with the new
+  version it waits without a message.
+- **If you never used it,** nothing changes for your runs.
 
 ## [6.24.0] - 2026-12-31
 

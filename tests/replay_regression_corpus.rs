@@ -57,7 +57,6 @@ mod update_beside_a_delivery;
 #[path = "replay_regression_corpus/update_validation.rs"]
 mod update_validation;
 
-
 #[path = "replay_regression_corpus/cancellation_scopes.rs"]
 mod cancellation_scopes;
 
@@ -2160,7 +2159,10 @@ fn execute_history_export_fixture(fixture: &Value, workflow_type: &str) -> Resul
 
     let mut legacy = export.clone();
     legacy["schema_version"] = json!(2);
-    legacy.as_object_mut().unwrap().remove("workflow_task_turns");
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("workflow_task_turns");
     WorkflowHistory::from_export(legacy.clone()).map_err(|error| error.to_string())?;
     WorkflowHistory::from_history(workflow_type, input, legacy)
         .map_err(|error| error.to_string())?;

@@ -13347,14 +13347,13 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
-                refuse_behavior_flags(&history_events)
-                    .map_err(|error| {
-                        QueryTaskExecutionFailure::new(
-                            "query_workflow_state_unavailable",
-                            error.to_string(),
-                            "QueryWorkflowStateUnavailable",
-                        )
-                    })?;
+                refuse_behavior_flags(&history_events).map_err(|error| {
+                    QueryTaskExecutionFailure::new(
+                        "query_workflow_state_unavailable",
+                        error.to_string(),
+                        "QueryWorkflowStateUnavailable",
+                    )
+                })?;
                 let mut replayed_state = WorkflowState::new_with_identity_and_scope_delivery(
                     history_events.as_ref().clone(),
                     context.workflow_id.clone(),
@@ -18496,18 +18495,6 @@ impl ParallelCall {
             completed,
             cause: Box::new(cause),
         })))
-    }
-
-    fn activity_only(&self) -> bool {
-        self.leaves
-            .iter()
-            .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)))
-    }
-
-    fn child_only(&self) -> bool {
-        self.leaves
-            .iter()
-            .all(|leaf| matches!(leaf.call, ParallelLeafCall::ChildWorkflow(_)))
     }
 
     fn poll_avro_value(

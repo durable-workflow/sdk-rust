@@ -5,8 +5,8 @@
 //! it, so the first run and every replay see the same time. It never goes back.
 
 use super::{
-    durable_event_sequence, DurableOperationHandle, Error, HistoryEvent,
-    ParallelGroupMetadata, QueryContext, Result, Value, WorkflowContext, WorkflowState,
+    durable_event_sequence, DurableOperationHandle, Error, HistoryEvent, ParallelGroupMetadata,
+    QueryContext, Result, Value, WorkflowContext, WorkflowState,
 };
 use crate::wire_time::{self, Timestamp};
 use std::{
@@ -163,8 +163,6 @@ fn is_result(event: &HistoryEvent) -> bool {
 #[derive(Debug)]
 pub(super) struct Clock {
     time: Option<Timestamp>,
-    /// The last event that the workflow has gone on with.
-    seen: Option<usize>,
     /// Whether a cancellation has been delivered, so that its budget runs.
     cancelled: bool,
     /// The latest signal that a member of the open group has taken.
@@ -181,7 +179,6 @@ pub(super) struct Clock {
 impl Clock {
     pub(super) fn new(history: &[HistoryEvent]) -> Self {
         let mut clock = Self {
-            seen: None,
             time: history
                 .iter()
                 .find(|event| event.event_type == "WorkflowStarted")
@@ -255,7 +252,6 @@ impl Clock {
     }
 
     fn see(&mut self, history: &[HistoryEvent], index: Option<usize>) {
-        self.seen = self.seen.max(index);
         self.advance(
             index
                 .and_then(|index| history.get(index))

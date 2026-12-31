@@ -44,9 +44,7 @@ fn refuse_turns(history: &Value) -> Result<()> {
         })
         || history.get("workflow_task_open_turn").is_some()
     {
-        return Err(invalid(
-            HAS_TURNS,
-        ));
+        return Err(invalid(HAS_TURNS));
     }
     let events = [history, &history["history_events"], &history["events"]];
     if events

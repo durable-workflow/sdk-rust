@@ -13,9 +13,9 @@
 //! rejected update and is never delivered to workflow code.
 
 use crate::{
-    authentication_status, log_endpoint_origin, path_segment, AvroValue,
-    Boundary, Client, Error, ManagedPollOutcome, QueryContext, QueryTask,
-    RegisteredQuery, RegistrationKind, RequestProtocol, Result, Worker,
+    authentication_status, log_endpoint_origin, path_segment, AvroValue, Boundary, Client, Error,
+    ManagedPollOutcome, QueryContext, QueryTask, RegisteredQuery, RegistrationKind,
+    RequestProtocol, Result, Worker,
 };
 use serde::Serialize;
 use serde_json::{json, Value};
@@ -618,12 +618,7 @@ impl Worker {
                 .map(|(reason, rejection)| self.client.validation_failure(reason, rejection));
             let completion = self
                 .client
-                .report_update_validation(
-                    &task_id,
-                    &lease_owner,
-                    attempt,
-                    failure,
-                )
+                .report_update_validation(&task_id, &lease_owner, attempt, failure)
                 .await;
             match completion {
                 Err(error)
