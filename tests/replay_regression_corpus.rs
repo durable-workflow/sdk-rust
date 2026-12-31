@@ -32,6 +32,8 @@ fn explicit_parallel_workflow(value: Option<&str>) -> bool {
     matches!(value, Some(PARALLEL_CANCEL | PARALLEL_SETTLE))
 }
 
+#[path = "replay_regression_corpus/argument_too_large.rs"]
+mod argument_too_large;
 #[path = "replay_regression_corpus/caught_refusals.rs"]
 mod caught_refusals;
 #[path = "replay_regression_corpus/cleanup_timers.rs"]
@@ -74,6 +76,8 @@ mod condition_waits;
 mod error_text;
 #[path = "replay_regression_corpus/loser_then_cancelled.rs"]
 mod loser_then_cancelled;
+#[path = "replay_regression_corpus/lost_wait.rs"]
+mod lost_wait;
 #[path = "replay_regression_corpus/recording.rs"]
 mod recording;
 
@@ -668,6 +672,12 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == loser_then_cancelled::WORKFLOW_TYPE {
         return loser_then_cancelled::execute(fixture);
     }
+    if workflow_type == lost_wait::WORKFLOW_TYPE {
+        return lost_wait::execute(fixture);
+    }
+    if workflow_type == argument_too_large::WORKFLOW_TYPE {
+        return argument_too_large::execute(fixture);
+    }
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
     }
@@ -737,6 +747,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.session-activity-unrecorded-routing"
             | "corpus.replay-aware-logging"
             | "corpus.parallel-propagate"
+            | "corpus.scope-cancel-reaches-the-loser"
             | "corpus.undeclared-signal"
             | "corpus.cancels-its-scope"
             | "corpus.continue-as-new-promoted"
@@ -976,6 +987,21 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             });
             worker.register_update(workflow_type, "ask", |_ctx, _arguments| async move {
                 Ok(json!(1))
+            });
+        }
+        "corpus.scope-cancel-reaches-the-loser" => {
+            worker.register_workflow(workflow_type, |ctx, _input| async move {
+                let race = |at: WorkflowContext| async move {
+                    let scope = at.current_cancellation_scope().expect("in a scope");
+                    let options = ChildWorkflowOptions::new("leftover-steps");
+                    let child = ParallelOperation::child_workflow("child", options, json!([20]));
+                    let quick = ParallelOperation::timer(Duration::from_secs(1));
+                    at.select(vec![child, quick]).await?;
+                    Ok(scope)
+                };
+                let scope = ctx.cancellation_scope(false, race).await?;
+                scope.cancel(Some("stop"))?;
+                ctx.activity("after", json!([true])).await
             });
         }
         "corpus.parallel-propagate" => {

@@ -307,6 +307,30 @@ async fn local_activity_timeout_drops_callback_and_replays_typed_failure() {
     }
 }
 
+/// The report of a failed activity holds them all, and has to fit into one request.
+#[tokio::test]
+async fn the_heartbeats_of_a_local_activity_are_bounded_over_all_its_attempts() {
+    let (_server, mut worker, task) = setup("many-heartbeats");
+    worker.register_workflow("local.workflow", |ctx, _| async move {
+        let options = LocalActivityOptions::new().retry_policy(ActivityRetryPolicy::new(3));
+        ctx.local_activity_with_options("large", options, json!([]))
+            .await
+    });
+    worker.register_activity("large", |ctx, _| async move {
+        ctx.heartbeat("h".repeat(200_000)).await?;
+        Err(Error::WorkerLoop("again".into()))
+    });
+    let decision = worker
+        .execute_workflow_with_local_activities(task, None)
+        .await
+        .unwrap()
+        .unwrap();
+    let command = &decision.commands[0];
+    assert_eq!(command["exception_type"], "ActivityCodecError");
+    assert_eq!(command["non_retryable"], true);
+    assert_eq!(command["attempts"].as_array().unwrap().len(), 2);
+}
+
 #[tokio::test]
 async fn local_activity_externalizes_input_result_and_heartbeat_details() {
     let (server, mut worker, task) = setup("external");

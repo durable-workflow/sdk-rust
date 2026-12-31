@@ -200,10 +200,18 @@ impl<'error> ActivityFailureReport<'error> {
         report
     }
 
-    pub(crate) fn details_envelope(&self) -> Result<Option<Value>> {
-        self.details
-            .map(|details| crate::encode_typed_envelope(details, DEFAULT_CODEC))
-            .transpose()
+    /// The encoded details. If no payload can hold them, the failure is reported
+    /// without them.
+    pub(crate) fn details_envelope(&self) -> Option<Value> {
+        crate::encode_typed_envelope(self.details?, DEFAULT_CODEC)
+            .inspect_err(|error| {
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    failure_type = %self.metadata.exception_type,
+                    "an activity's failure is reported without its details, because they can't be encoded: {error}"
+                );
+            })
+            .ok()
     }
 
     /// The remote report, with a bounded `causes` list when the Server
@@ -233,7 +241,7 @@ impl<'error> ActivityFailureReport<'error> {
     }
 
     pub(crate) fn into_wire(self) -> Result<Value> {
-        let details = self.details_envelope()?;
+        let details = self.details_envelope();
         let mut failure = crate::json!({
             "message": self.metadata.message,
             "type": self.metadata.exception_type,
@@ -404,6 +412,26 @@ mod tests {
             assert!(protected.get("details").is_none());
             assert_eq!(protected["type"], wire["type"]);
             assert_eq!(protected["non_retryable"], wire["non_retryable"]);
+        }
+    }
+
+    /// Without a report, the activity would run again and again.
+    #[test]
+    fn a_failure_is_reported_without_details_that_no_payload_can_hold() {
+        for details in [
+            AvroValue::Double(f64::NAN),
+            AvroValue::Array(vec![AvroValue::Null; 1 << 20]),
+        ] {
+            let error: Error = ActivityError::new("shop.out_of_stock", "none left")
+                .non_retryable(true)
+                .with_details(details)
+                .into();
+            let wire =
+                ActivityFailureReport::remote_wire(&error, "RustActivityFailure", false, None);
+            assert_eq!(
+                wire.unwrap(),
+                crate::json!({"message": "none left", "type": "shop.out_of_stock", "non_retryable": true})
+            );
         }
     }
 

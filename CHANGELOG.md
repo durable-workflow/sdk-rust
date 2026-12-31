@@ -4,6 +4,33 @@
 
 ### Fixed
 
+- **A signal for the wait that lost a race no longer stops a run at the next race.** If the signal came before the task
+  ended that opened a second race, and that race took it, every try failed with `selection_operation_identity_mismatch`.
+  Now the run goes on.
+- **A payload with too many values no longer stops a run for good**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). A worker reads at most 1,048,576 values and
+  map keys from one payload, but it wrote more, and then no worker could read the history. Now the encoder keeps the same
+  limits, those of `set_avro_decode_limits` included. A value of the workflow's code fails the workflow task with
+  `payload_encode_failed`, and the run goes on with corrected code. A client's call returns the error.
+- **An activity whose result can't be encoded fails with `ActivityCodecError`.** The activity ran again and again before,
+  because the worker sent no failure.
+- **An activity whose heartbeat is above the Server's payload limit fails with `ActivityCodecError`**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)), if it doesn't handle the error. It ran again
+  without end before. The heartbeats of a local activity hold at most 512 KiB of details in all; with more, the activity's
+  failure didn't fit into its report, and the run stood still.
+- **The details of a heartbeat nest at most 16 levels**, because the Server refuses requests with much deeper JSON. More are
+  an `Error::Codec`.
+- **In a worker session, a heartbeat that can't be sent no longer ends the session.** The activity gets the error, as
+  outside of a session.
+- **An activity's failure is reported without its details if they can't be encoded**, and the log says so. The activity ran
+  again and again before, because the worker sent no failure.
+- **A value that can't be encoded no longer ends a run, and no step runs twice because of it**
+  ([.github#1058](https://github.com/durable-workflow/.github/issues/1058)). If the arguments of a step, a side effect's
+  value or the workflow's own result couldn't be encoded, the run failed for good. A workflow that handled the error went
+  on without the step, and the next activity could run again. That is a mistake in the code, so now the workflow task fails
+  with the reason `payload_encode_failed`, whatever the workflow does with the error, and the run goes on with corrected
+  code. A replay of the history returns the new `Error::UnencodableValue`.
+  `WorkflowStreamAppendItem::new` keeps such an error in the new field `encode_error`, and the append fails with it.
 - **A local activity doesn't run again when its workflow task fails**
   ([.github#1052](https://github.com/durable-workflow/.github/issues/1052)). After a panic, or a wait for a signal that the
   worker doesn't declare, each new try ran the local activities of that task again. Now the worker records them first, with
@@ -11,6 +38,11 @@
 - **History says whose request cancelled a scope** ([sdk-python#805](https://github.com/durable-workflow/sdk-python/issues/805)).
   The worker told an update handler's request from the workflow's own by its place in history, and that can be wrong. Now
   the request names its update. This needs Server 3.83.0.
+- **`cancel` of a scope reaches every step that was started in it** ([#783](https://github.com/durable-workflow/sdk-rust/issues/783),
+  [.github#1046](https://github.com/durable-workflow/.github/issues/1046)). A child workflow or activity that nobody awaited,
+  that had lost a race, or whose group had failed ran on, even after the workflow had ended. Now it's cancelled when the
+  workflow waits for its next step, or before the run ends. An awaited handle of such a step returns
+  `Error::CancellationScopeRequested`.
 
 ## [6.20.0] - 2026-12-30
 

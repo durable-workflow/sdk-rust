@@ -2388,7 +2388,9 @@ def validate(
     superseded_fixture_paths: dict[str, set[str]] = {}
     for item in current_evidence:
         for superseded in item.supersedes:
-            previous = current_by_id[superseded]
+            previous = current_by_id.get(superseded)
+            if previous is None:
+                continue  # retired, so there is no file to leave out
             superseded_fixture_paths.setdefault(previous.category, set()).add(
                 previous.path
             )

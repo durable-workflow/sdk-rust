@@ -74,8 +74,9 @@ impl WorkflowContext {
 
     /// The workflow waits, and no call took a cancellation. If it waits outside
     /// a scope that was cancelled, a started step in the scope takes the
-    /// scope's cancellation, so that the Server cancels the scope's steps.
-    pub(super) fn deliver_to_started_steps(&self) -> Result<()> {
+    /// scope's cancellation, so that the Server cancels the scope's steps. The
+    /// same holds if it `ends` while an activity or a child workflow is open.
+    pub(super) fn deliver_to_started_steps(&self, ends: bool) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -94,7 +95,7 @@ impl WorkflowContext {
         // one in a shield. So a scope with such a step waits for the workflow.
         let shielded = |id: &str| steps.iter().any(|(_, of, shielded)| *shielded && of == id);
         for (place, request, _) in &steps {
-            if shielded(request) {
+            if shielded(request) || (ends && !state.request_stops_a_step(request)) {
                 continue;
             }
             if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
@@ -111,6 +112,28 @@ impl WorkflowContext {
         state.drop_commands_after_delivery();
         Ok(())
     }
+
+    /// Whether this task cancels a scope whose activities or child workflows
+    /// are still open.
+    pub(super) fn cancels_open_steps(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(state
+            .commands
+            .iter()
+            .filter(|command| command["type"] == cancellation_scope::REQUEST_COMMAND)
+            .filter_map(|command| command["scope_id"].as_str())
+            .any(|scope| state.has_open_steps(scope)))
+    }
+}
+
+/// Whether a cancellation of its scope leaves this step running.
+fn abandoned(event: &HistoryEvent) -> bool {
+    [&event.payload, &event.payload["activity"]]
+        .iter()
+        .any(|step| step["cancellation_policy"] == "abandon")
 }
 
 impl StartedStep {
@@ -322,6 +345,93 @@ impl WorkflowState {
     pub(super) fn sent_before_a_start(&self) -> Option<usize> {
         let intent = self.scope_delivery.as_ref()?.intent.as_ref()?;
         self.starting.delivers.then_some(intent.command_count)
+    }
+
+    /// Whether the scope's cancellation with this ID would stop a step, or has
+    /// already begun to.
+    fn request_stops_a_step(&self, request: &str) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        let history = &replay.canonical;
+        history
+            .pending_requests
+            .iter()
+            .filter(|(_, pending)| pending.context.request_id() == request)
+            .any(|(scope, _)| {
+                history.preparations.contains_key(scope) || self.has_open_steps(scope)
+            })
+    }
+
+    /// Whether cancelling `scope` would stop an activity or a child workflow.
+    fn has_open_steps(&self, scope: &str) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        if replay.contexts.contains_key(scope) {
+            return false;
+        }
+        // The scopes in it that aren't shielded, in the order they opened.
+        let mut scopes = BTreeSet::from([scope]);
+        for opening in replay.tree.openings.values() {
+            if !opening.shield_parent && scopes.contains(opening.parent_scope_id.as_str()) {
+                scopes.insert(&opening.scope_id);
+            }
+        }
+        let ended: BTreeSet<_> = self
+            .history_events
+            .iter()
+            .filter(|event| cancellation_scope_replay::scope_operation_terminal(&event.event_type))
+            .filter_map(durable_event_sequence)
+            .collect();
+        let in_history = self.history_events.iter().any(|event| {
+            matches!(
+                event.event_type.as_str(),
+                "ActivityScheduled" | "ChildWorkflowScheduled"
+            ) && !abandoned(event)
+                && durable_event_sequence(event).is_some_and(|sequence| {
+                    let member = self.cancellation_scope_memberships.get(&sequence);
+                    member.is_some_and(|scope| scopes.contains(scope.as_str()))
+                        && !ended.contains(&sequence)
+                })
+        });
+        in_history
+            || self.commands.iter().any(|command| {
+                matches!(
+                    command["type"].as_str(),
+                    Some("schedule_activity" | "start_child_workflow")
+                ) && command["cancellation_policy"] != "abandon"
+                    && command["cancellation_scope_id"]
+                        .as_str()
+                        .is_some_and(|scope| scopes.contains(scope))
+            })
+    }
+
+    /// Whether history has this step with the policy to survive a cancellation.
+    pub(super) fn abandoned_step(&self, sequence: u64) -> bool {
+        self.history_events
+            .iter()
+            .any(|event| durable_event_sequence(event) == Some(sequence) && abandoned(event))
+    }
+
+    /// A member of a group that the workflow went on after. See
+    /// [`WorkflowContext::deliver_to_started_steps`].
+    pub(super) fn leave_step_open(
+        &mut self,
+        sequence: u64,
+        kind: CancellationCallKind,
+        request: &cancellation_scope_history::ScopeRequest,
+    ) {
+        let replay = self.scope_delivery.as_ref();
+        let place = Place {
+            scope: replay.map_or("root", |replay| &replay.active_scope).into(),
+            sequence,
+            kind,
+            span: 1,
+        };
+        let shielded = self.shield_holds(&request.context);
+        let id = request.context.request_id().to_owned();
+        self.starting.requested.push((place, id, shielded));
     }
 
     fn note_started(&mut self, place: Place, request: Option<(String, bool)>) {
