@@ -2,6 +2,7 @@
 
 use std::{
     collections::BTreeMap,
+    io::{self, Read},
     sync::{
         atomic::{AtomicBool, Ordering},
         OnceLock,
@@ -16,9 +17,7 @@ use chacha20poly1305::{
 };
 use zeroize::Zeroizing;
 
-use crate::{
-    decode_avro_value_blob, encode_avro_value, AvroValue, PayloadEnvelope, StrictAvroDatumReader,
-};
+use crate::{decode_avro_value_blob, encode_avro_value, AvroValue, PayloadEnvelope};
 
 use crate::payload_protection::Boundary;
 
@@ -350,6 +349,39 @@ fn valid_key_id(id: &str) -> bool {
         && id
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || b"._:-".contains(&byte))
+}
+
+struct StrictAvroDatumReader<'a> {
+    bytes: &'a [u8],
+    offset: usize,
+    truncated: bool,
+}
+
+impl<'a> StrictAvroDatumReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self {
+            bytes,
+            offset: 0,
+            truncated: false,
+        }
+    }
+
+    fn remaining(&self) -> usize {
+        self.bytes.len() - self.offset
+    }
+}
+
+impl Read for StrictAvroDatumReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        let count = buffer.len().min(self.remaining());
+        buffer[..count].copy_from_slice(&self.bytes[self.offset..self.offset + count]);
+        self.offset += count;
+        if count < buffer.len() {
+            self.truncated = true;
+        }
+
+        Ok(count)
+    }
 }
 
 #[cfg(test)]

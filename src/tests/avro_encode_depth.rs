@@ -250,13 +250,15 @@ fn value_depth_counts_arrays_and_maps_as_the_decoder_does() {
     ]));
     assert_eq!(depth(&value), 6);
 
-    // The same count as the decoder's scan of the encoded frame.
+    // The decoder counts the same.
     for value in [nested_mixed(33), value] {
         let frame = frame_bytes(&encode_avro_value(&value).unwrap());
-        assert_eq!(
-            crate::avro_decode::scan_datum(&frame[10..], AvroDecodeLimits::new()).unwrap(),
-            depth(&value)
-        );
+        let read = |levels| {
+            let limits = AvroDecodeLimits::new().with_max_depth(levels);
+            crate::avro_decode::read_datum(&frame[10..], limits)
+        };
+        assert_eq!(read(depth(&value)).unwrap(), value);
+        assert!(read(depth(&value) - 1).is_err());
     }
     assert_eq!(
         NESTING,

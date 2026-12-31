@@ -215,13 +215,9 @@ fn node_to_blob(node: &Node<'_>) -> Result<String, CodecError> {
     // deep one is written on a stack sized for it, as the binary encoder does
     // (sdk-rust#579). A value at level `deepest` sits inside that many arrays
     // or maps, and may be an empty one itself.
-    let body = crate::avro_decode::on_stack_for_depth(
-        budget.deepest + 1,
-        crate::avro_decode::Direction::Encode,
-        || Ok(apache_avro::to_avro_datum(schema, datum).ok()),
-    )
-    .ok()
-    .flatten()
+    let body = crate::avro_decode::on_stack_for_depth(budget.deepest + 1, || {
+        apache_avro::to_avro_datum(schema, datum).ok()
+    })
     .ok_or(CodecError::InvalidDatum)?;
     let mut frame = Vec::with_capacity(body.len() + 10);
     frame.extend_from_slice(&crate::AVRO_SINGLE_OBJECT_MAGIC);
