@@ -17,7 +17,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::{AvroValue, Error, Result};
 
-/// Limits on the work of decoding one binary Avro Value payload.
+/// Limits on the work of decoding one binary Avro Value payload. The encoder
+/// refuses a value that exceeds them.
 ///
 /// The defaults are the same in every Durable Workflow SDK:
 /// [`DEFAULT_MAX_VALUES`](Self::DEFAULT_MAX_VALUES) values and a nesting depth
@@ -107,6 +108,20 @@ impl AvroDecodeLimits {
     /// The nesting limit for arrays and maps.
     pub const fn max_depth(&self) -> usize {
         self.max_depth
+    }
+
+    fn too_many_values(&self) -> Error {
+        Error::Codec(format!(
+            "avro_value_limit_exceeded: Avro Value datum holds more than {} values",
+            self.max_values
+        ))
+    }
+
+    fn nested_too_deeply(&self) -> Error {
+        framing(format_args!(
+            "Avro Value nesting exceeds {} levels",
+            self.max_depth
+        ))
     }
 }
 
@@ -272,10 +287,7 @@ impl Scanner<'_> {
     fn count(&mut self) -> Result<()> {
         self.values += 1;
         if self.values > self.limits.max_values {
-            return Err(Error::Codec(format!(
-                "avro_value_limit_exceeded: Avro Value datum holds more than {} values",
-                self.limits.max_values
-            )));
+            return Err(self.limits.too_many_values());
         }
         Ok(())
     }
@@ -321,10 +333,7 @@ impl Scanner<'_> {
                 BRANCH_STRING => self.text()?,
                 branch @ (BRANCH_ARRAY | BRANCH_MAP) => {
                     if containers.len() >= self.limits.max_depth {
-                        return Err(framing(format_args!(
-                            "Avro Value nesting exceeds {} levels",
-                            self.limits.max_depth
-                        )));
+                        return Err(self.limits.nested_too_deeply());
                     }
                     containers.push(Container {
                         map: branch == BRANCH_MAP,
@@ -490,23 +499,41 @@ impl<'a> Iterator for Items<'a> {
 /// Returns the deepest nesting of arrays and maps in `value`, counted as the
 /// decoder counts it, before the value is encoded (sdk-rust#579).
 ///
-/// A value nested more than [`AvroDecodeLimits::MAX_DEPTH`] levels is refused
-/// with the decoder's `invalid_payload_framing` error, since no SDK would
-/// read it back. The walk keeps its own stack of open arrays and maps, which
-/// that limit bounds, so measuring a value never recurses however deep it is.
+/// A value that exceeds [`avro_decode_limits`] is refused with the decoder's
+/// error, since a worker couldn't read it back and its run would stand still.
+/// The walk keeps its own stack of open arrays and maps, which the depth limit
+/// bounds, so measuring a value never recurses however deep it is. A double
+/// that isn't finite is refused too: these are the only values that no payload
+/// can hold.
 pub(crate) fn value_depth(value: &AvroValue) -> Result<usize> {
+    let limits = avro_decode_limits();
     let mut open: Vec<Items<'_>> = Vec::new();
     let mut deepest = 0;
+    let mut values = 1;
     let mut value = value;
     loop {
         let items = match value {
-            AvroValue::Array(items) => Some(Items::Array(items.iter())),
-            AvroValue::Map(entries) => Some(Items::Map(entries.values())),
+            AvroValue::Array(items) => {
+                values += items.len();
+                Some(Items::Array(items.iter()))
+            }
+            AvroValue::Map(entries) => {
+                values += 2 * entries.len();
+                Some(Items::Map(entries.values()))
+            }
+            AvroValue::Double(number) if !number.is_finite() => {
+                return Err(Error::Codec(
+                    "non_finite_float: Avro Value doubles must be finite".to_string(),
+                ));
+            }
             _ => None,
         };
+        if values > limits.max_values {
+            return Err(limits.too_many_values());
+        }
         if let Some(items) = items {
-            if open.len() >= AvroDecodeLimits::MAX_DEPTH {
-                return Err(Error::Codec(NESTING_EXCEEDED.to_string()));
+            if open.len() >= limits.max_depth {
+                return Err(limits.nested_too_deeply());
             }
             open.push(items);
             deepest = deepest.max(open.len());

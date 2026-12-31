@@ -8,8 +8,8 @@ use std::cell::Cell;
 
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use durable_workflow::{
-    avro_decode_limits, decode_avro_value, decode_payload, set_avro_decode_limits,
-    AvroDecodeLimits, Error, PayloadEnvelope, DEFAULT_CODEC,
+    avro_decode_limits, decode_avro_value, decode_payload, encode_avro_value,
+    set_avro_decode_limits, AvroDecodeLimits, AvroValue, Error, PayloadEnvelope, DEFAULT_CODEC,
 };
 
 /// Counts the bytes each thread allocates, so tests running in parallel do
@@ -110,6 +110,28 @@ fn process_limits_apply_to_every_decode() {
         "{message}"
     );
     let message = codec_message(decode_avro_value(&three_levels));
+    assert!(
+        message.starts_with("invalid_payload_framing: Avro Value nesting exceeds 2 levels"),
+        "{message}"
+    );
+
+    // The encoder writes nothing that these limits don't let a worker read.
+    let nulls = |count| AvroValue::Array(vec![AvroValue::Null; count]);
+    encode_avro_value(&nulls(2)).expect("at the limit");
+    let message = codec_message(encode_avro_value(&nulls(3)));
+    assert!(
+        message.starts_with("avro_value_limit_exceeded: "),
+        "{message}"
+    );
+    let entry = |value| AvroValue::Map([("key".to_string(), value)].into());
+    encode_avro_value(&entry(AvroValue::Null)).expect("a key counts, too");
+    let message = codec_message(encode_avro_value(&entry(nulls(1))));
+    assert!(
+        message.starts_with("avro_value_limit_exceeded: "),
+        "{message}"
+    );
+    let nested = (0..2).fold(nulls(0), |value, _| AvroValue::Array(vec![value]));
+    let message = codec_message(encode_avro_value(&nested));
     assert!(
         message.starts_with("invalid_payload_framing: Avro Value nesting exceeds 2 levels"),
         "{message}"
