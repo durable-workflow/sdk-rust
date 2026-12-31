@@ -1,5 +1,25 @@
 # Changelog
 
+## [Unreleased]
+
+### Changed
+
+- **A query and an update validation read the run's history like a workflow task**
+  ([server#2345](https://github.com/durable-workflow/server/issues/2345)): page by page, however large the history is.
+  With `Worker::sticky_cache`, a worker that still has the run reads only the events after the ones that it has.
+
+### Removed
+
+- `QueryTask::history_export`. The first page in `QueryTask::history_events` has the same events with their payloads.
+
+### Fixed
+
+- **A worker never runs a workflow, answers a query or approves an update from a part of the history.** It reports the
+  failure, also if a workflow task's last page is missing.
+- **A workflow task replays only the events that it was given.** If the run got a new event while the worker read the
+  history's pages, the workflow saw that event too early.
+- **A run with many small history pages goes on.** The worker gave up after 128 pages while it read a cancellation.
+
 ## [6.21.0] - 2026-12-31
 
 **This release needs Durable Workflow Server 3.83.0 or later.** Stop the workers, update the Server, then start the

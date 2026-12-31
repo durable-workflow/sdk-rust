@@ -2,7 +2,6 @@ use super::*;
 
 const OPEN_BUDGET: Duration = Duration::from_secs(5);
 const MAX_SCOPE_SEQUENCE: u64 = i64::MAX as u64;
-const MAX_HISTORY_PAGES: usize = 128;
 
 fn invalid() -> Error {
     Error::InvalidCooperativeCancellation("invalid canonical cancellation scope opening".into())
@@ -961,7 +960,6 @@ impl Client {
             "sequence":sequence, "parent_scope_id":parent_scope_id,"shield_parent":shield_parent});
         let managed = self.has_workflow_task_lease();
         let open_path = format!("{path}/cancellation-scopes/open");
-        let history_path = format!("{path}/history");
         let work = async {
             let receipt = self
                 .workflow_task_or_direct_post(&open_path, "1.20", &body, true)
@@ -980,39 +978,14 @@ impl Client {
                     CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)?;
                 return Ok((proved, Some(history)));
             }
-            let mut token = Some(first.to_owned());
-            let mut seen = BTreeSet::new();
-            let mut events = Vec::new();
-            while let Some(current) = token.take() {
-                if seen.len() >= MAX_HISTORY_PAGES || !seen.insert(current.clone()) {
-                    return Err(invalid());
-                }
-                let page_body = json!({"lease_owner":owner,
-                    "workflow_task_attempt":task.workflow_task_attempt, "next_history_page_token":current,
-                    "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE});
-                let page: Value = self
-                    .workflow_task_or_direct_post(&history_path, "1.20", &page_body, false)
-                    .await?;
-                if page["task_id"].as_str() != Some(task.task_id.as_str())
-                    || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
-                {
-                    return Err(invalid());
-                }
-                let batch = page["history_events"].as_array().ok_or_else(invalid)?;
-                if batch.len() > WORKFLOW_HISTORY_PAGE_SIZE
-                    || batch.iter().any(|event| !event.is_object())
-                {
-                    return Err(invalid());
-                }
-                token = match page.get("next_history_page_token") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(next)) if !next.trim().is_empty() && !batch.is_empty() => {
-                        Some(next.clone())
-                    }
-                    _ => return Err(invalid()),
-                };
-                events.extend(batch.iter().cloned());
-            }
+            let claim = history_loader::HistoryClaim::workflow_task(task, owner);
+            let events = self
+                .read_history_pages(&claim, Vec::new(), Some(first.to_owned()), None, None)
+                .await
+                .map_err(|error| match error {
+                    Error::Codec(_) => invalid(),
+                    error => error,
+                })?;
             CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)
                 .map(|proved| (proved, None))
         };

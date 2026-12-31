@@ -5,7 +5,6 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeSet;
 
 const CONTROL_BUDGET: Duration = Duration::from_secs(5);
-const MAX_REFRESH_PAGES: usize = 128;
 
 #[derive(Clone, Copy)]
 enum CooperativePollMode {
@@ -229,7 +228,7 @@ impl ScopePrefix {
             None => {
                 // The legacy start token reads a fresh view under the lease.
                 task.history_events.clear();
-                task.next_history_page_token = Some("MA==".into());
+                task.next_history_page_token = Some(history_loader::HISTORY_START.into());
                 client.load_claim_task_history(task).await?;
                 None
             }
@@ -1955,7 +1954,7 @@ impl Client {
                             .await?,
                     );
                 } else {
-                    self.load_cooperative_claim_history(&mut claim).await?;
+                    self.load_claim_task_history(&mut claim.task).await?;
                 }
                 Some(claim)
             } else {
@@ -1988,78 +1987,14 @@ impl Client {
         Ok(loaded)
     }
 
-    async fn load_cooperative_claim_history(
-        &self,
-        claim: &mut CooperativeWorkflowTask,
-    ) -> Result<()> {
-        self.load_claim_task_history(&mut claim.task).await
-    }
-
     /// Page the claim's history from `task.next_history_page_token` into
     /// `task.history_events`, under the claim's lease.
     async fn load_claim_task_history(&self, task: &mut WorkflowTask) -> Result<()> {
         let (owner, _) = cancellation_claim(task)?;
-        let owner = owner.to_owned();
-        let mut token = task.next_history_page_token.clone();
-        let mut seen = BTreeSet::new();
-        while let Some(current) = token.take() {
-            if current.trim().is_empty()
-                || seen.len() >= MAX_REFRESH_PAGES
-                || !seen.insert(current.clone())
-            {
-                return Err(invalid(
-                    "claim history exceeded its page bound or returned an invalid/repeated token",
-                ));
-            }
-            let body = json!({
-                "lease_owner":owner,"workflow_task_attempt":task.workflow_task_attempt,
-                "next_history_page_token":current,"history_page_size":WORKFLOW_HISTORY_PAGE_SIZE,
-            });
-            let value: Value = self
-                .request_json(
-                    reqwest::Method::POST,
-                    &format!(
-                        "/worker/workflow-tasks/{}/history",
-                        percent_encode_path_segment(&task.task_id)
-                    ),
-                    RequestProtocol::Worker("1.20"),
-                    Some(&body),
-                )
-                .await?;
-            if value["task_id"].as_str() != Some(task.task_id.as_str())
-                || value["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
-            {
-                return Err(invalid(
-                    "claim history changed the selected task or attempt",
-                ));
-            }
-            let events = value["history_events"]
-                .as_array()
-                .ok_or_else(|| invalid("claim history page must contain an event array"))?;
-            if events.len() > WORKFLOW_HISTORY_PAGE_SIZE {
-                return Err(invalid(
-                    "claim history page exceeds its requested event limit",
-                ));
-            }
-            token = match value.get("next_history_page_token") {
-                Some(Value::Null) => None,
-                Some(Value::String(next)) if !next.trim().is_empty() && !events.is_empty() => {
-                    Some(next.clone())
-                }
-                _ => return Err(invalid("claim history page token or progress is invalid")),
-            };
-            let page: WorkflowTaskHistoryPage = serde_json::from_value(value)
-                .map_err(|_| invalid("claim history page contains malformed fields or events"))?;
-            if page
-                .history_events
-                .iter()
-                .any(|event| event.event_type.trim().is_empty())
-            {
-                return Err(invalid("claim history event type must be non-empty"));
-            }
-            task.append_history_page(page);
-        }
-        Ok(())
+        let claim = history_loader::HistoryClaim::workflow_task(task, owner);
+        self.append_history_pages(&claim, task)
+            .await
+            .map_err(invalid_history)
     }
 
     /// Renew the exact selected workflow-task lease using worker protocol 1.20.
@@ -2278,51 +2213,29 @@ impl Client {
             .clone()
             .expect("validated history token");
         tokio::time::timeout(CONTROL_BUDGET, async {
-            let path = format!("/worker/workflow-tasks/{}/history", percent_encode_path_segment(&task.task_id));
-            let mut token = Some(first_token);
-            let mut seen = BTreeSet::new();
-            let mut history = Vec::new();
-            while let Some(current) = token.take() {
-                if seen.len() >= MAX_REFRESH_PAGES || !seen.insert(current.clone()) {
-                    return Err(invalid("canonical history refresh exceeded its page bound or repeated a token"));
-                }
-                let body = json!({
-                    "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
-                    "next_history_page_token":current, "history_page_size":WORKFLOW_HISTORY_PAGE_SIZE,
-                });
-                let mut page: Value = self.request_json_unresolved_with_timeout(
-                    reqwest::Method::POST, &path, RequestProtocol::Worker("1.20"), Some(&body),
-                    CONTROL_BUDGET,
-                ).await?;
-                self.resolve_runtime_payloads_with_cache(&mut page, &path, RequestProtocol::Worker("1.20"), verified_payloads).await?;
-                if page["task_id"].as_str() != Some(task.task_id.as_str())
-                    || page["workflow_task_attempt"].as_u64() != Some(task.workflow_task_attempt)
-                {
-                    return Err(invalid("canonical history page changed the selected task/attempt"));
-                }
-                let events = page["history_events"].as_array().ok_or_else(|| invalid("canonical history page must contain an event array"))?;
-                if events.len() > WORKFLOW_HISTORY_PAGE_SIZE {
-                    return Err(invalid("canonical history page exceeds its requested event limit"));
-                }
-                token = match page.get("next_history_page_token") {
-                    Some(Value::Null) => None,
-                    Some(Value::String(next)) if !next.is_empty() && !events.is_empty() => Some(next.clone()),
-                    _ => return Err(invalid("canonical history page token or progress is invalid")),
-                };
-                for event in events {
-                    let event: HistoryEvent = serde_json::from_value(event.clone()).map_err(|_| invalid("canonical history page contains a malformed event"))?;
-                    if event.event_type.trim().is_empty() {
-                        return Err(invalid("canonical history event type must be non-empty"));
-                    }
-                    history.push(event);
-                }
-            }
+            let claim = history_loader::HistoryClaim::workflow_task(task, owner);
+            let history = self
+                .read_history_pages(
+                    &claim,
+                    Vec::new(),
+                    Some(first_token),
+                    None,
+                    Some(verified_payloads),
+                )
+                .await
+                .map_err(invalid_history)?;
+            let history: Vec<HistoryEvent> = serde_json::from_value(Value::Array(history))
+                .map_err(|error| invalid(error.to_string()))?;
             let canonical = CancellationHistory::from_events(&history, run_id, Some(observation))?;
             if canonical.request_index >= history.len() {
-                return Err(invalid("canonical refresh omitted the original request event"));
+                return Err(invalid(
+                    "canonical refresh omitted the original request event",
+                ));
             }
             Ok(history)
-        }).await.map_err(|_| Error::Timeout)?
+        })
+        .await
+        .map_err(|_| Error::Timeout)?
     }
 
     /// Cancel the workflow's current run, and give it time to clean up.
@@ -3048,6 +2961,14 @@ impl Worker {
 
 fn requests_cancellation(event: &HistoryEvent) -> bool {
     event.event_type == REQUEST_EVENT
+}
+
+fn invalid_history(error: Error) -> Error {
+    match error {
+        Error::Codec(message) => invalid(message),
+        Error::Json(error) => invalid(error.to_string()),
+        error => error,
+    }
 }
 
 pub(super) fn cancellation_claim(task: &WorkflowTask) -> Result<(&str, &str)> {

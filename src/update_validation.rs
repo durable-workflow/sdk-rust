@@ -582,7 +582,10 @@ impl Worker {
     ///
     /// Completion refusals that fence a stale delivery and other completion
     /// failures are logged; the Server's lease expiry owns redelivery.
-    pub(crate) async fn execute_update_validation_task(&self, task: Value) -> ManagedPollOutcome {
+    pub(crate) async fn execute_update_validation_task(
+        &self,
+        mut task: Value,
+    ) -> ManagedPollOutcome {
         let task_id = task["update_validation_task_id"]
             .as_str()
             .filter(|id| !id.is_empty())
@@ -622,7 +625,10 @@ impl Worker {
         } else {
             None
         };
-        let observed = if tracked {
+        let loaded = self.client.load_observed_history(&mut task).await;
+        let observed = if let Err(error) = loaded {
+            Err(error)
+        } else if tracked {
             Vec::<HistoryEvent>::deserialize(&task["history_events"])
                 .map_err(Error::from)
                 .and_then(|events| {
@@ -817,7 +823,6 @@ impl Worker {
             "workflow_arguments": task["workflow_arguments"],
             "query_arguments": task["update_arguments"],
             "history_events": task.get("history_events").cloned().unwrap_or_else(|| json!([])),
-            "history_export": task["history_export"],
             "run_status": task["run_status"],
         }))
         .map_err(|error| failed(format!("malformed update validation task: {error}")))?;

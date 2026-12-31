@@ -615,12 +615,8 @@ async fn runtime_external_protocol_paths_resolve_without_rewriting_user_data() {
         (
             "/worker/workflow-tasks/poll",
             worker,
-            json!({"task":{"signal_arguments":envelope(), "update_arguments":envelope(), "history_export":export}}),
-            vec![
-                "/task/signal_arguments",
-                "/task/update_arguments",
-                "/task/history_export/activities/0/result",
-            ],
+            json!({"task":{"signal_arguments":envelope(), "update_arguments":envelope()}}),
+            vec!["/task/signal_arguments", "/task/update_arguments"],
         ),
         (
             "/workflows/test/history?limit=10",

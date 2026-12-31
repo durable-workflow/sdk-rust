@@ -291,7 +291,6 @@ fn envelope_paths(path: &str, protocol: RequestProtocol) -> Vec<Vec<&'static str
         }
         history_paths(&["task", "history_events"], &mut paths);
         history_paths(&["history_events"], &mut paths);
-        export_paths(&["task", "history_export"], &mut paths);
     } else {
         for field in ["input_envelope", "output_envelope", "result_envelope"] {
             paths.push(vec![field]);

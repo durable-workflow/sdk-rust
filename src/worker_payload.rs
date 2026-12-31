@@ -163,33 +163,6 @@ impl Client {
                 project_history_event(self, event)?;
             }
         }
-        if let Some(export) = task.history_export.as_mut() {
-            for event in items(export, "history_events") {
-                let event_type = event
-                    .get("event_type")
-                    .or_else(|| event.get("type"))
-                    .and_then(Value::as_str)
-                    .unwrap_or_default()
-                    .to_owned();
-                if let Some(payload) = event.get_mut("payload") {
-                    if unfit_signals::is_signal(&event_type, payload) {
-                        self.open_signal(&event_type, payload, DEFAULT_CODEC);
-                    } else {
-                        project_history_payload(self, &event_type, payload)?;
-                    }
-                }
-            }
-            for signal in items(export, "signals") {
-                let arguments = signal.get_mut("arguments");
-                if let Some(arguments) = arguments.filter(|value| !value.is_null()) {
-                    self.open_signal_value(arguments, DEFAULT_CODEC);
-                }
-            }
-            for activity in items(export, "activities") {
-                project_optional(self, activity.get_mut("arguments"), Boundary::ActivityInput)?;
-                project_optional(self, activity.get_mut("result"), Boundary::ActivityResult)?;
-            }
-        }
         Ok(())
     }
 
@@ -346,14 +319,6 @@ impl Client {
         }
         Ok(())
     }
-}
-
-fn items<'a>(document: &'a mut Value, key: &str) -> impl Iterator<Item = &'a mut Value> {
-    document
-        .get_mut(key)
-        .and_then(Value::as_array_mut)
-        .into_iter()
-        .flatten()
 }
 
 fn project_history_event(client: &Client, event: &mut HistoryEvent) -> Result<()> {

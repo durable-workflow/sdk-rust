@@ -88,7 +88,6 @@ impl QueryTask {
             workflow_arguments: None,
             query_arguments: None,
             history_events: Vec::new(),
-            history_export: None,
             run_status: None,
         }
     }
