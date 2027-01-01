@@ -24,7 +24,7 @@ SERVER_IMAGE = "ghcr.io/durable-workflow/server@"
 # The Server that this SDK release needs, and the one that the release before
 # ran with. After a release, set the previous one to the current one.
 SERVER = ("3.84.0", "sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573")
-PREVIOUS_SERVER = ("3.83.0", "sha256:3b73033f94a0ee55791f378e422cad6b39cd0df593cd9e757e00ffa241693cfe")
+PREVIOUS_SERVER = ("3.84.0", "sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573")
 # Raise it when the workflow of a shared case changes.
 FIXTURE_VERSION = 2
 STABLE = re.compile(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)")
