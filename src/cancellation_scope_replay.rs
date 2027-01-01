@@ -55,8 +55,18 @@ pub(super) struct ScopeReplay {
     /// Where a cancellation began at a member of a group, by the member's sequence. Only a
     /// member that the workflow left open gets one ([`WorkflowState::leave_open`]).
     left_members: BTreeSet<u64>,
-    /// The steps that were open when their scope's cancellation was delivered.
-    found_open: BTreeSet<u64>,
+    /// The steps that a delivered cancellation of their scope has reached. A
+    /// later one of a scope around it has nothing left to do there.
+    reached: BTreeMap<u64, Reached>,
+}
+
+/// How a delivered cancellation of its scope found a step.
+#[derive(Debug)]
+struct Reached {
+    /// The step of the delivery.
+    delivery: u64,
+    /// [`WorkflowContext::cancellation_scope`] has the rule for an open step.
+    open: bool,
 }
 
 fn invalid(sequence: u64, detail: &str) -> Error {
@@ -72,28 +82,28 @@ fn invalid(sequence: u64, detail: &str) -> Error {
 /// By the scope whose cancellation is delivered: each scope that it reaches.
 type BoundaryStates = BTreeMap<String, BTreeMap<String, (ScopedCancellationContext, Timestamp)>>;
 
-/// The steps that were open when the cancellation of their scope was delivered:
-/// [`WorkflowContext::cancellation_scope`] has the rule.
-fn steps_found_open(
+/// The steps that had begun when the cancellation of their scope was delivered.
+fn steps_reached(
     history: &[HistoryEvent],
     canonical: &CommittedCancellationScopeHistory,
     boundary_states: &BoundaryStates,
     tree: &cancellation_scope::CancellationScopeHistory,
-) -> BTreeSet<u64> {
+) -> BTreeMap<u64, Reached> {
     if canonical.deliveries.is_empty() {
-        return BTreeSet::new();
+        return BTreeMap::new();
     }
     let (mut places, mut ends) = (HashMap::new(), HashMap::new());
     for (place, event) in history.iter().enumerate() {
         places.entry(event.raw["id"].as_str()).or_insert(place);
-        if scope_operation_terminal(&event.event_type) {
+        let kind = event.event_type.as_str();
+        if scope_operation_terminal(kind) || kind.ends_with("WaitCancelled") {
             if let Some(sequence) = durable_event_sequence(event) {
                 ends.entry(sequence).or_insert(place);
             }
         }
     }
     let at = |event: &HistoryEvent| places.get(&event.raw["id"].as_str()).copied();
-    let deliveries: Vec<_> = canonical
+    let mut deliveries: Vec<_> = canonical
         .deliveries
         .values()
         .filter_map(|delivered| {
@@ -103,31 +113,36 @@ fn steps_found_open(
             Some((prepared, at, &delivered.boundary, scopes))
         })
         .collect();
-    let found_open = |(begin, event): (usize, &HistoryEvent)| {
+    // The first one counts, and it can begin at a later step than the next one.
+    deliveries.sort_by_key(|(_, delivered, ..)| *delivered);
+    let reached = |(begin, event): (usize, &HistoryEvent)| {
         let begins = matches!(
             event.event_type.as_str(),
-            "ActivityScheduled" | "TimerScheduled" | "ChildWorkflowScheduled"
+            "ActivityScheduled"
+                | "TimerScheduled"
+                | "ChildWorkflowScheduled"
+                | "SignalWaitOpened"
+                | "ConditionWaitOpened"
         );
         let sequence = durable_event_sequence(event).filter(|_| begins)?;
         let scope = tree.memberships.get(&sequence)?;
+        let (prepared, delivered, boundary, _) = deliveries
+            .iter()
+            .find(|(_, delivered, _, scopes)| begin < *delivered && scopes.contains_key(scope))?;
         let end = ends.get(&sequence).copied();
         // The delivery waits until such a step has stopped.
         let waits = [&event.payload, &event.payload["activity"]]
             .iter()
             .any(|step| step["cancellation_policy"] == "wait_cancellation_completed");
-        let open = deliveries
-            .iter()
-            .any(|(prepared, delivered, boundary, scopes)| {
-                let open_at = |place: &usize| begin < *place && end.is_none_or(|end| *place < end);
-                let stopped = end.is_some_and(|end| history[end].event_type.ends_with("Cancelled"));
-                scopes.contains_key(scope)
-                    && (open_at(delivered)
-                        || (waits || stopped) && open_at(prepared)
-                        || begin < *delivered && boundary.interrupts(sequence))
-            });
-        open.then_some(sequence)
+        let stopped = end.is_some_and(|end| history[end].event_type.ends_with("Cancelled"));
+        let open_at = |place: &usize| begin < *place && end.is_none_or(|end| *place < end);
+        let open = open_at(delivered)
+            || (waits || stopped) && open_at(prepared)
+            || boundary.interrupts(sequence);
+        let delivery = boundary.sequence;
+        Some((sequence, Reached { delivery, open }))
     };
-    history.iter().enumerate().filter_map(found_open).collect()
+    history.iter().enumerate().filter_map(reached).collect()
 }
 
 fn scalar(kind: CancellationCallKind) -> bool {
@@ -391,10 +406,10 @@ impl ScopeReplay {
                 })
             })
             .collect();
-        let found_open = steps_found_open(history, &canonical, &boundary_states, tree);
+        let reached = steps_reached(history, &canonical, &boundary_states, tree);
         Ok(Self {
             left_members,
-            found_open,
+            reached,
             canonical,
             tree: tree.clone(),
             active_scope: "root".into(),
@@ -454,11 +469,21 @@ impl ScopeReplay {
         self.update_requests.contains(&sequence)
     }
 
+    /// Whether the cancellation of its scope found this step open.
+    fn found_open(&self, sequence: u64) -> bool {
+        self.reached.get(&sequence).is_some_and(|step| step.open)
+    }
+
+    /// Whether the cancellation of its scope has already reached this step.
+    pub(super) fn reached(&self, sequence: u64) -> bool {
+        self.reached.contains_key(&sequence)
+    }
+
     /// Forget the end of each step that the delivery found open, so that it
     /// looks open: awaiting it gives the scope's cancellation.
     pub fn forget_ends(&self, commands: &mut [RecordedCommand]) {
         for command in commands {
-            if !self.found_open.contains(&command.sequence()) {
+            if !self.found_open(command.sequence()) {
                 continue;
             }
             match command {
@@ -733,7 +758,13 @@ impl WorkflowState {
         }
     }
 
+    /// Whether this request comes too late for the step: it had ended, or the
+    /// cancellation of a scope further in has already reached it.
     fn ended_before(&self, sequence: u64, request: &ScopeRequest) -> bool {
+        let replay = self.scope_delivery.as_ref();
+        if replay.is_some_and(|replay| replay.reached(sequence)) {
+            return true;
+        }
         self.history_events
             .iter()
             .take(request.history_index)
@@ -790,23 +821,24 @@ impl WorkflowState {
             })
     }
 
-    /// Whether the cancellation of `scope` found this started group or race
-    /// open. Then it's cancelled as a whole, also if some members had ended.
-    fn group_found_open(&self, scope: &str, base: u64, size: u64, selection: bool) -> bool {
-        let Some(replay) = &self.scope_delivery else {
-            return false;
-        };
+    /// A member of this started group or race that the cancellation of its
+    /// scope found open, if the group was open then, too. The group is then
+    /// cancelled as a whole, also if other members had ended. Members can
+    /// belong to different scopes: a cleanup's timer stays in the cancelled one.
+    /// A member of a race is a group of its own.
+    fn group_found_open(
+        &self,
+        base: u64,
+        size: u64,
+        selection: bool,
+    ) -> Option<(u64, &CancellationDelivery)> {
+        let replay = self.scope_delivery.as_ref()?;
         let members = base..base + size;
-        let delivered = replay.canonical.deliveries.values().find(|delivered| {
-            replay.boundary_states[delivered.context.scope_id()].contains_key(scope)
-        });
-        let Some(delivered) = delivered.filter(|delivered| !delivered.boundary.interrupts(base))
-        else {
-            return false;
-        };
-        if replay.found_open.range(members.clone()).next().is_none() {
-            return false;
-        }
+        let (&member, found) = replay
+            .reached
+            .range(members.clone())
+            .find(|(_, step)| step.open)?;
+        let delivered = &replay.canonical.deliveries[&found.delivery];
         let settles = self.recorded_parallel_policies.settles_within(base, size);
         let ended = |event: &HistoryEvent| {
             if selection {
@@ -816,14 +848,15 @@ impl WorkflowState {
             !settles
                 && step_failed(&event.event_type)
                 && durable_event_sequence(event).is_some_and(|sequence| {
-                    members.contains(&sequence) && !replay.found_open.contains(&sequence)
+                    members.contains(&sequence) && !replay.found_open(sequence)
                 })
         };
-        !self
+        let ended_before = self
             .history_events
             .iter()
             .take_while(|event| event.raw["id"] != delivered.event.raw["id"])
-            .any(ended)
+            .any(ended);
+        (!ended_before).then_some((member, &delivered.boundary))
     }
 
     /// The winner of the selection at `base`. Members of a selection that was
@@ -1060,26 +1093,14 @@ impl WorkflowState {
         if let Some(cancelled) = self.cancelled_while_left_open(handle, &scope) {
             return cancelled;
         }
-        let replay = self.scope_delivery.as_ref().unwrap();
-        if let Some((context, _)) = replay.contexts.get(&scope) {
-            if self.shield_holds(context)
-                || replay.cleanup_timers.contains_key(&handle.base_sequence)
-            {
-                return Ok(false);
+        // Also in a shield: a cleanup can await the loser of the scope's race.
+        if let Some((member, _)) =
+            self.group_found_open(handle.base_sequence, handle.size as u64, false)
+        {
+            let scope = self.cancellation_scope_memberships[&member].clone();
+            if self.scope_delivered(&scope) {
+                return Err(self.scope_cancellation(&scope, &handle.ctx.state)?);
             }
-            let range = handle.base_sequence..handle.base_sequence + handle.size as u64;
-            let fenced = self.history_events.iter().any(|event| {
-                event.payload.get("cancellation_scope").is_some()
-                    && durable_event_sequence(event)
-                        .is_some_and(|sequence| range.contains(&sequence))
-            });
-            match recorded_selection_member_outcome(self, handle) {
-                Ok(Some(_)) => return Ok(false),
-                Err(error) if workflow_task_integrity_error(&error) => return Err(error),
-                Err(_) if !fenced => return Ok(false),
-                _ => {}
-            }
-            return Err(self.scope_cancellation(&scope, &handle.ctx.state)?);
         }
         if intended {
             self.matched_recorded_pending = true;
@@ -1088,21 +1109,14 @@ impl WorkflowState {
         let Some(request) = self.request_at_started(&scope)? else {
             return Ok(false);
         };
+        let replay = self.scope_delivery.as_ref().unwrap();
         if replay.contexts.contains_key(request.context.scope_id())
             || !self.scope_request_authored(request.context.request_id())
         {
             return Ok(false);
         }
-        let range = handle.base_sequence..handle.base_sequence + handle.size as u64;
-        if self
-            .history_events
-            .iter()
-            .take(request.history_index)
-            .any(|event| {
-                durable_event_sequence(event).is_some_and(|sequence| range.contains(&sequence))
-                    && scope_operation_terminal(&event.event_type)
-            })
-        {
+        let mut members = handle.base_sequence..handle.base_sequence + handle.size as u64;
+        if members.any(|sequence| self.ended_before(sequence, &request)) {
             return Ok(false);
         }
         validate_selection_delivery_handle(self, handle)?;
@@ -1607,14 +1621,12 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        // The cleanup of a cancelled scope starts its groups outside that scope.
-        let memberships = &state.cancellation_scope_memberships;
-        let Some(scope) = memberships.get(&base).cloned() else {
+        let found = state.group_found_open(base, size as u64, selection);
+        // The group itself takes a delivery that begins at it.
+        let Some((member, _)) = found.filter(|(_, delivery)| !delivery.interrupts(base)) else {
             return Ok(false);
         };
-        if !state.group_found_open(&scope, base, size as u64, selection) {
-            return Ok(false);
-        }
+        let scope = state.cancellation_scope_memberships[&member].clone();
         if state.scope_delivered(&scope) {
             return Err(state.scope_cancellation(&scope, &self.state)?);
         }

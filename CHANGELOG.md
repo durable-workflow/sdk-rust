@@ -38,6 +38,11 @@
   - **The losing timer of a race in the cleanup, awaited after the scope.** The workflow got the cancellation while the timer
     was open, and its own end in a later workflow task. Now it always waits for the timer's own end: the timer began after
     the cancellation was delivered.
+  - **The run or an outer scope was cancelled while the steps of a cancelled inner scope were still stopping.** The worker
+    delivered the cancellation at such a step again, and the Server or the next workflow task refused that.
+  - **The loser of a race, awaited in the cleanup's shield** after the scope was cancelled. A losing timer never returned, and a
+    losing child could return its own failure. Now the cleanup gets the scope's cancellation there, as at every other step that
+    was open.
 - **A NUL character in the reason of a scope's cancellation no longer stops the run.** The Server refuses such a reason, and
   with it the whole workflow task, each time. An update handler that passes on its caller's reason could stop a run like
   this. Now `cancel` and `request_scope_cancellation` return an error, so only that update fails.

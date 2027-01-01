@@ -437,6 +437,11 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
                         assert_eq!(race.index, 1);
                         return Ok(());
                     }
+                    if when == "race that begins with a timer" {
+                        let race = at.select(vec![timer(1), child]).await?;
+                        assert_eq!(race.index, 0);
+                        return Ok(());
+                    }
                     let once = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
                     let args = json!(["fail once"]);
                     let fails = ParallelOperation::activity_with_options("work", once, args);
@@ -452,6 +457,50 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
                 at.sleep(HOUR).await
             });
             cancelled(scoped.await);
+        }
+        // The run is cancelled while the children of an inner scope still stop, and the
+        // workflow leaves the scope around it with that.
+        "stopping child" => {
+            let root = ctx.clone();
+            let scoped = ctx.cancellation_scope(false, |outer| async move {
+                let inner = outer.cancellation_scope(false, |at| async move {
+                    let options = ChildWorkflowOptions::new(&queue);
+                    let child = || {
+                        let args = json!(["very slow"]);
+                        at.start(at.start_child_workflow(SUB, options.clone(), args))
+                    };
+                    let (child, _other) = (child(), child());
+                    at.current_cancellation_scope().unwrap().cancel(None)?;
+                    child.await.map(drop)
+                });
+                cancelled(inner.await);
+                root.sleep(HOUR).await
+            });
+            assert!(scoped.await.is_err());
+            assert!(ctx.is_cancellation_requested()?);
+            let _shield = ctx.cancellation_shield()?;
+            ctx.sleep(seconds(1)).await?;
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
+        // The cleanup awaits the loser of the scope's race, in its shield.
+        "loser in a cleanup" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                let options = ChildWorkflowOptions::new(&queue);
+                let child = ParallelOperation::child_workflow(SUB, options, json!(["slow"]));
+                let members = match when.as_str() {
+                    "timer" => vec![timer(3600), work("at once")],
+                    _ => vec![child, timer(1)],
+                };
+                let race = at.select(members).await?;
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                cancelled(at.sleep(HOUR).await);
+                let _shield = at.cancellation_shield()?;
+                at.activity("work", json!(["at once"])).await?;
+                cancelled(race.handles[0].await_result().await.map(drop));
+                Ok(())
+            });
+            scoped.await?;
         }
         // A timer of the cleanup is awaited when the workflow has left the scope.
         "kept timer" => {
@@ -585,10 +634,11 @@ pub fn worker(client: Client, queue: &str) -> Worker {
         });
     }
     worker.register_workflow(SUB, |ctx, input: Value| async move {
-        if input[0] == "slow" {
+        if input[0] == "slow" || input[0] == "very slow" {
             let stopped = ctx.sleep(HOUR).await;
             let _shield = ctx.cancellation_shield()?;
-            ctx.sleep(seconds(1)).await?;
+            let long = if input[0] == "slow" { 1 } else { 5 };
+            ctx.sleep(seconds(long)).await?;
             stopped?;
         }
         ctx.sleep(seconds(1)).await?;

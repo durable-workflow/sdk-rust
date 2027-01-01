@@ -415,6 +415,7 @@ impl WorkflowState {
                     let member = self.cancellation_scope_memberships.get(&sequence);
                     member.is_some_and(|scope| scopes.contains(scope.as_str()))
                         && !ended.contains(&sequence)
+                        && !replay.reached(sequence)
                 })
         });
         in_history
