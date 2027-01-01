@@ -499,15 +499,15 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         failure_details_limit: Option<usize>,
     ) -> Result<WorkflowTurn> {
-        let (task, context, mut future) = match self
+        let (task, context, mut code) = match self
             .prepare_workflow_task_execution(task, observation)?
         {
             PreparedWorkflowTask::Decision(decision) => return Ok(WorkflowTurn::Decided(decision)),
             PreparedWorkflowTask::Execution {
                 task,
                 context,
-                future,
-            } => (task, context, future),
+                code,
+            } => (task, context, code),
         };
         let listens = observation.is_none()
             && context
@@ -529,7 +529,7 @@ impl Worker {
         let turn = AssertUnwindSafe(self.run_workflow_turn(
             &claim,
             &context,
-            &mut future,
+            &mut code,
             failure_details_limit,
             &mut ran,
         ))
@@ -548,6 +548,7 @@ impl Worker {
             )
             .await;
         }
+        drop(code);
         let mut turn = turn.unwrap_or_else(|panic| std::panic::resume_unwind(panic));
         if let Ok(WorkflowTurn::Decided(decision)) = &mut turn {
             decision.ran_from = ran.map(|_| start);

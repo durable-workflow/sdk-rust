@@ -2254,6 +2254,7 @@ impl Worker {
     ) -> Result<Option<WorkflowTaskDecision>> {
         let mut worker = self.clone();
         worker.task_times = claim.times;
+        worker.drop_told = Arc::default();
         let mut verified_payloads = claim.verified_payloads.clone();
         let (owner, run_id) = cancellation_claim(&claim.task)?;
         if owner != self.worker_id {

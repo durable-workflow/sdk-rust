@@ -73,6 +73,11 @@ fn unprocessed_wake() -> Value {
     json!([timer("TimerScheduled", 1, 1), timer("TimerFired", 1, 1)])
 }
 
+/// The run waits for its first timer.
+pub(super) fn waiting() -> Value {
+    json!([timer("TimerScheduled", 1, 1)])
+}
+
 /// The same run after the wake's task recorded the side effect and the next timer.
 fn processed_wake() -> Value {
     json!([
@@ -100,7 +105,7 @@ fn query(history_events: Value) -> QueryTask {
     .expect("query task")
 }
 
-fn validation(history_events: Value) -> Value {
+pub(super) fn validation(history_events: Value) -> Value {
     let arguments = encode_value_envelope(&json!([]), DEFAULT_CODEC).unwrap();
     json!({
         "task_kind": "update_validation",
@@ -121,7 +126,7 @@ fn validation(history_events: Value) -> Value {
     })
 }
 
-async fn observed(worker: &Worker, history_events: Value) -> Value {
+pub(super) async fn observed(worker: &Worker, history_events: Value) -> Value {
     worker
         .execute_query_task(query(history_events))
         .await

@@ -194,7 +194,7 @@ pub(super) fn task_failure(error: &Error, message: String) -> Value {
     json!({"message": message, "type": "RustWorkflowTaskFailure", "reason": reason})
 }
 
-fn panic_message(panic: &(dyn Any + Send)) -> String {
+pub(super) fn panic_message(panic: &(dyn Any + Send)) -> String {
     panic
         .downcast_ref::<&str>()
         .map(|message| (*message).to_owned())
