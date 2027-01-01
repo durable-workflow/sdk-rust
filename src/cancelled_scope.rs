@@ -75,9 +75,17 @@ impl WorkflowState {
         }
     }
 
-    /// Whether a shield began since `scope` opened and hasn't ended.
+    /// Whether a shield began since `scope` opened and hasn't ended. A scope that
+    /// is shielded from its parent is a shield around its body, also for a step
+    /// that the workflow awaits in it and started outside of it.
     fn shielded_since(&self, scope: &str) -> bool {
         self.cancellation_shield_depth > self.scope_shields.get(scope).copied().unwrap_or(0)
+            || self.in_a_scope_shielded_from(scope)
+    }
+
+    /// Whether a shield holds the run's cancellation back.
+    pub(super) fn shielded_from_the_run(&self) -> bool {
+        self.shielded_since("root")
     }
 
     /// Whether a shield holds this cancellation back: one that began after the

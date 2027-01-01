@@ -2,9 +2,9 @@
 //! time than the first run. Each task replays the run from its start.
 
 use durable_workflow::{
-    json, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions, Client,
-    ConditionWaitOptions, Error, ParallelOperation, Result, StartedCall, Value, Worker,
-    WorkflowContext,
+    json, ActivityContext, ActivityOptions, ActivityRetryPolicy, CancellationPolicy,
+    ChildWorkflowOptions, Client, ConditionWaitOptions, Error, ParallelOperation, Result,
+    StartedCall, Value, Worker, WorkflowContext,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -330,6 +330,57 @@ fn step(at: &WorkflowContext, kind: &str, queue: &str) -> Step {
     }
 }
 
+/// A step that ends by itself after eight seconds, or such a loser of a race.
+async fn started_before(
+    at: &WorkflowContext,
+    kind: &str,
+    queue: &str,
+) -> Result<Pin<Box<dyn Future<Output = Result<()>> + Send>>> {
+    let options = ChildWorkflowOptions::new(queue);
+    let later = json!(["later"]);
+    Ok(match kind {
+        "activity" => {
+            let step = at.start(at.activity("work", json!(["for eight seconds"])));
+            Box::pin(async { step.await.map(drop) })
+        }
+        "child" => {
+            let step = at.start(at.start_child_workflow(SUB, options, later));
+            Box::pin(async { step.await.map(drop) })
+        }
+        "timer" => Box::pin(at.start(at.sleep(seconds(8)))),
+        _ => {
+            let child = ParallelOperation::child_workflow(SUB, options, later);
+            let race = at.select(vec![child, timer(1)]).await?;
+            let loser = race.handles[0].clone();
+            Box::pin(async move { loser.await_result().await.map(drop) })
+        }
+    })
+}
+
+/// A timer wins against a shielded scope, which the workflow drops then.
+async fn drops_a_shielded_scope(run: &WorkflowContext, at: &WorkflowContext) -> Result<()> {
+    let mut timer = run.start(run.sleep(seconds(3)));
+    let waits = at.cancellation_scope(true, |at| async move { at.sleep(HOUR).await });
+    let mut waits = std::pin::pin!(waits);
+    std::future::poll_fn(|cx| {
+        assert!(waits.as_mut().poll(cx).is_pending());
+        Pin::new(&mut timer).poll(cx)
+    })
+    .await
+}
+
+async fn awaited_in_a_shielded_scope(
+    ctx: &WorkflowContext,
+    step: impl Future<Output = Result<()>>,
+) -> Result<()> {
+    let cleanup = ctx.cancellation_scope(true, |at| async move {
+        at.sleep(seconds(5)).await?;
+        step.await.expect("its own result");
+        at.activity("work", json!(["at once"])).await.map(drop)
+    });
+    cleanup.await
+}
+
 async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
     let text = |index: usize| input[index].as_str().unwrap().to_owned();
     let (kind, when, queue) = (text(0), text(1), text(2));
@@ -483,6 +534,82 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
             ctx.activity("work", json!(["at once"])).await?;
             return Ok(json!(true));
         }
+        // The run is cancelled in a shield. Then the workflow awaits a step of the run in a
+        // scope that it has cancelled itself. The run's cancellation comes first.
+        "stopping loser" => {
+            let options = ChildWorkflowOptions::new(&queue);
+            let child = ParallelOperation::child_workflow(SUB, options, json!(["very slow"]));
+            let race = ctx.select(vec![child, timer(1)]).await?;
+            if when == "in a shield" {
+                let _shield = ctx.cancellation_shield()?;
+                ctx.sleep(seconds(4)).await?;
+            } else {
+                let held = |at: WorkflowContext| async move { at.sleep(seconds(4)).await };
+                ctx.cancellation_scope(true, held).await?;
+            }
+            let loser = &race.handles[0];
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                loser.await_result().await.map(drop)
+            });
+            let first = scoped.await;
+            assert!(
+                first.as_ref().is_err_and(Error::is_cancellation),
+                "{first:?}"
+            );
+            assert!(ctx.is_cancellation_requested()?);
+            let _shield = ctx.cancellation_shield()?;
+            let later = loser.await_result().await;
+            assert!(
+                later.as_ref().is_err_and(Error::is_cancellation),
+                "{later:?}"
+            );
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
+        // The run is cancelled while the workflow is in a scope that is shielded from it.
+        // A step from before gives its own result there, and the cancellation comes after it.
+        "stopping after a shielded scope" => {
+            let step = started_before(&ctx, &when, &queue).await?;
+            awaited_in_a_shielded_scope(&ctx, step).await?;
+            let stopped = ctx.sleep(HOUR).await;
+            let of_the_run = matches!(stopped, Err(Error::CooperativeCancellationRequested(_)));
+            assert!(of_the_run, "{stopped:?}");
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
+        // The workflow drops a shielded scope before its body returns. So the scope
+        // holds nothing back any more, neither the run's cancellation nor a scope's.
+        "stopping after a dropped scope" => {
+            let step = ctx.start(ctx.activity("work", json!(["until it is cancelled"])));
+            drops_a_shielded_scope(&ctx, &ctx).await?;
+            assert!(step.await.is_err_and(|error| error.is_cancellation()));
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
+        "cancelled with a dropped scope" => {
+            let run = &ctx;
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                let step = at.start(at.activity("work", json!(["until it is cancelled"])));
+                drops_a_shielded_scope(run, &at).await?;
+                // An update has cancelled the scope, so the step stops during this wait.
+                run.sleep(seconds(4)).await?;
+                step.await.map(drop)
+            });
+            cancelled(scoped.await);
+        }
+        // The same with the cancellation of a scope around it.
+        "cancelled around a shielded scope" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                let step = started_before(&at, &when, &queue).await?;
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                awaited_in_a_shielded_scope(&at, step).await?;
+                at.sleep(HOUR).await
+            });
+            cancelled(scoped.await);
+        }
         // The cleanup awaits the loser of the scope's race, in its shield.
         "loser in a cleanup" => {
             let scoped = ctx.cancellation_scope(false, |at| async move {
@@ -612,6 +739,33 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!(true))
 }
 
+async fn does_as_told(ctx: ActivityContext, how: Value) -> Result<Value> {
+    if how[0] == "for eight seconds" {
+        tokio::time::sleep(seconds(8)).await;
+    }
+    if how[0] == "until it is cancelled" {
+        // The heartbeat fails then.
+        loop {
+            ctx.heartbeat(json!([])).await?;
+            tokio::time::sleep(seconds(1)).await;
+        }
+    }
+    if how[0] == "with heartbeats" {
+        for _ in 0..3 {
+            ctx.heartbeat(json!([])).await?;
+            tokio::time::sleep(seconds(1)).await;
+        }
+    }
+    if how[0] == "fail late" {
+        tokio::time::sleep(seconds(2)).await;
+        return Err(Error::WorkerLoop("late".into()));
+    }
+    if how[0] == "fail once" && ctx.attempt_number == 1 {
+        return Err(Error::WorkerLoop("once".into()));
+    }
+    Ok(Value::Null)
+}
+
 pub fn worker(client: Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client, queue);
     worker.register_workflow(STEP_AGAIN, steps_again);
@@ -627,6 +781,9 @@ pub fn worker(client: Client, queue: &str) -> Worker {
         worker.register_update(workflow, "ask", |ctx, _: Value| async move {
             let events = ctx.history_events().iter();
             for opened in events.filter(|event| event.event_type == "CancellationScopeOpened") {
+                if opened.payload["shield_parent"] == true {
+                    continue;
+                }
                 let scope = opened.payload["scope_id"].as_str().unwrap();
                 ctx.request_scope_cancellation(scope, None)?;
             }
@@ -641,24 +798,10 @@ pub fn worker(client: Client, queue: &str) -> Worker {
             ctx.sleep(seconds(long)).await?;
             stopped?;
         }
-        ctx.sleep(seconds(1)).await?;
+        let long = if input[0] == "later" { 8 } else { 1 };
+        ctx.sleep(seconds(long)).await?;
         Ok(Value::Null)
     });
-    worker.register_activity("work", |ctx, how: Value| async move {
-        if how[0] == "with heartbeats" {
-            for _ in 0..3 {
-                ctx.heartbeat(json!([])).await?;
-                tokio::time::sleep(seconds(1)).await;
-            }
-        }
-        if how[0] == "fail late" {
-            tokio::time::sleep(seconds(2)).await;
-            return Err(Error::WorkerLoop("late".into()));
-        }
-        if how[0] == "fail once" && ctx.attempt_number == 1 {
-            return Err(Error::WorkerLoop("once".into()));
-        }
-        Ok(Value::Null)
-    });
+    worker.register_activity("work", does_as_told);
     worker
 }

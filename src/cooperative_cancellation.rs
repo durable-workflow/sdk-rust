@@ -1006,7 +1006,7 @@ impl WorkflowState {
         delivery: CancellationDelivery,
     ) -> Result<bool> {
         if !self.cancellation_delivery_enabled
-            || self.cancellation_shield_depth > 0 && !self.starting.now()
+            || self.shielded_from_the_run() && !self.starting.now()
         {
             return Ok(false);
         }
@@ -1075,7 +1075,7 @@ impl WorkflowState {
             return Ok(true);
         }
         if !self.cancellation_delivery_enabled
-            || self.cancellation_shield_depth > 0 && !self.starting.now()
+            || self.shielded_from_the_run() && !self.starting.now()
         {
             return Ok(false);
         }
@@ -1137,7 +1137,7 @@ impl WorkflowState {
         &mut self,
         handle: &DurableOperationHandle,
     ) -> Result<bool> {
-        if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
+        if !self.cancellation_delivery_enabled || self.shielded_from_the_run() {
             return Ok(false);
         }
         validate_selection_delivery_handle(self, handle)?;
@@ -1264,7 +1264,7 @@ impl WorkflowState {
         kind: CancellationCallKind,
         recorded_kind: CancellationCallKind,
     ) -> Result<()> {
-        if kind != recorded_kind || self.cancellation_shield_depth > 0 {
+        if kind != recorded_kind || self.shielded_from_the_run() {
             return Err(invalid_recorded_history(
                 "cooperative_cancellation_call_mismatch",
                 sequence,
@@ -1325,6 +1325,17 @@ impl WorkflowState {
             return Err(self.cancellation_error());
         }
         Ok(())
+    }
+
+    /// Whether the run's cancellation arrived at this member. Every later await of
+    /// it then gives that cancellation again, and not the member's own end.
+    pub(super) fn took_the_runs_cancellation(&self, handle: &DurableOperationHandle) -> bool {
+        let delivery = self.cancellation_history.delivery.as_ref();
+        self.cancellation_consumed
+            && delivery.is_some_and(|delivery| {
+                delivery.call_kind == CancellationCallKind::SelectionHandle
+                    && delivery.operation_sequence == Some(handle.base_sequence)
+            })
     }
 
     pub(super) fn replay_selection_handle_cancellation(

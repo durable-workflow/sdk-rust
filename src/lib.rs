@@ -15077,7 +15077,7 @@ impl WorkflowContext {
         if state.scope_cancellation_arrived(scope) && !state.shielded_from_delivered(scope) {
             return Err(state.scope_cancellation(scope, &self.state)?);
         }
-        if state.cancel_requested && state.cancellation_shield_depth == 0 {
+        if state.cancel_requested && !state.shielded_from_the_run() {
             if self.cancellation_scope_id != "root" && state.scope_delivery.is_some() {
                 return Ok(());
             }
@@ -19882,6 +19882,11 @@ impl DurableOperationAwaitCall {
                 |ended| Ok(ParallelResult::Condition(ended)),
             ));
         }
+        // As at every step, the scope of the handle is the one that counts, also if
+        // the workflow awaits it in another scope or right after one.
+        if let Some(replay) = &mut state.scope_delivery {
+            replay.active_scope = self.handle.ctx.cancellation_scope_id.clone();
+        }
         // A scoped selection's handle takes only its scope's cancellation
         // (Server #1808); the run's reaches it as a scope request.
         let delivery = if self.handle.ctx.cancellation_scope_id != "root" {
@@ -19895,6 +19900,9 @@ impl DurableOperationAwaitCall {
             Ok(true) => return Poll::Pending,
             Ok(false) => {}
             Err(error) => return Poll::Ready(Err(error)),
+        }
+        if state.took_the_runs_cancellation(&self.handle) {
+            return Poll::Ready(Err(state.cancellation_error()));
         }
         match selection_cancellation_for_handle(&state, &self.handle) {
             Err(error) => return Poll::Ready(Err(error)),
@@ -20552,7 +20560,7 @@ impl ActivityCall {
                 command.insert("execution_mode".into(), json!("local"));
                 let result = Arc::new(Mutex::new(None));
                 let command_index = state.commands.len();
-                let shielded = state.cancellation_shield_depth > 0 || !state.outside_every_scope();
+                let shielded = state.shielded_from_the_run() || !state.outside_every_scope();
                 state.local_activity_requests.push(local_activity::Request {
                     command_index,
                     shielded,
@@ -24154,6 +24162,7 @@ mod tests {
     mod signal_types;
     mod started_steps;
     mod static_credentials;
+    mod steps_from_outside_a_shield;
     mod task_containment;
     mod timeout_cleanup_start;
     mod typed_activity_arguments;
