@@ -9,8 +9,8 @@
 
 use super::{
     cancelled_scope::UncoveredStep, command_mismatch, encode_typed_envelope,
-    invalid_recorded_history, normalize_avro_arguments, AvroValue, Error, HistoryEvent,
-    RecordedCommand, RecordedValue, ReplayFailure, Result, Value, WorkflowContext,
+    invalid_recorded_history, normalize_avro_arguments, wrong_calls, AvroValue, Error,
+    HistoryEvent, RecordedCommand, RecordedValue, ReplayFailure, Result, Value, WorkflowContext,
 };
 use serde::Serialize;
 use std::{
@@ -333,8 +333,9 @@ fn validate_signal_name(signal_name: &str) -> Result<()> {
         None
     };
     match refusal {
-        Some(refusal) => Err(Error::InvalidExternalSignal(format!(
-            "signal_name {refusal}"
+        Some(refusal) => Err(Error::InvalidExternalSignal(wrong_calls::got(
+            format_args!("signal_name {refusal}"),
+            signal_name,
         ))),
         None => Ok(()),
     }
@@ -342,8 +343,9 @@ fn validate_signal_name(signal_name: &str) -> Result<()> {
 
 fn validate(workflow_id: &str, signal_name: &str, run_id: Option<&str>) -> Result<()> {
     if workflow_id.is_empty() || workflow_id.chars().count() > MAX_WORKFLOW_ID_CHARS {
-        return Err(Error::InvalidExternalSignal(format!(
-            "workflow_id must be 1 to {MAX_WORKFLOW_ID_CHARS} characters"
+        return Err(Error::InvalidExternalSignal(wrong_calls::got(
+            format_args!("workflow_id must be 1 to {MAX_WORKFLOW_ID_CHARS} characters"),
+            workflow_id,
         )));
     }
     validate_signal_name(signal_name)?;

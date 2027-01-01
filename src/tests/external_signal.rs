@@ -162,17 +162,15 @@ fn invalid_targets_are_refused_before_submitting() {
                 if let Some(run_id) = run_id {
                     call = call.run_id(run_id);
                 }
-                match call.await {
-                    Err(Error::InvalidExternalSignal(message)) => Ok(json!(message)),
-                    other => Ok(json!(format!("unexpected: {other:?}"))),
-                }
+                // The task fails, whatever the workflow does with the error.
+                drop(call.await);
+                Ok(Value::Null)
             }
         });
-        let commands = worker.execute_workflow_task(task(vec![])).unwrap();
-        let message = completed_result(&commands);
+        let failed = worker.execute_workflow_task(task(vec![]));
         assert!(
-            !message.as_str().unwrap().starts_with("unexpected"),
-            "{message}"
+            matches!(failed, Err(Error::InvalidExternalSignal(_))),
+            "{failed:?}"
         );
     }
     // 191 characters is accepted.
@@ -189,8 +187,8 @@ fn invalid_targets_are_refused_before_submitting() {
     assert_eq!(commands[0]["type"], "signal_external_workflow");
 }
 
-/// Run one signal name through workflow code: the refusal message, or the
-/// emitted command's signal name.
+/// Run one signal name through workflow code: the message of the failed task, or
+/// the emitted command's signal name.
 fn signal_name_outcome(signal_name: String) -> std::result::Result<Value, String> {
     let mut worker = Worker::new(
         Client::builder("http://127.0.0.1:1").build().unwrap(),
@@ -199,26 +197,20 @@ fn signal_name_outcome(signal_name: String) -> std::result::Result<Value, String
     worker.register_workflow(WORKFLOW, move |ctx, _input| {
         let signal_name = signal_name.clone();
         async move {
-            match ctx
-                .signal_external_workflow("order-42", signal_name, json!([]))
-                .await
-            {
-                Err(Error::InvalidExternalSignal(message)) => Ok(json!({"refused": message})),
-                other => Ok(json!(format!("unexpected: {other:?}"))),
-            }
+            drop(
+                ctx.signal_external_workflow("order-42", signal_name, json!([]))
+                    .await,
+            );
+            Ok(Value::Null)
         }
     });
-    let commands = worker.execute_workflow_task(task(vec![])).unwrap();
-    match commands[0]["type"].as_str() {
-        Some("signal_external_workflow") => Ok(commands[0]["signal_name"].clone()),
-        _ => {
-            // A refusal emits no command: only the workflow's own completion.
-            let result = completed_result(&commands);
-            Err(result["refused"]
-                .as_str()
-                .unwrap_or_else(|| panic!("{result}"))
-                .to_string())
+    match worker.execute_workflow_task(task(vec![])) {
+        Ok(commands) => {
+            assert_eq!(commands[0]["type"], "signal_external_workflow");
+            Ok(commands[0]["signal_name"].clone())
         }
+        Err(Error::InvalidExternalSignal(message)) => Err(message),
+        Err(other) => panic!("{other:?}"),
     }
 }
 
@@ -252,7 +244,7 @@ fn signal_names_follow_the_server_rule_before_any_command_is_emitted() {
     ] {
         assert_eq!(
             signal_name_outcome(name.clone()),
-            Err(refusal.to_string()),
+            Err(wrong_calls::got(refusal, &name)),
             "{name:?}"
         );
     }

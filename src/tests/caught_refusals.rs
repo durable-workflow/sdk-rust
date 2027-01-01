@@ -1,5 +1,5 @@
-//! A step that the SDK refuses before it sends anything is not in the history. A
-//! workflow that catches the error and goes on has its next step at that place.
+//! A step that the SDK refuses before it sends anything is a mistake in the code.
+//! The workflow task fails, also if the workflow catches the error.
 
 use super::*;
 
@@ -104,22 +104,22 @@ fn run(case: &'static str, caught: bool, history: Vec<HistoryEvent>) -> Result<V
 }
 
 #[test]
-fn a_workflow_that_catches_a_refused_step_replays() {
+fn a_workflow_that_catches_a_refused_step_waits() {
     let recorded = json!({"sequence": 1, "result": fixture_envelope(json!(1))});
     let recorded = history_event("SideEffectRecorded", recorded);
     for case in REFUSED {
-        let first = run(case, true, Vec::new()).unwrap();
-        assert_eq!(first[0]["type"], "record_side_effect", "{case}");
-        let replayed = run(case, true, vec![recorded.clone()]).unwrap();
-        assert_eq!(replayed.len(), 1, "{case}");
-        assert_eq!(replayed[0]["type"], "complete_workflow", "{case}");
-        assert_eq!(replayed[0]["result"], first[1]["result"], "{case}");
+        // Also a run that went on behind such a step with an earlier SDK.
+        for (caught, history) in [
+            (true, vec![]),
+            (true, vec![recorded.clone()]),
+            (false, vec![]),
+        ] {
+            let failed = run(case, caught, history).unwrap_err();
+            assert!(wrong_calls::is_wrong_call(&failed), "{case}: {failed:?}");
+        }
         // Code that got such a step only later doesn't end the open run.
         let changed = run(case, false, vec![recorded.clone()]);
-        assert!(
-            matches!(changed, Err(Error::NonDeterministicReplay(_))),
-            "{case}: {changed:?}"
-        );
+        assert!(changed.is_err(), "{case}: {changed:?}");
     }
 }
 
