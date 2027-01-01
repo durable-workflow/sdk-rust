@@ -700,7 +700,13 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
     }
-    if [replayed_steps::STEP_AGAIN, replayed_steps::TIME].contains(&workflow_type) {
+    if [
+        replayed_steps::STEP_AGAIN,
+        replayed_steps::TIME,
+        replayed_steps::TWO_SCOPES,
+    ]
+    .contains(&workflow_type)
+    {
         return replayed_steps::execute(fixture);
     }
     if workflow_type == run_in_a_scope::WORKFLOW_TYPE {

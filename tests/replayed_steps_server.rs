@@ -5,7 +5,7 @@ use durable_workflow::{json, Client, Uuid, Value, WorkflowResultOptions};
 use std::time::Duration;
 
 mod replayed_steps;
-use replayed_steps::{worker, STEP_AGAIN, TIME};
+use replayed_steps::{worker, STEP_AGAIN, TIME, TWO_SCOPES};
 
 async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
     let client = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
@@ -23,7 +23,8 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
             runs.push((name, run.await.unwrap()));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        for (_, run) in runs.iter().filter(|(name, _)| name == "update") {
+        let asked = |name: &str| name == "update" || workflow == TWO_SCOPES;
+        for (_, run) in runs.iter().filter(|(name, _)| asked(name)) {
             run.update("ask", json!([]), None).await.unwrap();
         }
         let mut wrong = Vec::new();
@@ -89,4 +90,12 @@ async fn every_replay_reads_the_time_of_the_first_run() {
         "left cancelled group",
     ];
     runs_return(TIME, steps.map(|step| vec![step]).to_vec(), json!([])).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cleanup_in_two_cancelled_scopes_leaves_both() {
+    let cleanups = ["timer", "activity", "group", "race", "race won late"];
+    let inputs = ["step", "steps"].map(|step| cleanups.map(|cleanup| vec![step, cleanup]));
+    runs_return(TWO_SCOPES, inputs.concat(), json!(true)).await;
 }

@@ -14,6 +14,9 @@ use std::time::Duration;
 pub const STEP_AGAIN: &str = "corpus.step-again-before-cleanup";
 /// Reads its time beside a step, and returns what it read.
 pub const TIME: &str = "corpus.time-beside-a-step";
+/// Waits inside a scope for a step of the scope around it. Both are cancelled
+/// at once, and the cleanup stands in the inner one.
+pub const TWO_SCOPES: &str = "corpus.cleanup-of-two-scopes";
 /// Ends after a second.
 pub const SUB: &str = "corpus.short-child";
 
@@ -250,11 +253,53 @@ async fn reads_its_time(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!(wrong))
 }
 
+async fn two_scopes(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let inside = |outer: WorkflowContext| async move {
+        let around = outer.clone();
+        let inner = |at| cleans_up_inside(at, around, input);
+        outer.cancellation_scope(false, inner).await
+    };
+    let stopped = ctx.cancellation_scope(false, inside).await;
+    assert!(matches!(stopped, Err(Error::CancellationScopeRequested(_))));
+    ctx.activity("work", json!(["after"])).await?;
+    Ok(json!(true))
+}
+
+async fn cleans_up_inside(at: WorkflowContext, outer: WorkflowContext, input: Value) -> Result<()> {
+    let stopped = match input[0].as_str().unwrap() {
+        "step" => outer.sleep(HOUR).await,
+        _ => outer
+            .parallel(vec![timer(3600), timer(3600)])
+            .await
+            .map(drop),
+    };
+    let _shield = at.cancellation_shield()?;
+    let nobody = ActivityOptions::new().task_queue("nobody");
+    let long = ParallelOperation::activity_with_options("work", nobody, json!(["long"]));
+    match input[1].as_str().unwrap() {
+        "timer" => at.sleep(seconds(1)).await?,
+        "activity" => drop(at.activity("work", json!(["release"])).await?),
+        "group" => drop(at.parallel(vec![work("release"), timer(1)]).await?),
+        "race" => drop(at.select(vec![timer(1), long]).await?),
+        _ => drop(at.select(vec![long, timer(1)]).await?),
+    }
+    stopped
+}
+
 pub fn worker(client: Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client, queue);
     worker.register_workflow(STEP_AGAIN, steps_again);
     worker.register_workflow(TIME, reads_its_time);
     worker.register_update(TIME, "ask", |_, _: Value| async { Ok(Value::Null) });
+    worker.register_workflow(TWO_SCOPES, two_scopes);
+    worker.register_update(TWO_SCOPES, "ask", |ctx, _: Value| async move {
+        let events = ctx.history_events().iter();
+        for opened in events.filter(|event| event.event_type == "CancellationScopeOpened") {
+            let scope = opened.payload["scope_id"].as_str().unwrap();
+            ctx.request_scope_cancellation(scope, None)?;
+        }
+        Ok(Value::Null)
+    });
     worker.register_workflow(SUB, |ctx, input: Value| async move {
         if input[0] == "slow" {
             let stopped = ctx.sleep(HOUR).await;

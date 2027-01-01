@@ -20559,6 +20559,9 @@ impl TimerCall {
                 .ctx
                 .poll_started_call(self.pending_sequence, CancellationCallKind::Timer);
         }
+        if !self.scheduled {
+            self.ctx.leave_scope_cancelled_around();
+        }
 
         let ctx = self.ctx.clone();
         let Some(requested_delay) = self.delay_seconds else {

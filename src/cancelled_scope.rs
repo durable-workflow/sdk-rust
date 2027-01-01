@@ -264,8 +264,7 @@ impl WorkflowContext {
     }
 
     /// Shielded cleanup that starts after its scope's cancellation arrived
-    /// belongs to the nearest scope that isn't cancelled, or to the run. A timer
-    /// stays in the cancelled scope, where the Server takes it as cleanup.
+    /// belongs to the nearest scope that isn't cancelled, or to the run.
     pub(super) fn leave_cancelled_scope(&mut self) {
         if self.cancellation_scope_id == "root" {
             return;
@@ -280,6 +279,27 @@ impl WorkflowContext {
             _ => return,
         };
         self.cancellation_scope_id = scope;
+    }
+
+    /// The same for a timer. It stays in the cancelled scope, where the Server
+    /// takes it as cleanup. Not if the scope has a cancellation of its own, and
+    /// that of a scope around it arrived instead: there the Server takes none.
+    pub(super) fn leave_scope_cancelled_around(&mut self) {
+        let cancelled_around = self.state.lock().is_ok_and(|state| {
+            let scope = self.cancellation_scope_id.as_str();
+            let replay = state.scope_delivery.as_ref();
+            replay.is_some_and(|replay| {
+                let own = replay.contexts.get(scope);
+                let delivered = replay.consumed_delivery_for_scope(scope);
+                own.zip(delivered).is_some_and(|((own, _), delivered)| {
+                    let (own, delivered) = (own.root_context(), delivered.context.root_context());
+                    own.root_request_id() != delivered.root_request_id()
+                })
+            })
+        });
+        if cancelled_around {
+            self.leave_cancelled_scope();
+        }
     }
 
     /// The scope a new scope opens in. A shielded one opens outside its
@@ -308,7 +328,9 @@ impl WorkflowContext {
     /// A parallel group or selection starts with its first member's scope.
     pub(super) fn group_context(&self, first: &ParallelOperation) -> Self {
         let mut ctx = self.clone();
-        if !matches!(first, ParallelOperation::Timer(_)) {
+        if matches!(first, ParallelOperation::Timer(_)) {
+            ctx.leave_scope_cancelled_around();
+        } else {
             ctx.leave_cancelled_scope();
         }
         ctx
