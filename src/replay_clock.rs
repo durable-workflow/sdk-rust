@@ -160,32 +160,54 @@ fn is_result(event: &HistoryEvent) -> bool {
         && event.payload["execution_mode"] != "local"
 }
 
+/// How far the workflow has come in history. The times of two events can be equal
+/// or go back, if Servers with different clocks wrote them, but not their places.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) struct Seen {
+    time: Option<Timestamp>,
+    /// The last event in history that the workflow has seen.
+    place: usize,
+}
+
+impl Seen {
+    fn at(history: &[HistoryEvent], place: usize) -> Self {
+        let time = history.get(place).and_then(recorded_time);
+        Self { time, place }
+    }
+
+    fn advance(&mut self, to: Self) {
+        self.time = self.time.max(to.time);
+        self.place = self.place.max(to.place);
+    }
+}
+
 #[derive(Debug)]
 pub(super) struct Clock {
-    time: Option<Timestamp>,
+    seen: Seen,
     /// Whether a cancellation has been delivered, so that its budget runs.
     cancelled: bool,
     /// The latest signal that a member of the open group has taken.
-    group_signal: Option<Timestamp>,
+    group_signal: Option<Seen>,
     /// The first result of each step.
     results: HashMap<u64, usize>,
     failures: BTreeSet<u64>,
     /// The start of the task that found each condition true.
-    conditions: HashMap<u64, Timestamp>,
+    conditions: HashMap<u64, Seen>,
     selections: HashMap<String, usize>,
     cancellations: HashMap<(String, u64), usize>,
 }
 
 impl Clock {
     pub(super) fn new(history: &[HistoryEvent]) -> Self {
+        let start = history
+            .iter()
+            .find(|event| event.event_type == "WorkflowStarted");
+        let time = start.and_then(|start| {
+            parse(start.payload.get("replayed_started_at"))
+                .or_else(|| parse(recorded_time_field(start)))
+        });
         let mut clock = Self {
-            time: history
-                .iter()
-                .find(|event| event.event_type == "WorkflowStarted")
-                .and_then(|start| {
-                    parse(start.payload.get("replayed_started_at"))
-                        .or_else(|| parse(recorded_time_field(start)))
-                }),
+            seen: Seen { time, place: 0 },
             cancelled: false,
             group_signal: None,
             results: HashMap::new(),
@@ -211,7 +233,9 @@ impl Clock {
                     if let Some((sequence, time)) =
                         sequence.zip(parse(event.payload.get("resolved_at")))
                     {
-                        clock.conditions.entry(sequence).or_insert(time);
+                        let time = Some(time);
+                        let seen = Seen { time, place: index };
+                        clock.conditions.entry(sequence).or_insert(seen);
                     }
                 }
                 "SelectionResolved" => {
@@ -247,25 +271,21 @@ impl Clock {
         clock
     }
 
-    pub(super) fn time(&self) -> Option<Timestamp> {
-        self.time
+    pub(super) fn seen(&self) -> Seen {
+        self.seen
     }
 
-    /// Set the time back to `before`. Returns what it was, if it was later.
-    pub(super) fn set_back(&mut self, before: Option<Timestamp>) -> Option<Timestamp> {
-        std::mem::replace(&mut self.time, before).filter(|time| Some(*time) > before)
+    /// Go back to `before`. Returns where the workflow was, if it was further.
+    pub(super) fn set_back(&mut self, before: Seen) -> Option<Seen> {
+        Some(std::mem::replace(&mut self.seen, before)).filter(|seen| *seen != before)
     }
 
-    pub(super) fn advance(&mut self, time: Option<Timestamp>) {
-        self.time = self.time.max(time);
+    pub(super) fn advance(&mut self, to: Option<Seen>) {
+        self.seen.advance(to.unwrap_or_default());
     }
 
     fn see(&mut self, history: &[HistoryEvent], index: Option<usize>) {
-        self.advance(
-            index
-                .and_then(|index| history.get(index))
-                .and_then(recorded_time),
-        );
+        self.advance(index.map(|index| Seen::at(history, index)));
     }
 
     /// The workflow goes on after these steps, or after the one that failed.
@@ -287,7 +307,8 @@ impl WorkflowState {
     /// Take the start of the run from the workflow task. Call it once, before
     /// the workflow runs.
     pub(super) fn adopt_replay_entry(&mut self, start: Option<Timestamp>) {
-        self.replay_clock.time = start.or(self.replay_clock.time);
+        let seen = &mut self.replay_clock.seen;
+        seen.time = start.or(seen.time);
     }
 
     /// A step on its own has ended. A group's members count with their group.
@@ -330,7 +351,9 @@ impl WorkflowState {
     /// This task found the condition true.
     pub(super) fn condition_became_true(&mut self, sequence: u64) {
         if let Some(time) = self.task_started_at {
-            self.replay_clock.conditions.insert(sequence, time);
+            let (time, place) = (Some(time), self.history_events.len());
+            let seen = Seen { time, place };
+            self.replay_clock.conditions.insert(sequence, seen);
         }
     }
 
@@ -383,27 +406,42 @@ impl WorkflowState {
     ) {
         let arrived = received
             .and_then(|place| self.messages.receipt_at(place))
-            .and_then(|index| recorded_time(&self.history_events[index]));
+            .map(|index| Seen::at(&self.history_events, index));
         if path.is_empty() {
             self.observation_pending = false;
             self.replay_clock.advance(arrived);
         } else {
-            self.replay_clock.group_signal = self.replay_clock.group_signal.max(arrived);
+            let signal = &mut self.replay_clock.group_signal;
+            signal
+                .get_or_insert_default()
+                .advance(arrived.unwrap_or_default());
         }
     }
 
     /// A cancellation reaches the workflow with this event.
     pub(super) fn observe_cancellation_delivery(&mut self, event: Option<&HistoryEvent>) {
         self.replay_clock.cancelled = true;
-        self.replay_clock.advance(event.and_then(recorded_time));
+        let to = event.map(|event| Seen {
+            time: recorded_time(event),
+            place: self.place_of(event).unwrap_or_default(),
+        });
+        self.replay_clock.advance(to);
     }
 
-    pub(super) fn time_has_reached(&self, event: &HistoryEvent) -> bool {
-        recorded_time(event).is_none_or(|at| self.replay_clock.time >= Some(at))
+    fn place_of(&self, event: &HistoryEvent) -> Option<usize> {
+        let id = event.raw.get("id")?;
+        let mut events = self.history_events.iter();
+        events.position(|recorded| recorded.raw.get("id") == Some(id))
+    }
+
+    /// Whether the workflow has come as far in history as this event.
+    pub(super) fn has_come_to(&self, event: &HistoryEvent) -> bool {
+        self.place_of(event) <= Some(self.replay_clock.seen.place)
     }
 
     pub(super) fn cancellation_time(&self) -> Result<Timestamp> {
         self.replay_clock
+            .seen
             .time
             .filter(|_| self.replay_clock.cancelled)
             .ok_or_else(|| {
@@ -414,7 +452,10 @@ impl WorkflowState {
     }
 
     pub(super) fn replay_time(&self) -> Result<Timestamp> {
-        self.replay_clock.time.ok_or(Error::ReplayClockUnavailable)
+        self.replay_clock
+            .seen
+            .time
+            .ok_or(Error::ReplayClockUnavailable)
     }
 }
 
@@ -475,7 +516,7 @@ pub(super) fn snapshot_time(history: &[HistoryEvent]) -> Option<Timestamp> {
             clock.see(history, Some(index));
         }
     }
-    clock.time
+    clock.seen.time
 }
 
 pub(super) fn update_time(history: &[HistoryEvent], update_id: &str) -> Option<Timestamp> {

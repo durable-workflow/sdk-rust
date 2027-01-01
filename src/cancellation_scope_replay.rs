@@ -1469,7 +1469,7 @@ impl WorkflowState {
         replay.contexts.contains_key(scope)
             && replay
                 .consumed_delivery_for_scope(scope)
-                .is_none_or(|delivered| self.time_has_reached(&delivered.event))
+                .is_none_or(|delivered| self.has_come_to(&delivered.event))
     }
 
     pub(super) fn consume_scope_delivery(
