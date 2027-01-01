@@ -192,17 +192,20 @@ once. The reason that a client gives to `cancel` isn't encrypted: operators see 
 
 **Details of activities:** a heartbeat is sent without its details, so an activity that is tried
 again gets none from the attempt before: `last_heartbeat_details` returns an error, and the activity
-has to start from the beginning. An activity error with details is reported with its type and message
-only. The worker's log says each of these once.
+has to start from the beginning. The worker's log says so once.
+
+**Errors:** the text of an error can quote a value, so it stays in the worker, which logs it. For a
+failed activity, workflow, query, update or update validation, the Server gets the error's type and a
+fixed sentence, without the message, causes and details. A workflow or client that handles such a
+failure goes by its type.
 
 **Answers:** a client takes the value of a query, an update or a workflow's result only from the
 encrypted envelope. It refuses an answer that holds a readable value, that has no envelope, whose
 envelope was made for another namespace or another kind of value, or that names another workflow,
 query or update.
 
-Workflow IDs, type and command names, queues, namespaces, searchable fields,
-memo and application error text remain visible. Keep sensitive data out of
-these fields and logs. Activity heartbeat details, checkpoints, managed
+Workflow IDs, type and command names, queues, namespaces, searchable fields and
+memo remain visible. Keep sensitive data out of these fields and logs. Activity heartbeat details, checkpoints, managed
 ingress and server-side projections have separate contracts and lie outside
 this scope. To recover an ambiguous signal or update response, retain the
 prepared command before sending and retry with its original request ID and

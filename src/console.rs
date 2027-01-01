@@ -7,8 +7,8 @@
 use serde_json::Value;
 
 use crate::{
-    activity_error::ActivityFailureReport, activity_retry::wait_after, reportable_error_message,
-    ActivityRetryInfo, ActivityTask, Error, Worker,
+    activity_error::ActivityFailureReport, activity_retry::wait_after, ActivityRetryInfo,
+    ActivityTask, Client, Error, Worker,
 };
 
 /// Print `message` if no `tracing` subscriber can show it.
@@ -99,7 +99,6 @@ impl Worker {
 
     pub(crate) fn log_failed_activity(&self, activity: &ActivityLabel, error: &Error) {
         let what_happens_now = activity.what_happens_now(error);
-        let error = reportable_error_message(error, self.client.protection_enabled());
         tracing::warn!(
             target: "durable_workflow::worker",
             worker_id = %self.worker_id,
@@ -117,6 +116,19 @@ impl Worker {
                 activity.activity_type, activity.attempt
             )
         });
+    }
+}
+
+impl Client {
+    /// Log the text of an error that payload protection keeps from the Server.
+    pub(crate) fn log_withheld(&self, what: &str, error: &dyn std::fmt::Display) {
+        if self.protection_enabled() {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                %error,
+                "{what} failed, and the Server isn't told the text because payload protection is on"
+            );
+        }
     }
 }
 

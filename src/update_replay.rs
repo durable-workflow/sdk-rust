@@ -149,15 +149,10 @@ pub(super) fn argument_decode_failure(update_id: &str) -> Value {
 }
 
 pub(super) fn task_failure(sequence: Option<u64>) -> Value {
-    let mut failure = json!({
-        "type": crate::PAYLOAD_TYPE_MISMATCH_FAILURE_TYPE,
-        "reason": crate::PAYLOAD_TYPE_MISMATCH,
-        "message": "The worker could not decode the recorded update payload.",
-    });
-    if let Some(sequence) = sequence.and_then(|sequence| i64::try_from(sequence).ok()) {
-        failure["sequence"] = json!(sequence);
-    }
-    failure
+    crate::recorded_payload_task_failure(
+        sequence.filter(|sequence| i64::try_from(*sequence).is_ok()),
+        "The worker could not decode the recorded update payload",
+    )
 }
 
 /// What the handler of an update sees. `history` ends with the update's own

@@ -84,11 +84,8 @@ impl ActivityError {
 
     /// The failure an activity worker reports for `error`.
     ///
-    /// An application's own [`ActivityError`], a recorded activity failure and
-    /// an unregistered activity keep their text. Every other message goes
-    /// through `reportable_error_message`, so with payload `protection` a
-    /// decoder, serde or encoder diagnostic that could quote a decrypted or
-    /// not-yet-encrypted value is replaced with fixed SDK text.
+    /// With payload `protection`, only its type and a fixed text are sent. See
+    /// `outcome_message`.
     fn unclassified(error: &Error, fallback_type: &str, protection: bool) -> Self {
         match error {
             Error::ActivityNotRegistered(_) => {
@@ -104,13 +101,10 @@ impl ActivityError {
             | Error::ArgumentEncoding { .. }
             | Error::ResultDecoding { .. } => Self::new(
                 "ActivityCodecError",
-                crate::reportable_error_message(error, protection),
+                crate::outcome_message(error, protection),
             )
             .non_retryable(true),
-            _ => Self::new(
-                fallback_type,
-                crate::reportable_error_message(error, protection),
-            ),
+            _ => Self::new(fallback_type, crate::outcome_message(error, protection)),
         }
         .validated()
     }
@@ -184,7 +178,11 @@ impl<'error> ActivityFailureReport<'error> {
             return Self {
                 metadata: ActivityError::unclassified(error, fallback_type, protection),
                 details: None,
-                causes: crate::failure_causes::portable_chain(error.source()),
+                causes: if protection {
+                    Vec::new()
+                } else {
+                    crate::failure_causes::portable_chain(error.source())
+                },
             };
         };
         let validated = report.metadata.validated();
@@ -193,6 +191,10 @@ impl<'error> ActivityFailureReport<'error> {
             report.details = None;
         }
         report.metadata = validated;
+        if protection {
+            report.metadata.message = crate::PROTECTED_TEXT.into();
+            report.causes = Vec::new();
+        }
         report.metadata.message = crate::failure_causes::reported_message(
             report.metadata.message,
             &report.metadata.exception_type,
@@ -323,7 +325,12 @@ mod tests {
                     let failure =
                         ActivityFailureReport::from_error(&error, fallback, protection).metadata;
                     assert_eq!(failure.exception_type, "PaymentDeclined");
-                    assert_eq!(failure.message, "card declined");
+                    let told = if protection {
+                        crate::PROTECTED_TEXT
+                    } else {
+                        "card declined"
+                    };
+                    assert_eq!(failure.message, told);
                     assert_eq!(failure.non_retryable, non_retryable);
                 }
             }
@@ -331,7 +338,7 @@ mod tests {
     }
 
     #[test]
-    fn protection_withholds_decoder_text_but_not_application_failures() {
+    fn protection_withholds_the_text_of_every_failure_but_not_the_type() {
         const VALUE: &str = "secret-4242";
         let serde: Error = serde_json::from_value::<u64>(serde_json::json!(VALUE))
             .unwrap_err()
@@ -354,7 +361,17 @@ mod tests {
                 assert_eq!(failure.non_retryable, non_retryable);
             }
         }
-        // Application-owned text is never rewritten.
+        let declined: Error = ActivityError::new("Declined", VALUE)
+            .with_source(crate::FailureCause::new("Bank", VALUE))
+            .into();
+        for (protection, told) in [(false, true), (true, false)] {
+            let report =
+                ActivityFailureReport::from_error(&declined, "RustActivityFailure", protection);
+            assert_eq!(report.metadata.exception_type, "Declined");
+            assert_eq!(report.metadata.message.contains(VALUE), told);
+            assert_eq!(report.causes.is_empty(), !told);
+        }
+        // The name of an activity is no value.
         let unregistered = Error::ActivityNotRegistered("orders.charge".into());
         assert_eq!(
             ActivityFailureReport::from_error(&unregistered, "RustActivityFailure", true)

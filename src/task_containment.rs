@@ -144,8 +144,6 @@ pub(super) fn registration_lost(error: &Error) -> bool {
     })
 }
 
-/// `error` for a log line and a task failure. A refused request's body also
-/// carries the Server's whole capability list, which hides the reason.
 /// The Server holds a run whose history doesn't fit the workflow's code, and
 /// sends any other failed task again.
 fn what_happens_now(error: &Error, workflow_id: &str) -> String {
@@ -160,7 +158,10 @@ fn what_happens_now(error: &Error, workflow_id: &str) -> String {
     }
 }
 
-fn brief(worker: &Worker, error: &Error) -> String {
+/// `error` for a log line, and for a task failure if it goes out without
+/// `protection`. A refused request's body also carries the Server's whole
+/// capability list, which hides the reason.
+fn brief(error: &Error, protection: bool) -> String {
     if let Error::Http { status, body } = error {
         if let Ok(Value::Object(mut body)) = serde_json::from_str::<Value>(body) {
             body.retain(|field, _| {
@@ -182,20 +183,19 @@ fn brief(worker: &Worker, error: &Error) -> String {
             );
         }
     }
-    reportable_error_message(error, worker.client.protection_enabled())
+    reportable_error_message(error, protection)
 }
 
-/// Without a reason, the Server searches the text for signs of a replay
-/// failure and may block the run. A panic or a refused request can quote any
-/// text, so it names its reason, and the Server retries the task.
-fn task_failure(error: &Error, message: String) -> Value {
-    let mut failure = json!({"message": message, "type": "RustWorkflowTaskFailure"});
-    match error {
-        Error::TaskPanicked(_) => failure["reason"] = json!("workflow_task_panicked"),
-        Error::Http { .. } => failure["reason"] = json!("workflow_task_refused"),
-        _ => {}
-    }
-    failure
+/// The reason decides whether the Server takes the run for one that no worker
+/// can replay. Without a reason, it would search the text for signs of that.
+pub(super) fn task_failure(error: &Error, message: String) -> Value {
+    let reason = match error {
+        Error::NonDeterministicReplay(failure) => failure.reason.as_str(),
+        Error::TaskPanicked(_) => "workflow_task_panicked",
+        Error::Http { .. } => "workflow_task_refused",
+        _ => "workflow_task_failure",
+    };
+    json!({"message": message, "type": "RustWorkflowTaskFailure", "reason": reason})
 }
 
 fn panic_message(panic: &(dyn Any + Send)) -> String {
@@ -219,11 +219,7 @@ impl Worker {
         }
         match AssertUnwindSafe(task).catch_unwind().await {
             Ok(result) => result,
-            Err(panic) => Err(Error::TaskPanicked(if self.client.protection_enabled() {
-                crate::PROTECTED_DIAGNOSTIC.to_owned()
-            } else {
-                panic_message(panic.as_ref())
-            })),
+            Err(panic) => Err(Error::TaskPanicked(panic_message(panic.as_ref()))),
         }
     }
 
@@ -258,7 +254,7 @@ impl Worker {
             workflow_id = delivered.workflow_id.as_deref(),
             run_id = delivered.run_id.as_deref(),
             task_id = %delivered.task_id,
-            error = %brief(self, &error),
+            error = %brief(&error, false),
             "an activity task could not be accepted; the worker keeps running"
         );
         Err(Error::ActivityExecutionAbandoned(
@@ -278,10 +274,14 @@ impl Worker {
             worker_id = %self.worker_id,
             task_queue = %self.task_queue,
             query_task_id,
-            error = %brief(self, panic),
+            error = %brief(panic, false),
             "the code of a query panicked; the query is refused and the worker keeps running"
         );
-        crate::QueryTaskExecutionFailure::new("query_rejected", panic.to_string(), "QueryFailed")
+        crate::QueryTaskExecutionFailure::new(
+            "query_rejected",
+            brief(panic, self.client.protection_enabled()),
+            "QueryFailed",
+        )
     }
 
     /// Leave the claim to expire: the Server then gives the task to a worker
@@ -295,7 +295,7 @@ impl Worker {
             worker_id = %self.worker_id,
             task_queue = %self.task_queue,
             task_id,
-            error = %brief(self, &error),
+            error = %brief(&error, false),
             "a task could not be settled; its claim will expire and the worker keeps running"
         );
         Ok(ManagedPollOutcome::Handled)
@@ -309,7 +309,7 @@ impl Worker {
                 target: "durable_workflow::worker",
                 worker_id = %self.worker_id,
                 task_queue = %self.task_queue,
-                error = %brief(self, error),
+                error = %brief(error, false),
                 failures,
                 "a request of the worker failed; the worker keeps running and tries again"
             );
@@ -333,7 +333,7 @@ impl Worker {
             run_id = claim.run_id.as_deref(),
             task_id = %claim.task_id,
             workflow_task_attempt = claim.attempt,
-            error = %brief(self, error),
+            error = %brief(error, false),
             what_happens_now = %what_happens_now(error, claim.workflow_id.as_deref().unwrap_or("<workflow-id>")),
             "a workflow task failed; the worker keeps running"
         );
@@ -344,7 +344,7 @@ impl Worker {
                 claim.workflow_type,
                 workflow_id.unwrap_or("unknown ID"),
                 what_happens_now(error, workflow_id.unwrap_or("<workflow-id>")),
-                brief(self, error)
+                brief(error, false)
             )
         });
     }
@@ -369,7 +369,7 @@ impl Worker {
                     run_id = claim.run_id.as_deref(),
                     task_id = %claim.task_id,
                     workflow_task_attempt = claim.attempt,
-                    error = %brief(self, &error),
+                    error = %brief(&error, false),
                     "a workflow task was not finished; the Server hands it out again when its lease ends"
                 );
                 return Err(error);
@@ -384,7 +384,7 @@ impl Worker {
                 &claim.task_id,
                 &claim.lease_owner,
                 claim.attempt,
-                task_failure(&error, brief(self, &error)),
+                task_failure(&error, brief(&error, self.client.protection_enabled())),
             )
             .await
         {
@@ -422,7 +422,7 @@ impl Worker {
             run_id = claim.run_id.as_deref(),
             task_id = %claim.task_id,
             activity_attempt_id = %claim.attempt_id,
-            error = %brief(self, &error),
+            error = %brief(&error, false),
             "an activity task failed; the worker keeps running"
         );
         match self
@@ -431,7 +431,7 @@ impl Worker {
                 &claim.task_id,
                 &claim.attempt_id,
                 &claim.lease_owner,
-                brief(self, &error),
+                brief(&error, self.client.protection_enabled()),
                 false,
             )
             .await

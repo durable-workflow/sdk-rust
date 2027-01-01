@@ -708,7 +708,7 @@ fn typed_protected_signal_binding_reports_a_fixed_fenced_fault() {
         json!({
             "type":"RustWorkflowPayloadTypeMismatch",
             "reason":"payload_type_mismatch",
-            "message":"The worker could not decode the recorded signal payload.",
+            "message":"The worker could not decode the recorded signal payload at history sequence 4.",
             "sequence":4,
         })
     );
@@ -853,7 +853,7 @@ fn protected_update_decode_errors_differ_before_and_after_the_answer() {
         update_replay::argument_decode_failure(UPDATE_ID)
     );
     worker.client.seal_workflow_commands(&mut commands).unwrap();
-    assert_eq!(commands[0]["message"], "Protected update failed.");
+    assert_eq!(commands[0]["message"], PROTECTED_TEXT);
     assert_eq!(
         commands[0]["exception_type"],
         "update_argument_decode_failed"

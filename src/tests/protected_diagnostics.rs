@@ -119,15 +119,14 @@ async fn protected_binding_mismatch_fault_withholds_the_decoder_diagnostic() {
     let body = server.request_body(&format!("/api/worker/workflow-tasks/{TASK}/fail"));
     assert_secret_withheld(&body);
     let failure = &body["failure"];
-    assert_eq!(failure["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);
     assert_eq!(failure["reason"], "payload_type_mismatch");
     assert_eq!(failure["type"], "RustWorkflowPayloadTypeMismatch");
     assert_eq!(failure["sequence"], 5);
     // Non-sensitive structure stays for operators.
-    let stack = failure["stack_trace"].as_str().unwrap();
-    assert!(stack.contains(&format!("{ACTIVITY:?}")), "{stack}");
-    assert!(stack.contains("at history sequence 5"), "{stack}");
-    assert!(stack.contains("Decision"), "{stack}");
+    let message = failure["message"].as_str().unwrap();
+    assert!(message.contains(&format!("{ACTIVITY:?}")), "{message}");
+    assert!(message.contains("at history sequence 5"), "{message}");
+    assert!(message.contains("Decision"), "{message}");
 }
 
 #[tokio::test]
@@ -260,4 +259,46 @@ async fn protected_activity_propagated_serde_error_withholds_the_decrypted_value
         format!("json error: {PROTECTED_DIAGNOSTIC}")
     );
     assert_eq!(body["failure"]["type"], "RustActivityFailure");
+}
+
+#[tokio::test]
+async fn protected_application_errors_keep_their_text_in_the_worker() {
+    let body = activity_failure(serde_activity_poll, |worker| {
+        worker.register_activity("probe.serde", |_ctx, _| async move {
+            Err(ActivityError::new("Declined", format!("declined: {SECRET}")).into())
+        });
+    })
+    .await;
+    assert_eq!(
+        body["failure"],
+        json!({"message": PROTECTED_TEXT, "type": "Declined", "non_retryable": false})
+    );
+
+    let server = MockWorkerServer::workflow_completion("200 OK", r#"{"recorded":true}"#);
+    let mut worker = Worker::new(protected_client(&server), "queue")
+        .changed_arguments(crate::ChangedArguments::Block);
+    worker.register_workflow("fails", |ctx, _| async move {
+        ctx.activity(ACTIVITY, ()).await?;
+        Err(Error::WorkerLoop(format!("declined: {SECRET}")))
+    });
+    worker.register_workflow("changed", |ctx, _| async move {
+        // The key of a map can be a value, and a difference names the key.
+        ctx.activity(ACTIVITY, json!([{SECRET: 1}])).await
+    });
+    settle(&worker, task("fails", no_arguments())).await;
+    let body = server.request_body(&format!("/api/worker/workflow-tasks/{TASK}/complete"));
+    assert_eq!(body["commands"][0]["message"], PROTECTED_TEXT);
+    assert!(!body.to_string().contains("secret-4242"), "{body}");
+
+    let mut changed = task("changed", no_arguments());
+    changed.history_events[0].payload["activity"] = json!({"arguments": protected(
+        &AvroValue::Array(vec![AvroValue::from_serialize(&json!({"other": 1})).unwrap()]),
+        Boundary::ActivityInput,
+    )});
+    settle(&worker, changed).await;
+    let body = server.request_body(&format!("/api/worker/workflow-tasks/{TASK}/fail"));
+    assert_eq!(body["failure"]["reason"], "activity_identity_mismatch");
+    let message = body["failure"]["message"].as_str().unwrap();
+    assert!(message.contains("arguments of activity"), "{message}");
+    assert!(!body.to_string().contains("secret-4242"), "{body}");
 }

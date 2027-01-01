@@ -10,23 +10,72 @@ use durable_workflow::{
 use std::{
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
-use tokio::time::{sleep, timeout};
+use tokio::{
+    io::{AsyncReadExt as _, AsyncWriteExt as _},
+    net::{TcpListener, TcpStream},
+    time::{sleep, timeout},
+};
 
 const NAME: &str = "Ada Lovelace";
 
-fn client() -> Client {
+fn at(address: &str, protected: bool) -> Client {
+    let client =
+        Client::builder(address).token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()));
+    if !protected {
+        return client.build().unwrap();
+    }
     let protection = PayloadProtection::new([("v1".into(), [7; 32])], Some("v1".into()))
         .unwrap()
         .allow_plaintext_reads();
-    Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
-        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
+    client
         .payload_protection(Arc::new(protection))
         .build()
         .unwrap()
+}
+
+fn server() -> String {
+    std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap()
+}
+
+fn client() -> Client {
+    at(&server(), true)
+}
+
+fn plain() -> Client {
+    at(&server(), false)
+}
+
+/// Passes everything on to the Server and keeps what was sent.
+async fn recorder() -> (String, Arc<Mutex<Vec<u8>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = format!("http://{}", listener.local_addr().unwrap());
+    let sent = Arc::new(Mutex::new(Vec::new()));
+    let record = sent.clone();
+    tokio::spawn(async move {
+        while let Ok((worker, _)) = listener.accept().await {
+            let record = record.clone();
+            tokio::spawn(async move {
+                let host = server().replace("http://", "");
+                let host = host.trim_end_matches('/');
+                let (mut answers, mut requests) =
+                    TcpStream::connect(host).await.unwrap().into_split();
+                let (mut from, mut to) = worker.into_split();
+                tokio::spawn(async move { tokio::io::copy(&mut answers, &mut to).await });
+                let mut part = vec![0; 65536];
+                while let Ok(length @ 1..) = from.read(&mut part).await {
+                    record.lock().unwrap().extend(&part[..length]);
+                    if requests.write_all(&part[..length]).await.is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    (address, sent)
 }
 
 /// Handles every error, so it would go on if it saw one.
@@ -229,10 +278,7 @@ async fn values_come_back_only_encrypted_and_uncovered_steps_end_the_run() {
 #[ignore = "requires an isolated Server"]
 async fn a_run_goes_on_when_protection_is_turned_on() {
     let queue = format!("before-{}", durable_workflow::Uuid::new_v4());
-    let plain = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
-        .token(Some(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").unwrap()))
-        .build()
-        .unwrap();
+    let plain = plain();
     let id = format!("run-{queue}");
     plain
         .start_workflow("before", &queue, &id, json!([1]))
@@ -327,9 +373,9 @@ async fn details_stay_in_the_worker() {
         tokio::spawn(async move { worker.run_until(sleep(Duration::from_secs(40))).await });
     sleep(Duration::from_secs(1)).await;
     for (kind, wanted_attempts, wanted) in [
-        ("details", 1, "no"),
+        ("details", 1, "stays in the worker"),
         ("panics", 3, ""),
-        ("workflow", 0, "no"),
+        ("workflow", 0, "stays in the worker"),
     ] {
         let id = format!("{kind}-{queue}");
         let before = attempts.load(Ordering::SeqCst);
@@ -362,6 +408,103 @@ async fn details_stay_in_the_worker() {
         let run = client.describe_workflow(&id).await.unwrap().run_id.unwrap();
         let export = client.export_workflow_history(&id, &run).await.unwrap();
         assert!(!holds(&export, NAME), "{id}");
+    }
+}
+
+/// Fails in the given way with an error that quotes `name`.
+fn fails(way: &str, name: &str) -> durable_workflow::Result<Value> {
+    match way {
+        "panic" => panic!("{name} panicked"),
+        "value" => Ok(json!(serde_json::from_value::<u32>(json!(name))?)),
+        _ => Err(ActivityError::new("Declined", format!("{name} declined"))
+            .non_retryable(true)
+            .into()),
+    }
+}
+
+/// On every route, with an error, a panic and a value of the wrong type. What
+/// the worker sends holds the text only without protection.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn the_text_of_errors_stays_in_the_worker() {
+    for protected in [true, false] {
+        let client = at(&server(), protected);
+        let (address, sent) = recorder().await;
+        let queue = format!("errors-{protected}-{}", durable_workflow::Uuid::new_v4());
+        let mut worker =
+            Worker::new(at(&address, protected), &queue).poll_timeout(Duration::from_millis(500));
+        let fail = |input: &Value| fails(input[1].as_str().unwrap(), input[2].as_str().unwrap());
+        worker.register_activity("fails", move |_, input| async move { fail(&input) });
+        worker.register_activity("names", |_, input| async move { Ok(input[2].clone()) });
+        worker.register_workflow("fails", move |ctx, input| async move {
+            match input[0].as_str().unwrap() {
+                "activity" => ctx.activity("fails", input).await,
+                "workflow" => fail(&input),
+                "result" => Ok(json!(ctx.activity_typed::<_, u32>("names", input).await?)),
+                _ => {
+                    ctx.sleep(Duration::from_secs(600)).await?;
+                    Ok(input)
+                }
+            }
+        });
+        worker.register_query(
+            "fails",
+            "query",
+            move |_, input| async move { fail(&input) },
+        );
+        worker.register_update(
+            "fails",
+            "update",
+            move |_, input| async move { fail(&input) },
+        );
+        worker.register_update("fails", "check", |_, _| async move { Ok(json!(null)) });
+        worker.register_update_validator("fails", "check", move |_, input| {
+            fail(&input)
+                .map(drop)
+                .map_err(|error| durable_workflow::UpdateRejection::new(error.to_string()))
+        });
+        let running =
+            tokio::spawn(async move { worker.run_until(sleep(Duration::from_secs(45))).await });
+
+        let mut cases = vec![("result", "value")];
+        for route in ["activity", "workflow", "query", "update", "check"] {
+            cases.extend([(route, "error"), (route, "panic"), (route, "value")]);
+        }
+        for (route, way) in &cases {
+            let id = format!("{route}-{way}-{queue}");
+            let input = json!([route, way, format!("{NAME} {route} {way}")]);
+            client
+                .start_workflow("fails", &queue, &id, input.clone())
+                .await
+                .unwrap();
+            let asked = async {
+                match *route {
+                    "query" => client.query_workflow(&id, "query", input).await.map(drop),
+                    "update" | "check" => client
+                        .update_workflow(&id, *route, input, None)
+                        .await
+                        .map(drop),
+                    _ => Ok(()),
+                }
+            };
+            // After a panic in an update, its task is tried again and again.
+            if let Ok(answer) = timeout(Duration::from_secs(3), asked).await {
+                let failed = !matches!(*route, "query" | "update" | "check");
+                assert_eq!(answer.is_ok(), failed, "{route}, {way}: {answer:?}");
+            }
+        }
+        running.await.unwrap().unwrap();
+        let sent = String::from_utf8_lossy(&sent.lock().unwrap()).into_owned();
+        for (route, way) in cases {
+            // The panic of a validator is never quoted.
+            let quoted = !protected && (route, way) != ("check", "panic");
+            let name = format!("{NAME} {route} {way}");
+            assert_eq!(
+                sent.contains(&name),
+                quoted,
+                "{name}, protected {protected}"
+            );
+        }
     }
 }
 
