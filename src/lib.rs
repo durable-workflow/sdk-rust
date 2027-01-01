@@ -24754,7 +24754,7 @@ mod tests {
     }
 
     #[test]
-    fn parallel_failure_keeps_typed_cause_path_and_late_completions() {
+    fn parallel_failure_keeps_typed_cause_path_and_earlier_completions() {
         let paths = nested_parallel_paths();
         let history = vec![
             parallel_history_event(
@@ -24806,7 +24806,7 @@ mod tests {
                 .iter()
                 .map(|completion| completion.member_path.clone())
                 .collect::<Vec<_>>(),
-            [vec![0], vec![1, 1]]
+            [vec![0]]
         );
     }
 
@@ -38179,8 +38179,31 @@ mod tests {
         fields: std::sync::Mutex<Vec<String>>,
     }
 
+    /// While a process has only one subscriber, `tracing` decides for all
+    /// threads by the one that logs a line first. Without a subscriber there,
+    /// the line is off everywhere. A second subscriber makes it ask both.
+    fn capture_beside_other_threads() {
+        static SECOND: std::sync::OnceLock<tracing::Dispatch> = std::sync::OnceLock::new();
+        SECOND.get_or_init(|| tracing::Dispatch::new(WorkerLogCapture::of(tracing::Level::ERROR)));
+    }
+
+    #[test]
+    fn a_log_line_that_another_thread_logs_first_is_captured() {
+        let log = Arc::new(WorkerLogCapture::new(tracing::Level::ERROR));
+        let _log = tracing::subscriber::set_default(log.clone());
+        let line = || tracing::error!(target: "durable_workflow::worker", number = 7);
+        thread::spawn(line).join().unwrap();
+        line();
+        assert_eq!(log.fields(), "number=7");
+    }
+
     impl WorkerLogCapture {
         fn new(level: tracing::Level) -> Self {
+            capture_beside_other_threads();
+            Self::of(level)
+        }
+
+        fn of(level: tracing::Level) -> Self {
             Self {
                 level,
                 fields: std::sync::Mutex::new(Vec::new()),
