@@ -38,6 +38,7 @@ mod nexus;
 pub mod pagination;
 mod parallel_policy;
 pub use parallel_policy::ParallelFailurePolicy;
+pub use query_signals::QuerySignal;
 
 mod client_payload;
 use client_payload::Boundary;
@@ -59,6 +60,7 @@ pub mod payload_protection {
 
 mod constructors;
 mod query_authority;
+mod query_signals;
 mod raw_request;
 mod recorded_value;
 mod refused_token;
@@ -5386,10 +5388,6 @@ impl Client {
                     offset,
                     payload,
                     payload_envelope: envelope,
-                    payload_reference: raw
-                        .get("payload_reference")
-                        .and_then(Value::as_str)
-                        .map(str::to_string),
                     payload_codec: raw
                         .get("payload_codec")
                         .and_then(Value::as_str)
@@ -8987,7 +8985,6 @@ impl WorkflowStreamDescription {
 #[derive(Clone, Debug, Default)]
 pub struct WorkflowStreamAppendItem {
     pub payload_envelope: Option<Value>,
-    pub payload_reference: Option<String>,
     pub item_type: Option<String>,
     pub content_type: Option<String>,
     pub idempotency_key: Option<String>,
@@ -8996,7 +8993,7 @@ pub struct WorkflowStreamAppendItem {
 }
 
 impl WorkflowStreamAppendItem {
-    /// Encode an inline payload with the SDK's fixed Avro Value envelope.
+    /// Encode a payload with the SDK's fixed Avro Value envelope.
     ///
     /// This always returns an item. If its payload can't be encoded, the append
     /// fails: [`Client::append_workflow_stream`] returns the error, and
@@ -9013,14 +9010,6 @@ impl WorkflowStreamAppendItem {
             encode_error,
             ..Self::default()
         })
-    }
-
-    /// Preserve an external payload URI as an opaque service-contract reference.
-    pub fn from_reference(reference: impl Into<String>) -> Self {
-        Self {
-            payload_reference: Some(reference.into()),
-            ..Self::default()
-        }
     }
 
     pub fn item_type(mut self, item_type: impl Into<String>) -> Self {
@@ -9043,9 +9032,6 @@ impl WorkflowStreamAppendItem {
         if let Some(payload) = &self.payload_envelope {
             item.insert("payload".to_string(), payload.clone());
             item.insert("payload_codec".to_string(), json!(DEFAULT_CODEC));
-        }
-        if let Some(reference) = &self.payload_reference {
-            item.insert("payload_reference".to_string(), json!(reference));
         }
         if let Some(item_type) = &self.item_type {
             item.insert("item_type".to_string(), json!(item_type));
@@ -9070,7 +9056,6 @@ pub struct WorkflowStreamItem {
     pub offset: u64,
     pub payload: Option<Value>,
     pub payload_envelope: Option<Value>,
-    pub payload_reference: Option<String>,
     pub payload_codec: Option<String>,
     pub idempotency_key: Option<String>,
     pub item_type: Option<String>,
@@ -9630,25 +9615,6 @@ pub struct HistoryEvent {
     pub raw: HashMap<String, Value>,
 }
 
-/// One decoded signal in the committed workflow-history snapshot.
-#[derive(Clone, Debug, PartialEq)]
-pub struct QuerySignal {
-    pub id: Option<String>,
-    pub name: String,
-    pub arguments: Vec<Value>,
-    avro_arguments: Vec<AvroValue>,
-    pub workflow_sequence: Option<u64>,
-    /// The place of a signal in the history that this worker can't read.
-    unreadable: Option<u64>,
-}
-
-impl QuerySignal {
-    /// Lossless fixed Avro Value arguments for this committed signal.
-    pub fn arguments_avro_value(&self) -> &[AvroValue] {
-        &self.avro_arguments
-    }
-}
-
 /// Immutable state supplied to a registered query handler.
 ///
 /// This context intentionally exposes no activity, signal-wait, or command
@@ -9688,44 +9654,29 @@ impl QueryContext {
         self.history_events.as_slice()
     }
 
-    /// All decoded signals in committed workflow order.
-    ///
-    /// If this worker can't read one of them, the handler's answer is an error.
+    /// All signals in committed workflow order.
     pub fn signal_events(&self) -> &[QuerySignal] {
-        self.note_signal_reads(self.signal_events.iter());
         self.signal_events.as_slice()
     }
 
-    /// Decoded argument lists for each committed signal with `signal_name`.
+    /// The arguments of each committed signal with `signal_name`.
+    ///
+    /// If this worker can't read them, the handler's answer is an error.
     pub fn signals(&self, signal_name: &str) -> Vec<Vec<Value>> {
         self.signals_named(signal_name)
-            .map(|signal| signal.arguments.clone())
+            .map(|signal| signal.arguments().unwrap_or_default())
             .collect()
-    }
-
-    fn signals_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a QuerySignal> {
-        let named = move || self.signal_events.iter().filter(move |it| it.name == name);
-        self.note_signal_reads(named());
-        named()
-    }
-
-    fn note_signal_reads<'a>(&self, mut signals: impl Iterator<Item = &'a QuerySignal>) {
-        let Some(sequence) = signals.find_map(|signal| signal.unreadable) else {
-            return;
-        };
-        if let Ok(mut failure) = self.read_failure.lock() {
-            failure.get_or_insert(Error::SignalReplayFault {
-                sequence: Some(sequence),
-                value_kind_mismatch: false,
-            });
-        }
     }
 
     /// Lossless fixed Avro Value arguments for committed signals with `signal_name`.
     pub fn signals_avro_value(&self, signal_name: &str) -> Vec<Vec<AvroValue>> {
         self.signals_named(signal_name)
-            .map(|signal| signal.avro_arguments.clone())
+            .map(|signal| signal.arguments_avro_value().unwrap_or_default())
             .collect()
+    }
+
+    fn signals_named<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a QuerySignal> {
+        self.signal_events.iter().filter(move |it| it.name == name)
     }
 }
 
@@ -13183,15 +13134,19 @@ impl Worker {
             )
         })?;
         unfit_signals::leave_out_withdrawn(&mut task.history_events);
-        let signal_events = history_signal_events(&task.history_events, &task.payload_codec)
+        let history_events = Arc::new(std::mem::take(&mut task.history_events));
+        let read_failure = update_scope::ReadFailure::default();
+        let signal_events =
+            query_signals::read(&history_events, &task.payload_codec, &read_failure, |_| {
+                true
+            })
             .map_err(|error| {
                 QueryTaskExecutionFailure::new(
                     "query_workflow_state_unavailable",
-                    format!("cannot decode committed workflow signals: {error}"),
+                    format!("cannot read committed workflow signals: {error}"),
                     "QueryWorkflowStateUnavailable",
                 )
             })?;
-        let history_events = Arc::new(std::mem::take(&mut task.history_events));
         let mut context = QueryContext {
             workflow_id: task.workflow_id,
             run_id: task.run_id,
@@ -13203,9 +13158,8 @@ impl Worker {
             history_events: Arc::clone(&history_events),
             signal_events: Arc::new(signal_events),
             update_scopes: None,
-            read_failure: Arc::default(),
+            read_failure: Arc::clone(&read_failure),
         };
-        let read_failure = Arc::clone(&context.read_failure);
 
         let mut reconstructed: Option<(WorkflowContext, usize)> = None;
         let future = match query {
@@ -24050,108 +24004,6 @@ fn decode_signal_event_arguments(
     Ok(argument_list(decoded))
 }
 
-fn history_signal_events(
-    history_events: &[HistoryEvent],
-    payload_codec: &str,
-) -> Result<Vec<QuerySignal>> {
-    let mut signals: Vec<QuerySignal> = Vec::new();
-    let mut signal_indices = HashMap::new();
-    let mut command_indices = HashMap::new();
-
-    for event in history_events {
-        if event.event_type != "SignalApplied" && event.event_type != "SignalReceived" {
-            continue;
-        }
-
-        let name = event
-            .payload
-            .get("signal_name")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        if name.is_empty() {
-            continue;
-        }
-        let signal_id = event.payload.get("signal_id").and_then(Value::as_str);
-        let command_id = event
-            .payload
-            .get("workflow_command_id")
-            .or_else(|| event.raw.get("workflow_command_id"))
-            .and_then(Value::as_str);
-        let codec = event
-            .payload
-            .get("payload_codec")
-            .and_then(Value::as_str)
-            .unwrap_or(payload_codec);
-        let raw_arguments = signal_history_payload(&event.payload).filter(|value| !value.is_null());
-        let decoded = decode_query_signal_arguments(raw_arguments, codec);
-        let unreadable = decoded
-            .is_err()
-            .then(|| recorded_history_sequence(event).unwrap_or(0));
-        let (arguments, avro_arguments) = decoded.unwrap_or_default();
-        let workflow_sequence = event
-            .payload
-            .get("workflow_sequence")
-            .and_then(value_as_u64);
-        let id = signal_id;
-        let duplicate = id
-            .and_then(|id| signal_indices.get(id))
-            .or_else(|| command_id.and_then(|id| command_indices.get(id)))
-            .copied();
-        let index = duplicate.unwrap_or(signals.len());
-        if let Some(index) = duplicate {
-            let original = &mut signals[index];
-            // Only its `SignalReceived` has the arguments.
-            let same_arguments = event.event_type == "SignalApplied" && raw_arguments.is_none()
-                || original.avro_arguments == avro_arguments;
-            if original.name != name
-                || !same_arguments
-                || matches!((original.id.as_deref(), id), (Some(first), Some(next)) if first != next)
-            {
-                return Err(Error::Codec("conflicting committed signal identity".into()));
-            }
-            if original.id.is_none() {
-                original.id = id.map(str::to_string);
-            }
-            original.workflow_sequence = original.workflow_sequence.or(workflow_sequence);
-        } else {
-            signals.push(QuerySignal {
-                id: id.map(str::to_string),
-                name: name.to_string(),
-                arguments,
-                avro_arguments,
-                workflow_sequence,
-                unreadable,
-            });
-        }
-        if let Some(id) = id {
-            signal_indices.insert(id.to_string(), index);
-        }
-        if let Some(id) = command_id {
-            command_indices.insert(id.to_string(), index);
-        }
-    }
-
-    Ok(signals)
-}
-
-fn decode_query_signal_arguments(
-    raw: Option<&Value>,
-    codec: &str,
-) -> Result<(Vec<Value>, Vec<AvroValue>)> {
-    validate_payload_codec(codec)?;
-    let decoded = match raw.filter(|value| !value.is_null()) {
-        Some(value) => decode_wire_avro_value(value, codec)?,
-        None => AvroValue::Array(Vec::new()),
-    };
-    let avro_arguments = argument_list(decoded);
-    let arguments = avro_arguments
-        .iter()
-        .cloned()
-        .map(AvroValue::into_json)
-        .collect::<Result<Vec<_>>>()?;
-    Ok((arguments, avro_arguments))
-}
-
 fn value_as_u64(value: &Value) -> Option<u64> {
     value
         .as_u64()
@@ -26768,8 +26620,9 @@ mod tests {
             state: Arc::new(Mutex::new(state)),
             cancellation_scope_id: "root".into(),
         };
-        let item =
-            WorkflowStreamAppendItem::from_reference("s3://bucket/item.avro").item_type("receipt");
+        let item = WorkflowStreamAppendItem::new("s3://bucket/item.avro")
+            .expect("item")
+            .item_type("receipt");
 
         context
             .append_workflow_stream("output", &[item], Some(10))
@@ -26809,9 +26662,7 @@ mod tests {
         replay_context
             .append_workflow_stream(
                 "output",
-                &[WorkflowStreamAppendItem::from_reference(
-                    "s3://bucket/item.avro",
-                )],
+                &[WorkflowStreamAppendItem::new("s3://bucket/item.avro").expect("item")],
                 Some(10),
             )
             .expect("replayed append");
@@ -26827,9 +26678,7 @@ mod tests {
         let error = context
             .append_workflow_stream(
                 "output",
-                &[WorkflowStreamAppendItem::from_reference(
-                    "s3://bucket/item.avro",
-                )],
+                &[WorkflowStreamAppendItem::new("s3://bucket/item.avro").expect("item")],
                 None,
             )
             .expect_err("stream append without durable command identity must fail closed");
@@ -27583,26 +27432,63 @@ mod tests {
             }),
         );
         let history = vec![received.clone(), applied.clone(), distinct];
-        let signals = history_signal_events(&history, DEFAULT_CODEC).expect("signal snapshot");
+        let signals = read_signals(history).expect("signal snapshot");
         assert_eq!(signals.len(), 2);
         assert_eq!(signals[0].id.as_deref(), Some("signal-first"));
         assert_eq!(signals[1].id.as_deref(), Some("signal-second"));
         assert_eq!(signals[0].workflow_sequence, Some(1));
-        assert_eq!(signals[0].arguments, signals[1].arguments);
+        assert_eq!(
+            signals[0].arguments().expect("arguments"),
+            signals[1].arguments().expect("arguments")
+        );
         let mut command_only = received.clone();
         command_only
             .payload
             .as_object_mut()
             .expect("payload")
             .remove("signal_id");
-        let signals = history_signal_events(&[command_only, applied.clone()], DEFAULT_CODEC)
-            .expect("command identity");
+        let signals = read_signals(vec![command_only, applied.clone()]).expect("command identity");
         assert_eq!(signals.len(), 1);
         assert_eq!(signals[0].id.as_deref(), Some("signal-first"));
         let mut conflicting = received.clone();
         conflicting.payload["arguments"] =
             encode_value_envelope(&json!([8]), DEFAULT_CODEC).expect("different input");
-        assert!(history_signal_events(&[received, conflicting], DEFAULT_CODEC).is_err());
+        assert!(read_signals(vec![received, conflicting]).is_err());
+    }
+
+    #[test]
+    fn an_unreadable_signal_fails_only_the_handler_that_reads_it() {
+        let received = |sequence: u64, name: &str, arguments: Value| {
+            let mut event = history_event(
+                "SignalReceived",
+                json!({"signal_id": name, "signal_name": name, "arguments": arguments}),
+            );
+            event.raw.insert("sequence".into(), json!(sequence));
+            event
+        };
+        let seven = encode_value_envelope(&json!([7]), DEFAULT_CODEC).expect("arguments");
+        let history = vec![
+            received(2, "broken", json!({"codec": DEFAULT_CODEC, "blob": "AAAA"})),
+            received(3, "changed", seven),
+        ];
+        let failure = update_scope::ReadFailure::default();
+        let signals = query_signals::read(&Arc::new(history), DEFAULT_CODEC, &failure, |_| true)
+            .expect("signals");
+        assert_eq!(signals[1].arguments().expect("arguments"), [json!(7)]);
+        assert!(failure.lock().unwrap().is_none());
+        assert!(signals[0].arguments().is_err());
+        assert!(matches!(
+            *failure.lock().unwrap(),
+            Some(Error::SignalReplayFault {
+                sequence: Some(_),
+                ..
+            })
+        ));
+    }
+
+    fn read_signals(history: Vec<HistoryEvent>) -> Result<Vec<QuerySignal>> {
+        let unread = Default::default();
+        query_signals::read(&Arc::new(history), DEFAULT_CODEC, &unread, |_| true)
     }
 
     #[tokio::test]
@@ -31984,7 +31870,7 @@ mod tests {
             let mut count = 0_i64;
             for signal in ctx.signal_events() {
                 let value = signal
-                    .arguments
+                    .arguments()?
                     .first()
                     .and_then(Value::as_i64)
                     .unwrap_or_default();

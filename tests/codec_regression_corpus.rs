@@ -346,13 +346,6 @@ fn check_workflow_stream_encoding(fixture: &Value) {
             .expect("decode workflow stream typed payload"),
         payload,
     );
-
-    let reference = contract["payload_reference"]
-        .as_str()
-        .expect("workflow stream payload reference");
-    let referenced = WorkflowStreamAppendItem::from_reference(reference);
-    assert_eq!(referenced.payload_reference.as_deref(), Some(reference));
-    assert!(referenced.payload_envelope.is_none());
 }
 
 fn check_message_stream_delivery_encoding(fixture: &Value) {

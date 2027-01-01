@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Removed
+
+- **The payload reference of a workflow stream's item:** `payload_reference` of `WorkflowStreamAppendItem` and
+  `WorkflowStreamItem`, and `WorkflowStreamAppendItem::from_reference()`. Put a reference of your own into the item's
+  payload. The Server always refused the field from a client, and from version 3.84.0 on it also refuses a workflow task
+  with it.
+
 ### Changed
 
 - **The message of a failed workflow task says more.** For a recorded value that the workflow can't read, it has the activity,
@@ -11,6 +18,14 @@
   ([.github#1095](https://github.com/durable-workflow/.github/issues/1095)). It can quote a value that is otherwise encrypted.
   The Server gets the error's type and a fixed sentence, and no causes. If your workflow or client reads the message of a
   failed activity or workflow, for example of an `ActivityError`, let it go by the type instead. The worker logs the text.
+- **A query decodes a signal's arguments when it reads them.** `QuerySignal::arguments` and `arguments_avro_value()` are now
+  methods that return a `Result`: write `signal.arguments()?` instead of `signal.arguments`. A signal that no handler
+  reads costs nothing, and one that the worker can't read fails only the queries that read it.
+
+### Fixed
+
+- **The worker's log says what happens with a run whose history doesn't fit the code:** it goes on by itself once a worker
+  with fitting code starts. The log asked for `dw workflow:repair`, which isn't needed.
 
 ## [6.25.0] - 2027-01-01
 

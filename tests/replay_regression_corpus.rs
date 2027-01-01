@@ -44,6 +44,8 @@ mod many_results;
 mod many_steps;
 #[path = "replay_regression_corpus/patch_in_a_failed_run.rs"]
 mod patch_in_a_failed_run;
+#[path = "replay_regression_corpus/query_beside_an_unreadable_signal.rs"]
+mod query_beside_an_unreadable_signal;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
 mod server_fields;
@@ -659,6 +661,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == cancellation_scope_queries::WORKFLOW_TYPE {
         return cancellation_scope_queries::execute(fixture).await;
     }
+    if workflow_type == query_beside_an_unreadable_signal::WORKFLOW_TYPE {
+        return query_beside_an_unreadable_signal::execute(fixture).await;
+    }
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
     }
@@ -1186,9 +1191,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     "tokens",
                     &[
                         durable_workflow::WorkflowStreamAppendItem::new(json!({"token": "hello"}))?,
-                        durable_workflow::WorkflowStreamAppendItem::from_reference(
-                            "s3://payloads/token-2",
-                        ),
+                        durable_workflow::WorkflowStreamAppendItem::new(json!("token-2"))?,
                     ],
                     None,
                 )?;
@@ -2469,14 +2472,41 @@ async fn redriven_reused_fired_timer_does_not_wait_again() {
     assert_eq!(observed["arguments"], json!(["Hello, Taylor!"]));
 }
 
+/// A run that writes two items to a stream and closes it. Its items get their
+/// keys from the command, or from the task if that has no command.
+fn workflow_stream_fixture(task: Option<&str>, command: Option<&str>) -> Value {
+    let identity = command.or(task).expect("an identity");
+    let item = |index: usize, payload: Value| {
+        json!({"payload": payload, "payload_codec": "avro",
+            "idempotency_key": format!("dw-stream:{identity}:0:{index}")})
+    };
+    let commands = json!([
+        {"type": "record_side_effect", "result": null, "workflow_stream": {
+            "operation": "append", "stream_name": "tokens", "command_identity": identity, "command_ordinal": 0,
+            "items": [item(0, json!({"token": "hello"})), item(1, json!("token-2"))]}},
+        {"type": "record_side_effect", "result": null, "workflow_stream": {
+            "operation": "close", "stream_name": "tokens", "command_identity": identity, "command_ordinal": 1}},
+        {"type": "complete_workflow", "result": "done"},
+    ]);
+    let mut worker_task = json!({"payload_codec": "avro", "workflow_command_id": command});
+    if let Some(task) = task {
+        worker_task["task_id"] = json!(task);
+    }
+    json!({
+        "fixture_schema": "durable-workflow.replay-regression/v1",
+        "id": "rust-workflow-stream",
+        "protocol_version": "1.19",
+        "bindings": ["rust"],
+        "workflow": {"type": "corpus.workflow-stream", "input": [], "payload_codec": "avro"},
+        "worker_task": worker_task,
+        "command_sequence": commands,
+        "expected": {"command_sequence": commands},
+    })
+}
+
 #[tokio::test]
 async fn workflow_stream_commands_are_stable_across_cold_worker_redelivery() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay-regressions/workflow-stream-command-restart.json");
-    let fixture: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path).expect("read checked-in workflow stream fixture"),
-    )
-    .expect("parse checked-in workflow stream fixture");
+    let fixture = workflow_stream_fixture(None, Some("01JCOMMAND0000000000000000"));
 
     let first = execute_fixture_delivery(&fixture, "delivery-a")
         .await
@@ -2511,12 +2541,7 @@ async fn typed_search_attribute_type_mismatch_is_stable_across_cold_workers() {
 
 #[tokio::test]
 async fn workflow_stream_command_without_durable_identity_fails_closed() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay-regressions/workflow-stream-command-restart.json");
-    let mut fixture: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path).expect("read checked-in workflow stream fixture"),
-    )
-    .expect("parse checked-in workflow stream fixture");
+    let mut fixture = workflow_stream_fixture(None, Some("01JCOMMAND0000000000000000"));
     fixture["id"] = json!("rust-workflow-stream-command-missing-identity");
     fixture["worker_task"]
         .as_object_mut()
@@ -2536,12 +2561,7 @@ async fn workflow_stream_command_without_durable_identity_fails_closed() {
 
 #[tokio::test]
 async fn workflow_stream_task_identity_is_stable_across_cold_worker_redelivery() {
-    let fixture_path = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/replay-regressions/workflow-stream-task-identity.json");
-    let fixture: Value = serde_json::from_str(
-        &fs::read_to_string(fixture_path).expect("read ordinary-task stream fixture"),
-    )
-    .expect("parse ordinary-task stream fixture");
+    let fixture = workflow_stream_fixture(Some("01JTASK0000000000000000000"), None);
     let first = execute_fixture_delivery(&fixture, "delivery-a")
         .await
         .expect("first ordinary task delivery");

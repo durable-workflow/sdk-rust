@@ -1,8 +1,8 @@
 use crate::{
     applied_messages, declared_payload_codec, decode_task_avro_arguments, durable_event_sequence,
-    history_signal_events, json, recorded_history_sequence, replay_clock, value_as_u64, AvroValue,
-    Error, HistoryEvent, QueryContext, RecordedValue, Result, SignalArguments, UpdateHandler,
-    Value, WorkflowTask,
+    json, query_signals, recorded_history_sequence, replay_clock, update_scope::ReadFailure,
+    value_as_u64, AvroValue, Error, HistoryEvent, QueryContext, RecordedValue, Result,
+    SignalArguments, UpdateHandler, Value, WorkflowTask,
 };
 use futures_util::task::noop_waker_ref;
 use std::{
@@ -167,17 +167,18 @@ pub(super) fn context(
         decode_task_avro_arguments(task.arguments.as_ref(), &task.payload_codec)?;
     let workflow_input = workflow_input_avro_value.clone().into_json()?;
     let unapplied = applied_messages::unapplied(history);
-    let applied: Vec<HistoryEvent> = history
-        .iter()
-        .filter(|event| {
-            event.event_type.starts_with("Signal")
-                && event.payload["signal_id"]
-                    .as_str()
-                    .is_none_or(|id| !unapplied.contains(id))
-        })
-        .cloned()
-        .collect();
-    let signal_events = history_signal_events(&applied, &task.payload_codec)?;
+    let history_events = Arc::new(before.to_vec());
+    let read_failure = ReadFailure::default();
+    let signal_events = query_signals::read(
+        &history_events,
+        &task.payload_codec,
+        &read_failure,
+        |event| {
+            event.payload["signal_id"]
+                .as_str()
+                .is_none_or(|id| !unapplied.contains(id))
+        },
+    )?;
     Ok(QueryContext {
         workflow_id: task.workflow_id.clone(),
         run_id: task.run_id.clone(),
@@ -186,10 +187,10 @@ pub(super) fn context(
         workflow_input,
         workflow_input_avro_value,
         replay_time: replay_clock::update_time(history, update_id),
-        history_events: Arc::new(before.to_vec()),
+        history_events,
         signal_events: Arc::new(signal_events),
         update_scopes: None,
-        read_failure: Arc::default(),
+        read_failure,
     })
 }
 

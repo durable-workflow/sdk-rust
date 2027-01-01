@@ -144,17 +144,13 @@ pub(super) fn registration_lost(error: &Error) -> bool {
     })
 }
 
-/// The Server holds a run whose history doesn't fit the workflow's code, and
-/// sends any other failed task again.
-fn what_happens_now(error: &Error, workflow_id: &str) -> String {
+/// The Server sends every failed task again, and sooner when a new worker starts.
+fn what_happens_now(error: &Error) -> &'static str {
     if matches!(error, Error::NonDeterministicReplay(_)) {
-        format!(
-            "the run waits until you repair it. Start a worker whose code fits the run's history, \
-             for example with the changed step behind `ctx.patched`, then run \
-             `dw workflow:repair {workflow_id}`"
-        )
+        "the run waits for a worker whose code fits its history, for example with the changed step \
+         behind `ctx.patched`. It goes on by itself once you start one"
     } else {
-        "the run waits and the Server sends the task again".into()
+        "the run waits and the Server sends the task again"
     }
 }
 
@@ -334,7 +330,7 @@ impl Worker {
             task_id = %claim.task_id,
             workflow_task_attempt = claim.attempt,
             error = %brief(error, false),
-            what_happens_now = %what_happens_now(error, claim.workflow_id.as_deref().unwrap_or("<workflow-id>")),
+            what_happens_now = %what_happens_now(error),
             "a workflow task failed; the worker keeps running"
         );
         crate::console::without_subscriber(|| {
@@ -343,7 +339,7 @@ impl Worker {
                 "a task of workflow {} ({}) failed; {}: {}",
                 claim.workflow_type,
                 workflow_id.unwrap_or("unknown ID"),
-                what_happens_now(error, workflow_id.unwrap_or("<workflow-id>")),
+                what_happens_now(error),
                 brief(error, false)
             )
         });
