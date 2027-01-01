@@ -634,6 +634,12 @@ pub(super) fn request_arguments(
             "invalid_scope_cancellation_request: a scope cancellation reason is at most {MAX_REQUEST_REASON} characters"
         )));
     }
+    // The Server would refuse the whole workflow task, each time.
+    if reason.is_some_and(|reason| reason.contains('\0')) {
+        return Err(Error::InvalidCooperativeCancellation(
+            "invalid_scope_cancellation_request: a scope cancellation reason must not contain a NUL character".into(),
+        ));
+    }
     cleanup_timeout
         .map(|timeout| {
             let seconds = timeout
@@ -1035,6 +1041,7 @@ mod tests {
         );
         for (reason, timeout) in [
             (Some("x".repeat(1001)), None),
+            (Some("a\0b".to_owned()), None),
             (None, Some(Duration::ZERO)),
             (None, Some(Duration::from_secs(3601))),
         ] {

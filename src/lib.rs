@@ -13757,7 +13757,10 @@ impl Worker {
     ) -> Result<WorkflowTaskDecision> {
         let (message_stream_cursors, message_stream_waits) = ctx.message_stream_metadata()?;
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        commands.truncate(state.sent_before_a_start().unwrap_or(usize::MAX));
+        if let Some(sent) = state.sent_before_a_start() {
+            commands.truncate(sent);
+            state.cancellation_scope_opening = None;
+        }
         let scope_delivery = state
             .scope_delivery
             .as_ref()
@@ -16275,7 +16278,6 @@ struct WorkflowState {
     /// The answers to the updates that this task found open.
     update_answers: Vec<Value>,
     selection_markers: Vec<SelectionMarker>,
-    selection_marker_cursor: usize,
     cancelled_selection_members: Vec<SelectionCancellation>,
     recorded_continue_as_new: Option<RecordedContinueAsNew>,
     continue_as_new_consumed: bool,
@@ -16702,7 +16704,6 @@ impl WorkflowState {
             update_answers: Vec::new(),
             recorded_commands,
             selection_markers,
-            selection_marker_cursor: 0,
             cancelled_selection_members,
             recorded_continue_as_new,
             continue_as_new_consumed: false,
@@ -19126,9 +19127,10 @@ impl SelectCall {
                 Ok(state) => state,
                 Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
             };
-            let marker = state
-                .selection_markers
-                .get(state.selection_marker_cursor)
+            let marker = self
+                .members
+                .first()
+                .and_then(|member| state.selection_marker(member.base_sequence))
                 .cloned();
             if marker.is_none()
                 && all_members_terminal
@@ -19203,7 +19205,7 @@ impl SelectCall {
             if let Err(error) = validate_selection_cancellations_for_handles(&state, &handles) {
                 return Poll::Ready(Err(error));
             }
-            state.selection_marker_cursor += 1;
+            state.pass_selection(marker.selection_group_base_sequence);
             (handles, resolution)
         };
 
@@ -23268,8 +23270,11 @@ fn required_version_i32(payload: &Value, field: &str, sequence: u64) -> Result<i
 
 /// The step that an event belongs to. An event that belongs to no step, such
 /// as a signal that no wait took, has none: the `sequence` beside its payload
-/// is its position in the history.
+/// is its position in the history. An update names the step that comes next.
 fn durable_event_sequence(event: &HistoryEvent) -> Option<u64> {
+    if event.event_type.starts_with("Update") {
+        return None;
+    }
     event
         .payload
         .get("sequence")

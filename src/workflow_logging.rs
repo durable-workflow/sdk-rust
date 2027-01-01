@@ -36,7 +36,7 @@ impl Drop for ReconstructionGuard {
 fn replaying(state: &WorkflowState) -> bool {
     state.observation_terminal
         || state.command_cursor < state.recorded_commands.len()
-        || state.selection_marker_cursor < state.selection_markers.len()
+        || !state.selection_markers.is_empty()
         || (state.observation_pending && state.commands.is_empty())
         || state.cancellation_delivery_intent.is_some()
         || state.cancellation_scope_opening.is_some()

@@ -228,7 +228,7 @@ impl WorkflowState {
         };
         let at = Some(intent.boundary.sequence);
         let mut events = self.history_events.iter();
-        if !events.any(|event| event.payload["sequence"].as_u64() == at) {
+        if !events.any(|event| durable_event_sequence(event) == at) {
             return;
         }
         let kept = self.after_local_activities(0);
@@ -481,8 +481,7 @@ impl WorkflowState {
     }
 
     /// The same for a scope's cancellation. A step that history doesn't have
-    /// yet can't start in a cancelled scope, so it takes the cancellation. So
-    /// does a step where the Server already prepared the delivery.
+    /// yet can't start in a cancelled scope, so it takes the cancellation.
     pub(super) fn only_starts_in_scope(
         &mut self,
         index: usize,
@@ -494,7 +493,6 @@ impl WorkflowState {
         if !self.starting.now || index >= self.recorded_commands.len() {
             return false;
         }
-        let prepared = self.scope_prepared_at(request, sequence, kind, span);
         let shielded = self.shield_holds(&request.context);
         let scope = self
             .scope_delivery
@@ -509,7 +507,7 @@ impl WorkflowState {
         };
         let id = request.context.request_id().to_owned();
         self.note_started(place, Some((id, shielded)));
-        !prepared
+        true
     }
 
     /// Whether the Server prepared the delivery of `request` at this step.
