@@ -30,6 +30,12 @@ has them is refused with an error that says so.
 
 ### Fixed
 
+- **A local activity no longer runs behind a step that the Server refuses**
+  ([.github#1089](https://github.com/durable-workflow/.github/issues/1089)). If a workflow set, for example, a search
+  attribute that is too long and then called a local activity, the activity ran again on every try. The worker now has the
+  Server record such steps before it runs the activity. That is one more request, and none if there are only local
+  activities, side effects and patches before it.
+- **A change ID with a space at its beginning or end fails the workflow task in the worker.** Before, the Server refused it.
 - **A new `patched` or `select_version` in the code of a run that failed no longer breaks its replay.** It takes the old
   code there, as in a completed run. Before, the replay test reported a step that history doesn't have.
 

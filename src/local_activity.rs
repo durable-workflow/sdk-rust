@@ -443,7 +443,9 @@ impl LocalClaim<'_> {
         let start = first_new_step(context)?;
         let mut commands = context.take_commands()?;
         commands.truncate(kept);
-        drop_refused_group(&mut commands);
+        if self.cancellation_requested() {
+            drop_refused_group(&mut commands);
+        }
         if commands.is_empty() {
             let request = self
                 .request
@@ -596,21 +598,24 @@ impl Worker {
                 ended = Some(outcome);
             }
             for request in requests {
-                let (contested, new) = {
+                let (refusable, new) = {
                     let state = context
                         .state
                         .lock()
                         .map_err(|_| Error::WorkflowStatePoisoned)?;
-                    let new = state.commands[measured..request.command_index].to_vec();
-                    (state.ends_to_record(request.command_index), new)
+                    let new = measured..request.command_index;
+                    (
+                        state.can_be_refused(new.clone()),
+                        state.commands[new].to_vec(),
+                    )
                 };
-                if let Some(prefix) = contested {
-                    return Ok(WorkflowTurn::Record(prefix));
-                }
                 measured = request.command_index;
                 unrecorded += crate::failure_reporting::encoded_size(&new)?;
                 unrecorded_events += new.iter().map(events).sum::<usize>();
-                if unrecorded > self.payload_limit() || unrecorded_events > MAX_UNRECORDED_EVENTS {
+                if refusable
+                    || unrecorded > self.payload_limit()
+                    || unrecorded_events > MAX_UNRECORDED_EVENTS
+                {
                     // No completion grows too large then, and no local activity
                     // runs behind a value that can't be recorded yet.
                     return claim.record(context, request.command_index);

@@ -465,6 +465,61 @@ async fn many_steps_are_recorded_before_the_next_local_activity() {
     assert_eq!(calls.load(Ordering::SeqCst), 334);
 }
 
+/// The Server can't record the outcome of a local activity behind a step that it
+/// refuses, and then the activity would run again on every try.
+#[tokio::test]
+async fn no_local_activity_runs_behind_a_step_that_the_server_can_refuse() {
+    for (step, refusable) in [
+        ("nothing", false),
+        ("local activity", false),
+        ("side effect", false),
+        ("patch", false),
+        ("search attribute", true),
+        ("memo", true),
+        ("stream", true),
+        ("new condition", true),
+    ] {
+        let (_server, mut worker, task) = setup("behind");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&calls);
+        worker.register_workflow("local.workflow", move |ctx, _| async move {
+            match step {
+                "local activity" => {
+                    ctx.local_activity("small", json!([])).await?;
+                }
+                "side effect" => {
+                    ctx.side_effect(|| 1)?;
+                }
+                "patch" => {
+                    ctx.patched("later")?;
+                }
+                "search attribute" => {
+                    ctx.upsert_search_attributes(SearchAttributeUpdate::new().int("a.b", 1)?)?;
+                }
+                "memo" => ctx.upsert_memo(json!({"stage": "open"}))?,
+                "stream" => {
+                    let item = WorkflowStreamAppendItem::new(json!(1))?;
+                    ctx.append_workflow_stream("progress", &[item], None)?;
+                }
+                "new condition" => {
+                    let options = ConditionWaitOptions::new("ready", "v1");
+                    ctx.wait_condition(options, || Ok(true)).await?;
+                }
+                _ => {}
+            }
+            ctx.local_activity("small", json!([])).await
+        });
+        worker.register_activity("small", move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            async { Ok(json!("done")) }
+        });
+        let turn = worker.execute_workflow_turn(task, None, None).await;
+        let recorded = matches!(turn, Ok(crate::local_activity::WorkflowTurn::Record(_)));
+        let ran = calls.load(Ordering::SeqCst) != 0;
+        assert_eq!((recorded, ran), (refusable, !refusable), "{step}");
+    }
+}
+
 /// The Server takes 1,000 heartbeats for all attempts together.
 #[tokio::test]
 async fn the_newest_of_too_many_heartbeats_is_kept() {
@@ -1068,36 +1123,27 @@ async fn a_local_activity_that_stops_for_the_cancellation_records_nothing() {
     }
 }
 
+/// An open group is a step like any other. The worker must not leave it out
+/// here: without a step to record, it would give the task up.
 #[tokio::test]
-async fn an_outcome_is_kept_beside_a_group_that_is_still_open() {
-    let (_server, mut worker, task) = setup("cancelled");
+async fn an_open_group_is_recorded_before_a_local_activity() {
+    let (_server, mut worker, task) = setup("group");
     worker.register_workflow("local.workflow", |ctx, _| async move {
         let child = || {
             ParallelOperation::child_workflow("child", ChildWorkflowOptions::new("q"), json!([]))
         };
         let _group = ctx.start(ctx.parallel(vec![child(), child()]));
-        ctx.local_activity("ends", json!([])).await
+        ctx.local_activity("never", json!([])).await
     });
-    worker.register_activity("ends", |_, _| async {
-        tokio::time::sleep(Duration::from_millis(1100)).await;
-        Ok(json!("done"))
+    worker.register_activity("never", |_, _| async {
+        panic!("the group is recorded before the code runs")
     });
-    let turn = worker
-        .execute_workflow_turn(task, None, None)
-        .await
-        .unwrap();
-    let crate::local_activity::WorkflowTurn::Record(prefix) = turn else {
-        panic!("the outcome was dropped");
+    let turn = worker.execute_workflow_turn(task, None, None).await;
+    let Ok(crate::local_activity::WorkflowTurn::Record(prefix)) = turn else {
+        panic!("the group was dropped");
     };
     let kinds: Vec<_> = prefix.commands().iter().map(|one| &one["type"]).collect();
-    assert_eq!(
-        kinds,
-        [
-            "start_child_workflow",
-            "start_child_workflow",
-            "record_local_activity"
-        ]
-    );
+    assert_eq!(kinds, ["start_child_workflow", "start_child_workflow"]);
 }
 
 #[test]
