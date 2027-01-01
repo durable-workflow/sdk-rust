@@ -93,7 +93,7 @@ impl WorkflowState {
 
     /// Whether a shield holds back the cancellation of `scope`, which the
     /// workflow already received.
-    fn shielded_from_delivered(&self, scope: &str) -> bool {
+    pub(super) fn shielded_from_delivered(&self, scope: &str) -> bool {
         self.scope_delivery
             .as_ref()
             .and_then(|replay| replay.contexts.get(scope))
@@ -107,6 +107,29 @@ impl WorkflowState {
                 .scope_delivery
                 .as_ref()
                 .is_some_and(|replay| replay.contexts.contains_key(scope))
+    }
+
+    /// The cancellation of `scope`, which the workflow already received. It
+    /// sees it here.
+    pub(super) fn scope_cancellation(
+        &mut self,
+        scope: &str,
+        state: &Arc<Mutex<WorkflowState>>,
+    ) -> Result<Error> {
+        self.see_scope_cancellation(scope);
+        let replay = self.scope_delivery.as_ref().expect("scope was delivered");
+        let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
+            Error::InvalidCooperativeCancellation(
+                "scoped request lacks its consumed original delivery".into(),
+            )
+        })?;
+        let (context, _) = &replay.contexts[scope];
+        Ok(Error::CancellationScopeRequested(Box::new(
+            CancellationScopeRequested {
+                context: context.clone().with_replay(Some(Arc::downgrade(state))),
+                delivery: delivered.boundary.clone(),
+            },
+        )))
     }
 
     /// `scope`, or the nearest scope around it that isn't cancelled.
@@ -224,20 +247,7 @@ impl WorkflowContext {
         if !state.scope_delivered(scope) {
             return Ok(());
         }
-        let replay = state.scope_delivery.as_ref().expect("scope was delivered");
-        let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
-            Error::InvalidCooperativeCancellation(
-                "scoped request lacks its consumed original delivery".into(),
-            )
-        })?;
-        let cancelled_scope = delivered.context.scope_id().to_owned();
-        let cancelled = Error::CancellationScopeRequested(Box::new(CancellationScopeRequested {
-            context: replay.contexts[scope]
-                .0
-                .clone()
-                .with_replay(Some(Arc::downgrade(&self.state))),
-            delivery: delivered.boundary.clone(),
-        }));
+        let cancelled = state.scope_cancellation(scope, &self.state)?;
         let at = state.command_cursor + state.commands.len();
         let steps = &mut state.steps_after_delivery;
         if steps.at != at {
@@ -246,7 +256,7 @@ impl WorkflowContext {
         steps.count += 1;
         if steps.count > MAX_STEPS_AFTER_DELIVERY {
             state.refuse_step(Error::CancelledScopeLoop(format!(
-                "workflow tried more than {MAX_STEPS_AFTER_DELIVERY} steps in the cancelled scope {cancelled_scope}: \
+                "workflow tried more than {MAX_STEPS_AFTER_DELIVERY} steps in the cancelled scope {scope}: \
                  return from the scope's body when a step returns its cancellation, and run cleanup after the scope or under cancellation_shield()"
             )));
         }

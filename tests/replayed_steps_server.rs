@@ -82,6 +82,11 @@ async fn every_replay_reads_the_time_of_the_first_run() {
         "timer",
         "condition",
         "group",
+        "second failure",
+        "left group",
+        "left race",
+        "left propagating group",
+        "left cancelled group",
     ];
     runs_return(TIME, steps.map(|step| vec![step]).to_vec(), json!([])).await;
 }

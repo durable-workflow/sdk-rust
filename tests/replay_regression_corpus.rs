@@ -2674,13 +2674,28 @@ async fn run_close_cancellations_never_resolve_a_member_on_cold_replay() {
         if name != "replay-regressions/run-closed-all-handled-failure.json" {
             continue;
         }
-        // Without the run_closed reason the same event is an outcome the
-        // workflow observed, so the recorded close no longer replays.
+        // Without the run_closed reason the same event is an outcome. It came
+        // after the failure that ended the group, so it changes nothing. Ahead
+        // of that failure it's what the workflow observed, and the recorded
+        // close no longer replays.
         let mut observed = fixture.clone();
         for event in observed["history"].as_array_mut().expect("history") {
             if let Some(payload) = event["payload"].as_object_mut() {
                 payload.remove("cancellation_reason");
             }
+        }
+        observed["id"] = json!(format!("{}-late", fixture["id"].as_str().unwrap()));
+        let late = execute_fixture_delivery(&observed, "delivery-late").await;
+        assert_eq!(late.as_ref(), Ok(&first), "{name}: a later cancellation");
+        let events = observed["history"].as_array_mut().expect("history");
+        let failed = events
+            .iter()
+            .position(|event| event["event_type"] == "ActivityFailed")
+            .expect("the failure");
+        assert_eq!(events[failed + 1]["event_type"], "ActivityCancelled");
+        events.swap(failed, failed + 1);
+        for (index, event) in events.iter_mut().enumerate() {
+            event["sequence"] = json!(index + 1);
         }
         observed["id"] = json!(format!("{}-observed", fixture["id"].as_str().unwrap()));
         assert!(

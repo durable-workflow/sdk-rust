@@ -15035,18 +15035,11 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if let Some(delivery) = state
-            .scope_delivery
-            .as_ref()
-            .filter(|_| self.cancellation_scope_id != "root")
-        {
-            return Ok(delivery.contexts.contains_key(&self.cancellation_scope_id));
+        let scope = &self.cancellation_scope_id;
+        if scope != "root" && state.scope_delivery.is_some() {
+            return Ok(state.scope_cancellation_arrived(scope));
         }
-        Ok(state.cancel_requested
-            || state
-                .scope_delivery
-                .as_ref()
-                .is_some_and(|replay| replay.contexts.contains_key(&self.cancellation_scope_id)))
+        Ok(state.cancel_requested || state.scope_cancellation_arrived(scope))
     }
 
     /// Raise a typed cooperative cancellation at an author-controlled point.
@@ -15058,30 +15051,9 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        {
-            if let Some(replay) = &state.scope_delivery {
-                if let Some((context, _)) = replay
-                    .contexts
-                    .get(&self.cancellation_scope_id)
-                    .filter(|(context, _)| !state.shield_holds(context))
-                {
-                    let delivered = replay
-                        .consumed_delivery_for_scope(&self.cancellation_scope_id)
-                        .ok_or_else(|| {
-                            Error::InvalidCooperativeCancellation(
-                                "scoped request lacks its consumed original delivery".into(),
-                            )
-                        })?;
-                    return Err(Error::CancellationScopeRequested(Box::new(
-                        CancellationScopeRequested {
-                            context: context
-                                .clone()
-                                .with_replay(Some(Arc::downgrade(&self.state))),
-                            delivery: delivered.boundary.clone(),
-                        },
-                    )));
-                }
-            }
+        let scope = &self.cancellation_scope_id;
+        if state.scope_cancellation_arrived(scope) && !state.shielded_from_delivered(scope) {
+            return Err(state.scope_cancellation(scope, &self.state)?);
         }
         if state.cancel_requested && state.cancellation_shield_depth == 0 {
             if self.cancellation_scope_id != "root" && state.scope_delivery.is_some() {
@@ -18283,6 +18255,23 @@ impl ParallelCall {
         if state.cancellation_delivery_intent.is_some() {
             return Poll::Pending;
         }
+        // The group ended with a failure before its scope was cancelled.
+        if self.failure_policy != Some(ParallelFailurePolicy::Settle) {
+            let recorded = &state.recorded_parallel_policies;
+            let first = failures
+                .iter()
+                .filter(|(_, error)| !matches!(error, Error::CancellationScopeRequested(_)))
+                .filter_map(|(index, _)| recorded.failure(self.leaves[*index].sequence))
+                .filter(|failure| !failure.sibling_cancellation)
+                .map(|failure| failure.ordinal)
+                .min();
+            failures.retain(|(_, error)| match (error, first) {
+                (Error::CancellationScopeRequested(scoped), Some(first)) => state
+                    .scope_cancelled_at(scoped.context.scope_id())
+                    .is_none_or(|delivered| delivered < first),
+                _ => true,
+            });
+        }
         if let Some(position) = failures.iter().position(|(_, error)| {
             matches!(error, Error::CooperativeCancellationRequested(_))
                 || self.failure_policy.is_some()
@@ -18309,7 +18298,13 @@ impl ParallelCall {
                 return self.failed_group(&mut state, index, error, Some(ordinal));
             }
         } else if !failures.is_empty() {
-            return match failures.into_iter().next() {
+            // Another member can fail after the workflow went on.
+            let ended = self.ends_in_history(&state);
+            let at = |index: usize| ended.get(&self.leaves[index].sequence).copied();
+            let first = failures
+                .into_iter()
+                .min_by_key(|(index, _)| at(*index).unwrap_or(usize::MAX));
+            return match first {
                 Some((index, error)) => self.failed_group(&mut state, index, error, None),
                 None => Poll::Pending,
             };
@@ -18327,6 +18322,22 @@ impl ParallelCall {
         Poll::Ready(Ok(()))
     }
 
+    /// Where history has the end of each member.
+    fn ends_in_history(&self, state: &WorkflowState) -> HashMap<u64, usize> {
+        let base = self.leaves[0].sequence;
+        let members = base..base + self.leaves.len() as u64;
+        let mut ended = HashMap::new();
+        for (index, event) in state.history_events.iter().enumerate() {
+            let member = durable_event_sequence(event).filter(|step| members.contains(step));
+            if let Some(member) = member {
+                if cancellation_scope_replay::scope_operation_terminal(&event.event_type) {
+                    ended.entry(member).or_insert(index);
+                }
+            }
+        }
+        ended
+    }
+
     fn failed_group(
         &self,
         state: &mut WorkflowState,
@@ -18335,15 +18346,18 @@ impl ParallelCall {
         ordinal: Option<u64>,
     ) -> Poll<Result<()>> {
         let failed = &self.leaves[index];
+        let ended = self.ends_in_history(state);
+        let failure = ended.get(&failed.sequence);
         let mut completed = self
             .leaves
             .iter()
-            .filter(|leaf| {
-                ordinal.is_none_or(|failure| {
-                    state
-                        .recorded_parallel_policies
-                        .completed_before(leaf.sequence, failure)
-                })
+            .filter(|leaf| match ordinal {
+                Some(failure) => state
+                    .recorded_parallel_policies
+                    .completed_before(leaf.sequence, failure),
+                None => failure.is_none_or(|failure| {
+                    ended.get(&leaf.sequence).is_some_and(|end| end < failure)
+                }),
             })
             .filter_map(|leaf| {
                 leaf.result
@@ -20777,6 +20791,7 @@ impl ConditionWaitCall {
         // delivered where the workflow awaits it.
         let cancelled = ctx.scope_cancelled_wait(&state, sequence);
         if let Some(Err(error)) = cancelled {
+            state.see_scope_cancellation(&ctx.cancellation_scope_id);
             return Poll::Ready(Err(error));
         }
         if delivering && cancelled.is_none() {
@@ -21627,6 +21642,7 @@ impl SignalCall {
                     {
                         Some(Err(error)) => {
                             state.command_cursor += 1;
+                            state.see_scope_cancellation(&ctx.cancellation_scope_id);
                             return Poll::Ready(Err(error));
                         }
                         Some(Ok(())) => true,
