@@ -142,3 +142,6 @@ that fits and [repair](crate::guide::operations) it. The default is `Off`.
 | `tokio::select!` | `ctx.select(...)` |
 | `join!` with steps | `ctx.parallel(...)` |
 | Network and files | An activity |
+
+At every wait, the worker drops the values of your workflow, and runs the code again from the start
+once the step has ended. So a `Drop` in a workflow runs at every wait, and it must not panic.

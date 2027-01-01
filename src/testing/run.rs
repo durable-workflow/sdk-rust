@@ -336,12 +336,12 @@ impl<'a> Run<'a> {
         let PreparedWorkflowTask::Execution {
             task,
             context,
-            mut future,
+            mut code,
         } = prepared
         else {
             return Err(TestingError::UnsupportedCommand("workflow update".into()).into());
         };
-        let outcome = Worker::poll_workflow_future(&context, &mut future)?;
+        let outcome = Worker::poll_workflow_future(&context, &mut code)?;
         // The live supervisor resolves local calls under its lease. Here they
         // are recorded like other steps, and the next turn reads the outcome.
         let suspended = {

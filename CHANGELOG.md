@@ -24,6 +24,14 @@
 
 ### Fixed
 
+- **A panic in a `Drop` of a workflow no longer stops its run.** A workflow's values are dropped at every wait, and a panic there
+  threw away what the workflow had just decided. The run stood still, and a local activity before the wait ran again at every
+  try. Now the task goes through, and the worker logs the panic once per task with the run and the type. A query and the
+  validator of an update are protected, too. Correct the `Drop` anyway: if two values panic while they are dropped together,
+  Rust ends the process.
+- **A `Drop` in a waiting workflow has no effect.** `side_effect()` and `uuid_v4()` return the new `Error::WorkflowNotRunning`
+  there; before, the closure ran at every wait, and nothing recorded its result.
+- **A step that a `Drop` starts no longer makes the worker refuse an update** whose validator reads the workflow's state.
 - **The worker's log says what happens with a run whose history doesn't fit the code:** it goes on by itself once a worker
   with fitting code starts. The log asked for `dw workflow:repair`, which isn't needed.
 

@@ -82,6 +82,7 @@ impl fmt::Debug for Error {
             ResultDecoding { operation, name, rust_type, source };
             WorkflowYieldedWithoutCommand;
             ObservationFrontier;
+            WorkflowNotRunning;
             MissingWorkflowCommandIdentity;
             WorkflowStatePoisoned;
             TimerDurationOverflow;

@@ -280,7 +280,7 @@ impl WorkflowEnvironment {
             crate::PreparedWorkflowTask::Execution {
                 task,
                 context,
-                mut future,
+                mut code,
             } => {
                 let sequence = {
                     let state = context
@@ -292,7 +292,7 @@ impl WorkflowEnvironment {
                         .last()
                         .map_or(1, |command| command.sequence().saturating_add(1))
                 };
-                let outcome = Worker::poll_workflow_future(&context, &mut future)?;
+                let outcome = Worker::poll_workflow_future(&context, &mut code)?;
                 {
                     let state = context
                         .state

@@ -108,6 +108,7 @@ mod wire_time;
 mod worker_capacity;
 mod worker_payload;
 mod worker_session;
+mod workflow_code;
 mod workflow_hydration;
 mod workflow_lease;
 mod workflow_logging;
@@ -630,6 +631,10 @@ pub enum Error {
         "observation_frontier: query or update-validator replay stopped at a side effect past the recorded history"
     )]
     ObservationFrontier,
+    /// A `Drop` in the workflow's code called a side effect while the workflow
+    /// waits. Its callback didn't run, because nothing would record the result.
+    #[error("the workflow isn't running: its values are dropped at every wait, and a Drop can't run a side effect then")]
+    WorkflowNotRunning,
     #[error(
         "workflow_stream_command_identity_missing: workflow stream authoring requires a non-empty server-provided workflow_command_id or task_id"
     )]
@@ -9808,7 +9813,7 @@ enum PreparedWorkflowTask {
     Execution {
         task: WorkflowTask,
         context: WorkflowContext,
-        future: WorkflowFuture,
+        code: workflow_code::WorkflowCode,
     },
 }
 
@@ -10006,6 +10011,8 @@ pub struct Worker {
     resource_capabilities: Vec<String>,
     sessions: Arc<Mutex<HashMap<String, WorkerSession>>>,
     task_times: replay_clock::TaskTimes,
+    /// Whether this task's log tells of a panic in a `Drop`.
+    drop_told: Arc<std::sync::atomic::AtomicBool>,
     interceptors: Arc<[interceptors::RegisteredInterceptor]>,
 }
 
@@ -10059,6 +10066,7 @@ impl Worker {
             resource_capabilities: Vec::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             task_times: replay_clock::TaskTimes::default(),
+            drop_told: Arc::default(),
             interceptors: Arc::new([]),
         }
     }
@@ -10261,6 +10269,12 @@ impl Worker {
     }
 
     /// Register a workflow handler.
+    ///
+    /// The worker drops the workflow's values wherever it waits, and runs the
+    /// code again from the start once the step has ended. So a `Drop` in a
+    /// workflow runs at every wait. It can't start a step there, and it must not
+    /// panic: if two values panic while they are dropped together, Rust ends
+    /// the process.
     ///
     /// An uncaught [`enum@Error`] returned by the handler fails the workflow run and
     /// is reported to clients as [`Error::WorkflowFailed`]. Errors that occur
@@ -13228,7 +13242,7 @@ impl Worker {
                     cancellation_scope_id: "root".into(),
                 };
                 query_authority::before_handler(authority, &self.client).await?;
-                let mut invocation = {
+                let ReplayedWorkflowInvocation { future, snapshot } = {
                     let _clock = replay_clock::Guard::query(&workflow_context);
                     replay(workflow_context.clone(), workflow_input_typed.clone())
                 }
@@ -13239,10 +13253,16 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
+                let mut code = workflow_code::WorkflowCode::new(
+                    future,
+                    &workflow_context,
+                    &context.workflow_type,
+                    &Arc::default(),
+                );
                 let outcome = {
                     let mut cx = TaskContext::from_waker(noop_waker_ref());
                     let _clock = replay_clock::Guard::query(&workflow_context);
-                    invocation.future.as_mut().poll(&mut cx)
+                    code.as_mut().poll(&mut cx)
                 };
                 let frontier = workflow_context.observation_frontier().map_err(|error| {
                     QueryTaskExecutionFailure::new(
@@ -13332,13 +13352,14 @@ impl Worker {
                         }
                     }
                 }
-                let state = (invocation.snapshot)().map_err(|error| {
+                let state = snapshot().map_err(|error| {
                     QueryTaskExecutionFailure::new(
                         "query_workflow_state_unavailable",
                         format!("cannot snapshot replayed workflow state: {error}"),
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
+                drop(code);
                 query_authority::before_handler(authority, &self.client).await?;
                 context.replay_time = workflow_context
                     .state
@@ -13434,9 +13455,9 @@ impl Worker {
             PreparedWorkflowTask::Execution {
                 task,
                 context,
-                mut future,
+                mut code,
             } => {
-                let outcome = Self::poll_workflow_future(&context, &mut future)?;
+                let outcome = Self::poll_workflow_future(&context, &mut code)?;
                 self.finish_workflow_task_execution(&task, &context, outcome)
             }
         }
@@ -13581,10 +13602,12 @@ impl Worker {
             let _clock = replay_clock::Guard::enter(&ctx);
             (workflow.execute)(ctx.clone(), input)?
         };
+        let code =
+            workflow_code::WorkflowCode::new(future, &ctx, &task.workflow_type, &self.drop_told);
         Ok(PreparedWorkflowTask::Execution {
             task,
             context: ctx,
-            future,
+            code,
         })
     }
 
@@ -16129,6 +16152,9 @@ impl WorkflowContext {
     /// (sdk-rust#553; Go sdk-go#340, Python). Workflow-task replay records the
     /// side effect as before.
     fn stop_observation_at_side_effect(&self, state: &mut WorkflowState) -> Result<()> {
+        if state.dropped {
+            return Err(Error::WorkflowNotRunning);
+        }
         if replay_clock::observation_mode(self) == Some(true) {
             state.observation_frontier = true;
             return Err(Error::ObservationFrontier);
@@ -16309,6 +16335,8 @@ struct WorkflowState {
     /// A query or update-validator replay reached a side effect past the
     /// recorded history and stopped there (sdk-rust#553).
     observation_frontier: bool,
+    /// The task is decided, and the workflow's code is dropped.
+    dropped: bool,
     /// The first recorded payload that failed to bind to its declared type.
     /// It fails the task however the workflow handled the error.
     payload_binding_fault: Option<PayloadBindingFault>,
@@ -16724,6 +16752,7 @@ impl WorkflowState {
             recorded_parallel_policies,
             authored_parallel_policies: HashMap::new(),
             observation_frontier: false,
+            dropped: false,
             payload_binding_fault: None,
             declared_signals: None,
             evaluating_recorded_wait: false,
@@ -24048,6 +24077,7 @@ mod tests {
     mod continue_as_new_target;
     mod cooperative_cancellation;
     mod decided_selection;
+    mod dropped_code;
     mod early_signal;
     mod external_signal;
     mod finish_activities;
