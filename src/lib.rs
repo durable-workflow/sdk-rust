@@ -18426,12 +18426,7 @@ fn validate_explicit_parallel_member(
         ParallelOperation::Signal(_) => return Err(invalid(
             "explicit parallel failure policies require queued activities, children, timers or condition waits",
         )),
-        ParallelOperation::ChildWorkflow { options, .. } => {
-            if descriptor.group_path.len() != 1 || descriptor.group_path[0].parallel_group_kind != "child" {
-                return Err(invalid("Server requires child workflows to form a single-level child-only group"));
-            }
-            Some(options.cancellation_policy)
-        }
+        ParallelOperation::ChildWorkflow { options, .. } => Some(options.cancellation_policy),
         ParallelOperation::Activity { options, .. } => options.cancellation_policy,
         _ => None,
     };
