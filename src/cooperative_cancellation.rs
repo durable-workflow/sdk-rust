@@ -6,10 +6,10 @@ use std::collections::BTreeSet;
 
 const CONTROL_BUDGET: Duration = Duration::from_secs(5);
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq)]
 enum CooperativePollMode {
     Explicit,
-    Managed { tracked: bool },
+    Managed,
 }
 
 /// Native's 409 while a scoped child's close is not yet resolved (Server #1800).
@@ -76,13 +76,8 @@ pub struct CooperativeWorkflowTask {
     cancellation_request: Option<CancellationRequest>,
     sticky_snapshot: Option<sticky_worker::StickySnapshot>,
     verified_payloads: runtime_payloads::VerifiedPayloads,
-    tracked: Option<CooperativeTrackedClaim>,
-}
-
-#[derive(Clone, Debug)]
-pub(super) struct CooperativeTrackedClaim {
-    snapshot: tracked_history::ClaimSnapshot,
-    history: tracked_history::TrackedWorkflowTaskHistory,
+    /// A worker with logical turns replayed the run before.
+    has_turns: bool,
 }
 
 /// The commands a turn authored before a scope opening or a scope delivery,
@@ -192,9 +187,8 @@ impl ScopePrefix {
         &self,
         client: &Client,
         task: &mut WorkflowTask,
-        tracked: Option<&CooperativeTrackedClaim>,
         request: &WorkflowCompletion,
-    ) -> Result<Option<tracked_history::TrackedWorkflowTaskHistory>> {
+    ) -> Result<()> {
         let (owner, run_id) = cancellation_claim(task)?;
         let (owner, run_id) = (owner.to_owned(), run_id.to_owned());
         let body = &request.body;
@@ -216,23 +210,10 @@ impl ScopePrefix {
                 "checkpoint did not commit the turn's commands before the scope boundary",
             ));
         }
-        let tracked_history = match tracked {
-            Some(tracked) => {
-                let token = text(&receipt, "history_refresh_page_token")?;
-                let history = client
-                    .refresh_tracked_workflow_task_history(&tracked.snapshot, token)
-                    .await?;
-                task.history_events = history.events.clone();
-                Some(history)
-            }
-            None => {
-                // The legacy start token reads a fresh view under the lease.
-                task.history_events.clear();
-                task.next_history_page_token = Some(history_loader::HISTORY_START.into());
-                client.load_claim_task_history(task, None).await?;
-                None
-            }
-        };
+        // The start token reads a fresh view under the lease.
+        task.history_events.clear();
+        task.next_history_page_token = Some(history_loader::HISTORY_START.into());
+        client.load_claim_task_history(task, None).await?;
         for sequence in self.start..self.boundary {
             if !task
                 .history_events
@@ -244,7 +225,7 @@ impl ScopePrefix {
                 ));
             }
         }
-        Ok(tracked_history)
+        Ok(())
     }
 }
 
@@ -259,236 +240,6 @@ fn ends_run(command: &Value) -> bool {
 fn answers_update(command: &Value) -> bool {
     let kind = command["type"].as_str();
     matches!(kind, Some("complete_update" | "fail_update"))
-}
-
-struct StagedScopePrefix<'a> {
-    start: u64,
-    boundary: u64,
-    commands: &'a [Value],
-}
-
-impl<'a> StagedScopePrefix<'a> {
-    fn before_boundary(
-        decision: &'a WorkflowTaskDecision,
-        tracked: &CooperativeTrackedClaim,
-    ) -> Option<Self> {
-        let boundary = decision
-            .cancellation_scope_opening
-            .as_ref()
-            .map(|opening| opening.sequence)
-            .or_else(|| {
-                decision
-                    .cancellation_scope_delivery
-                    .as_ref()
-                    .map(|delivery| delivery.boundary.sequence)
-            })?;
-        let commands = &decision.commands;
-        let frozen = tracked.history.staged_patch_state.as_ref()?;
-        if commands.is_empty()
-            || commands.len() > 100
-            || commands.iter().any(|command| {
-                let readiness = command["change_id"]
-                    .as_str()
-                    .and_then(|id| frozen.states.get(id));
-                command["type"] != "record_version_marker"
-                    || command["min_supported"] != -1
-                    || command["max_supported"] != 1
-                    || !matches!(
-                        (readiness, command["version"].as_i64()),
-                        (Some(tracked_history::StagedPatchReadiness::Active), Some(1))
-                            | (
-                                Some(tracked_history::StagedPatchReadiness::Inactive),
-                                Some(-1)
-                            )
-                    )
-            })
-        {
-            return None;
-        }
-        let start = boundary
-            .checked_sub(commands.len() as u64)
-            .filter(|start| *start > 0)?;
-        Some(Self {
-            start,
-            boundary,
-            commands,
-        })
-    }
-
-    async fn checkpoint(
-        &self,
-        client: &Client,
-        task: &WorkflowTask,
-        tracked: &CooperativeTrackedClaim,
-    ) -> Result<tracked_history::TrackedWorkflowTaskHistory> {
-        let (owner, run_id) = cancellation_claim(task)?;
-        let sorted: Vec<BTreeMap<&str, &Value>> = self
-            .commands
-            .iter()
-            .map(|command| {
-                command
-                    .as_object()
-                    .expect("version marker is an object")
-                    .iter()
-                    .map(|(key, value)| (key.as_str(), value))
-                    .collect()
-            })
-            .collect();
-        let fingerprint = format!("{:x}", Sha256::digest(serde_json::to_vec(&sorted)?));
-        let body = identified(json!({
-            "start_sequence":self.start,
-            "lease_owner":owner, "workflow_task_attempt":task.workflow_task_attempt,
-            "commands":self.commands,
-        }));
-        let path = format!(
-            "/worker/workflow-tasks/{}/cancellation-scopes/checkpoint",
-            percent_encode_path_segment(&task.task_id)
-        );
-        let receipt = client
-            .checkpoint_turn(&path, tracked_history::WORKER_PROTOCOL, &body)
-            .await?;
-        let verify = async {
-            if receipt["checkpointed"] != true
-                || receipt["duplicate"].as_bool().is_none()
-                || receipt.get("reason") != Some(&Value::Null)
-                || receipt["task_id"] != task.task_id
-                || receipt["workflow_run_id"] != run_id
-                || receipt["workflow_task_attempt"] != task.workflow_task_attempt
-                || receipt["lease_owner"] != owner
-                || receipt["checkpoint_id"] != body["checkpoint_id"]
-                || receipt["start_sequence"] != self.start
-                || receipt["next_sequence"] != self.boundary
-                || receipt["fingerprint"] != fingerprint
-                || receipt["created_task_ids"] != json!([])
-            {
-                return Err(invalid(
-                    "checkpoint did not prove the original version marker prefix",
-                ));
-            }
-            let token = text(&receipt, "history_refresh_page_token")?;
-            let history = client
-                .refresh_tracked_workflow_task_history(&tracked.snapshot, token)
-                .await?;
-            let appended = history
-                .events
-                .get(tracked.history.events.len()..)
-                .unwrap_or_default();
-            for (index, command) in self.commands.iter().enumerate() {
-                let sequence = self.start + index as u64;
-                if !appended.iter().any(|event| {
-                    event.event_type == "VersionMarkerRecorded"
-                        && event.payload["sequence"] == sequence
-                        && event.payload["staged_workflow_patch"] == true
-                        && ["change_id", "version", "min_supported", "max_supported"]
-                            .iter()
-                            .all(|key| event.payload[*key] == command[*key])
-                }) {
-                    return Err(invalid(
-                        "checkpoint history omitted the original version marker",
-                    ));
-                }
-            }
-            Ok(history)
-        };
-        if client.has_workflow_task_lease() {
-            verify.await
-        } else {
-            tokio::time::timeout(CONTROL_BUDGET, verify)
-                .await
-                .map_err(|_| Error::Timeout)?
-        }
-    }
-}
-
-impl CooperativeTrackedClaim {
-    fn advance(
-        &mut self,
-        refreshed: tracked_history::TrackedWorkflowTaskHistory,
-        declared: &BTreeSet<String>,
-    ) -> Result<workflow_turn_replay::Replay> {
-        if refreshed.events.len() < self.history.events.len()
-            || refreshed
-                .events
-                .iter()
-                .zip(&self.history.events)
-                .any(|(new, old)| {
-                    new.event_type != old.event_type
-                        || new.raw != old.raw
-                        || (new.payload != old.payload
-                            && !gained_late_signal_sequence(old, new, &refreshed.events))
-                })
-            || refreshed.turns != self.history.turns
-            || self.history.applications.iter().any(|input| {
-                refreshed
-                    .applications
-                    .binary_search_by_key(&input.history_sequence, |row| row.history_sequence)
-                    .ok()
-                    .is_none_or(|index| refreshed.applications[index] != *input)
-            })
-            || refreshed.applications.iter().any(|input| {
-                input.turn_sequence != self.history.current_turn.turn_sequence
-                    && self
-                        .history
-                        .applications
-                        .binary_search_by_key(&input.history_sequence, |row| row.history_sequence)
-                        .is_err()
-            })
-        {
-            return Err(invalid(
-                "retained checkpoint changed the verified workflow history",
-            ));
-        }
-        let replay = workflow_turn_replay::Replay::from_claim(&refreshed, declared)?;
-        self.history = refreshed;
-        Ok(replay)
-    }
-}
-
-/// Whether a refreshed `SignalReceived` differs from the retained copy only
-/// by the `workflow_sequence` the Server adds once the claim's view holds the
-/// signal's application (Server #1878,
-/// `docs/contracts/signal-received-late-sequence.md`). The stored event never
-/// changes, so any other difference is still a changed history. Where the
-/// refreshed history holds the applying `SignalApplied` or
-/// `ConditionWaitSatisfied`, the added value must equal its `sequence`.
-fn gained_late_signal_sequence(
-    retained: &HistoryEvent,
-    refreshed: &HistoryEvent,
-    history: &[HistoryEvent],
-) -> bool {
-    let (Some(earlier), Some(later)) =
-        (retained.payload.as_object(), refreshed.payload.as_object())
-    else {
-        return false;
-    };
-    let Some(sequence) = later
-        .get("workflow_sequence")
-        .and_then(Value::as_u64)
-        .filter(|sequence| *sequence > 0)
-    else {
-        return false;
-    };
-    let Some(signal) = tracked_history::signal_id(refreshed) else {
-        return false;
-    };
-    retained.event_type == "SignalReceived"
-        && refreshed.event_type == "SignalReceived"
-        && !earlier.contains_key("workflow_sequence")
-        && later.len() == earlier.len() + 1
-        && earlier
-            .iter()
-            .all(|(name, value)| later.get(name) == Some(value))
-        && !history.iter().any(|event| {
-            matches!(
-                event.event_type.as_str(),
-                "SignalApplied" | "ConditionWaitSatisfied"
-            ) && tracked_history::signal_id(event) == Some(signal)
-                && event
-                    .payload
-                    .get("sequence")
-                    .and_then(Value::as_u64)
-                    .is_some_and(|applied| applied != sequence)
-        })
 }
 
 impl CooperativeWorkflowTask {
@@ -1875,17 +1626,11 @@ impl Client {
             "build_id":self.worker_build_id,
         });
         let deadline = tokio::time::Instant::now() + budget;
-        let tracked = matches!(mode, CooperativePollMode::Managed { tracked: true });
-        let protocol = if tracked {
-            RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
-        } else {
-            RequestProtocol::Worker("1.20")
-        };
         let mut value: Value = tokio::time::timeout(
             budget,
             self.poll_request_json_unresolved(
                 "/worker/workflow-tasks/poll",
-                protocol,
+                RequestProtocol::Worker("1.20"),
                 &body,
                 budget,
                 transport_retries,
@@ -1931,24 +1676,12 @@ impl Client {
                     cancellation_request,
                     sticky_snapshot: None,
                     verified_payloads,
-                    tracked: None,
+                    has_turns: value["task"]
+                        .get("workflow_task_turn")
+                        .is_some_and(|turn| !turn.is_null()),
                 };
                 let task_wire = &value["task"];
-                if task_wire.get("workflow_task_turn").is_some() {
-                    if !tracked {
-                        return Err(invalid(
-                            "tracked workflow claim requires acknowledged protocol 1.24",
-                        ));
-                    }
-                    let snapshot = tracked_history::ClaimSnapshot::read(task_wire)?;
-                    let (history, sticky_snapshot) = self
-                        .load_tracked_history(&claim.task, task_wire, worker_id)
-                        .await?;
-                    claim.task.history_events = history.events.clone();
-                    claim.task.next_history_page_token = None;
-                    claim.sticky_snapshot = sticky_snapshot;
-                    claim.tracked = Some(CooperativeTrackedClaim { snapshot, history });
-                } else if self.sticky_cache.is_some() {
+                if self.sticky_cache.is_some() {
                     claim.sticky_snapshot = Some(
                         self.load_sticky_history(&mut claim.task, task_wire, worker_id)
                             .await?,
@@ -1968,7 +1701,7 @@ impl Client {
                 server_capabilities: response.server_capabilities,
             })
         });
-        let (mut loaded, pending) = if matches!(mode, CooperativePollMode::Managed { .. }) {
+        let (mut loaded, pending) = if mode == CooperativePollMode::Managed {
             loading.await?
         } else {
             tokio::time::timeout_at(deadline, loading)
@@ -2323,11 +2056,6 @@ impl Client {
 
 impl Worker {
     pub(super) async fn poll_workflow_once_reserved(&self) -> Result<ManagedPollOutcome> {
-        let registration = self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .clone();
         let mut poll_metrics = self.metrics.worker(false, "workflow", &self.task_queue);
         let poll_request_id = unique_request_id("rust-workflow-poll");
         let response = self
@@ -2338,9 +2066,7 @@ impl Worker {
                     self.poll_timeout,
                     &poll_request_id,
                     0,
-                    CooperativePollMode::Managed {
-                        tracked: registration.is_some(),
-                    },
+                    CooperativePollMode::Managed,
                 )
             })
             .await;
@@ -2389,106 +2115,19 @@ impl Worker {
                 let remaining = wire_time::until(deadline, now).unwrap_or(Duration::ZERO);
                 admission.workflow_completion_retry_deadline = Some(monotonic_now + remaining);
             }
-            let initial_replay = claim
-                .tracked
-                .as_ref()
-                .map(|tracked| {
-                    let registration = registration.as_ref().ok_or_else(|| {
-                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                    })?;
-                    workflow_turn_replay::Replay::from_claim(
-                        &tracked.history,
-                        &registration.declared,
-                    )
-                })
-                .transpose();
             // An uncertain observation, delivery or canonical refresh cannot become
             // an application failure or be published as a workflow-task decision.
             let workflow_failed = AtomicBool::new(false);
-            let replay = match initial_replay {
-                Ok(initial) => {
-                    completion_worker.tracked_replay = initial.map(Arc::new);
-                    let replay = completion_worker.replay_workflow_claim(
-                        &claim,
-                        registration.as_ref(),
-                        failure_details_limit,
-                        &workflow_failed,
-                    );
-                    self.observe_workflow_task(&claim.task, replay).await
-                }
-                Err(error) => (Err(error), CoreProgress::NotStarted),
-            };
+            let replay = completion_worker.replay_workflow_claim(
+                &claim,
+                failure_details_limit,
+                &workflow_failed,
+            );
+            let replay = self.observe_workflow_task(&claim.task, replay).await;
             let decision = match replay {
                 (Ok(Some(decision)), _) => Ok(decision),
                 (Ok(None), _) => {
                     task_metrics.outcome("expired");
-                    return Ok(ManagedPollOutcome::Handled);
-                }
-                (
-                    Err(Error::UnsupportedStagedWorkflowPatch {
-                        change_id,
-                        recorded_version,
-                    }),
-                    _,
-                ) => {
-                    let registration = registration.as_ref().ok_or_else(|| {
-                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                    })?;
-                    self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
-                    match registration
-                        .release_workflow(&self.client, &claim.task, &change_id, recorded_version)
-                        .await
-                    {
-                        Ok(()) => task_metrics.outcome("released"),
-                        Err(error)
-                            if workflow_task_report_is_settled(
-                                &error,
-                                &claim.task.task_id,
-                                claim.task.workflow_task_attempt,
-                                claim.task.run_id.as_deref(),
-                            ) =>
-                        {
-                            task_metrics.outcome("expired")
-                        }
-                        Err(error) => return self.abandon_claim(&claim.task.task_id, error),
-                    }
-                    return Ok(ManagedPollOutcome::Handled);
-                }
-                // No workflow code ran. An unconfirmed release stays a worker
-                // error and never becomes an ordinary task failure.
-                (
-                    Err(Error::UnsupportedSdkBehaviorFlag {
-                        flag_id,
-                        turn_sequence,
-                    }),
-                    CoreProgress::NotStarted,
-                ) => {
-                    let registration = registration.as_ref().ok_or_else(|| {
-                        invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                    })?;
-                    self.discard_sticky_snapshot(claim.sticky_snapshot.as_ref())?;
-                    match registration
-                        .release_unsupported_flag(
-                            &self.client,
-                            &claim.task,
-                            &flag_id,
-                            turn_sequence,
-                        )
-                        .await
-                    {
-                        Ok(()) => task_metrics.outcome("released"),
-                        Err(error)
-                            if workflow_task_report_is_settled(
-                                &error,
-                                &claim.task.task_id,
-                                claim.task.workflow_task_attempt,
-                                claim.task.run_id.as_deref(),
-                            ) =>
-                        {
-                            task_metrics.outcome("expired")
-                        }
-                        Err(error) => return self.abandon_claim(&claim.task.task_id, error),
-                    }
                     return Ok(ManagedPollOutcome::Handled);
                 }
                 // An interceptor failure after a completed replay, or before the
@@ -2610,7 +2249,6 @@ impl Worker {
     pub(super) async fn replay_workflow_claim(
         &self,
         claim: &CooperativeWorkflowTask,
-        registration: Option<&workflow_turn_replay::Registration>,
         failure_details_limit: Option<usize>,
         workflow_failed: &AtomicBool,
     ) -> Result<Option<WorkflowTaskDecision>> {
@@ -2623,18 +2261,15 @@ impl Worker {
                 "cooperative replay requires this worker's actual claim",
             ));
         }
+        if claim.has_turns {
+            workflow_failed.store(true, Ordering::SeqCst);
+            return Err(has_turns(None));
+        }
         let mut task = claim.task.clone();
-        let mut tracked = claim.tracked.clone();
         let mut observation = claim.cancellation_request.clone();
         if let Some(observation) = &observation {
             worker
-                .refresh_cooperative_history(
-                    &mut task,
-                    observation,
-                    &mut tracked,
-                    registration,
-                    &mut verified_payloads,
-                )
+                .refresh_cooperative_history(&mut task, observation, &mut verified_payloads)
                 .await?;
         } else {
             let canonical = CancellationHistory::from_events(&task.history_events, run_id, None)?;
@@ -2654,13 +2289,7 @@ impl Worker {
                     invalid("workflow heartbeat omitted the request that history records")
                 })?;
                 worker
-                    .refresh_cooperative_history(
-                        &mut task,
-                        &request,
-                        &mut tracked,
-                        registration,
-                        &mut verified_payloads,
-                    )
+                    .refresh_cooperative_history(&mut task, &request, &mut verified_payloads)
                     .await?;
                 observation = Some(request);
             }
@@ -2675,29 +2304,19 @@ impl Worker {
                     let request = self
                         .checkpoint_request(&mut prefix, &task, workflow_failed)
                         .await?;
-                    let checkpoint =
-                        prefix.checkpoint(&self.client, &mut task, tracked.as_ref(), &request);
-                    let history = match checkpoint.await {
-                        Ok(history) => history,
+                    let checkpoint = prefix.checkpoint(&self.client, &mut task, &request);
+                    match checkpoint.await {
+                        Ok(()) => {}
                         // The Server has given the task to the next claim already.
                         Err(error) if condition_wait_ended(&error) => return Ok(None),
                         Err(error) => return Err(error),
                     };
-                    let events = task.history_events.clone();
-                    worker.apply_cooperative_refresh(
-                        &mut task,
-                        tracked.as_mut(),
-                        registration,
-                        history,
-                        || events,
-                    )?;
+                    task.forget_history_totals();
                     if let Some(observation) = &observation {
                         worker
                             .refresh_cooperative_history(
                                 &mut task,
                                 observation,
-                                &mut tracked,
-                                registration,
                                 &mut verified_payloads,
                             )
                             .await?;
@@ -2706,51 +2325,22 @@ impl Worker {
                 }
                 WorkflowTurn::CancellationRequested(request) => {
                     worker
-                        .refresh_cooperative_history(
-                            &mut task,
-                            &request,
-                            &mut tracked,
-                            registration,
-                            &mut verified_payloads,
-                        )
+                        .refresh_cooperative_history(&mut task, &request, &mut verified_payloads)
                         .await?;
                     observation = Some(request);
                     continue;
                 }
             };
-            if let (None, Some(tracked)) = (&observation, tracked.as_mut()) {
-                if let Some(prefix) = StagedScopePrefix::before_boundary(&decision, tracked) {
-                    let history = prefix.checkpoint(&self.client, &task, tracked).await?;
-                    worker.apply_cooperative_refresh(
-                        &mut task,
-                        Some(tracked),
-                        registration,
-                        Some(history),
-                        Vec::new,
-                    )?;
-                    continue;
-                }
-            }
             if observation.is_none() {
                 if let Some(mut prefix) = ScopePrefix::before_boundary(&decision) {
                     let request = self
                         .checkpoint_request(&mut prefix, &task, workflow_failed)
                         .await?;
-                    let history = prefix
-                        .checkpoint(&self.client, &mut task, tracked.as_ref(), &request)
-                        .await?;
-                    let events = task.history_events.clone();
-                    worker.apply_cooperative_refresh(
-                        &mut task,
-                        tracked.as_mut(),
-                        registration,
-                        history,
-                        || events,
-                    )?;
+                    prefix.checkpoint(&self.client, &mut task, &request).await?;
+                    task.forget_history_totals();
                     continue;
                 }
             }
-            let snapshot = tracked.as_ref().map(|tracked| &tracked.snapshot);
             if let Some(intent) = decision.cancellation_scope_delivery.as_ref() {
                 // An answer to an update brings no other task, so the delivery
                 // comes first. The next replay answers the update again.
@@ -2758,23 +2348,21 @@ impl Worker {
                     decision.cancellation_scope_delivery = None;
                     return Ok(Some(decision));
                 }
-                let (prepared, _) = self
+                let prepared = self
                     .client
                     .prepare_cancellation_scope_with_history(
                         &task,
                         &intent.context,
                         &intent.boundary,
                         &CancellationScopeDeliveryBudget::new(),
-                        snapshot,
                     )
                     .await?;
-                let (delivered, history) = match self
+                let delivered = match self
                     .client
                     .deliver_cancellation_scope_with_history(
                         &task,
                         &prepared,
                         &CancellationScopeDeliveryBudget::new(),
-                        snapshot,
                     )
                     .await
                 {
@@ -2803,13 +2391,8 @@ impl Worker {
                     }
                     Err(error) => return Err(error),
                 };
-                worker.apply_cooperative_refresh(
-                    &mut task,
-                    tracked.as_mut(),
-                    registration,
-                    history,
-                    || delivered.history().to_vec(),
-                )?;
+                task.history_events = delivered.history().to_vec();
+                task.forget_history_totals();
                 continue;
             }
             // A scope can open until the run's cancellation is delivered. An
@@ -2823,23 +2406,17 @@ impl Worker {
                     decision.cancellation_scope_opening = None;
                     return Ok(Some(decision));
                 }
-                let (receipt, history) = self
+                let receipt = self
                     .client
                     .open_cancellation_scope_with_history(
                         &task,
                         opening.sequence,
                         &opening.parent_scope_id,
                         opening.shield_parent,
-                        snapshot,
                     )
                     .await?;
-                worker.apply_cooperative_refresh(
-                    &mut task,
-                    tracked.as_mut(),
-                    registration,
-                    history,
-                    || receipt.history().to_vec(),
-                )?;
+                task.history_events = receipt.history().to_vec();
+                task.forget_history_totals();
                 continue;
             }
             let Some(observation) = &observation else {
@@ -2863,13 +2440,7 @@ impl Worker {
                 Err(error) => Some(error),
             };
             worker
-                .refresh_cooperative_history(
-                    &mut task,
-                    observation,
-                    &mut tracked,
-                    registration,
-                    &mut verified_payloads,
-                )
+                .refresh_cooperative_history(&mut task, observation, &mut verified_payloads)
                 .await?;
             let canonical =
                 CancellationHistory::from_events(&task.history_events, run_id, Some(observation))?;
@@ -2890,78 +2461,22 @@ impl Worker {
         &mut self,
         task: &mut WorkflowTask,
         observation: &CancellationRequest,
-        tracked: &mut Option<CooperativeTrackedClaim>,
-        registration: Option<&workflow_turn_replay::Registration>,
         verified_payloads: &mut runtime_payloads::VerifiedPayloads,
     ) -> Result<()> {
-        if let Some(tracked) = tracked {
-            let (_, run_id) = cancellation_claim(task)?;
-            observation.validate_observation()?;
-            let token = observation
-                .history_refresh_page_token
-                .as_deref()
-                .ok_or_else(|| invalid("cooperative observation is missing its history cursor"))?;
-            let history = if self.client.has_workflow_task_lease() {
-                self.client
-                    .refresh_tracked_workflow_task_history(&tracked.snapshot, token)
-                    .await?
-            } else {
-                tokio::time::timeout(
-                    CONTROL_BUDGET,
-                    self.client
-                        .refresh_tracked_workflow_task_history(&tracked.snapshot, token),
-                )
-                .await
-                .map_err(|_| Error::Timeout)??
-            };
-            CancellationHistory::from_events(&history.events, run_id, Some(observation))?;
-            self.apply_cooperative_refresh(
-                task,
-                Some(tracked),
-                registration,
-                Some(history),
-                Vec::new,
-            )
-        } else {
-            let legacy = self
-                .client
-                .refresh_workflow_cancellation_history_with_cache(
-                    task,
-                    observation,
-                    verified_payloads,
-                )
-                .await?;
-            self.apply_cooperative_refresh(task, None, None, None, || legacy)
-        }
-    }
-
-    fn apply_cooperative_refresh(
-        &mut self,
-        task: &mut WorkflowTask,
-        tracked: Option<&mut CooperativeTrackedClaim>,
-        registration: Option<&workflow_turn_replay::Registration>,
-        history: Option<tracked_history::TrackedWorkflowTaskHistory>,
-        legacy: impl FnOnce() -> Vec<HistoryEvent>,
-    ) -> Result<()> {
-        task.history_events = match (tracked, history) {
-            (Some(tracked), Some(history)) => {
-                let registration = registration.ok_or_else(|| {
-                    invalid("tracked workflow claim requires acknowledged protocol 1.24")
-                })?;
-                self.tracked_replay =
-                    Some(Arc::new(tracked.advance(history, &registration.declared)?));
-                tracked.history.events.clone()
-            }
-            (None, None) => legacy(),
-            _ => {
-                return Err(invalid(
-                    "retained refresh changed the negotiated workflow history protocol",
-                ))
-            }
-        };
-        task.total_history_events = None;
-        task.history_size_bytes = None;
+        task.history_events = self
+            .client
+            .refresh_workflow_cancellation_history_with_cache(task, observation, verified_payloads)
+            .await?;
+        task.forget_history_totals();
         Ok(())
+    }
+}
+
+impl WorkflowTask {
+    /// The totals from the poll no longer fit a history that was read again.
+    fn forget_history_totals(&mut self) {
+        self.total_history_events = None;
+        self.history_size_bytes = None;
     }
 }
 
@@ -3126,8 +2641,8 @@ mod scope_prefix_tests {
 }
 
 #[cfg(test)]
-#[path = "tests/cooperative_late_signal_sequence.rs"]
-mod late_signal_sequence_tests;
+#[path = "tests/run_with_turns.rs"]
+mod run_with_turns_tests;
 
 #[cfg(test)]
 #[path = "tests/scope_opened_after_the_request.rs"]

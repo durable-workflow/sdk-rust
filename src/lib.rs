@@ -68,7 +68,6 @@ mod run_activities;
 mod runtime_payloads;
 mod runtime_uploads;
 mod schedules;
-mod sdk_behavior_flags;
 mod server_capabilities_digest;
 mod server_link;
 mod server_retry_after;
@@ -95,7 +94,6 @@ mod task_containment;
 mod terminal_failure_detail;
 mod timeout_cleanup;
 mod tls;
-pub mod tracked_history;
 mod unencodable;
 mod unfit_signals;
 mod update_outcome;
@@ -111,7 +109,6 @@ mod worker_session;
 mod workflow_hydration;
 mod workflow_lease;
 mod workflow_logging;
-mod workflow_turn_replay;
 pub use namespaces::{
     CreateNamespaceOptions, NamespaceDeletion, NamespaceDescription, NamespaceExternalStorage,
     NamespaceExternalStorageOptions, NamespacePayloadCleanup, NamespaceRetentionMode,
@@ -434,21 +431,6 @@ pub use nexus::{
 pub enum Error {
     #[error("the workflow's time is not available here: read it in the workflow while it runs, outside a condition's predicate")]
     ReplayClockUnavailable,
-    #[error("recorded staged workflow patch is unsupported by this worker")]
-    UnsupportedStagedWorkflowPatch {
-        change_id: String,
-        recorded_version: i32,
-    },
-    /// A recorded SDK behavior flag that this SDK does not implement is
-    /// effective from `turn_sequence` (sdk-rust#520). No workflow code ran.
-    /// A live worker releases the claim instead of returning this, so a
-    /// worker that knows the flag can take it. Offline replay
-    /// ([`testing::WorkflowHistory`]) returns it with the first logical turn
-    /// the flag affects. Its reason is `unsupported_sdk_behavior_flag`.
-    #[error(
-        "unsupported_sdk_behavior_flag: SDK behavior flag {flag_id:?} is effective from logical turn {turn_sequence} and this worker does not implement it"
-    )]
-    UnsupportedSdkBehaviorFlag { flag_id: String, turn_sequence: u64 },
     /// The run began before Server 3.77.1. The run stays open, and a worker on
     /// SDK 6.17.0 can finish it.
     #[error("this run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. Your workflow's code isn't the reason. Let the run end with a worker on SDK 6.17.0, or continue it as new there, and update the SDK afterwards")]
@@ -4181,6 +4163,32 @@ fn validate_workflow_task_commands(commands: &[Value]) -> Result<()> {
     Ok(())
 }
 
+/// Why a run that a worker replayed with logical turns isn't replayed: which
+/// branch a patch took there can depend on a turn that no event shows.
+const HAS_TURNS: &str =
+    "the run has workflow task turns or SDK behavior flags, which this SDK can't replay";
+
+fn has_turns(sequence: Option<u64>) -> Error {
+    Error::NonDeterministicReplay(ReplayFailure::new(
+        "unsupported_workflow_turns",
+        sequence,
+        None,
+        None,
+        HAS_TURNS,
+    ))
+}
+
+fn sets_behavior_flags(event: &HistoryEvent) -> bool {
+    event.event_type == "SdkBehaviorFlagsActivated"
+}
+
+fn refuse_behavior_flags(events: &[HistoryEvent]) -> Result<()> {
+    match events.iter().find(|event| sets_behavior_flags(event)) {
+        Some(event) => Err(has_turns(recorded_history_sequence(event))),
+        None => Ok(()),
+    }
+}
+
 fn workflow_completion_protocol_version(commands: &[Value]) -> &'static str {
     if commands.iter().any(|command| {
         command.get("type").and_then(Value::as_str) == Some("upsert_search_attributes")
@@ -5701,7 +5709,6 @@ impl Client {
             capabilities,
             workflow_command_contracts,
             None,
-            None,
         )
         .await
         .map(|(response, _)| response)
@@ -5719,7 +5726,6 @@ impl Client {
         mut capabilities: Vec<String>,
         workflow_command_contracts: Value,
         workflow_definition_fingerprints: Option<BTreeMap<String, String>>,
-        staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     ) -> Result<(RegisterWorkerResponse, WorkerRegistrationCapabilities)> {
         // This worker proves its lease requests with its registration token.
         if !capabilities
@@ -5816,30 +5822,14 @@ impl Client {
                 parallel_policy::manifest_entry();
         }
 
-        let register = async |body: &Value| -> Result<Value> {
-            self.request_json(
+        let response: Value = self
+            .request_json(
                 reqwest::Method::POST,
                 "/worker/register",
                 RequestProtocol::DefaultWorker,
-                Some(body),
+                Some(&body),
             )
-            .await
-        };
-        let (response, staged_registration) = if let Some(declared) = staged_patch_ids {
-            let mut offered_body = body.clone();
-            workflow_turn_replay::add_registration_offer(&mut offered_body, &declared);
-            let receipt = register(&offered_body).await?;
-            let accepted = workflow_turn_replay::Registration::confirm(
-                &receipt,
-                worker_id,
-                &self.namespace,
-                task_queue,
-                declared,
-            )?;
-            (receipt, Some(accepted))
-        } else {
-            (register(&body).await?, None)
-        };
+            .await?;
         if response["registered"] == true && response["worker_id"].as_str() == Some(worker_id) {
             self.failure_reports
                 .causes
@@ -5864,7 +5854,6 @@ impl Client {
         Ok((
             response,
             WorkerRegistrationCapabilities {
-                staged_workflow: staged_registration,
                 activity_delivery: delivery,
             },
         ))
@@ -5882,18 +5871,8 @@ impl Client {
         &self,
         worker_id: &str,
     ) -> Result<WorkerDeregistrationEnvelope> {
-        self.deregister_workflow_registration(worker_id, None).await
-    }
-
-    async fn deregister_workflow_registration(
-        &self,
-        worker_id: &str,
-        staged: Option<&workflow_turn_replay::Registration>,
-    ) -> Result<WorkerDeregistrationEnvelope> {
         // Keep the token until the Server confirms: a failed attempt needs it again.
-        let result = if let Some(staged) = staged {
-            staged.deregister(self, worker_id).await
-        } else {
+        let result = {
             let token = self.lease_registration_token(worker_id).ok_or_else(|| {
                 Error::WorkerNotRegisteredHere {
                     worker_id: worker_id.to_owned(),
@@ -6224,7 +6203,6 @@ impl Client {
             Vec::new(),
             Vec::new(),
             None,
-            None,
         )?;
         self.place_workflow_payloads(&mut completion, false).await?;
         self.send_workflow_completion(completion).await
@@ -6242,7 +6220,6 @@ impl Client {
         message_stream_cursors: Vec<Value>,
         message_stream_waits: Vec<Value>,
         sticky_cache: Option<Value>,
-        workflow_protocol: Option<&'static str>,
     ) -> Result<WorkflowCompletion> {
         let mut continuation = false;
         for command in &commands {
@@ -6319,7 +6296,7 @@ impl Client {
         }
         Ok(WorkflowCompletion {
             path: format!("/worker/workflow-tasks/{task_id}/complete"),
-            protocol: RequestProtocol::Worker(workflow_protocol.unwrap_or(protocol_version)),
+            protocol: RequestProtocol::Worker(protocol_version),
             body,
         })
     }
@@ -6786,9 +6763,9 @@ impl Client {
         // Negotiated endpoint overrides are sent only by the primary request.
         // Discovery and payload uploads/downloads keep the configured protocol.
         let protocol = match protocol {
-            RequestProtocol::Worker(
-                CONTINUE_AS_NEW_TARGET_PROTOCOL | tracked_history::WORKER_PROTOCOL,
-            ) => RequestProtocol::DefaultWorker,
+            RequestProtocol::Worker(CONTINUE_AS_NEW_TARGET_PROTOCOL) => {
+                RequestProtocol::DefaultWorker
+            }
             other => other,
         };
         Ok(match protocol {
@@ -6841,26 +6818,6 @@ impl Client {
             protocol,
             RequestProtocol::Worker(CONTINUE_AS_NEW_TARGET_PROTOCOL)
         );
-        let tracked_history = matches!(
-            protocol,
-            RequestProtocol::Worker(tracked_history::WORKER_PROTOCOL)
-        );
-        let tracked_workflow_route = path == "/worker/workflow-tasks/poll"
-            || path
-                .strip_prefix("/worker/workflow-tasks/")
-                .and_then(|path| path.split_once('/'))
-                .is_some_and(|(task, operation)| {
-                    !task.is_empty()
-                        && matches!(
-                            operation,
-                            "history" | "complete" | "fail" | "cancellation-scopes/checkpoint"
-                        )
-                });
-        if tracked_history && (method != reqwest::Method::POST || !tracked_workflow_route) {
-            return Err(Error::WorkerLoop(
-                "protocol 1.24 requires a tracked workflow task endpoint".into(),
-            ));
-        }
         let protocol = self.worker_request_protocol(protocol)?;
         let auth_token = self.auth_token(protocol)?;
         let mut request = self
@@ -6881,8 +6838,6 @@ impl Client {
             RequestProtocol::Worker(version) => {
                 let version = if continuation_report {
                     CONTINUE_AS_NEW_TARGET_PROTOCOL
-                } else if tracked_history {
-                    tracked_history::WORKER_PROTOCOL
                 } else {
                     version
                 };
@@ -9521,7 +9476,6 @@ pub struct RegisterWorkerResponse {
 }
 
 struct WorkerRegistrationCapabilities {
-    staged_workflow: Option<workflow_turn_replay::Registration>,
     activity_delivery: Option<activity_delivery::Registration>,
 }
 
@@ -10213,9 +10167,6 @@ pub struct Worker {
     resource_capabilities: Vec<String>,
     sessions: Arc<Mutex<HashMap<String, WorkerSession>>>,
     task_times: replay_clock::TaskTimes,
-    staged_patch_ids: Option<Arc<BTreeSet<String>>>,
-    staged_registration: Arc<Mutex<Option<workflow_turn_replay::Registration>>>,
-    tracked_replay: Option<Arc<workflow_turn_replay::Replay>>,
     interceptors: Arc<[interceptors::RegisteredInterceptor]>,
 }
 
@@ -10269,9 +10220,6 @@ impl Worker {
             resource_capabilities: Vec::new(),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             task_times: replay_clock::TaskTimes::default(),
-            staged_patch_ids: None,
-            staged_registration: Arc::new(Mutex::new(None)),
-            tracked_replay: None,
             interceptors: Arc::new([]),
         }
     }
@@ -10286,7 +10234,6 @@ impl Worker {
         self.registered = Arc::new(AtomicBool::new(false));
         self.registered = Arc::new(AtomicBool::new(false));
         self.activity_delivery_registration = Arc::new(Mutex::new(None));
-        self.staged_registration = Arc::new(Mutex::new(None));
         self.client.reset_sticky_cache();
         self.sessions = Arc::new(Mutex::new(HashMap::new()));
         self
@@ -10295,14 +10242,6 @@ impl Worker {
     pub fn poll_timeout(mut self, timeout: Duration) -> Self {
         self.poll_timeout = timeout;
         self
-    }
-
-    /// Declare the staged workflow patch IDs this worker can replay.
-    /// An empty list opts in to workflow turns with no supported staged patches.
-    pub fn supported_patch_ids(mut self, ids: &[&str]) -> Result<Self> {
-        self.staged_patch_ids = Some(Arc::new(workflow_turn_replay::declared_ids(ids)?));
-        self.staged_registration = Arc::new(Mutex::new(None));
-        Ok(self)
     }
 
     /// Opt in to execution spans using application-owned OpenTelemetry providers.
@@ -11278,13 +11217,9 @@ impl Worker {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
         if !self.registrations.renewing() {
-            self.forget_registration()?;
+            self.forget_registration();
         }
         self.check_update_validators()?;
-        let staged_patch_ids = self
-            .staged_patch_ids
-            .clone()
-            .filter(|_| !self.workflows.is_empty());
         for capability in &self.resource_capabilities {
             worker_session::validate_resource_capability(capability)?;
         }
@@ -11427,13 +11362,8 @@ impl Worker {
                         })
                         .collect(),
                 ),
-                staged_patch_ids,
             )
             .await?;
-        *self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = negotiated.staged_workflow;
         *self
             .activity_delivery_registration
             .lock()
@@ -11445,13 +11375,8 @@ impl Worker {
     /// Until the Server confirms a registration, the worker uses nothing that
     /// has to be negotiated. A running worker that registers again keeps what
     /// was confirmed before, because its other lanes go on meanwhile.
-    fn forget_registration(&self) -> Result<()> {
+    fn forget_registration(&self) {
         self.registered.store(false, Ordering::SeqCst);
-        *self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)? = None;
-        Ok(())
     }
 
     /// Run until shutdown or a terminal worker error occurs.
@@ -11756,9 +11681,6 @@ impl Worker {
             if let Ok(mut registration) = self.activity_delivery_registration.lock() {
                 *registration = None;
             }
-            if let Ok(mut registration) = self.staged_registration.lock() {
-                *registration = None;
-            }
             self.registered.store(false, Ordering::SeqCst);
             self.client.clear_sticky_cache()?;
             return Err(self.id_taken_error());
@@ -11780,14 +11702,9 @@ impl Worker {
             return primary;
         }
         // The worker can have registered again since it started.
-        let staged_registration = self
-            .staged_registration
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .clone();
         let deregistration = self
             .client
-            .deregister_workflow_registration(&registered_worker_id, staged_registration.as_ref());
+            .deregister_worker_registration(&registered_worker_id);
         let deregistration = if self.stops_gracefully() {
             let limit = deliver_on_stop::DEREGISTRATION_LIMIT;
             tokio::time::timeout(limit, deregistration)
@@ -11803,18 +11720,6 @@ impl Worker {
         } else {
             deregistration.await
         };
-        if let Some(retired) = staged_registration.as_ref() {
-            let mut active = self
-                .staged_registration
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?;
-            if active
-                .as_ref()
-                .is_some_and(|current| Arc::ptr_eq(&current.token, &retired.token))
-            {
-                *active = None;
-            }
-        }
         self.registered.store(false, Ordering::SeqCst);
         self.client.clear_sticky_cache()?;
 
@@ -12065,7 +11970,6 @@ impl Worker {
         decision: &mut WorkflowTaskDecision,
         claim: (&str, &str, u64),
         mut snapshot: Option<&sticky_worker::StickySnapshot>,
-        protocol: Option<&'static str>,
     ) -> Result<WorkflowCompletion> {
         let (task_id, lease_owner, attempt) = claim;
         loop {
@@ -12077,7 +11981,6 @@ impl Worker {
                 decision.message_stream_cursors.clone(),
                 decision.message_stream_waits.clone(),
                 self.sticky_claim(snapshot, &decision.commands)?,
-                protocol,
             )?;
             let ran_from = decision.ran_from;
             let Err(error) = self
@@ -12112,10 +12015,6 @@ impl Worker {
         decision: Result<WorkflowTaskDecision>,
         snapshot: Option<sticky_worker::StickySnapshot>,
     ) -> Result<ManagedPollOutcome> {
-        let protocol = self
-            .tracked_replay
-            .as_ref()
-            .map(|_| tracked_history::WORKER_PROTOCOL);
         let reported = match decision {
             Ok(decision) if decision.commands.is_empty() => {
                 // The workflow waits for something that history already shows.
@@ -12134,7 +12033,6 @@ impl Worker {
                     &mut decision,
                     (task_id, lease_owner, attempt),
                     snapshot.as_ref(),
-                    protocol,
                 );
                 let completion = match completion.await {
                     Ok(completion) => completion,
@@ -12867,43 +12765,7 @@ impl Worker {
             .unwrap_or_else(|| self.worker_id.clone());
         let claimed = Box::pin(async {
             let codec = task.payload_codec.clone();
-            let registration = self
-                .staged_registration
-                .lock()
-                .map_err(|_| Error::WorkflowStatePoisoned)?
-                .clone();
-            let observed = history.and_then(|()| {
-                workflow_turn_replay::observed_replay(
-                    registration.as_ref(),
-                    &wire["task"],
-                    &task.history_events,
-                )
-            });
             drop(wire);
-            if let (
-                Some(registration),
-                Err(Error::UnsupportedStagedWorkflowPatch {
-                    change_id,
-                    recorded_version,
-                }),
-            ) = (registration.as_ref(), &observed)
-            {
-                let released = query_authority::Authority::protect(
-                    authority.as_ref(),
-                    self,
-                    registration.release_query(&self.client, &task, change_id, *recorded_version),
-                )
-                .await;
-                if let Ok(result) = released {
-                    match result {
-                        Ok(()) => task_metrics.outcome("released"),
-                        Err(error) if query_task_rejection_is_final(&error) => {}
-                        Err(error) => return Err(error),
-                    }
-                }
-                return Ok(ManagedPollOutcome::Handled);
-            }
-
             let execution = query_authority::Authority::protect(authority.as_ref(), self, async {
                 protected_offer.map_err(|_| {
                     QueryTaskExecutionFailure::new(
@@ -12912,20 +12774,14 @@ impl Worker {
                         "QueryPayloadDecodeFailed",
                     )
                 })?;
-                let mut worker = self.clone();
-                worker.tracked_replay = observed.map_err(|error| match error {
-                    // No query handler runs against a turn this SDK cannot replay.
-                    Error::UnsupportedSdkBehaviorFlag { .. } => QueryTaskExecutionFailure::new(
-                        sdk_behavior_flags::UNSUPPORTED_REASON,
-                        error.to_string(),
-                        "UnsupportedSdkBehaviorFlag",
-                    ),
-                    error => QueryTaskExecutionFailure::new(
+                history.map_err(|error| {
+                    QueryTaskExecutionFailure::new(
                         "query_workflow_state_unavailable",
                         error.to_string(),
                         "QueryWorkflowStateUnavailable",
-                    ),
+                    )
                 })?;
+                let worker = self.clone();
                 let answer = worker.catch_task_panic(Box::pin(async {
                     Ok(worker
                         .execute_query_task_with_authority(task, authority.as_ref(), replay_entry)
@@ -13436,10 +13292,6 @@ impl Worker {
             )
         })?;
         unfit_signals::leave_out_withdrawn(&mut task.history_events);
-        if let Some(replay) = self.tracked_replay.as_ref() {
-            task.history_events
-                .retain(|event| !replay.defers_observation(event));
-        }
         let signal_events = history_signal_events(&task.history_events, &task.payload_codec)
             .map_err(|error| {
                 QueryTaskExecutionFailure::new(
@@ -13495,14 +13347,13 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
-                sdk_behavior_flags::require_tracked(&history_events, self.tracked_replay.is_some())
-                    .map_err(|error| {
-                        QueryTaskExecutionFailure::new(
-                            "query_workflow_state_unavailable",
-                            error.to_string(),
-                            "QueryWorkflowStateUnavailable",
-                        )
-                    })?;
+                refuse_behavior_flags(&history_events).map_err(|error| {
+                    QueryTaskExecutionFailure::new(
+                        "query_workflow_state_unavailable",
+                        error.to_string(),
+                        "QueryWorkflowStateUnavailable",
+                    )
+                })?;
                 let mut replayed_state = WorkflowState::new_with_identity_and_scope_delivery(
                     history_events.as_ref().clone(),
                     context.workflow_id.clone(),
@@ -13521,10 +13372,6 @@ impl Worker {
                 replayed_state
                     .argument_check
                     .clone_from(&self.argument_check);
-                replayed_state.turn_replay = self.tracked_replay.as_deref().cloned();
-                replayed_state
-                    .staged_patch_ids
-                    .clone_from(&self.staged_patch_ids);
                 // The workflow learns of its cancellation from the recorded
                 // delivery, so until then it waits at the call that takes it.
                 replayed_state.cancellation_delivery_enabled = true;
@@ -13784,7 +13631,7 @@ impl Worker {
         observation: Option<&CancellationRequest>,
         scope_history: cancellation_scope::HistorySource,
     ) -> Result<PreparedWorkflowTask> {
-        sdk_behavior_flags::require_tracked(&task.history_events, self.tracked_replay.is_some())?;
+        refuse_behavior_flags(&task.history_events)?;
         let cancellation_history = if let Some(observation) = observation {
             observation.validate_observation()?;
             cooperative_cancellation::cancellation_claim(&task)?;
@@ -13862,10 +13709,6 @@ impl Worker {
         workflow_state
             .argument_check
             .clone_from(&self.argument_check);
-        workflow_state.turn_replay = self.tracked_replay.as_deref().cloned();
-        workflow_state
-            .staged_patch_ids
-            .clone_from(&self.staged_patch_ids);
         if self.enforce_declared_signals {
             workflow_state.declared_signals = Some((
                 task.workflow_type.clone(),
@@ -16078,7 +15921,7 @@ impl WorkflowContext {
         min_supported: i32,
         max_supported: i32,
     ) -> Result<i32> {
-        self.select_version(change_id, min_supported, max_supported, false)
+        self.select_version(change_id, min_supported, max_supported)
     }
 
     fn select_version(
@@ -16086,7 +15929,6 @@ impl WorkflowContext {
         change_id: impl Into<String>,
         min_supported: i32,
         max_supported: i32,
-        staged: bool,
     ) -> Result<i32> {
         let change_id = change_id.into();
         if change_id.trim().is_empty() {
@@ -16112,7 +15954,6 @@ impl WorkflowContext {
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let tracked = state.turn_replay.as_ref();
         if let Some((version, sequence)) = state.version_markers.get(&change_id).copied() {
             if let Some(RecordedCommand::VersionMarker {
                 sequence: alias_sequence,
@@ -16120,9 +15961,7 @@ impl WorkflowContext {
                 version: alias_version,
             }) = state.recorded_commands.get(state.command_cursor)
             {
-                if alias_change_id == &change_id
-                    && tracked.is_none_or(|turn| turn.marker_is_in_current_turn(*alias_sequence))
-                {
+                if alias_change_id == &change_id {
                     if *alias_version != version {
                         return Err(invalid_recorded_history(
                             "version_marker_conflict",
@@ -16150,33 +15989,6 @@ impl WorkflowContext {
         }
 
         let recorded = state.recorded_commands.get(state.command_cursor).cloned();
-        if let Some(turn) = tracked.filter(|turn| staged && turn.has_patch(&change_id)) {
-            let recorded_here = matches!(&recorded, Some(RecordedCommand::VersionMarker {
-                sequence, change_id: recorded_change, ..
-            }) if recorded_change == &change_id && turn.marker_is_in_current_turn(*sequence));
-            if !recorded_here {
-                let (version, record) = turn.patch_decision(&change_id);
-                if record {
-                    state.record_version(&change_id, version, min_supported, max_supported);
-                }
-                state.version_markers.insert(change_id, (version, 0));
-                return Ok(version);
-            }
-        }
-        if tracked.is_none()
-            && staged
-            && state
-                .staged_patch_ids
-                .as_ref()
-                .is_some_and(|ids| ids.contains(&change_id))
-            && !matches!(&recorded, Some(RecordedCommand::VersionMarker {
-                change_id: recorded_change, ..
-            }) if recorded_change == &change_id)
-        {
-            state.version_markers.insert(change_id, (-1, 0));
-            return Ok(-1);
-        }
-
         if let Some(recorded) = recorded {
             return match recorded {
                 RecordedCommand::VersionMarker {
@@ -16185,15 +15997,6 @@ impl WorkflowContext {
                     version,
                     ..
                 } => {
-                    if tracked.is_some_and(|turn| !turn.marker_is_in_current_turn(sequence)) {
-                        return Err(invalid_recorded_history(
-                            "workflow_turn_mismatch",
-                            sequence,
-                            "a marker from the active replay turn",
-                            "a marker from another turn",
-                            "the version marker was reached in a different logical turn",
-                        ));
-                    }
                     if recorded_change_id != change_id {
                         return Err(Error::NonDeterministicReplay(ReplayFailure::new(
                             "version_change_id_mismatch",
@@ -16253,29 +16056,12 @@ impl WorkflowContext {
 
     /// Record or replay the standard `-1` (legacy) / `1` (patched) marker.
     pub fn patched(&self, change_id: impl Into<String>) -> Result<bool> {
-        Ok(self.select_version(change_id, -1, 1, true)? == 1)
-    }
-
-    /// Whether the SDK behavior flag `id` is effective at this replay's
-    /// current logical turn (sdk-rust#520). SDK code selects a behavior with
-    /// it; workflow code never does. A flag applies to every turn after the
-    /// turn that recorded it, and the emitting turn keeps its inherited set.
-    /// Untracked history has no flags. No production flag exists yet.
-    #[allow(dead_code)]
-    pub(crate) fn sdk_behavior_flag(&self, id: &str) -> Result<bool> {
-        let state = self
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        Ok(state
-            .turn_replay
-            .as_ref()
-            .is_some_and(|replay| replay.has_behavior_flag(id)))
+        Ok(self.select_version(change_id, -1, 1)? == 1)
     }
 
     /// Keep a patch marker in history after the legacy branch has been removed.
     pub fn deprecate_patch(&self, change_id: impl Into<String>) -> Result<()> {
-        self.select_version(change_id, -1, 1, true).map(|_| ())
+        self.select_version(change_id, -1, 1).map(|_| ())
     }
 
     /// Merge non-indexed workflow memo metadata through durable history.
@@ -16649,8 +16435,6 @@ struct WorkflowState {
     taken_signals: HashMap<String, u64>,
     matched_recorded_pending: bool,
     version_markers: HashMap<String, (i32, u64)>,
-    turn_replay: Option<workflow_turn_replay::Replay>,
-    staged_patch_ids: Option<Arc<BTreeSet<String>>>,
     workflow_command_identity: String,
     workflow_stream_command_counter: u64,
     commands: Vec<Value>,
@@ -16803,18 +16587,6 @@ impl RecordedContinueAsNew {
 }
 
 impl WorkflowState {
-    fn consume_turn_signal(
-        &mut self,
-        receipt: Option<u64>,
-        parallel_path: &[ParallelGroupMetadata],
-    ) {
-        if parallel_path.is_empty() {
-            if let Some(turn) = self.turn_replay.as_mut() {
-                turn.consume_signal(receipt);
-            }
-        }
-    }
-
     fn record_version(&mut self, change_id: &str, version: i32, min: i32, max: i32) {
         self.commands.push(json!({
             "type": "record_version_marker",
@@ -17088,8 +16860,6 @@ impl WorkflowState {
             taken_signals: HashMap::new(),
             matched_recorded_pending: false,
             version_markers: HashMap::new(),
-            turn_replay: None,
-            staged_patch_ids: None,
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
             contested_ends: Vec::new(),
@@ -18659,22 +18429,7 @@ impl ParallelCall {
                 return self.failed_group(&mut state, index, error, Some(ordinal));
             }
         } else if !failures.is_empty() {
-            let mut failures = failures.into_iter();
-            let failure = match state.turn_replay.as_ref() {
-                Some(turn) if self.activity_only() => failures
-                    .filter_map(|(index, error)| {
-                        let order = turn.group_failure_order(self.leaves[index].sequence)?;
-                        Some((order, index, error))
-                    })
-                    .min_by_key(|(order, ..)| *order)
-                    .map(|(_, index, error)| (index, error)),
-                Some(turn) if self.child_only() => failures.min_by_key(|(index, _)| {
-                    turn.group_failure_order(self.leaves[*index].sequence)
-                        .unwrap_or(u64::MAX)
-                }),
-                _ => failures.next(),
-            };
-            return match failure {
+            return match failures.into_iter().next() {
                 Some((index, error)) => self.failed_group(&mut state, index, error, None),
                 None => Poll::Pending,
             };
@@ -18688,25 +18443,6 @@ impl ParallelCall {
             .iter()
             .map(|leaf| leaf.sequence)
             .collect::<Vec<_>>();
-        if let Some(turn) = state.turn_replay.as_mut() {
-            let timer_group = self
-                .leaves
-                .iter()
-                .all(|leaf| matches!(leaf.call, ParallelLeafCall::Timer(_)));
-            // The Server doesn't record the turn of a group that waits for all.
-            let recorded = self.failure_policy != Some(ParallelFailurePolicy::Settle)
-                && (timer_group || self.activity_only());
-            if recorded && !turn.consume_group_applications(&sequences) {
-                return Poll::Pending;
-            }
-        }
-        if self
-            .leaves
-            .iter()
-            .any(|leaf| matches!(leaf.call, ParallelLeafCall::Condition(_)))
-        {
-            state.consume_turn_condition(&[]);
-        }
         state.consume_replay_group(&sequences, None);
         Poll::Ready(Ok(()))
     }
@@ -18719,26 +18455,15 @@ impl ParallelCall {
         ordinal: Option<u64>,
     ) -> Poll<Result<()>> {
         let failed = &self.leaves[index];
-        let tracked_group = self.activity_only()
-            || (self.child_only()
-                && matches!(&cause, Error::ChildWorkflowFailed(failure)
-                    if failure.kind == ChildWorkflowFailureKind::Cancelled));
-        if let Some(turn) = state.turn_replay.as_mut().filter(|_| tracked_group) {
-            if !turn.consume_group_applications(&[failed.sequence]) {
-                return Poll::Pending;
-            }
-        }
-        let tracked = state.turn_replay.as_ref().filter(|_| tracked_group);
         let mut completed = self
             .leaves
             .iter()
             .filter(|leaf| {
-                tracked.is_none_or(|turn| turn.group_outcome_is_visible(leaf.sequence))
-                    && ordinal.is_none_or(|failure| {
-                        state
-                            .recorded_parallel_policies
-                            .completed_before(leaf.sequence, failure)
-                    })
+                ordinal.is_none_or(|failure| {
+                    state
+                        .recorded_parallel_policies
+                        .completed_before(leaf.sequence, failure)
+                })
             })
             .filter_map(|leaf| {
                 leaf.result
@@ -18770,18 +18495,6 @@ impl ParallelCall {
             completed,
             cause: Box::new(cause),
         })))
-    }
-
-    fn activity_only(&self) -> bool {
-        self.leaves
-            .iter()
-            .all(|leaf| matches!(leaf.call, ParallelLeafCall::Activity(_)))
-    }
-
-    fn child_only(&self) -> bool {
-        self.leaves
-            .iter()
-            .all(|leaf| matches!(leaf.call, ParallelLeafCall::ChildWorkflow(_)))
     }
 
     fn poll_avro_value(
@@ -19570,13 +19283,6 @@ impl SelectCall {
             if let Err(error) = validate_selection_cancellations_for_handles(&state, &handles) {
                 return Poll::Ready(Err(error));
             }
-            if member.kind == "timer" {
-                if let Some(turn) = &mut state.turn_replay {
-                    if !turn.consume_group_applications(&[resolution.sequence]) {
-                        return Poll::Pending;
-                    }
-                }
-            }
             state.selection_marker_cursor += 1;
             (handles, resolution)
         };
@@ -19655,9 +19361,6 @@ impl SelectCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
-            if marker.resolution_event_type == "ConditionWaitSatisfied" {
-                state.consume_turn_condition(&[]);
-            }
             state.consume_replay_selection(&marker.selection_group_id, Some(resolution.sequence));
         }
         Poll::Ready(Ok(self.result(
@@ -19686,7 +19389,6 @@ impl SelectCall {
             .collect::<Result<Vec<_>>>()?
             .into_iter();
         let value = parallel_results_for_shape(&member.shape, &mut results).into_json_result()?;
-        state.consume_turn_condition(&[]);
         state.consume_replay_selection(&group_id, Some(sequence));
         drop(state);
         Poll::Ready(Ok(self.result(position, handles, Some(value), None)))
@@ -20831,15 +20533,6 @@ impl ActivityCall {
                     } else {
                         outcome
                     };
-                    if outcome.is_some()
-                        && !self.local
-                        && self.parallel_group_path.is_empty()
-                        && !matches!(&outcome, Some(Err(failure)) if failure.kind == ActivityFailureKind::Cancelled)
-                    {
-                        if let Some(turn) = state.turn_replay.as_mut() {
-                            turn.consume_activity(sequence);
-                        }
-                    }
                     if !abandoned_outcome {
                         state.command_cursor += 1;
                     }
@@ -21075,11 +20768,6 @@ impl TimerCall {
                         Ok(false) => {}
                         Err(error) => return Poll::Ready(Err(error)),
                     }
-                    if fired && self.parallel_group_path.is_empty() {
-                        if let Some(turn) = state.turn_replay.as_mut() {
-                            turn.consume_timer(sequence);
-                        }
-                    }
                     state.command_cursor += 1;
                     if fired {
                         state.consume_replay_sequence(sequence, &self.parallel_group_path);
@@ -21243,7 +20931,6 @@ impl ConditionWaitCall {
                 self.opened_wait = true;
                 return Poll::Pending;
             }
-            state.consume_turn_condition(&self.parallel_group_path);
             return Poll::Ready(Ok(result));
         }
         self.opened_wait = true;
@@ -21650,19 +21337,6 @@ impl WorkflowState {
             .push(json!({"type": "resolve_condition_wait", "sequence": sequence}));
         self.condition_became_true(sequence);
         self.consume_condition_result(sequence, true, path);
-        self.consume_turn_condition(path);
-    }
-
-    fn consume_turn_condition(&mut self, path: &[ParallelGroupMetadata]) {
-        let next = self.next_step().and_then(|index| {
-            self.history_events[index]
-                .raw
-                .get("sequence")
-                .and_then(Value::as_u64)
-        });
-        if let Some(turn) = self.turn_replay.as_mut().filter(|_| path.is_empty()) {
-            turn.consume_condition(next);
-        }
     }
 }
 
@@ -22141,8 +21815,6 @@ impl SignalCall {
                         value
                     };
                     if let Some(value) = value {
-                        state
-                            .consume_turn_signal(value.history_sequence, &self.parallel_group_path);
                         state.consume_signal_delivery(
                             value.history_sequence,
                             &self.parallel_group_path,
@@ -24687,7 +24359,6 @@ mod tests {
     mod runtime_uploads;
     mod schedules;
     mod scope_cancelled_before_a_nested_step;
-    mod sdk_behavior_flags;
     pub(crate) mod server_fields;
     mod server_history_events;
     mod shielded_await;
@@ -25085,318 +24756,6 @@ mod tests {
             event_type: event_type.to_string(),
             payload,
             raw: HashMap::new(),
-        }
-    }
-
-    #[test]
-    fn tracked_timer_advances_patch_replay_only_when_its_result_is_consumed() {
-        tracked_result_advances_patch_turn(false);
-    }
-
-    #[test]
-    fn tracked_activity_advances_patch_replay_only_when_its_result_is_consumed() {
-        tracked_result_advances_patch_turn(true);
-    }
-
-    fn tracked_result_advances_patch_turn(activity: bool) {
-        use crate::tracked_history::{
-            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
-            WorkflowTaskInput, WorkflowTaskTurn,
-        };
-
-        let mut events = vec![history_event("WorkflowStarted", json!({}))];
-        if activity {
-            events.extend([
-                history_event(
-                    "ActivityScheduled",
-                    json!({"sequence":1,"activity_type":"example"}),
-                ),
-                history_event(
-                    "ActivityCompleted",
-                    json!({
-                        "sequence":1, "activity_type":"example",
-                        "result": encode_value_envelope(&json!(7), DEFAULT_CODEC).unwrap(),
-                    }),
-                ),
-            ]);
-        } else {
-            events.extend([
-                history_event(
-                    "TimerScheduled",
-                    json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
-                ),
-                history_event(
-                    "TimerFired",
-                    json!({"sequence":1,"timer_id":"timer-1","delay_seconds":5}),
-                ),
-            ]);
-        }
-        for (index, event) in events.iter_mut().enumerate() {
-            event.raw.insert("sequence".into(), json!(index + 1));
-        }
-        let current_turn = WorkflowTaskTurn {
-            turn_sequence: 2,
-            history_start_sequence: 3,
-            history_end_sequence: None,
-        };
-        let history = TrackedWorkflowTaskHistory {
-            task_id: "task".into(),
-            workflow_task_attempt: 1,
-            last_history_sequence: 3,
-            current_turn,
-            events,
-            turns: vec![
-                WorkflowTaskTurn {
-                    turn_sequence: 1,
-                    history_start_sequence: 1,
-                    history_end_sequence: Some(2),
-                },
-                current_turn,
-            ],
-            applications: Vec::new(),
-            pending_input: Some(WorkflowTaskInput {
-                history_sequence: 3,
-                turn_sequence: 2,
-            }),
-            pending_group_inputs: Vec::new(),
-            staged_patch_state: Some(StagedWorkflowPatchState {
-                turn_sequence: 2,
-                states: BTreeMap::from([
-                    ("legacy".into(), StagedPatchReadiness::Active),
-                    ("fresh".into(), StagedPatchReadiness::Active),
-                    ("inactive".into(), StagedPatchReadiness::Inactive),
-                ]),
-            }),
-            effective_sdk_behavior_flags: Vec::new(),
-        };
-        let ctx = workflow_context(history.events.clone());
-        let declared = BTreeSet::from(["legacy".into(), "fresh".into(), "inactive".into()]);
-        ctx.state.lock().unwrap().turn_replay =
-            Some(workflow_turn_replay::Replay::from_claim(&history, &declared).unwrap());
-        assert!(!ctx.patched("legacy").unwrap());
-        assert!(ctx.take_commands().unwrap().is_empty());
-
-        let mut task_context = TaskContext::from_waker(noop_waker_ref());
-        if activity {
-            let mut call = Box::pin(ctx.activity("example", json!([])));
-            assert!(matches!(
-                call.as_mut().poll(&mut task_context),
-                Poll::Ready(Ok(value)) if value == json!(7)
-            ));
-        } else {
-            let mut sleep = Box::pin(ctx.sleep(Duration::from_secs(5)));
-            assert!(matches!(
-                sleep.as_mut().poll(&mut task_context),
-                Poll::Ready(Ok(()))
-            ));
-        }
-        assert!(!ctx.patched("legacy").unwrap());
-        assert!(ctx.patched("fresh").unwrap());
-        assert!(!ctx.patched("inactive").unwrap());
-        let commands = ctx.take_commands().unwrap();
-        assert_eq!(commands.len(), 2);
-        assert_eq!(commands[0]["change_id"], "fresh");
-        assert_eq!(commands[0]["version"], 1);
-        assert_eq!(commands[1]["change_id"], "inactive");
-        assert_eq!(commands[1]["version"], -1);
-    }
-
-    #[test]
-    fn tracked_fail_fast_group_uses_its_recorded_failure_and_advances_the_patch_turn() {
-        use crate::tracked_history::{
-            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
-            WorkflowTaskInput, WorkflowTaskTurn,
-        };
-
-        let member = |event, index, name| {
-            parallel_history_event(
-                event,
-                index as u64 + 1,
-                "activity_type",
-                name,
-                vec![parallel_path_entry("activity", 1, 2, index)],
-                None,
-            )
-        };
-        let mut events = vec![
-            history_event("WorkflowStarted", json!({})),
-            member("ActivityScheduled", 0, "late"),
-            member("ActivityScheduled", 1, "first-failure"),
-            member("ActivityFailed", 1, "first-failure"),
-            member("ActivityFailed", 0, "late"),
-        ];
-        for (index, event) in events.iter_mut().enumerate() {
-            event.raw.insert("sequence".into(), json!(index + 1));
-        }
-        let current_turn = WorkflowTaskTurn {
-            turn_sequence: 2,
-            history_start_sequence: 5,
-            history_end_sequence: None,
-        };
-        let application = WorkflowTaskInput {
-            history_sequence: 4,
-            turn_sequence: 2,
-        };
-        // An unbound outcome stays pending. A pending or checkpointed
-        // application selects the same failure before the patch is evaluated.
-        // A Server that doesn't record applications sets no mark either, and
-        // then the turn that saw the first failure applies it.
-        for (marked, pending, applied) in [
-            (true, vec![], vec![]),
-            (true, vec![application], vec![]),
-            (true, vec![], vec![application]),
-            (false, vec![], vec![]),
-        ] {
-            let bound = !marked || !pending.is_empty() || !applied.is_empty();
-            events[1].payload["grouped_workflow_turn_inputs_required"] = json!(marked);
-            let history = TrackedWorkflowTaskHistory {
-                task_id: "task".into(),
-                workflow_task_attempt: 1,
-                last_history_sequence: 5,
-                current_turn,
-                events: events.clone(),
-                turns: vec![
-                    WorkflowTaskTurn {
-                        turn_sequence: 1,
-                        history_start_sequence: 1,
-                        history_end_sequence: Some(3),
-                    },
-                    current_turn,
-                ],
-                applications: applied,
-                pending_input: None,
-                pending_group_inputs: pending,
-                staged_patch_state: Some(StagedWorkflowPatchState {
-                    turn_sequence: 2,
-                    states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
-                }),
-                effective_sdk_behavior_flags: Vec::new(),
-            };
-            let ctx = workflow_context(history.events.clone());
-            let replay = workflow_turn_replay::Replay::from_claim(
-                &history,
-                &BTreeSet::from(["pricing".into()]),
-            )
-            .unwrap();
-            ctx.state.lock().unwrap().turn_replay = Some(replay);
-            let mut call = Box::pin(ctx.parallel(vec![
-                ParallelOperation::activity("late", json!([])),
-                ParallelOperation::activity("first-failure", json!([])),
-            ]));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-
-            let outcome = call.as_mut().poll(&mut task_context);
-            if bound {
-                let Poll::Ready(Err(Error::ParallelFailed(failure))) = outcome else {
-                    panic!("the recorded terminal member should fail its group");
-                };
-                assert_eq!(failure.member_path, [1]);
-                assert!(matches!(*failure.cause, Error::ActivityFailed(_)));
-            } else {
-                assert!(matches!(outcome, Poll::Pending));
-            }
-            assert_eq!(ctx.patched("pricing").unwrap(), bound);
-        }
-    }
-
-    #[test]
-    fn tracked_child_group_uses_the_cancellation_bound_to_the_applying_turn() {
-        use crate::tracked_history::{
-            StagedPatchReadiness, StagedWorkflowPatchState, TrackedWorkflowTaskHistory,
-            WorkflowTaskInput, WorkflowTaskTurn,
-        };
-
-        let member = |event, index, name| {
-            parallel_history_event(
-                event,
-                index as u64 + 1,
-                "child_workflow_type",
-                name,
-                vec![parallel_path_entry("child", 1, 2, index)],
-                None,
-            )
-        };
-        let mut events = vec![
-            history_event("WorkflowStarted", json!({})),
-            member("ChildWorkflowScheduled", 0, "late-child"),
-            member("ChildWorkflowScheduled", 1, "first-child"),
-            member("ChildRunCancelled", 1, "first-child"),
-            member("ChildRunCancelled", 0, "late-child"),
-        ];
-        for (index, event) in events.iter_mut().enumerate() {
-            event.raw.insert("sequence".into(), json!(index + 1));
-        }
-        let current_turn = WorkflowTaskTurn {
-            turn_sequence: 2,
-            history_start_sequence: 4,
-            history_end_sequence: None,
-        };
-        let cancellation = WorkflowTaskInput {
-            history_sequence: 4,
-            turn_sequence: 2,
-        };
-        for (marked, pending, applied) in [
-            (true, vec![], vec![]),
-            (true, vec![cancellation], vec![]),
-            (true, vec![], vec![cancellation]),
-            (false, vec![], vec![]),
-        ] {
-            let bound = !marked || !pending.is_empty() || !applied.is_empty();
-            events[1].payload["grouped_workflow_turn_inputs_required"] = json!(marked);
-            let history = TrackedWorkflowTaskHistory {
-                task_id: "task".into(),
-                workflow_task_attempt: 1,
-                last_history_sequence: 5,
-                current_turn,
-                events: events.clone(),
-                turns: vec![
-                    WorkflowTaskTurn {
-                        turn_sequence: 1,
-                        history_start_sequence: 1,
-                        history_end_sequence: Some(3),
-                    },
-                    current_turn,
-                ],
-                applications: applied,
-                pending_input: None,
-                pending_group_inputs: pending,
-                staged_patch_state: Some(StagedWorkflowPatchState {
-                    turn_sequence: 2,
-                    states: BTreeMap::from([("pricing".into(), StagedPatchReadiness::Active)]),
-                }),
-                effective_sdk_behavior_flags: Vec::new(),
-            };
-            let ctx = workflow_context(history.events.clone());
-            ctx.state.lock().unwrap().turn_replay = Some(
-                workflow_turn_replay::Replay::from_claim(
-                    &history,
-                    &BTreeSet::from(["pricing".into()]),
-                )
-                .unwrap(),
-            );
-            let child = |name| {
-                ParallelOperation::child_workflow(
-                    name,
-                    ChildWorkflowOptions::new("child-workers"),
-                    json!([]),
-                )
-            };
-            let mut call = Box::pin(ctx.parallel(vec![child("late-child"), child("first-child")]));
-            let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            let outcome = call.as_mut().poll(&mut task_context);
-            if bound {
-                let Poll::Ready(Err(Error::ParallelFailed(failure))) = outcome else {
-                    panic!("the bound child cancellation should settle its group");
-                };
-                assert_eq!(failure.member_path, [1]);
-                let Error::ChildWorkflowFailed(child) = *failure.cause else {
-                    panic!("the group should retain the typed child cancellation");
-                };
-                assert_eq!(child.kind, ChildWorkflowFailureKind::Cancelled);
-            } else {
-                assert!(matches!(outcome, Poll::Pending));
-            }
-            assert_eq!(ctx.patched("pricing").unwrap(), bound);
         }
     }
 

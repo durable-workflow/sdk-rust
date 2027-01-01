@@ -348,7 +348,7 @@ async fn a_local_activitys_input_and_result_go_to_the_storage_with_the_task() {
         .unwrap()
         .unwrap();
     let completion = worker
-        .workflow_completion(&mut decision, ("local-task", "local-worker", 1), None, None)
+        .workflow_completion(&mut decision, ("local-task", "local-worker", 1), None)
         .await
         .unwrap();
     let command = &completion.body["commands"][0];
@@ -429,7 +429,7 @@ async fn a_local_activity_is_recorded_before_a_value_that_is_too_large() {
         .unwrap();
     assert_eq!(decision.commands.len(), 3);
     let error = worker
-        .workflow_completion(&mut decision, ("local-task", "local-worker", 1), None, None)
+        .workflow_completion(&mut decision, ("local-task", "local-worker", 1), None)
         .await
         .err()
         .unwrap();

@@ -911,15 +911,8 @@ impl Client {
         parent_scope_id: &str,
         shield_parent: bool,
     ) -> Result<CancellationScopeOpenReceipt> {
-        self.open_cancellation_scope_with_history(
-            task,
-            sequence,
-            parent_scope_id,
-            shield_parent,
-            None,
-        )
-        .await
-        .map(|(receipt, _)| receipt)
+        self.open_cancellation_scope_with_history(task, sequence, parent_scope_id, shield_parent)
+            .await
     }
 
     pub(super) async fn open_cancellation_scope_with_history(
@@ -928,11 +921,7 @@ impl Client {
         sequence: u64,
         parent_scope_id: &str,
         shield_parent: bool,
-        tracked: Option<&tracked_history::ClaimSnapshot>,
-    ) -> Result<(
-        CancellationScopeOpenReceipt,
-        Option<tracked_history::TrackedWorkflowTaskHistory>,
-    )> {
+    ) -> Result<CancellationScopeOpenReceipt> {
         let (owner, run_id) = cooperative_cancellation::cancellation_claim(task)?;
         if [
             task.task_id.as_str(),
@@ -965,19 +954,6 @@ impl Client {
                 .workflow_task_or_direct_post(&open_path, "1.20", &body, true)
                 .await?;
             let first = CancellationScopeOpenReceipt::acknowledge(&receipt, &expected)?;
-            if let Some(claim) = tracked {
-                let history = self
-                    .refresh_tracked_workflow_task_history(claim, first)
-                    .await?;
-                let events = history
-                    .events
-                    .iter()
-                    .map(serde_json::to_value)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                let proved =
-                    CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)?;
-                return Ok((proved, Some(history)));
-            }
             let claim = history_loader::HistoryClaim::workflow_task(task, owner);
             let events = self
                 .read_history_pages(&claim, Vec::new(), Some(first.to_owned()), None, None)
@@ -987,7 +963,6 @@ impl Client {
                     error => error,
                 })?;
             CancellationScopeOpenReceipt::from_history(&receipt, &events, &expected)
-                .map(|proved| (proved, None))
         };
         if managed {
             work.await

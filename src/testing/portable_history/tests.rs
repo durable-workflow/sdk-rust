@@ -10,7 +10,7 @@ fn avro(value: Value) -> Value {
     encode_typed_envelope(&AvroValue::from_serialize(&value).unwrap(), DEFAULT_CODEC).unwrap()
 }
 
-fn envelope(tracked: bool) -> Value {
+fn envelope() -> Value {
     // Shared fixture from durable-workflow/.github#595 at 3da54cf6.
     let fixture: Value = serde_json::from_str(include_str!(
         "../../../tests/fixtures/activity-failure-causes-v1.json"
@@ -30,7 +30,7 @@ fn envelope(tracked: bool) -> Value {
         "causes":causes,
         "details":avro(json!(7)),
     });
-    let mut body = json!({
+    let body = json!({
         "history_complete":true,
         "workflow":{"workflow_type":WORKFLOW_TYPE,"instance_id":"invoice","run_id":"invoice-run",
             "last_history_sequence":5},
@@ -45,13 +45,6 @@ fn envelope(tracked: bool) -> Value {
             {"sequence":5,"type":"WorkflowCompleted","payload":{"output":avro(causes)}},
         ],
     });
-    if tracked {
-        body["workflow_task_turns"] = json!([
-            {"turn_sequence":1,"history_start_sequence":1,"history_end_sequence":2},
-            {"turn_sequence":2,"history_start_sequence":4,"history_end_sequence":5},
-        ]);
-        body["workflow_task_turn_inputs"] = json!([{"history_sequence":4,"turn_sequence":2}]);
-    }
     json!({"schema":super::SCHEMA,"schema_version":1,"replay_body":body})
 }
 
@@ -78,7 +71,7 @@ fn seal(mut export: Value, key: Option<&str>) -> Value {
 }
 
 #[test]
-fn tracked_and_untracked_replay_preserve_ordered_causes_and_integrity() {
+fn a_portable_replay_preserves_ordered_causes_and_integrity() {
     let mut environment = WorkflowEnvironment::new().unwrap();
     environment.register_workflow(WORKFLOW_TYPE, |ctx, arguments| async move {
         assert_eq!(arguments, json!(["Ada"]));
@@ -105,31 +98,30 @@ fn tracked_and_untracked_replay_preserve_ordered_causes_and_integrity() {
             .collect::<Vec<_>>()))
     });
 
-    let untracked = seal(envelope(false), None);
-    let tracked = seal(envelope(true), None);
-    assert!(WorkflowHistory::from_export(tracked.clone()).is_err());
-    assert!(WorkflowHistory::from_tracked_export(untracked.clone(), &[]).is_err());
-    for (export, history) in [
-        (
-            &untracked,
-            WorkflowHistory::from_export(untracked.clone()).unwrap(),
-        ),
-        (
-            &tracked,
-            WorkflowHistory::from_tracked_export(tracked.clone(), &[]).unwrap(),
-        ),
-    ] {
-        assert!(environment.replay(&history).unwrap().completed);
-        assert_eq!(history.export(), *export);
-    }
+    let export = seal(envelope(), None);
+    let history = WorkflowHistory::from_export(export.clone()).unwrap();
+    assert!(environment.replay(&history).unwrap().completed);
+    assert_eq!(history.export(), export);
+}
+
+#[test]
+fn an_envelope_with_turns_is_refused() {
+    let mut export = envelope();
+    export["replay_body"]["workflow_task_turns"] = json!([
+        {"turn_sequence":1,"history_start_sequence":1,"history_end_sequence":5},
+    ]);
+    let Err(error) = WorkflowHistory::from_export(seal(export, None)) else {
+        panic!("a run with turns was replayed");
+    };
+    assert!(error.to_string().contains(crate::HAS_TURNS), "{error}");
 }
 
 #[test]
 fn signed_envelope_checks_schema_body_and_key_before_replay() {
-    let signed = seal(envelope(false), Some(SIGNING_KEY));
-    assert!(WorkflowHistory::from_portable_export(signed.clone(), Some(SIGNING_KEY), None).is_ok());
+    let signed = seal(envelope(), Some(SIGNING_KEY));
+    assert!(WorkflowHistory::from_portable_export(signed.clone(), Some(SIGNING_KEY)).is_ok());
     assert!(WorkflowHistory::from_export(signed.clone()).is_err());
-    assert!(WorkflowHistory::from_portable_export(signed.clone(), Some("wrong"), None).is_err());
+    assert!(WorkflowHistory::from_portable_export(signed.clone(), Some("wrong")).is_err());
     for (path, value) in [
         ("/schema", json!("durable-workflow.v2.history-export")),
         ("/schema_version", json!(4)),
@@ -140,23 +132,19 @@ fn signed_envelope_checks_schema_body_and_key_before_replay() {
     ] {
         let mut changed = signed.clone();
         *changed.pointer_mut(path).unwrap() = value;
-        assert!(WorkflowHistory::from_portable_export(changed, Some(SIGNING_KEY), None).is_err());
+        assert!(WorkflowHistory::from_portable_export(changed, Some(SIGNING_KEY)).is_err());
     }
-    assert!(WorkflowHistory::from_portable_export(
-        seal(envelope(false), None),
-        Some(SIGNING_KEY),
-        None
-    )
-    .is_err());
+    assert!(
+        WorkflowHistory::from_portable_export(seal(envelope(), None), Some(SIGNING_KEY)).is_err()
+    );
 }
 
 #[test]
 fn byte_reader_rejects_duplicate_keys_and_invalid_unicode() {
-    let signed = seal(envelope(false), Some(SIGNING_KEY));
+    let signed = seal(envelope(), Some(SIGNING_KEY));
     let source = serde_json::to_string(&signed).unwrap();
     let admitted =
-        WorkflowHistory::from_portable_export_json(source.as_bytes(), Some(SIGNING_KEY), None)
-            .unwrap();
+        WorkflowHistory::from_portable_export_json(source.as_bytes(), Some(SIGNING_KEY)).unwrap();
     assert_eq!(admitted.export(), signed);
 
     for (original, duplicate) in [
@@ -172,17 +160,15 @@ fn byte_reader_rejects_duplicate_keys_and_invalid_unicode() {
     ] {
         let changed = source.replacen(original, duplicate, 1);
         assert_ne!(changed, source);
-        assert!(WorkflowHistory::from_portable_export_json(
-            changed.as_bytes(),
-            Some(SIGNING_KEY),
-            None
-        )
-        .is_err());
+        assert!(
+            WorkflowHistory::from_portable_export_json(changed.as_bytes(), Some(SIGNING_KEY))
+                .is_err()
+        );
     }
 }
 
 #[test]
-fn malformed_causes_and_open_turns_are_refused_with_valid_checksums() {
+fn malformed_causes_are_refused_with_valid_checksums() {
     for causes in [
         json!([]),
         json!([{"type":"test","message":"","unexpected":true}]),
@@ -192,22 +178,18 @@ fn malformed_causes_and_open_turns_are_refused_with_valid_checksums() {
             2
         ]),
     ] {
-        let mut export = envelope(false);
+        let mut export = envelope();
         export["replay_body"]["history_events"][2]["payload"]["exception"]["causes"] = causes;
         assert!(WorkflowHistory::from_export(seal(export, None)).is_err());
     }
-    let mut bundled = envelope(true);
-    bundled["replay_body"]["workflow_task_turns"][1]["history_end_sequence"] = Value::Null;
-    assert!(WorkflowHistory::from_tracked_export(seal(bundled, None), &[]).is_err());
-
-    let mut legacy = envelope(false)["replay_body"].clone();
+    let mut legacy = envelope()["replay_body"].clone();
     legacy["schema"] = json!("durable-workflow.v2.history-export");
     assert!(WorkflowHistory::from_export(legacy).is_err());
 }
 
 #[tokio::test]
 async fn the_client_requests_and_verifies_the_portable_envelope() {
-    let signed = seal(envelope(false), Some(SIGNING_KEY));
+    let signed = seal(envelope(), Some(SIGNING_KEY));
     let mut tampered = signed.clone();
     tampered["replay_body"]["history_events"][2]["payload"]["exception"]["causes"][0]["message"] =
         json!("changed");
@@ -215,7 +197,7 @@ async fn the_client_requests_and_verifies_the_portable_envelope() {
         (200, signed.clone()),
         (200, signed.clone()),
         (200, tampered),
-        (200, envelope(false)["replay_body"].clone()),
+        (200, envelope()["replay_body"].clone()),
     ])
     .await;
     let exported = client
@@ -223,7 +205,7 @@ async fn the_client_requests_and_verifies_the_portable_envelope() {
         .await
         .unwrap();
     assert_eq!(exported, signed);
-    assert!(WorkflowHistory::from_portable_export(exported, Some(SIGNING_KEY), None).is_ok());
+    assert!(WorkflowHistory::from_portable_export(exported, Some(SIGNING_KEY)).is_ok());
     // Without a key the checksum still binds the envelope; a signature
     // cannot be checked, so it is refused rather than ignored.
     assert!(client

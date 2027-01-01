@@ -62,12 +62,6 @@ pub(super) fn is_candidate(value: &Value) -> bool {
     value["schema"] == SCHEMA || value.get("replay_body").is_some()
 }
 
-pub(super) fn is_tracked(body: &Value) -> bool {
-    ["workflow_task_turns", "workflow_task_turn_inputs"]
-        .iter()
-        .any(|field| body.get(*field).is_some())
-}
-
 pub(super) fn verified_body<'a>(export: &'a Value, signing_key: Option<&str>) -> Result<&'a Value> {
     let body = verified_envelope(export, signing_key)?;
     validate_body(body)?;
@@ -151,27 +145,11 @@ fn lower_hex_signature(value: &str) -> Option<[u8; 32]> {
 }
 
 fn validate_body(body: &Value) -> Result<()> {
-    if [
-        "schema",
-        "schema_version",
-        "integrity",
-        "workflow_task_open_turn",
-    ]
-    .iter()
-    .any(|field| body.get(*field).is_some())
+    if ["schema", "schema_version", "integrity"]
+        .iter()
+        .any(|field| body.get(*field).is_some())
     {
-        return Err(invalid(
-            "portable history requires an unframed body with closed turns",
-        ));
-    }
-    if let Some(turns) = body.get("workflow_task_turns") {
-        if !turns.as_array().is_some_and(|turns| {
-            turns
-                .iter()
-                .all(|turn| turn["history_end_sequence"].as_u64().is_some())
-        }) {
-            return Err(invalid("portable history requires closed workflow turns"));
-        }
+        return Err(invalid("portable history requires an unframed body"));
     }
     let workflow = &body["workflow"];
     if ["workflow_type", "instance_id", "run_id"]

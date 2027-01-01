@@ -95,8 +95,7 @@ async fn main() -> Result<()> {
     if let [verb, file] = args.as_slice() {
         if verb == "replay" {
             let bytes = tokio::fs::read(file).await.expect("envelope file");
-            let history = WorkflowHistory::from_portable_export_json(&bytes, None, None)
-                .or_else(|_| WorkflowHistory::from_portable_export_json(&bytes, None, Some(&[])))?;
+            let history = WorkflowHistory::from_portable_export_json(&bytes, None)?;
             let observed = Arc::new(Mutex::new(None));
             let seen = Arc::clone(&observed);
             let mut environment = WorkflowEnvironment::new()?;

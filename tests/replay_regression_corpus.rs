@@ -57,9 +57,6 @@ mod update_beside_a_delivery;
 #[path = "replay_regression_corpus/update_validation.rs"]
 mod update_validation;
 
-#[path = "replay_regression_corpus/sdk_behavior_flags.rs"]
-mod sdk_behavior_flags;
-
 #[path = "replay_regression_corpus/cancellation_scopes.rs"]
 mod cancellation_scopes;
 
@@ -206,7 +203,6 @@ const AUTHORITATIVE_HISTORY: &str = "_corpus_authoritative_history";
 /// workflow-task completion with (.github#228).
 const HISTORY_LIMIT_REFUSAL: &str = "_corpus_history_limit_refusal";
 const CANCELLATION_REQUEST: &str = "cancellation_request";
-const TRACKED_HISTORY_PAGE: &str = "_corpus_tracked_history_page";
 /// The worker `server_capabilities` a fixture's workflow poll answers with.
 const POLL_SERVER_CAPABILITIES: &str = "_corpus_poll_server_capabilities";
 
@@ -372,12 +368,6 @@ fn handle_request(
                 }
                 None => json!({"task": delivered}).to_string(),
             }
-        }
-        path if path.starts_with("/api/worker/workflow-tasks/")
-            && path.ends_with("/history")
-            && task.get(TRACKED_HISTORY_PAGE).is_some() =>
-        {
-            task[TRACKED_HISTORY_PAGE].to_string()
         }
         // The whole history: for a sticky_history_suffix fixture (server#1017), and
         // for a cancelled run, whose worker reads it again before the replay.
@@ -652,15 +642,6 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == "corpus.history-export-revision" {
         return execute_history_export_fixture(fixture, workflow_type);
-    }
-    if matches!(
-        workflow_type,
-        "corpus.tracked-history-attempt-fence" | "corpus.tracked-history-application-event"
-    ) {
-        return execute_tracked_history_fixture(fixture).await;
-    }
-    if workflow_type == sdk_behavior_flags::WORKFLOW_TYPE {
-        return sdk_behavior_flags::execute(fixture);
     }
     if workflow_type == cancellation_scopes::WORKFLOW_TYPE {
         return cancellation_scopes::execute(fixture);
@@ -2178,6 +2159,10 @@ fn execute_history_export_fixture(fixture: &Value, workflow_type: &str) -> Resul
 
     let mut legacy = export.clone();
     legacy["schema_version"] = json!(2);
+    legacy
+        .as_object_mut()
+        .unwrap()
+        .remove("workflow_task_turns");
     WorkflowHistory::from_export(legacy.clone()).map_err(|error| error.to_string())?;
     WorkflowHistory::from_history(workflow_type, input, legacy)
         .map_err(|error| error.to_string())?;
@@ -2185,39 +2170,13 @@ fn execute_history_export_fixture(fixture: &Value, workflow_type: &str) -> Resul
     let refusal = |result| match result {
         Err(Error::Testing(TestingError::InvalidHistory(reason))) => Ok(reason),
         Err(error) => Err(error.to_string()),
-        Ok(_) => Err("offline replay accepted an unsupported history export revision".into()),
+        Ok(_) => Err("offline replay accepted a history that it has to refuse".into()),
     };
     let actual = json!({
         "export_error": refusal(WorkflowHistory::from_export(export.clone()))?,
         "history_error": refusal(WorkflowHistory::from_history(workflow_type, input, export))?,
     });
     fixture_matches(&fixture["expected"], &actual, "offline replay admission")?;
-    Ok(actual)
-}
-
-async fn execute_tracked_history_fixture(fixture: &Value) -> Result<Value, String> {
-    let mut claim = fixture["workflow"]["claim"].clone();
-    claim["history_events"] = fixture["history"].clone();
-    let task_id = claim["task_id"]
-        .as_str()
-        .ok_or_else(|| "tracked history fixture has no task ID".to_string())?;
-    let path = format!("/api/worker/workflow-tasks/{task_id}/history");
-    let mut server_task = claim.clone();
-    server_task[TRACKED_HISTORY_PAGE] = fixture["workflow"]["continuation"].clone();
-    let server = FixtureServer::start(server_task, 0, None);
-    let history = Client::new(server.base_url())
-        .map_err(|error| error.to_string())?
-        .tracked_workflow_task_history(&claim, &[], None)
-        .await;
-    let error = match history {
-        Err(error) => error,
-        Ok(_) => return Err("the tracked history reader admitted an invalid projection".into()),
-    };
-    let request = server
-        .request_body(&path)
-        .ok_or_else(|| "tracked history reader did not request the continuation".to_string())?;
-    let actual = json!({"error":error.to_string(),"history_request":request});
-    fixture_matches(&fixture["expected"], &actual, "tracked history snapshot")?;
     Ok(actual)
 }
 

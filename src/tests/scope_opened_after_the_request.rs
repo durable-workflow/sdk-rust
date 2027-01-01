@@ -165,10 +165,10 @@ async fn replay_claimed(
             .then(|| CancellationRequest::from_observation(&observation).unwrap()),
         sticky_snapshot: None,
         verified_payloads: Default::default(),
-        tracked: None,
+        has_turns: false,
     };
     let decision = worker
-        .replay_workflow_claim(&claim, None, None, &AtomicBool::new(false))
+        .replay_workflow_claim(&claim, None, &AtomicBool::new(false))
         .await;
     let routes = seen.lock().unwrap().clone();
     (decision, routes)

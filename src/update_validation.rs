@@ -13,11 +13,11 @@
 //! rejected update and is never delivered to workflow code.
 
 use crate::{
-    authentication_status, log_endpoint_origin, path_segment, workflow_turn_replay, AvroValue,
-    Boundary, Client, Error, HistoryEvent, ManagedPollOutcome, QueryContext, QueryTask,
-    RegisteredQuery, RegistrationKind, RequestProtocol, Result, Worker,
+    authentication_status, log_endpoint_origin, path_segment, AvroValue, Boundary, Client, Error,
+    ManagedPollOutcome, QueryContext, QueryTask, RegisteredQuery, RegistrationKind,
+    RequestProtocol, Result, Worker,
 };
-use serde::{Deserialize, Serialize};
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::{
     any::TypeId,
@@ -289,7 +289,6 @@ impl Client {
             lease_owner,
             update_validation_attempt,
             None,
-            None,
         )
         .await
     }
@@ -311,7 +310,6 @@ impl Client {
             lease_owner,
             update_validation_attempt,
             Some(failure),
-            None,
         )
         .await
     }
@@ -334,7 +332,6 @@ impl Client {
         lease_owner: &str,
         attempt: u64,
         failure: Option<Value>,
-        registration: Option<&workflow_turn_replay::Registration>,
     ) -> Result<Value> {
         let operation = if failure.is_some() {
             "reject"
@@ -346,24 +343,16 @@ impl Client {
             path_segment("update_validation_task_id", task_id)?
         );
         let mut body = json!({"lease_owner":lease_owner, "update_validation_attempt":attempt});
-        if let Some(registration) = registration {
-            body["registration_token"] = json!(&*registration.token);
-        }
         if let Some(failure) = failure {
             body["failure"] = failure;
         }
-        let result = self
-            .request_json(
-                reqwest::Method::POST,
-                &path,
-                RequestProtocol::DefaultWorker,
-                Some(&body),
-            )
-            .await;
-        match registration {
-            Some(registration) => result.map_err(|error| registration.redact_token(error)),
-            None => result,
-        }
+        self.request_json(
+            reqwest::Method::POST,
+            &path,
+            RequestProtocol::DefaultWorker,
+            Some(&body),
+        )
+        .await
     }
 }
 
@@ -605,89 +594,15 @@ impl Worker {
             .worker(true, "update_validation", &self.task_queue);
         task_metrics.outcome("failed");
         let lease_owner = self.worker_id.clone();
-        let tracked = task.get("workflow_task_turns").is_some()
-            || task.get("workflow_task_turn_inputs").is_some();
-        let registration = if tracked {
-            let registration = self
-                .staged_registration
-                .lock()
-                .ok()
-                .and_then(|value| value.clone());
-            if registration.is_none() || task["lease_owner"].as_str() != Some(lease_owner.as_str())
-            {
-                tracing::warn!(
-                    target: "durable_workflow::worker",
-                    "tracked update validation task did not identify this worker's registration"
-                );
-                return ManagedPollOutcome::Handled;
-            }
-            registration
-        } else {
-            None
-        };
         let loaded = self.client.load_observed_history(&mut task).await;
-        let observed = if let Err(error) = loaded {
-            Err(error)
-        } else if tracked {
-            Vec::<HistoryEvent>::deserialize(&task["history_events"])
-                .map_err(Error::from)
-                .and_then(|events| {
-                    workflow_turn_replay::observed_replay(registration.as_ref(), &task, &events)
-                })
-        } else {
-            Ok(None)
-        };
-        let decision = match observed {
-            Ok(replay) => {
-                let mut worker = self.clone();
-                worker.tracked_replay = replay;
+        let decision = match loaded {
+            Ok(()) => {
+                let worker = self.clone();
                 let context = worker.update_validation_interceptor_context(&task);
                 worker
                     .intercept_update_validation(context, worker.decide_update_validation(task))
                     .await
             }
-            Err(Error::UnsupportedStagedWorkflowPatch {
-                change_id,
-                recorded_version,
-            }) => {
-                let released = self
-                    .client
-                    .report_update_validation(
-                        &task_id,
-                        &lease_owner,
-                        attempt,
-                        Some(workflow_turn_replay::unsupported_patch_failure(
-                            &change_id,
-                            recorded_version,
-                        )),
-                        registration.as_ref(),
-                    )
-                    .await;
-                match released {
-                    Ok(receipt)
-                        if receipt["update_validation_task_id"] == task_id.as_str()
-                            && receipt["update_validation_attempt"].as_u64() == Some(attempt)
-                            && receipt["outcome"] == "released"
-                            && receipt["recorded"] == true
-                            && receipt["reason"]
-                                == workflow_turn_replay::UNSUPPORTED_PATCH_REASON =>
-                    {
-                        task_metrics.outcome("released");
-                    }
-                    Err(error) if fenced(&error).is_some() => task_metrics.outcome("expired"),
-                    _ => tracing::warn!(
-                        target: "durable_workflow::worker",
-                        update_validation_task_id = task_id.as_str(),
-                        "update validation patch release was not acknowledged"
-                    ),
-                }
-                return ManagedPollOutcome::Handled;
-            }
-            // The update is not admitted, and no validator or workflow code ran.
-            Err(error @ Error::UnsupportedSdkBehaviorFlag { .. }) => Err((
-                crate::sdk_behavior_flags::UNSUPPORTED_REASON,
-                UpdateRejection::new(error.to_string()),
-            )),
             Err(error) => Err((
                 UPDATE_VALIDATION_WORKER_FAILED,
                 UpdateRejection::new(error.to_string()),
@@ -703,13 +618,7 @@ impl Worker {
                 .map(|(reason, rejection)| self.client.validation_failure(reason, rejection));
             let completion = self
                 .client
-                .report_update_validation(
-                    &task_id,
-                    &lease_owner,
-                    attempt,
-                    failure,
-                    registration.as_ref(),
-                )
+                .report_update_validation(&task_id, &lease_owner, attempt, failure)
                 .await;
             match completion {
                 Err(error)
