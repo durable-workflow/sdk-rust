@@ -103,7 +103,7 @@ fn steps_reached(
         }
     }
     let at = |event: &HistoryEvent| places.get(&event.raw["id"].as_str()).copied();
-    let deliveries: Vec<_> = canonical
+    let mut deliveries: Vec<_> = canonical
         .deliveries
         .values()
         .filter_map(|delivered| {
@@ -113,6 +113,8 @@ fn steps_reached(
             Some((prepared, at, &delivered.boundary, scopes))
         })
         .collect();
+    // The first one counts, and it can begin at a later step than the next one.
+    deliveries.sort_by_key(|(_, delivered, ..)| *delivered);
     let reached = |(begin, event): (usize, &HistoryEvent)| {
         let begins = matches!(
             event.event_type.as_str(),
