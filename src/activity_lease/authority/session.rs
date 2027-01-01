@@ -12,7 +12,6 @@ pub(super) struct Session {
     ttl: Timestamp,
     ttl_until: Clock,
     lease_until: Clock,
-    lease_expiry: Timestamp,
     snapshot: Value,
     handle: Option<WorkerSession>,
 }
@@ -38,7 +37,6 @@ impl Session {
             ttl,
             ttl_until: until(captured, ttl, server)?,
             lease_until: until(captured, expiry, server)?,
-            lease_expiry: expiry,
             snapshot: value.clone(),
             handle: None,
         };
@@ -79,15 +77,13 @@ impl Session {
                 .get("namespace")
                 .is_some_and(|value| value.as_str() != Some(self.namespace.as_str()))
             || timestamp(&value["ttl_expires_at"])? != self.ttl
-            || expiry < self.lease_expiry
         {
             return Err(lost(
                 "renewal changed required session identity, holder or original TTL",
             ));
         }
         self.ttl_until = self.ttl_until.min(until(started, self.ttl, server)?);
-        self.lease_until = self.lease_until.max(until(started, expiry, server)?);
-        self.lease_expiry = expiry;
+        self.lease_until = until(started, expiry, server)?;
         self.snapshot = value.clone();
         if let Some(handle) = &self.handle {
             handle.track(value)?;

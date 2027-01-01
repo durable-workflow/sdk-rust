@@ -22,6 +22,12 @@
 
 ### Fixed
 
+- **An activity is no longer given up when another Server renews its lease.** With several Servers behind one address, the
+  worker could renew an activity at a Server whose clock is a little behind the one that had given it out. It took that
+  answer for an old one and dropped the running function. When the lease ran out, usually five minutes later, the Server
+  started the next attempt, or the activity failed if it had only one. Heartbeats, worker sessions and the start of an
+  activity with a heartbeat timeout had the same fault. Now the worker measures each answer by that answer's own time, and
+  its own clock says which answer is newer. A lease that the Server shortens counts, too.
 - **A scope's cancellation is no longer lost at a started step that ends first.** If the workflow cancelled a scope and then
   awaited a step that it had started there, and the step ended before the cancellation was delivered, the workflow left the
   scope with the step's result. Its cleanup never ran. Now it gets the cancellation at that step.
