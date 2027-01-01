@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [6.27.0] - 2027-01-01
+
 ### Fixed
 
 - **Awaiting the condition that won a race no longer stops the run.** If a signal or an update had made the condition true and
@@ -17,6 +19,24 @@
 - **A scope's cancellation reaches the open members of a group that was started with `start()`.** If a member had failed and
   the workflow had gone on, cancelling the scope left the other members running: a child workflow or an activity went on to its
   end.
+- **A group with a failure policy takes a child workflow beside other steps,** and in a nested group, as `parallel()` does.
+  `parallel_settled()`, `parallel_cancel_remaining()` and `parallel_propagate()` refused it, although the Server allows it.
+- **A cancellation no longer stops the run while a scope inside waits for its child.** A cancelled scope can wait for a child
+  workflow with `CancellationPolicy::WaitCancellationCompleted`. If the scope around it or the run was cancelled meanwhile,
+  the worker prepared that delivery first, the Server refused it, and the run stood still. Now the inner scope goes first.
+- **A group returns the failure that came first.** If two members of a `parallel()` group failed, later workflow tasks could
+  name the other one, and `completed` could hold members that only completed afterwards. A workflow that used either could
+  stand still. No cancellation was needed for that.
+- **A cleanup in a cancelled scope no longer stops the run.**
+  - The workflow can try another step in the cancelled scope and then begin its cleanup there with a timer. That timer was
+    taken for the step.
+  - If a scope and the one around it were both cancelled, a timer in the inner one's cleanup was refused by the Server. It now
+    starts outside both.
+- **A group that was left keeps its failure.** With `parallel_propagate()`, a member could still be open when the workflow
+  cancelled the scope. Later workflow tasks then got the scope's cancellation from the group, and the run stood still.
+- **The workflow's time is the same in every replay.** `replay_now()` could jump ahead after `start()`, to the end of a step
+  that the workflow hadn't awaited yet, and after a scope was left whose child was still stopping. A decision by the time could
+  then go another way.
 
 ## [6.26.0] - 2027-01-01
 
