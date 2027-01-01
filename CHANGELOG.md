@@ -55,6 +55,12 @@
   step from `start()`, `is_cancellation_requested()`, `throw_if_cancellation_requested()` and `cancellation_context()` said so
   from `start()` on in the next replay, and not from the await on. Code that asked in between took another way than before, and
   could skip its cleanup.
+- **A side effect no longer runs several times around a cancellation.** After `start()` in a cancelled scope, or before the await
+  of a step that takes the cancellation, the worker ran the workflow's code again, and with it the function of each
+  `side_effect()` and `uuid_v4()` there. Now the function waits until the cancellation is delivered, and then runs for the first
+  time. Until then, the call returns `Error::ObservationFrontier`, and the worker drops what the code does with it. And if only
+  the await takes the cancellation, the results before it are recorded first. Code that goes on beside a step that takes a
+  cancellation, for example in a `join!`, can call `side_effect()` now. Before, the workflow task failed.
 - **The run's cancellation is no longer lost at the loser of a race.** The run was cancelled during a shielded scope, and after
   it the workflow awaited the loser. It didn't get the cancellation there, but waited for the loser's own end, and the run could
   end as completed. Now the await returns the cancellation, and the loser stops. A later await of the same loser returns it again.

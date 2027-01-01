@@ -624,13 +624,12 @@ pub enum Error {
     },
     #[error("workflow future yielded without emitting a durable command: the workflow waits for something that isn't a durable step. Use the methods of its context, for example `ctx.sleep` instead of `tokio::time::sleep`, and move network and file access into an activity")]
     WorkflowYieldedWithoutCommand,
-    /// Query or update-validator replay reached a side effect that has no
-    /// recorded result. The replay stops there without running the callback,
-    /// and the observation reads the workflow state at that point. Workflow
-    /// code should propagate this error with `?`.
-    #[error(
-        "observation_frontier: query or update-validator replay stopped at a side effect past the recorded history"
-    )]
+    /// A replay reached a side effect that has no recorded result, and didn't run
+    /// its callback. A query or an update validator reads the workflow's state
+    /// there. In a workflow task, the worker first has to deliver a cancellation,
+    /// and then it runs the workflow again, with the side effect. Workflow code
+    /// should propagate this error with `?`.
+    #[error("observation_frontier: the replay stopped at a side effect past the recorded history")]
     ObservationFrontier,
     /// A `Drop` in the workflow's code called a side effect while the workflow
     /// waits. Its callback didn't run, because nothing would record the result.
@@ -13625,7 +13624,14 @@ impl Worker {
     ) -> Result<Poll<Result<AvroValue>>> {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         let _clock = replay_clock::Guard::enter(ctx);
-        let outcome = future.as_mut().poll(&mut cx);
+        let polled = std::panic::AssertUnwindSafe(|| future.as_mut().poll(&mut cx));
+        let outcome = match std::panic::catch_unwind(polled) {
+            Ok(outcome) => outcome,
+            // The code can't handle the refused side effect. All of this pass is
+            // dropped, and the next one runs the side effect.
+            Err(_) if ctx.stopped_side_effect()? => Poll::Pending,
+            Err(panic) => std::panic::resume_unwind(panic),
+        };
         // An error of the replay fails the task.
         let fault = ctx
             .state
@@ -15458,6 +15464,13 @@ impl WorkflowContext {
     /// Replay for a replayed query or update validator never runs the
     /// callback: past the recorded history it returns
     /// [`Error::ObservationFrontier`], and the observation reads the state there.
+    ///
+    /// The same error comes back after [`start`](Self::start), if the step took
+    /// the cancellation of its scope. The worker delivers that first and then runs
+    /// the workflow again, and only then the callback. So pass the error on with `?`.
+    /// With `unwrap()`, the run goes on as well, but Rust writes the panic to stderr.
+    /// If your Cargo profile sets `panic = "abort"`, `unwrap()` ends the whole worker
+    /// there, and again each time a worker takes the task.
     pub fn side_effect<T, F>(&self, callback: F) -> Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -15806,6 +15819,9 @@ impl WorkflowContext {
     }
 
     /// Record a UUIDv4 once and return the same UUID on every replay.
+    ///
+    /// This is a [side effect](Self::side_effect) and returns the same errors, so
+    /// pass them on with `?`, too.
     pub fn uuid_v4(&self) -> Result<Uuid> {
         self.side_effect(Uuid::new_v4)
     }
@@ -16187,7 +16203,19 @@ impl WorkflowContext {
             state.observation_frontier = true;
             return Err(Error::ObservationFrontier);
         }
+        if state.goes_on_without_a_boundary() {
+            state.stopped_side_effect = true;
+            return Err(Error::ObservationFrontier);
+        }
         Ok(())
+    }
+
+    fn stopped_side_effect(&self) -> Result<bool> {
+        let state = self
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        Ok(state.stopped_side_effect)
     }
 
     fn observation_frontier(&self) -> Result<bool> {
@@ -16362,6 +16390,8 @@ struct WorkflowState {
     /// A query or update-validator replay reached a side effect past the
     /// recorded history and stopped there (sdk-rust#553).
     observation_frontier: bool,
+    /// Whether a side effect refused to run because this pass is dropped.
+    stopped_side_effect: bool,
     /// The task is decided, and the workflow's code is dropped.
     dropped: bool,
     /// The first recorded payload that failed to bind to its declared type.
@@ -16779,6 +16809,7 @@ impl WorkflowState {
             recorded_parallel_policies,
             authored_parallel_policies: HashMap::new(),
             observation_frontier: false,
+            stopped_side_effect: false,
             dropped: false,
             payload_binding_fault: None,
             declared_signals: None,

@@ -308,10 +308,12 @@ fn cancellation_scope_authoring_all_supported_operation_futures_keep_creation_co
     assert_eq!(ctx.cancellation_scope_id, "root");
 }
 
-#[test]
-fn cancellation_scope_authoring_worker_cannot_publish_after_ignoring_pending_opening() {
+/// A workflow that goes on with `next` while the opening of a scope is pending.
+fn goes_on_beside_an_opening(
+    next: fn(&WorkflowContext) -> Result<()>,
+) -> Result<WorkflowTaskDecision> {
     let mut worker = Worker::new(Client::new("http://127.0.0.1:1").unwrap(), "queue");
-    worker.register_workflow("scope-probe", |ctx, _| async move {
+    worker.register_workflow("scope-probe", move |ctx, _| async move {
         let mut opening = Box::pin(ctx.cancellation_scope(false, |_| async move {
             panic!("uncommitted scope cannot enter body");
             #[allow(unreachable_code)]
@@ -322,13 +324,25 @@ fn cancellation_scope_authoring_worker_cannot_publish_after_ignoring_pending_ope
             Poll::Ready(())
         })
         .await;
-        ctx.side_effect(|| "escaped".to_string())?;
+        next(&ctx)?;
         Ok(json!("must not publish"))
     });
     let mut task = workflow_task("scope-probe", vec![started()], DEFAULT_CODEC);
     task.run_id = Some("run-one".into());
-    assert!(
-        matches!(worker.execute_workflow_task(task),Err(Error::NonDeterministicReplay(f))
-        if f.reason == "cancellation_scope_pending_call_escaped")
-    );
+    worker.execute_workflow_task_decision(task)
+}
+
+#[test]
+fn cancellation_scope_authoring_worker_cannot_publish_after_ignoring_pending_opening() {
+    let decision = goes_on_beside_an_opening(|ctx| ctx.upsert_memo(json!({"escaped": true})));
+    assert!(matches!(decision, Err(Error::NonDeterministicReplay(f))
+        if f.reason == "cancellation_scope_pending_call_escaped"));
+}
+
+#[test]
+fn a_side_effect_waits_for_a_pending_opening() {
+    let decision = goes_on_beside_an_opening(|ctx| ctx.side_effect(|| panic!("it ran")));
+    let decision = decision.unwrap();
+    assert!(decision.commands.is_empty());
+    assert!(decision.cancellation_scope_opening.is_some());
 }

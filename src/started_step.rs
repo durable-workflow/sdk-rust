@@ -144,7 +144,7 @@ impl WorkflowContext {
             if shielded(request) || (ends && !state.request_stops_a_step(request)) {
                 continue;
             }
-            if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
+            if state.goes_on_without_a_boundary() {
                 break;
             }
             // A shield in the scope holds the delivery back until it ends.
@@ -200,7 +200,7 @@ impl StartedStep {
     }
 
     fn take_cancellation(&self, state: &mut WorkflowState) -> Result<bool> {
-        if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
+        if state.goes_on_without_a_boundary() {
             return Ok(false);
         }
         let place = &self.place;
@@ -213,13 +213,13 @@ impl StartedStep {
         if let Some(from) = self.unsent_from.filter(|_| delivers) {
             // The Server doesn't know the step yet, so it never starts. Steps
             // started after it get their commands from the next task. But a
-            // local activity after it that ran must not run again: then the
+            // local activity or side effect after it must not run again: then the
             // commands up to that one go out, and the next task delivers. So
             // does a step from a shield, where it starts in a cancelled run too.
             let kept = if self.shielded {
                 state.commands.len()
             } else {
-                state.after_local_activities(from)
+                state.after_what_ran(from)
             };
             state.commands.truncate(kept);
             state.cancellation_delivery_command_count = kept;
@@ -238,6 +238,13 @@ impl Starting {
 }
 
 impl WorkflowState {
+    /// Whether the workflow goes on although history lacks something that it
+    /// waits for: the delivery of a cancellation or the opening of a scope.
+    /// The worker drops what comes now, and runs the workflow again.
+    pub(super) fn goes_on_without_a_boundary(&self) -> bool {
+        self.cancellation_delivery_pending() || self.cancellation_scope_opening.is_some()
+    }
+
     fn scope_delivers(&self) -> bool {
         let delivery = self.scope_delivery.as_ref();
         delivery.is_some_and(|replay| replay.intent.is_some())
@@ -245,8 +252,8 @@ impl WorkflowState {
 
     /// History can have the step that takes a scope's cancellation. Then what
     /// this task has written comes after the delivery, and the workflow writes
-    /// it again after it (sdk-rust#747). Only a local activity that ran must not
-    /// run again, so the commands up to it go out before the delivery.
+    /// it again after it (sdk-rust#747). Only a local activity or side effect that
+    /// ran must not run again, so the commands up to it go out before the delivery.
     fn drop_commands_after_delivery(&mut self) {
         let replay = self.scope_delivery.as_ref();
         let Some(intent) = replay.and_then(|replay| replay.intent.as_ref()) else {
@@ -257,7 +264,7 @@ impl WorkflowState {
         if !events.any(|event| durable_event_sequence(event) == at) {
             return;
         }
-        let kept = self.after_local_activities(0);
+        let kept = self.after_what_ran(0);
         self.commands.truncate(kept);
         self.local_activity_requests
             .retain(|request| request.command_index < kept);
@@ -375,15 +382,16 @@ impl WorkflowState {
         Ok(found)
     }
 
-    /// Where the commands after the last local activity that ran begin, but not
-    /// before `from`.
-    fn after_local_activities(&self, from: usize) -> usize {
+    /// Where the commands after the last local activity or side effect that ran
+    /// begin, but not before `from`.
+    fn after_what_ran(&self, from: usize) -> usize {
         let waits = |index| {
             let mut requests = self.local_activity_requests.iter();
             requests.any(|request| request.command_index == index)
         };
         let ran = (from..self.commands.len()).rfind(|&index| {
-            self.commands[index]["type"] == "record_local_activity" && !waits(index)
+            let kind = &self.commands[index]["type"];
+            kind == "record_side_effect" || kind == "record_local_activity" && !waits(index)
         });
         ran.map_or(from, |index| index + 1)
     }

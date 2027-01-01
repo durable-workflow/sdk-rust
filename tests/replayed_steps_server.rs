@@ -2,6 +2,7 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{json, CancelOptions, Client, Error, Uuid, Value, WorkflowResultOptions};
+use futures_util::future::try_join_all;
 use std::time::{Duration, Instant};
 
 mod replayed_steps;
@@ -40,13 +41,15 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
             run.update("note", json!([]), None).await.unwrap();
             run.signal("go", json!([])).await.unwrap();
         }
-        for (_, run) in runs.iter().filter(|(name, _)| asked(name)) {
-            run.update("ask", json!([]), None).await.unwrap();
-        }
+        // The requests have to arrive before the steps end.
         let stopping = runs.iter().filter(|(name, _)| name.starts_with("stopping"));
-        for (_, run) in stopping {
-            run.cancel(CancelOptions::new()).await.unwrap();
-        }
+        try_join_all(stopping.map(|(_, run)| run.cancel(CancelOptions::new())))
+            .await
+            .unwrap();
+        let asks = runs.iter().filter(|(name, _)| asked(name));
+        try_join_all(asks.map(|(_, run)| run.update("ask", json!([]), None)))
+            .await
+            .unwrap();
         let mut wrong = Vec::new();
         let end = Instant::now() + Duration::from_secs(40);
         for (name, run) in &runs {
@@ -178,6 +181,7 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         vec!["stopping after a dropped scope", "a step"],
         vec!["cancelled with a dropped scope", "a step"],
         vec!["asks before it awaits", "a step"],
+        vec!["records after a start", "a step"],
         vec!["stopping after a start", "open activity"],
         vec!["stopping after a start", "open timer"],
         vec!["stopping after a start", "open child"],
