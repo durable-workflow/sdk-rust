@@ -178,12 +178,18 @@ impl WorkflowContext {
         state.scope_delivered(scope) && !state.shielded_from_delivered(scope)
     }
 
-    /// Whether the next recorded step belongs to this context's scope.
+    /// Whether the next recorded step was started in this context's scope. A
+    /// timer of the scope's cleanup names the scope, too, but it isn't that step.
     pub(super) fn next_step_is_in_scope(&self, state: &WorkflowState) -> bool {
         let scope = &self.cancellation_scope_id;
+        let cleans_up = |recorded: &&RecordedCommand| {
+            let replay = state.scope_delivery.as_ref();
+            replay.is_some_and(|replay| replay.cleanup_timers.contains_key(&recorded.sequence()))
+        };
         state
             .recorded_commands
             .get(state.command_cursor)
+            .filter(|recorded| !cleans_up(recorded))
             .is_some_and(|recorded| match recorded {
                 RecordedCommand::CancellationScope {
                     parent_scope_id, ..

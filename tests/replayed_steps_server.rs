@@ -1,0 +1,87 @@
+//! Every replay takes the same way as the first run, and reads the same time.
+
+use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
+use durable_workflow::{json, Client, Uuid, Value, WorkflowResultOptions};
+use std::time::Duration;
+
+mod replayed_steps;
+use replayed_steps::{worker, STEP_AGAIN, TIME};
+
+async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
+    let client = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
+        .token(std::env::var("DURABLE_WORKFLOW_AUTH_TOKEN").ok())
+        .build()
+        .unwrap();
+    let queue = format!("replayed-steps-{}", Uuid::new_v4());
+    let checks = async {
+        let mut runs = Vec::new();
+        for mut input in inputs {
+            let name = input.join(" before ");
+            input.push(&queue);
+            let id = format!("{}-{}", name.replace(' ', "-"), Uuid::new_v4());
+            let run = client.start_workflow(workflow, &queue, &id, json!(input));
+            runs.push((name, run.await.unwrap()));
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for (_, run) in runs.iter().filter(|(name, _)| name == "update") {
+            run.update("ask", json!([]), None).await.unwrap();
+        }
+        let mut wrong = Vec::new();
+        for (name, run) in &runs {
+            let options = WorkflowResultOptions::new().timeout(Duration::from_secs(40));
+            let result: Result<Value, _> = run.result(options).await;
+            if !matches!(&result, Ok(result) if *result == expected) {
+                wrong.push(format!("{name}: {:.400}", format!("{result:?}")));
+                continue;
+            }
+            let run_id = run.run_id.as_ref().unwrap();
+            let export = client.export_workflow_history(&run.workflow_id, run_id);
+            let history = WorkflowHistory::from_export(export.await.unwrap()).unwrap();
+            let offline = worker(Client::new("http://127.0.0.1:9").unwrap(), &queue);
+            let replay = WorkflowEnvironment::from_worker(offline).replay(&history);
+            assert!(replay.unwrap().completed, "{name}");
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    };
+    worker(client.clone(), &queue)
+        .run_until(checks)
+        .await
+        .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_step_in_a_cancelled_scope_isnt_the_timer_of_its_cleanup() {
+    let steps = [
+        "activity",
+        "timer",
+        "child",
+        "condition",
+        "signal",
+        "group",
+        "race",
+        "scope",
+        "lost condition",
+    ];
+    let cleanups = ["timer", "group", "race"];
+    let inputs = steps.map(|step| cleanups.map(|cleanup| vec![step, cleanup]));
+    runs_return(STEP_AGAIN, inputs.concat(), json!(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn every_replay_reads_the_time_of_the_first_run() {
+    let steps = [
+        "retry",
+        "heartbeat",
+        "update",
+        "cancelled loser",
+        "deadline",
+        "activity",
+        "child",
+        "timer",
+        "condition",
+        "group",
+    ];
+    runs_return(TIME, steps.map(|step| vec![step]).to_vec(), json!([])).await;
+}
