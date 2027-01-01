@@ -133,7 +133,7 @@ fn caught_result_binding_mismatch_faults_the_task_without_commands() {
         .to_string()
         .starts_with("payload_type_mismatch: the ActivityCompleted result of activity"));
     assert_eq!(
-        mismatch.task_failure(false)["stack_trace"],
+        mismatch.task_failure(false)["message"],
         json!(mismatch.to_string())
     );
 }
@@ -183,37 +183,6 @@ fn unusable_result_sequences_still_fault_without_a_sequence() {
     assert_eq!(mismatch.task_failure(false)["sequence"], json!(i64::MAX));
 }
 
-/// Repair markers that Native `blocks_replay` and the PHP Server look for in
-/// a task failure's `type` and the first 4096 bytes of its `message`.
-const SERVER_REPAIR_MARKERS: &[&str] = &[
-    "nondetermin",
-    "non-determin",
-    "determinism",
-    "replay error",
-    "replay failed",
-    "history shape",
-    "history mismatch",
-    "invalidargument",
-    "servererror",
-    "unexpected history",
-    "validationexception",
-    "cannot decode workflow start input",
-    "cannot replay workflow history",
-    "unsupported payload codec",
-    "unsupported_payload_codec",
-    "workflow task completion failed after commands were produced",
-    "no workflow registered",
-];
-
-/// The text both Servers scan: `type`, a space, then `message` (byte prefixes).
-fn scanned_text(failure: &Value) -> String {
-    let prefix = |field: &str, limit: usize| {
-        let bytes = failure[field].as_str().unwrap_or("").as_bytes();
-        String::from_utf8_lossy(&bytes[..bytes.len().min(limit)]).to_ascii_lowercase()
-    };
-    format!("{} {}", prefix("type", 512), prefix("message", 4096))
-}
-
 #[derive(Debug, Deserialize)]
 #[allow(dead_code)]
 struct PaymentServerError {
@@ -227,85 +196,31 @@ enum Decision {
 }
 
 #[test]
-fn task_fault_message_is_fixed_sdk_text_and_details_go_to_the_stack_trace() {
+fn task_fault_message_names_the_activity_its_place_and_the_type() {
     let mut worker = worker();
-    worker.register_workflow("marker-type", |ctx, _| async move {
-        // A declared type whose name contains a Server repair marker.
+    worker.register_workflow("bind", |ctx, _| async move {
         let _ = ctx
             .activity_typed::<_, PaymentServerError>(ACTIVITY, ())
             .await;
         Ok(json!("caught"))
     });
     let Err(Error::PayloadTypeMismatch(mismatch)) =
-        worker.execute_workflow_task_decision(task("marker-type", history_through_result()))
+        worker.execute_workflow_task_decision(task("bind", history_through_result()))
     else {
         panic!("expected a payload type mismatch");
     };
     let failure = mismatch.task_failure(false);
-    assert_eq!(failure["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);
-    assert_eq!(
-        failure["message"],
-        "payload_type_mismatch: an activity result could not be bound to the declared workflow type"
-    );
     assert_eq!(failure["type"], "RustWorkflowPayloadTypeMismatch");
     assert_eq!(failure["reason"], "payload_type_mismatch");
     assert_eq!(failure["sequence"], 5);
-    let stack = failure["stack_trace"].as_str().unwrap();
-    assert!(stack.contains("PaymentServerError"), "{stack}");
-    assert!(stack.contains("\"decode-recovery.map\""), "{stack}");
-    assert!(stack.contains("at history sequence 5"), "{stack}");
-    let scanned = scanned_text(&failure);
-    for marker in SERVER_REPAIR_MARKERS {
-        assert!(!scanned.contains(marker), "{marker:?} in {scanned:?}");
-    }
-    // The application text is still where an operator can read it.
-    assert!(stack.to_ascii_lowercase().contains("servererror"));
-}
-
-#[test]
-fn marker_like_activity_names_and_decoder_text_stay_out_of_the_message() {
-    let hostile = PayloadTypeMismatch {
-        event: "ActivityCompleted".into(),
-        sequence: Some(5),
-        activity_type: "replay failed: nondeterminism".into(),
-        rust_type: "InvalidArgument".into(),
-        message: "unknown variant `ServerError`, expected `Approve`; ValidationException".into(),
-        value_kind_mismatch: false,
-    };
-    let failure = hostile.task_failure(false);
-    assert_eq!(failure["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);
-    let scanned = scanned_text(&failure);
-    for marker in SERVER_REPAIR_MARKERS {
-        assert!(!scanned.contains(marker), "{marker:?} in {scanned:?}");
-    }
-    let stack = failure["stack_trace"].as_str().unwrap();
-    for detail in [
-        "replay failed: nondeterminism",
-        "InvalidArgument",
-        "unknown variant `ServerError`",
-        "ValidationException",
+    let message = failure["message"].as_str().unwrap();
+    for part in [
+        "PaymentServerError",
+        "\"decode-recovery.map\"",
+        "at history sequence 5",
     ] {
-        assert!(stack.contains(detail), "{detail:?} missing from {stack:?}");
+        assert!(message.contains(part), "{part:?} missing from {message:?}");
     }
-
-    // A real serde diagnostic naming a marker-like variant.
-    let decoded = decode_caller_result::<Decision>(
-        AvroValue::String("ServerError".into()),
-        HandlerKind::Activity,
-        ACTIVITY,
-    );
-    let Err(Error::ResultDecoding { source, .. }) = decoded else {
-        panic!("expected a result decoding error");
-    };
-    let serde = PayloadTypeMismatch {
-        message: source.to_string(),
-        ..hostile
-    };
-    assert!(serde.message.contains("ServerError"), "{}", serde.message);
-    assert_eq!(
-        serde.task_failure(false)["message"],
-        PAYLOAD_TYPE_MISMATCH_MESSAGE
-    );
 }
 
 #[test]
@@ -480,8 +395,7 @@ async fn managed_worker_reports_the_fault_on_the_fenced_failure_route() {
     assert_eq!(body["failure"]["sequence"], expected["sequence"]);
     assert!(body["failure"]["sequence"].is_u64());
     assert_eq!(body["failure"]["type"], "RustWorkflowPayloadTypeMismatch");
-    assert_eq!(body["failure"]["message"], PAYLOAD_TYPE_MISMATCH_MESSAGE);
-    assert!(body["failure"]["stack_trace"]
+    assert!(body["failure"]["message"]
         .as_str()
         .unwrap()
         .contains("cannot bind to i64"));
@@ -514,9 +428,9 @@ async fn unprotected_failures_keep_their_decoder_diagnostics() {
         panic!("expected a payload type mismatch");
     };
     let failure = mismatch.task_failure(false);
-    assert_eq!(failure["stack_trace"], json!(mismatch.to_string()));
+    assert_eq!(failure["message"], json!(mismatch.to_string()));
     // The Avro adapter's diagnostic names the recorded value.
-    assert!(failure["stack_trace"]
+    assert!(failure["message"]
         .as_str()
         .unwrap()
         .contains(&format!("Unknown variant {VALUE}")));
@@ -604,12 +518,15 @@ fn protection_withholds_only_decoder_diagnostics_from_reported_errors() {
         }
         let command = workflow_failure_command(&error, None, true);
         assert!(!command.to_string().contains(VALUE), "{command}");
-        assert_eq!(command["message"], json!(withheld));
+        assert_eq!(command["message"], json!(outcome_message(&error, true)));
         let command = workflow_failure_command(&error, None, false);
         assert_eq!(command["message"], json!(open));
     }
 
-    // Errors that carry no decoder diagnostic keep their text.
+    // The worker logs every other text.
     let other = Error::WorkerLoop("application error 4242".into());
     assert_eq!(reportable_error_message(&other, true), other.to_string());
+    // The Server isn't told it, because application code can write anything there.
+    assert_eq!(outcome_message(&other, true), PROTECTED_TEXT);
+    assert_eq!(outcome_message(&other, false), other.to_string());
 }

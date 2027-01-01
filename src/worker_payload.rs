@@ -258,7 +258,7 @@ impl Client {
                     None
                 }
                 "fail_update" => {
-                    command["message"] = Value::String("Protected update failed.".into());
+                    command["message"] = Value::String(crate::PROTECTED_TEXT.into());
                     None
                 }
                 _ => None,

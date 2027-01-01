@@ -319,7 +319,10 @@ fn replay_reads_committed_update_payloads_without_calling_the_handler() {
         assert_eq!(fault["reason"], PAYLOAD_TYPE_MISMATCH);
         assert_eq!(
             fault["message"],
-            "The worker could not decode the recorded update payload."
+            format!(
+                "The worker could not decode the recorded update payload at history sequence {}.",
+                sequence + index as u64
+            )
         );
     }
 }

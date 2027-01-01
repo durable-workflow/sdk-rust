@@ -318,7 +318,7 @@ impl Client {
         if self.protection_enabled() {
             let message = match reason {
                 "invalid_update_arguments" => "Protected update argument validation failed.",
-                _ => "Protected update validation failed.",
+                _ => crate::PROTECTED_TEXT,
             };
             UpdateRejection::new(message).wire(reason)
         } else {
@@ -608,6 +608,10 @@ impl Worker {
                 UpdateRejection::new(error.to_string()),
             )),
         };
+        if let Err((_, rejection)) = &decision {
+            self.client
+                .log_withheld(&format!("update validation {task_id}"), &rejection.message);
+        }
         // The answer is sent even while the worker stops, as query and
         // workflow-task completions are: the caller is waiting on it.
         let mut retries = 0;

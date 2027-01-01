@@ -29,6 +29,8 @@ pub enum ChangedArguments {
     Block,
 }
 
+/// What [`ReplayFailure::expected`] says if arguments changed.
+const RECORDED: &str = "the recorded arguments of ";
 const BLOCK_REASON: &str = "activity_identity_mismatch";
 const SHOWN_DIFFERENCES: usize = 5;
 const SHOWN_VALUE: usize = 120;
@@ -216,7 +218,7 @@ impl Check {
             Mode::Block => Err(Error::NonDeterministicReplay(ReplayFailure::new(
                 BLOCK_REASON,
                 Some(sequence),
-                Some(format!("the recorded arguments of {step}")),
+                Some(format!("{RECORDED}{step}")),
                 Some(format!("other arguments at {}", paths(&found))),
                 format!(
                     "The arguments of {step} differ from the recorded ones at {}. Deploy workflow code that passes the recorded arguments, and then repair the run",
@@ -247,7 +249,7 @@ impl Check {
             _ => Err(Error::NonDeterministicReplay(ReplayFailure::new(
                 REASON,
                 Some(sequence),
-                Some(format!("the recorded arguments of {step}")),
+                Some(format!("{RECORDED}{step}")),
                 Some(format!("other arguments at {}", paths(&found))),
                 format!(
                     "the arguments of {step} differ from the recorded ones at {}",
@@ -285,9 +287,18 @@ fn changed(reason: &str, step: &str, name: &str, sequence: u64, found: &[Differe
     Error::NonDeterministicReplay(ReplayFailure::new(
         reason,
         Some(sequence),
-        Some(format!("the recorded arguments of {step}")),
+        Some(format!("{RECORDED}{step}")),
         Some(format!("other arguments at {}", paths(found))),
         text,
+    ))
+}
+
+/// The message of changed arguments without the places that differ. A place can
+/// have the key of a map, which can be a protected value.
+pub(crate) fn without_places(failure: &ReplayFailure) -> Option<String> {
+    let step = failure.expected.as_deref()?.strip_prefix(RECORDED)?;
+    Some(format!(
+        "The arguments of {step} differ from the recorded ones. Deploy workflow code that passes the recorded arguments, and then repair the run"
     ))
 }
 

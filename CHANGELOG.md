@@ -2,6 +2,16 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **The message of a failed workflow task says more.** For a recorded value that the workflow can't read, it has the activity,
+  the place in the history, the Rust type and the decoder's error. Every report now has a `reason`, also for a difference from
+  history.
+- **With payload protection, the text of an error stays in the worker**
+  ([.github#1095](https://github.com/durable-workflow/.github/issues/1095)). It can quote a value that is otherwise encrypted.
+  The Server gets the error's type and a fixed sentence, and no causes. If your workflow or client reads the message of a
+  failed activity or workflow, for example of an `ActivityError`, let it go by the type instead. The worker logs the text.
+
 ## [6.25.0] - 2027-01-01
 
 ### Removed

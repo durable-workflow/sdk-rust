@@ -1,0 +1,74 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "activity-result-says-why-it-cannot-be-read",
+  "description": "The task fails with the activity, the place in the history, the Rust type and what the decoder says.",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "supersedes": [
+    "rust-activity-result-marker-type-mismatch"
+  ],
+  "fixture_revision": 2,
+  "workflow": {
+    "type": "corpus.activity-result-marker-type-mismatch",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "ActivityScheduled",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "corpus.decode-recovery.map"
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "ActivityStarted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "corpus.decode-recovery.map"
+      }
+    },
+    {
+      "sequence": 5,
+      "event_type": "ActivityCompleted",
+      "payload": {
+        "sequence": 1,
+        "activity_type": "corpus.decode-recovery.map",
+        "payload_codec": "avro",
+        "result": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNw4EAjAKCHplcm8CMQoGb25lAA=="
+        }
+      }
+    }
+  ],
+  "command_sequence": [],
+  "expected": {
+    "command_sequence": [],
+    "task_failure": {
+      "lease_owner": "regression-corpus-worker",
+      "workflow_task_attempt": 1,
+      "failure": {
+        "type": "RustWorkflowPayloadTypeMismatch",
+        "reason": "payload_type_mismatch",
+        "sequence": 5,
+        "message": "payload_type_mismatch: the ActivityCompleted result of activity \"corpus.decode-recovery.map\" at history sequence 5 cannot bind to replay_regression_corpus::execute_fixture_delivery::{{closure}}::PaymentServerError (codec error: avro_value_type_mismatch: could not adapt decoded value: Missing field code)"
+      }
+    }
+  }
+}
