@@ -50,7 +50,7 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
             let options = WorkflowResultOptions::new().timeout(left.max(Duration::from_secs(1)));
             let result: Result<Value, _> = run.result(options).await;
             let ended = match &result {
-                Ok(result) => *result == expected,
+                Ok(result) => *result == expected && !name.starts_with("stopping"),
                 Err(error) => {
                     name.starts_with("stopping") && matches!(error, Error::WorkflowCancelled(_))
                 }
@@ -156,6 +156,8 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         vec!["cleanup", "group"],
         vec!["cleanup", "race that begins with a timer"],
         vec!["stopping child", "the run"],
+        vec!["stopping loser", "in a shield"],
+        vec!["stopping loser", "in a shielded scope"],
         vec!["loser in a cleanup", "timer"],
         vec!["loser in a cleanup", "child"],
     ];

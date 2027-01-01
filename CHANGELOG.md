@@ -43,6 +43,9 @@
   - **The loser of a race, awaited in the cleanup's shield** after the scope was cancelled. A losing timer never returned, and a
     losing child could return its own failure. Now the cleanup gets the scope's cancellation there, as at every other step that
     was open.
+- **The run's cancellation is no longer lost at the loser of a race.** The run was cancelled during a shielded scope, and after
+  it the workflow awaited the loser. It didn't get the cancellation there, but waited for the loser's own end, and the run could
+  end as completed. Now the await returns the cancellation, and the loser stops. A later await of the same loser returns it again.
 - **A NUL character in the reason of a scope's cancellation no longer stops the run.** The Server refuses such a reason, and
   with it the whole workflow task, each time. An update handler that passes on its caller's reason could stop a run like
   this. Now `cancel` and `request_scope_cancellation` return an error, so only that update fails.

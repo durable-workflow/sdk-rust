@@ -19882,6 +19882,11 @@ impl DurableOperationAwaitCall {
                 |ended| Ok(ParallelResult::Condition(ended)),
             ));
         }
+        // As at every step, the scope of the handle is the one that counts, also if
+        // the workflow awaits it in another scope or right after one.
+        if let Some(replay) = &mut state.scope_delivery {
+            replay.active_scope = self.handle.ctx.cancellation_scope_id.clone();
+        }
         // A scoped selection's handle takes only its scope's cancellation
         // (Server #1808); the run's reaches it as a scope request.
         let delivery = if self.handle.ctx.cancellation_scope_id != "root" {
@@ -19895,6 +19900,9 @@ impl DurableOperationAwaitCall {
             Ok(true) => return Poll::Pending,
             Ok(false) => {}
             Err(error) => return Poll::Ready(Err(error)),
+        }
+        if state.took_the_runs_cancellation(&self.handle) {
+            return Poll::Ready(Err(state.cancellation_error()));
         }
         match selection_cancellation_for_handle(&state, &self.handle) {
             Err(error) => return Poll::Ready(Err(error)),

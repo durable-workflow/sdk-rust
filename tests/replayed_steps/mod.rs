@@ -483,6 +483,39 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
             ctx.activity("work", json!(["at once"])).await?;
             return Ok(json!(true));
         }
+        // The run is cancelled in a shield. Then the workflow awaits a step of the run in a
+        // scope that it has cancelled itself. The run's cancellation comes first.
+        "stopping loser" => {
+            let options = ChildWorkflowOptions::new(&queue);
+            let child = ParallelOperation::child_workflow(SUB, options, json!(["very slow"]));
+            let race = ctx.select(vec![child, timer(1)]).await?;
+            if when == "in a shield" {
+                let _shield = ctx.cancellation_shield()?;
+                ctx.sleep(seconds(4)).await?;
+            } else {
+                let held = |at: WorkflowContext| async move { at.sleep(seconds(4)).await };
+                ctx.cancellation_scope(true, held).await?;
+            }
+            let loser = &race.handles[0];
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                loser.await_result().await.map(drop)
+            });
+            let first = scoped.await;
+            assert!(
+                first.as_ref().is_err_and(Error::is_cancellation),
+                "{first:?}"
+            );
+            assert!(ctx.is_cancellation_requested()?);
+            let _shield = ctx.cancellation_shield()?;
+            let later = loser.await_result().await;
+            assert!(
+                later.as_ref().is_err_and(Error::is_cancellation),
+                "{later:?}"
+            );
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
         // The cleanup awaits the loser of the scope's race, in its shield.
         "loser in a cleanup" => {
             let scoped = ctx.cancellation_scope(false, |at| async move {

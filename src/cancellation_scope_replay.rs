@@ -1059,7 +1059,6 @@ impl WorkflowState {
         let Some(replay) = self.scope_delivery.as_mut() else {
             return Ok(false);
         };
-        replay.active_scope = scope.clone();
         let cursor = self.command_cursor;
         if let Some(RecordedCommand::CancellationBoundary {
             sequence,
