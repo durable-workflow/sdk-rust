@@ -1,0 +1,40 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "patch-in-a-failed-run",
+  "description": "A run failed, and its workflow got a patch later. The run never passed the patch, so its replay takes the old code and fails as recorded. SDK 6.24.0 took the new code there.",
+  "protocol_version": "1.24",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.patch-in-a-failed-run",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "history": [
+    {
+      "event_type": "WorkflowStarted",
+      "sequence": 1,
+      "payload": {
+        "workflow_type": "corpus.patch-in-a-failed-run"
+      }
+    },
+    {
+      "event_type": "WorkflowFailed",
+      "sequence": 2,
+      "payload": {
+        "exception_type": "RustWorkflowError",
+        "message": "worker loop error: the order is late"
+      }
+    }
+  ],
+  "expected": {
+    "completed": true,
+    "commands": [
+      {
+        "type": "fail_workflow"
+      }
+    ]
+  }
+}
