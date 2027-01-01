@@ -2,9 +2,9 @@
 //! activity uses the `abandon` cancellation policy (Server #1808), and the
 //! refusals of a changed workflow or an edited history.
 //!
-//! Awaiting the abandoned activity returns its outcome when history records
-//! it before the scope's `CancellationScopeDelivered`, and the scope's
-//! cancellation otherwise. An outcome recorded later never changes that.
+//! Awaiting the abandoned activity returns the scope's cancellation if that is
+//! delivered at it, or finds it running. It returns its outcome only if that
+//! came before a delivery at another call.
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
@@ -107,50 +107,40 @@ fn recorded_scoped_abandons_replay() {
 }
 
 #[test]
-fn an_outcome_before_the_delivery_is_returned_and_a_later_one_is_not() {
+fn awaiting_the_activity_returns_the_scopes_cancellation() {
     // The outcome lies before CancellationScopeDelivered in `held` and
-    // `update`: the await returns the activity's result.
-    for name in ["held", "update"] {
-        let fixture = fixture(name);
-        let result = replay(worker(&fixture), export(&fixture)).unwrap();
-        assert_eq!(
-            result["activity"],
-            json!({"ok": "abandoned work done"}),
-            "{name}"
-        );
-    }
-    // It lies after the delivery in `after` and `elsewhere` (a delivery at
-    // the scope's timer), and never in `open`: the await returns the scope's
-    // cancellation.
-    for name in ["after", "elsewhere", "open"] {
+    // `update`, where the delivery is at the activity. It lies after the
+    // delivery in `after` and `elsewhere` (a delivery at the scope's timer),
+    // and history has none in `open`.
+    for name in ["held", "update", "after", "elsewhere", "open"] {
         let fixture = fixture(name);
         let result = replay(worker(&fixture), export(&fixture)).unwrap();
         assert_eq!(
             result["activity"]["scope_cancelled"], result["scope"],
             "{name}"
         );
-        assert_eq!(result["activity"]["reason"], "no longer needed", "{name}");
+        let reason = match name {
+            "update" => "stopped while abandoned work ran",
+            _ => "no longer needed",
+        };
+        assert_eq!(result["activity"]["reason"], reason, "{name}");
     }
 }
 
 #[test]
-fn an_outcome_moved_across_the_delivery_changes_the_await() {
-    // After the delivery, the await returns the cancellation, not the
-    // recorded result.
+fn an_outcome_moved_across_the_delivery_changes_the_await_elsewhere_only() {
+    // The delivery is at the activity: its outcome never counts.
     let held = fixture("held");
     let mut moved = export(&held);
     move_across_delivery(&mut moved, "ActivityCompleted", false);
-    let result = replay(worker(&held), moved).unwrap_err().to_string();
-    assert!(result.contains("workflow_result_mismatch"), "{result}");
-    // Before the delivery, the await returns the result, not the recorded
-    // cancellation.
+    replay(worker(&held), moved).unwrap();
     let after = fixture("after");
     let mut moved = export(&after);
     move_across_delivery(&mut moved, "ActivityStarted", true);
     move_across_delivery(&mut moved, "ActivityCompleted", true);
-    let result = replay(worker(&after), moved).unwrap_err().to_string();
-    assert!(result.contains("workflow_result_mismatch"), "{result}");
-    // The same when the delivery landed at the scope's timer.
+    replay(worker(&after), moved).unwrap();
+    // The delivery is at the scope's timer: an activity that ended before it
+    // keeps its result, and that isn't the recorded cancellation.
     let elsewhere = fixture("elsewhere");
     let mut moved = export(&elsewhere);
     move_across_delivery(&mut moved, "ActivityStarted", true);

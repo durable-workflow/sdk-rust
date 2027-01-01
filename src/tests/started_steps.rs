@@ -494,10 +494,10 @@ fn recorded_shielded_step_keeps_scope_membership_after_delivery() {
             one.await,
             Err(Error::CancellationScopeRequested(_))
         ));
+        // The delivery cancelled it too, so it gives the scope's cancellation.
         assert!(matches!(
             two.await,
-            Err(Error::ActivityFailed(ref failure))
-                if failure.kind == ActivityFailureKind::Cancelled
+            Err(Error::CancellationScopeRequested(_))
         ));
         let _shield = ctx.cancellation_shield()?;
         ctx.activity("cleanup", json!([])).await?;

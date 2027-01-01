@@ -75,8 +75,12 @@ impl WorkflowContext {
         let mut state = self.state.lock().ok()?;
         state.starting.now = false;
         state.starting.delivers &= state.scope_delivers();
-        let place = state.starting.place.take().filter(|_| open)?;
-        if let Some((request, shielded)) = state.starting.request.take() {
+        let place = state.starting.place.take()?;
+        let request = state.starting.request.take();
+        if !open && request.is_none() {
+            return None;
+        }
+        if let Some((request, shielded)) = request.filter(|_| open) {
             let step = (place.clone(), request, shielded);
             state.starting.requested.push(step);
         }
@@ -154,23 +158,24 @@ fn abandoned(event: &HistoryEvent) -> bool {
 }
 
 impl StartedStep {
-    /// The workflow awaits the step and it's still open: a cancellation that
-    /// was requested arrives here.
-    pub(super) fn awaited(&self) {
+    /// The workflow awaits the step, and it's open or ended after a cancellation
+    /// was requested: the cancellation arrives here.
+    pub(super) fn awaited(&self) -> bool {
         let Some(state) = self.state.upgrade() else {
-            return;
+            return false;
         };
         let Ok(mut state) = state.lock() else {
-            return;
+            return false;
         };
-        if let Err(error) = self.take_cancellation(&mut state) {
+        self.take_cancellation(&mut state).unwrap_or_else(|error| {
             state.refuse_step(error);
-        }
+            true
+        })
     }
 
-    fn take_cancellation(&self, state: &mut WorkflowState) -> Result<()> {
+    fn take_cancellation(&self, state: &mut WorkflowState) -> Result<bool> {
         if state.cancellation_delivery_pending() || state.cancellation_scope_opening.is_some() {
-            return Ok(());
+            return Ok(false);
         }
         let place = &self.place;
         let delivers = state.prepare_started_cancellation(
@@ -196,7 +201,7 @@ impl StartedStep {
                 .local_activity_requests
                 .retain(|request| request.command_index < kept);
         }
-        Ok(())
+        Ok(delivers)
     }
 }
 
