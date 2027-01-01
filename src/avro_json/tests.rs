@@ -745,10 +745,10 @@ fn a_member_counts_only_when_it_is_exactly_supported_at_its_version() {
     }
     assert!(!transport::advertised(v1, None));
 
-    // The version 2 response descriptors count only at version 2.
+    // The response descriptors count only at version 2.
     for v2 in [
-        transport::WORKFLOW_TASK_RESPONSES_V2,
-        transport::ACTIVITY_ARGUMENTS_V2,
+        transport::WORKFLOW_TASK_RESPONSES,
+        transport::ACTIVITY_ARGUMENTS,
     ] {
         assert!(transport::advertised(
             v2,
@@ -769,8 +769,8 @@ fn a_member_counts_only_when_it_is_exactly_supported_at_its_version() {
     }
 }
 
-/// A descriptor at the member's own version: 2 for the version 2 response
-/// descriptors, 1 for the rest.
+/// A descriptor at the member's own version: 2 for the response descriptors,
+/// 1 for the rest.
 fn descriptor(name: &str) -> Value {
     let version = if name.ends_with("_v2") { 2 } else { 1 };
     json!({"supported": true, "version": version})
@@ -809,29 +809,6 @@ fn discovery_gates_each_member_until_a_refusal_or_the_next_read() {
     assert_eq!(transport_available(&state, &completion), Some((4096, 8192)));
     assert!(state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES));
     assert!(!state.worker_advertised(transport::ACTIVITY_ARGUMENTS));
-    assert!(!state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES_V2));
-
-    // Version 2 descriptors count at version 2 only.
-    let mut v2 = discovery(
-        &[transport::SIGNAL_INPUT, transport::WORKFLOW_WORKER_INPUT],
-        &[
-            transport::WORKFLOW_TASK_RESPONSES,
-            transport::WORKFLOW_TASK_RESPONSES_V2,
-            transport::ACTIVITY_ARGUMENTS_V2,
-        ],
-    );
-    state.observe(&v2);
-    assert!(state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES));
-    assert!(state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES_V2));
-    assert!(state.worker_advertised(transport::ACTIVITY_ARGUMENTS_V2));
-    v2["worker_protocol"]["server_capabilities"][transport::WORKFLOW_TASK_RESPONSES_V2] =
-        json!({"supported": true, "version": 1});
-    state.observe(&v2);
-    assert!(!state.worker_advertised(transport::WORKFLOW_TASK_RESPONSES_V2));
-    state.observe(&discovery(
-        &[transport::SIGNAL_INPUT, transport::WORKFLOW_WORKER_INPUT],
-        &[transport::WORKFLOW_TASK_RESPONSES],
-    ));
 
     state.refuse(transport::SIGNAL_INPUT);
     assert_eq!(transport_available(&state, &signal), None);
@@ -962,34 +939,19 @@ fn a_confirmed_registration_token_rides_on_the_listed_requests() {
 }
 
 #[test]
-fn either_version_of_a_confirmed_flag_grants_the_projection() {
+fn a_flag_confirmed_at_another_version_grants_nothing() {
     let state = State::default();
     let token = |path: &str| state.token(&POST, path, &json!({"worker_id": "w1"}));
-    let v2 = [
-        transport::WORKFLOW_TASK_RESPONSES_V2,
-        transport::ACTIVITY_ARGUMENTS_V2,
-        crate::activity_delivery::CAPABILITY,
-    ];
-    state.remember_registration("w1", &listed(&v2), &ack("w1", &v2));
-    assert!(token("/worker/workflow-tasks/poll").is_some());
-    assert!(token("/worker/activity-tasks/poll").is_some());
-
-    // A version 2 flag confirmed at version 1 is not confirmed.
-    let mut stale = ack("w1", &[crate::activity_delivery::CAPABILITY]);
-    for flag in &v2[..2] {
-        stale["server_capabilities"][*flag] = json!({"supported": true, "version": 1});
-    }
-    state.remember_registration("w1", &listed(&v2), &stale);
-    assert_eq!(token("/worker/workflow-tasks/poll"), None);
-    assert_eq!(token("/worker/activity-tasks/poll"), None);
-
-    // Listing v2 does not borrow a confirmation of v1, which was not listed.
-    let v1 = [
+    let flags = [
         transport::WORKFLOW_TASK_RESPONSES,
         transport::ACTIVITY_ARGUMENTS,
         crate::activity_delivery::CAPABILITY,
     ];
-    state.remember_registration("w1", &listed(&v2), &ack("w1", &v1));
+    let mut other = ack("w1", &[crate::activity_delivery::CAPABILITY]);
+    for flag in &flags[..2] {
+        other["server_capabilities"][*flag] = json!({"supported": true, "version": 1});
+    }
+    state.remember_registration("w1", &listed(&flags), &other);
     assert_eq!(token("/worker/workflow-tasks/poll"), None);
     assert_eq!(token("/worker/activity-tasks/poll"), None);
 }

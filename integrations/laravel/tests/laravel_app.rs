@@ -398,7 +398,7 @@ async fn stub_server_with_start_reply(
                         }),
                     ),
                 },
-                Some("/api/cluster/info") => ("200 OK", json!({"version": "3.83.0"})),
+                Some("/api/cluster/info") => ("200 OK", json!({"version": "3.84.0"})),
                 Some("/api/worker/register") if matches!(start_reply, StubStart::RefuseAuth) => (
                     "403 Forbidden",
                     json!({"message":"untrusted response body"}),

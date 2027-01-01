@@ -230,7 +230,7 @@ async fn a_garbled_completion_answer_is_kept_and_capabilities_come_from_cluster_
         // Read-only capability recovery.
         json_reply(
             200,
-            json!({"worker_protocol": {"server_capabilities": tagged("sha256:d2")}}),
+            json!({"worker_protocol": {"answer_capabilities": capabilities()}}),
         ),
         json_reply(
             200,

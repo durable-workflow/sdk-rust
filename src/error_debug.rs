@@ -28,7 +28,6 @@ impl fmt::Debug for Error {
         }
         derived! {
             ReplayClockUnavailable;
-            RunFromAnOlderRelease;
             Transport(a);
             InvalidBaseUrl;
             InvalidStaticCredential { option };

@@ -42,6 +42,8 @@ mod cleanup_timers;
 mod many_results;
 #[path = "replay_regression_corpus/many_steps.rs"]
 mod many_steps;
+#[path = "replay_regression_corpus/patch_in_a_failed_run.rs"]
+mod patch_in_a_failed_run;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
 mod server_fields;
@@ -659,6 +661,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);
+    }
+    if workflow_type == patch_in_a_failed_run::WORKFLOW_TYPE {
+        return patch_in_a_failed_run::execute(fixture);
     }
     if workflow_type == loser_then_cancelled::WORKFLOW_TYPE {
         return loser_then_cancelled::execute(fixture);

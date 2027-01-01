@@ -431,10 +431,6 @@ pub use nexus::{
 pub enum Error {
     #[error("the workflow's time is not available here: read it in the workflow while it runs, outside a condition's predicate")]
     ReplayClockUnavailable,
-    /// The run began before Server 3.77.1. The run stays open, and a worker on
-    /// SDK 6.17.0 can finish it.
-    #[error("this run began before Durable Workflow Server 3.77.1, and this SDK can't read what it recorded then. Your workflow's code isn't the reason. Let the run end with a worker on SDK 6.17.0, or continue it as new there, and update the SDK afterwards")]
-    RunFromAnOlderRelease,
     /// The request failed before the Server's answer was read.
     #[error("transport error: {0}")]
     Transport(#[source] TransportError),
@@ -1015,8 +1011,7 @@ fn request_id_conflict(status: u16, body: Value) -> Option<RequestIdConflict> {
 /// retained command, so the Server could not select a receipt.
 ///
 /// Only keys retained before the Server compared command intent can be
-/// ambiguous, for example rows written by an older Server that stored keys
-/// without making them unique. Nothing was admitted or recorded, and no
+/// ambiguous: rows that were stored without making their keys unique. Nothing was admitted or recorded, and no
 /// receipt was selected: never treat this as the original command's receipt.
 /// Inspect the workflow's recorded signals and updates to see what was
 /// applied, and use a new key for any new command. `request_id` is the key that was sent. The full answer,
@@ -1257,38 +1252,12 @@ macro_rules! wait_condition {
     }};
 }
 
-const MAX_SEARCH_ATTRIBUTES_PER_UPDATE: usize = 100;
-const MAX_SEARCH_ATTRIBUTE_KEY_LENGTH: usize = 64;
-const MAX_SEARCH_ATTRIBUTE_STRING_LENGTH: usize = 2_048;
-const MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH: usize = 255;
-const MAX_SEARCH_ATTRIBUTE_UPDATE_BYTES: usize = 65_536;
-
 /// Validation failure for a typed workflow search-attribute update.
 #[derive(Clone, Debug, Error, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum SearchAttributeUpdateError {
-    #[error("search-attribute update requires at least one attribute")]
-    Empty,
-    #[error("search attribute key {0:?} must be 1-64 URL-safe ASCII characters")]
-    InvalidKey(String),
-    #[error("search-attribute update exceeds the limit of 100 attributes")]
-    TooManyAttributes,
-    #[error("search attribute {key:?} {kind} value exceeds {limit} bytes")]
-    ValueTooLong {
-        key: String,
-        kind: &'static str,
-        limit: usize,
-    },
-    #[error(
-        "search attribute {0:?} must not contain an empty string value; use delete() to remove it"
-    )]
-    EmptyString(String),
     #[error("search attribute {0:?} has a non-finite float value")]
     NonFiniteFloat(String),
-    #[error("search attribute {0:?} must use an RFC 3339 datetime with an explicit timezone")]
-    InvalidDateTime(String),
-    #[error("search-attribute update exceeds the 65536-byte protocol limit")]
-    PayloadTooLarge,
     /// A workflow start named an attribute to delete. A new run has no
     /// search attributes to remove.
     #[error("search attribute {0:?} can't be deleted when a workflow starts; set a value or leave it out")]
@@ -1323,70 +1292,6 @@ impl SearchAttributeValue {
         }
     }
 
-    fn normalized(self, key: &str) -> std::result::Result<Self, SearchAttributeUpdateError> {
-        // A value goes out as written. Only one that is too long because of the
-        // spaces at its ends loses them.
-        let fit = |value: String, kind: &'static str, limit: usize| {
-            let value = if value.len() > limit {
-                failure_reporting::committed_message(&value).to_string()
-            } else {
-                value
-            };
-            if value.len() > limit {
-                return Err(SearchAttributeUpdateError::ValueTooLong {
-                    key: key.to_string(),
-                    kind,
-                    limit,
-                });
-            }
-            Ok(value)
-        };
-        let fit_text = |value: String, kind: &'static str, limit: usize| {
-            if value.trim().is_empty() {
-                return Err(SearchAttributeUpdateError::EmptyString(key.to_string()));
-            }
-            fit(value, kind, limit)
-        };
-
-        match self {
-            Self::String(value) => Ok(Self::String(fit_text(
-                value,
-                "string",
-                MAX_SEARCH_ATTRIBUTE_STRING_LENGTH,
-            )?)),
-            Self::Keyword(value) => Ok(Self::Keyword(fit_text(
-                value,
-                "keyword",
-                MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH,
-            )?)),
-            Self::KeywordList(values) => {
-                let values = values
-                    .into_iter()
-                    .map(|value| {
-                        fit(
-                            value,
-                            "keyword-list entry",
-                            MAX_SEARCH_ATTRIBUTE_KEYWORD_LENGTH,
-                        )
-                    })
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                Ok(Self::KeywordList(values))
-            }
-            Self::Float(value) if !value.is_finite() => {
-                Err(SearchAttributeUpdateError::NonFiniteFloat(key.to_string()))
-            }
-            Self::DateTime(value) => {
-                let value = value.trim().to_string();
-                let value = fit_text(value, "datetime", MAX_SEARCH_ATTRIBUTE_STRING_LENGTH)?;
-                if !wire_time::is_valid(&value) {
-                    return Err(SearchAttributeUpdateError::InvalidDateTime(key.to_string()));
-                }
-                Ok(Self::DateTime(value))
-            }
-            value => Ok(value),
-        }
-    }
-
     fn into_json(self) -> Value {
         match self {
             Self::String(value) | Self::Keyword(value) | Self::DateTime(value) => {
@@ -1403,7 +1308,13 @@ impl SearchAttributeValue {
     }
 }
 
-/// Validated typed workflow-side search-attribute mutation.
+/// Typed search attributes that a workflow sets or removes.
+///
+/// The Server takes keys of 1 to 64 letters, digits and `_` that begin with a
+/// letter, strings of up to 2,048 bytes, keywords and list items of up to 255,
+/// RFC 3339 times, and 100 attributes with 65,536 bytes for each run. If it
+/// refuses one, the run waits, names the attribute and the reason under
+/// `task_attention`, and goes on with corrected code.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct SearchAttributeUpdate {
     attributes: BTreeMap<String, SearchAttributeValue>,
@@ -1420,14 +1331,11 @@ impl SearchAttributeUpdate {
         value: SearchAttributeValue,
     ) -> std::result::Result<Self, SearchAttributeUpdateError> {
         let key = key.into();
-        validate_search_attribute_key(&key)?;
-        if !self.attributes.contains_key(&key)
-            && self.attributes.len() >= MAX_SEARCH_ATTRIBUTES_PER_UPDATE
-        {
-            return Err(SearchAttributeUpdateError::TooManyAttributes);
+        // JSON has no such number: it would go out as null, which removes the attribute.
+        if matches!(value, SearchAttributeValue::Float(number) if !number.is_finite()) {
+            return Err(SearchAttributeUpdateError::NonFiniteFloat(key));
         }
-        self.attributes.insert(key.clone(), value.normalized(&key)?);
-        self.validate_size()?;
+        self.attributes.insert(key, value);
         Ok(self)
     }
 
@@ -1501,17 +1409,6 @@ impl SearchAttributeUpdate {
         self.set(key, SearchAttributeValue::Delete)
     }
 
-    fn validate_size(&self) -> std::result::Result<(), SearchAttributeUpdateError> {
-        let (attributes, _) = self.clone().into_wire_parts();
-        if serde_json::to_vec(&attributes)
-            .map(|payload| payload.len() > MAX_SEARCH_ATTRIBUTE_UPDATE_BYTES)
-            .unwrap_or(true)
-        {
-            return Err(SearchAttributeUpdateError::PayloadTooLarge);
-        }
-        Ok(())
-    }
-
     fn into_wire_parts(self) -> (Value, BTreeMap<String, String>) {
         let mut attributes = serde_json::Map::new();
         let mut attribute_types = BTreeMap::new();
@@ -1522,26 +1419,6 @@ impl SearchAttributeUpdate {
             attributes.insert(key, value.into_json());
         }
         (Value::Object(attributes), attribute_types)
-    }
-
-    fn validate(&self) -> std::result::Result<(), SearchAttributeUpdateError> {
-        if self.attributes.is_empty() {
-            return Err(SearchAttributeUpdateError::Empty);
-        }
-        self.validate_size()
-    }
-}
-
-fn validate_search_attribute_key(key: &str) -> std::result::Result<(), SearchAttributeUpdateError> {
-    let valid = !key.is_empty()
-        && key.len() <= MAX_SEARCH_ATTRIBUTE_KEY_LENGTH
-        && key
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-' | b':'));
-    if valid {
-        Ok(())
-    } else {
-        Err(SearchAttributeUpdateError::InvalidKey(key.to_string()))
     }
 }
 
@@ -2075,8 +1952,8 @@ pub enum WorkflowTerminalKind {
 /// A typed terminal workflow outcome with durable identity and failure metadata.
 ///
 /// Match the corresponding [`enum@Error`] variant and inspect these fields instead
-/// of parsing its display representation. Fields remain `None` when an older
-/// server did not publish that metadata.
+/// of parsing its display representation. A field is
+/// `None` when the Server has no such metadata for the run.
 #[derive(Clone, Debug, Error)]
 #[error(
     "workflow {workflow_id}{run}{ended}{separator}{text}",
@@ -3442,7 +3319,7 @@ pub struct ProtocolFailure {
     pub body: Value,
 }
 
-/// The `limit_kind` a native Server (3.6.0 or later) reports when it refuses a
+/// The `limit_kind` the Server reports when it refuses a
 /// workflow-task completion body as too large.
 pub const WORKFLOW_TASK_COMPLETION_BYTES_LIMIT_KIND: &str = "workflow_task_completion_bytes";
 
@@ -3450,7 +3327,7 @@ pub const WORKFLOW_TASK_COMPLETION_BYTES_LIMIT_KIND: &str = "workflow_task_compl
 /// completion limit (HTTP 413, `reason: "payload_too_large"`,
 /// `limit_kind: "workflow_task_completion_bytes"`).
 ///
-/// Native Server 3.6.0 accepts a completion with commands up to 16 times the
+/// The Server accepts a completion with commands up to 16 times the
 /// per-payload limit (32 MiB by default); each command's arguments must still
 /// meet the per-payload limit. The SDK never resends the refused completion.
 /// `limit` is the Server's limit in bytes when it reports one, and `size` is
@@ -3503,8 +3380,8 @@ pub const WORKFLOW_TASK_HISTORY_LIMIT_REASONS: [&str; 2] = [
 /// and `history_transaction_rows` structural limits. `ActivityScheduled`
 /// events repeat their arguments, so a fan-out within the completion size limit
 /// can still exceed a lowered `DW_V2_LIMIT_HISTORY_TRANSACTION_BYTES`. The
-/// refusal rolls the transaction back, so nothing was recorded. Native Server
-/// 3.13.0 names `limit_kind`, the measured `current_value` and the
+/// refusal rolls the transaction back, so nothing was recorded. The
+/// Server names `limit_kind`, the measured `current_value` and the
 /// `configured_limit`; each field is `None` here when the Server did not report
 /// it, and `limit_kind` is then the refusal reason.
 ///
@@ -7631,7 +7508,7 @@ pub(crate) enum ActivitySettlement {
 }
 
 /// The Server's answer to a resent settlement whose first copy it already
-/// recorded. Native Server 3.17 answers a duplicate completion with
+/// recorded. The Server answers a duplicate completion with
 /// `409 {"reason":"stale_attempt","recorded":false}` naming this task,
 /// attempt and owner with `activity_status`, `attempt_status` and
 /// `task_status` all `completed` (a failure: `attempt_status` `failed`). A
@@ -15849,7 +15726,6 @@ impl WorkflowContext {
     /// `SearchAttributesUpserted` event occupies the same deterministic command
     /// stream as activities, timers, conditions, and other durable operations.
     pub fn upsert_search_attributes(&self, update: SearchAttributeUpdate) -> Result<()> {
-        update.validate()?;
         let (attributes, attribute_types) = update.into_wire_parts();
         let mut state = self
             .state
@@ -16035,11 +15911,7 @@ impl WorkflowContext {
             };
         }
 
-        if state
-            .history_events
-            .iter()
-            .any(|event| event.event_type == "WorkflowCompleted")
-        {
+        if state.observation_terminal {
             let version = -1;
             ensure_version_supported(&change_id, version, min_supported, max_supported, 0)?;
             state.version_markers.insert(change_id, (version, 0));
@@ -16654,9 +16526,6 @@ impl WorkflowState {
         // The history budget counts every committed event, including any
         // the run's close recorded.
         let event_count = u64::try_from(history.len()).unwrap_or(u64::MAX);
-        if began_before_server_3_77_1(&history) {
-            return Err(Error::RunFromAnOlderRelease);
-        }
         let history = history_observed_by_workflow(history);
         let scopes = cancellation_scope::CancellationScopeHistory::read_from(
             &history,
@@ -22010,13 +21879,13 @@ impl ActivityContext {
     }
 
     /// Owning workflow instance ID from the claim (or parent local workflow task).
-    /// Older claims and Server-free activity tests can report `None`.
+    /// Server-free activity tests can report `None`.
     pub fn workflow_id(&self) -> Option<&str> {
         self.workflow_id.as_deref()
     }
 
     /// Owning workflow run ID from the claim (or parent local workflow task).
-    /// Older claims and Server-free activity tests can report `None`.
+    /// Server-free activity tests can report `None`.
     pub fn run_id(&self) -> Option<&str> {
         self.run_id.as_deref()
     }
@@ -23874,37 +23743,6 @@ fn payload_string(payload: &Value, key: &str) -> Option<String> {
         .map(str::to_string)
 }
 
-/// Whether a Server before 3.77.1 recorded a part of this history. The current
-/// one leaves these fields out.
-fn began_before_server_3_77_1(history: &[HistoryEvent]) -> bool {
-    let mut applied = false;
-    history.iter().any(|event| {
-        let has = |field: &str| {
-            event
-                .payload
-                .get(field)
-                .is_some_and(|value| !value.is_null())
-        };
-        match event.event_type.as_str() {
-            "SignalApplied" => {
-                applied = true;
-                has("value")
-            }
-            "ConditionWaitOpened" => has("condition_wait_occurrence_id"),
-            "UpdateAccepted" => has("ordering_state"),
-            // The workflow read a message that wasn't applied.
-            "MessageCursorAdvanced" => {
-                !applied
-                    && event.payload["stream_key"]
-                        .as_str()
-                        .is_some_and(|key| !key.starts_with("instance:"))
-            }
-            "ChildWorkflowScheduled" => event.payload["parent_close_policy"] == "request_cancel",
-            _ => false,
-        }
-    })
-}
-
 fn unwrapped_activity_failure(error: &Error) -> Option<&ActivityFailure> {
     match error {
         Error::ActivityFailed(failure) => Some(failure),
@@ -24337,7 +24175,6 @@ mod tests {
     mod namespaces;
     mod nexus;
     mod observation_side_effect;
-    mod older_runs;
     mod open_local_activity;
     mod outer_after_inner;
     mod passed_before_a_cancellation;
@@ -29658,26 +29495,19 @@ mod tests {
     }
 
     #[test]
-    fn search_attribute_texts_go_out_as_written() {
-        let long = |length| "x".repeat(length);
+    fn search_attributes_go_out_as_written() {
+        let long = " ".to_string() + &"é".repeat(2048);
         let update = SearchAttributeUpdate::new()
             .string("Text", "  x\n")
-            .and_then(|update| update.string("Long", long(2048) + " \0"))
-            .and_then(|update| update.keyword("Key", long(255) + "  "))
-            .and_then(|update| {
-                update.keyword_list("List", ["  a ".into(), "".into(), long(255) + "\t"])
-            })
-            .and_then(|update| update.datetime("Day", " 2026-08-22T04:00:00Z "))
+            .and_then(|update| update.string("Empty", ""))
+            .and_then(|update| update.keyword("a.b", long.as_str()))
+            .and_then(|update| update.keyword_list("7", ["  a ", "", long.as_str()]))
+            .and_then(|update| update.datetime("Day", " tomorrow"))
             .unwrap();
-        let sent = json!({"Text": "  x\n", "Long": long(2048), "Key": long(255),
-            "List": ["  a ", "", long(255)], "Day": "2026-08-22T04:00:00Z"});
+        let sent = json!({"Text": "  x\n", "Empty": "", "a.b": long, "7": ["  a ", "", long], "Day": " tomorrow"});
         let ctx = workflow_context(Vec::new());
         ctx.upsert_search_attributes(update.clone()).unwrap();
         assert_eq!(ctx.take_commands().unwrap()[0]["attributes"], sent);
-        assert!(SearchAttributeUpdate::new()
-            .keyword("Key", long(256) + " ")
-            .is_err());
-
         let mut other = sent.clone();
         other["Text"] = json!("x");
         for (recorded, replays) in [(sent, true), (other, false)] {
@@ -29808,50 +29638,8 @@ mod tests {
         ));
 
         assert!(matches!(
-            SearchAttributeUpdate::new().keyword("bad key", "value"),
-            Err(SearchAttributeUpdateError::InvalidKey(_))
-        ));
-        assert!(matches!(
             SearchAttributeUpdate::new().float("Ratio", f64::NAN),
             Err(SearchAttributeUpdateError::NonFiniteFloat(_))
-        ));
-        assert!(matches!(
-            SearchAttributeUpdate::new().keyword("UnicodeKeyword", "é".repeat(128)),
-            Err(SearchAttributeUpdateError::ValueTooLong { .. })
-        ));
-        assert!(matches!(
-            SearchAttributeUpdate::new().datetime("UpdatedAt", "2026-02-30T04:00:00Z"),
-            Err(SearchAttributeUpdateError::InvalidDateTime(_))
-        ));
-        assert!(matches!(
-            workflow_context(Vec::new()).upsert_search_attributes(SearchAttributeUpdate::new()),
-            Err(Error::InvalidSearchAttributeUpdate(
-                SearchAttributeUpdateError::Empty
-            ))
-        ));
-    }
-
-    #[test]
-    fn typed_search_attribute_text_uses_the_runtime_byte_limit() {
-        let ascii = "a".repeat(MAX_SEARCH_ATTRIBUTE_STRING_LENGTH);
-        let utf8 = "é".repeat(MAX_SEARCH_ATTRIBUTE_STRING_LENGTH / 2);
-
-        assert!(SearchAttributeUpdate::new()
-            .string("AsciiDescription", ascii)
-            .is_ok());
-        assert!(SearchAttributeUpdate::new()
-            .string("Utf8Description", utf8)
-            .is_ok());
-        assert!(matches!(
-            SearchAttributeUpdate::new().string(
-                "TooLongDescription",
-                "é".repeat((MAX_SEARCH_ATTRIBUTE_STRING_LENGTH / 2) + 1),
-            ),
-            Err(SearchAttributeUpdateError::ValueTooLong {
-                kind: "string",
-                limit: MAX_SEARCH_ATTRIBUTE_STRING_LENGTH,
-                ..
-            })
         ));
     }
 
@@ -37237,7 +37025,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn query_protocol_rejection_from_older_server_is_typed() {
+    async fn a_refused_query_protocol_is_typed() {
         let server = MockWorkerServer::reject_query_protocol();
         let client = Client::builder(server.base_url())
             .timeout(Duration::from_secs(2))

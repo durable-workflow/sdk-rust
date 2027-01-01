@@ -11,10 +11,8 @@ const INGRESS: [&str; 7] = [
     "avro_json_activity_worker_input_v1",
     "avro_json_workflow_worker_input_v1",
 ];
-const RESPONSES: &str = "avro_json_workflow_task_responses_v1";
-const ARGUMENTS: &str = "avro_json_activity_arguments_v1";
-const RESPONSES_V2: &str = "avro_json_workflow_task_responses_v2";
-const ARGUMENTS_V2: &str = "avro_json_activity_arguments_v2";
+const RESPONSES: &str = "avro_json_workflow_task_responses_v2";
+const ARGUMENTS: &str = "avro_json_activity_arguments_v2";
 const DELIVERY: &str = "activity_delivery_release_v1";
 const TOKEN: &str = "0123456789abcdef0123456789abcdef";
 
@@ -65,12 +63,8 @@ fn discovery(ingress: &[&str], worker: &[&str]) -> Value {
         "limits": {"max_payload_bytes": 2097152}})
 }
 
-/// Native 3.57.0 and later advertise both versions of each projection.
 fn switches_on() -> Value {
-    discovery(
-        &INGRESS,
-        &[RESPONSES, RESPONSES_V2, ARGUMENTS, ARGUMENTS_V2, DELIVERY],
-    )
+    discovery(&INGRESS, &[RESPONSES, ARGUMENTS, DELIVERY])
 }
 
 fn switches_off() -> Value {
@@ -510,7 +504,7 @@ fn worker_server(path: &str, body: &str, _: usize) -> Option<(&'static str, Stri
                 .collect();
             json!({"registered": true, "worker_id": "avro-worker", "task_queue": "orders",
                 "namespace": "default", "registration_token": TOKEN,
-                "server_capabilities": supported(&[RESPONSES, RESPONSES_V2, ARGUMENTS, ARGUMENTS_V2, DELIVERY]
+                "server_capabilities": supported(&[RESPONSES, ARGUMENTS, DELIVERY]
                     .into_iter()
                     .filter(|flag| listed.contains(flag))
                     .collect::<Vec<_>>())})
@@ -563,12 +557,8 @@ async fn an_opted_in_worker_registers_receives_and_answers_avro_json() {
     worker.register().await.unwrap();
     let listed = server.request_body("/api/worker/register")["capabilities"].clone();
     let listed = listed.as_array().unwrap();
-    for flag in [RESPONSES_V2, ARGUMENTS_V2, DELIVERY] {
+    for flag in [RESPONSES, ARGUMENTS, DELIVERY] {
         assert!(listed.iter().any(|item| item == flag), "{flag}");
-    }
-    // server#1794: one flag per projection, version 2 where advertised.
-    for flag in [RESPONSES, ARGUMENTS] {
-        assert!(!listed.iter().any(|item| item == flag), "{flag}");
     }
 
     worker.poll_workflow_once().await.unwrap();
@@ -672,47 +662,5 @@ async fn deregistration_forgets_the_avro_json_registration() {
         server.request_body(WORKER_COMPLETE)["commands"][0]["result"]["codec"],
         "avro-json",
         "workflow-worker input does not depend on the registration"
-    );
-}
-
-/// A Server before server#1794 (up to Native 3.56.0) advertises only
-/// version 1. The SDK's maps are sorted, so that Server's sorted Avro JSON
-/// ingress stores the same bytes, and the worker lists version 1.
-fn v1_only_server(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
-    match path {
-        DISCOVERY => Some((
-            "200 OK",
-            discovery(&INGRESS, &[RESPONSES, ARGUMENTS, DELIVERY]).to_string(),
-        )),
-        _ => worker_server(path, body, number),
-    }
-}
-
-#[tokio::test]
-async fn a_worker_lists_version_one_where_only_version_one_is_advertised() {
-    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
-        request_override: Some(v1_only_server),
-        concurrent_requests: true,
-        ..MockWorkerBehavior::default()
-    });
-    let worker = worker(&server, true);
-    worker.register().await.unwrap();
-    let listed = server.request_body("/api/worker/register")["capabilities"].clone();
-    let listed = listed.as_array().unwrap();
-    for flag in [RESPONSES, ARGUMENTS, DELIVERY] {
-        assert!(listed.iter().any(|item| item == flag), "{flag}");
-    }
-    for flag in [RESPONSES_V2, ARGUMENTS_V2] {
-        assert!(!listed.iter().any(|item| item == flag), "{flag}");
-    }
-    worker.poll_workflow_once().await.unwrap();
-    assert_eq!(
-        server.request_body(WORKER_POLL)["registration_token"],
-        TOKEN
-    );
-    worker.poll_activity_once().await.unwrap();
-    assert_eq!(
-        server.request_body(ACTIVITY_POLL)["registration_token"],
-        TOKEN
     );
 }

@@ -83,8 +83,7 @@ impl HeartbeatResume {
             task.get("last_heartbeat_details"),
             task.get("last_heartbeat_at"),
         );
-        // Older/nonparticipating claims omit both fields. An advertisement alone
-        // does not invent a supported empty checkpoint for such a delivery.
+        // A claim without both fields has no checkpoint to resume from.
         if details.is_none() && at.is_none() {
             return Ok(Self::Unavailable);
         }

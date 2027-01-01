@@ -591,8 +591,9 @@ async fn runtime_upload_covers_only_protocol_payload_positions() {
         ("complete_update", false),
         ("record_side_effect", true),
         ("schedule_activity", true),
-        ("start_child_workflow", false),
-        ("continue_as_new", false),
+        ("start_child_workflow", true),
+        ("continue_as_new", true),
+        ("signal_external_workflow", true),
         ("start_service_operation", true),
         ("upsert_memo", true),
     ] {

@@ -17,6 +17,9 @@ public names go:
   `Client::export_workflow_history()`.
 - The last argument of `testing::WorkflowHistory::from_portable_export()` and `from_portable_export_json()`.
 
+Errors that nothing produces any more are gone: `Error::RunFromAnOlderRelease`, and of `SearchAttributeUpdateError` all
+except `NonFiniteFloat` and `DeleteAtStart`.
+
 The worker doesn't offer logical turns and SDK behavior flags to the Server any more. An export, a history or a task that
 has them is refused with an error that says so.
 
@@ -24,6 +27,24 @@ has them is refused with an error that says so.
   Server has `DW_WORKFLOW_TURN_ENROLLMENT` on, it gives a run with turns only to workers that offer them, so with the new
   version it waits without a message.
 - **If you never used it,** nothing changes for your runs.
+
+### Fixed
+
+- **A new `patched` or `select_version` in the code of a run that failed no longer breaks its replay.** It takes the old
+  code there, as in a completed run. Before, the replay test reported a step that history doesn't have.
+
+### Changed
+
+- **The SDK needs Server 3.84.0 or later** ([#793](https://github.com/durable-workflow/sdk-rust/issues/793)). What was only
+  there for older Servers is gone.
+- **Large arguments can be handed on.** The arguments of a child workflow, of the next run and of a signal to another
+  workflow go to the namespace's external payload storage if they are too large for the request. Before, the workflow task
+  failed at every try.
+- **The Server alone checks search attributes.** The SDK sends keys and values as they are, also with the spaces around a
+  text. If the Server refuses one, the run waits, names the attribute and the reason under `task_attention`, and goes on
+  with corrected code. Some mistakes used to end the run with an error of the SDK, and others didn't.
+- **A replay test also compares why a failed run failed.** If the workflow now fails with an error of another type,
+  `WorkflowEnvironment::replay` reports it. The message may differ.
 
 ## [6.24.0] - 2026-12-31
 
