@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [6.28.0] - 2027-01-01
+
 ### Changed
 
 - **A step that is still open when its scope is cancelled now always gives the scope's cancellation.** This is about steps
