@@ -15077,7 +15077,7 @@ impl WorkflowContext {
         if state.scope_cancellation_arrived(scope) && !state.shielded_from_delivered(scope) {
             return Err(state.scope_cancellation(scope, &self.state)?);
         }
-        if state.cancel_requested && state.cancellation_shield_depth == 0 {
+        if state.cancel_requested && !state.shielded_from_the_run() {
             if self.cancellation_scope_id != "root" && state.scope_delivery.is_some() {
                 return Ok(());
             }
@@ -20560,7 +20560,7 @@ impl ActivityCall {
                 command.insert("execution_mode".into(), json!("local"));
                 let result = Arc::new(Mutex::new(None));
                 let command_index = state.commands.len();
-                let shielded = state.cancellation_shield_depth > 0 || !state.outside_every_scope();
+                let shielded = state.shielded_from_the_run() || !state.outside_every_scope();
                 state.local_activity_requests.push(local_activity::Request {
                     command_index,
                     shielded,
@@ -24162,6 +24162,7 @@ mod tests {
     mod signal_types;
     mod started_steps;
     mod static_credentials;
+    mod steps_from_outside_a_shield;
     mod task_containment;
     mod timeout_cleanup_start;
     mod typed_activity_arguments;

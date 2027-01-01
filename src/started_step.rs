@@ -89,7 +89,7 @@ impl WorkflowContext {
             state: Arc::downgrade(&self.state),
             place,
             unsent_from: (state.commands.len() > before).then_some(before),
-            shielded: state.cancellation_shield_depth > 0,
+            shielded: state.shielded_from_the_run(),
         })
     }
 
@@ -111,6 +111,7 @@ impl WorkflowContext {
         if !state.local_activity_requests.is_empty() {
             return Ok(());
         }
+        state.waits_in_its_scopes(true);
         let steps = std::mem::take(&mut state.starting.requested);
         // With the delivery, the Server cancels every step of the scope, also
         // one in a shield. So a scope with such a step waits for the workflow.
@@ -130,6 +131,7 @@ impl WorkflowContext {
                 place.span,
             )?;
         }
+        state.waits_in_its_scopes(false);
         state.drop_commands_after_delivery();
         Ok(())
     }
@@ -256,7 +258,7 @@ impl WorkflowState {
         if let Some(context) = self.scope_delivery_at(command.sequence()) {
             return self.shield_holds(context);
         }
-        self.cancellation_shield_depth > 0
+        self.shielded_from_the_run()
             && matches!(
                 command,
                 RecordedCommand::CancellationBoundary { .. }
@@ -289,7 +291,7 @@ impl WorkflowState {
             .iter()
             .any(|command| command.sequence() == sequence);
         if self.cancellation_consumed
-            || self.cancellation_shield_depth > 0
+            || self.shielded_from_the_run()
             || !passed
             || (delivery.sequence, delivery.call_kind) != (sequence, kind)
         {

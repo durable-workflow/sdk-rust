@@ -1006,7 +1006,7 @@ impl WorkflowState {
         delivery: CancellationDelivery,
     ) -> Result<bool> {
         if !self.cancellation_delivery_enabled
-            || self.cancellation_shield_depth > 0 && !self.starting.now()
+            || self.shielded_from_the_run() && !self.starting.now()
         {
             return Ok(false);
         }
@@ -1075,7 +1075,7 @@ impl WorkflowState {
             return Ok(true);
         }
         if !self.cancellation_delivery_enabled
-            || self.cancellation_shield_depth > 0 && !self.starting.now()
+            || self.shielded_from_the_run() && !self.starting.now()
         {
             return Ok(false);
         }
@@ -1137,7 +1137,7 @@ impl WorkflowState {
         &mut self,
         handle: &DurableOperationHandle,
     ) -> Result<bool> {
-        if !self.cancellation_delivery_enabled || self.cancellation_shield_depth > 0 {
+        if !self.cancellation_delivery_enabled || self.shielded_from_the_run() {
             return Ok(false);
         }
         validate_selection_delivery_handle(self, handle)?;
@@ -1264,7 +1264,7 @@ impl WorkflowState {
         kind: CancellationCallKind,
         recorded_kind: CancellationCallKind,
     ) -> Result<()> {
-        if kind != recorded_kind || self.cancellation_shield_depth > 0 {
+        if kind != recorded_kind || self.shielded_from_the_run() {
             return Err(invalid_recorded_history(
                 "cooperative_cancellation_call_mismatch",
                 sequence,

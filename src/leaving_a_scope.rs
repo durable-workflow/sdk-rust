@@ -11,13 +11,41 @@ const MAX_SOURCES: usize = 64;
 /// The scopes of [`WorkflowContext::cancellation_scope`].
 #[derive(Debug, Default)]
 pub(super) struct ScopeBodies {
-    /// How many bodies are around the code that runs now.
-    depth: usize,
+    /// The scopes whose bodies are around the code that runs now.
+    around: Vec<String>,
     opened: BTreeSet<String>,
     ended: BTreeSet<String>,
 }
 
 impl WorkflowState {
+    /// Whether the code runs in a scope that is shielded from its parent, and
+    /// that `scope` is outside of.
+    pub(super) fn in_a_scope_shielded_from(&self, scope: &str) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        let opening = |scope: &str| {
+            let mut openings = replay.tree.openings.values();
+            openings.find(|opening| opening.scope_id == scope)
+        };
+        let inside = |around: &str| {
+            let parent = |scope: &&str| opening(scope).map(|o| o.parent_scope_id.as_str());
+            std::iter::successors(Some(scope), parent).any(|scope| scope == around)
+        };
+        let mut around = self.scope_bodies.around.iter();
+        around.any(|around| opening(around).is_some_and(|o| o.shield_parent) && !inside(around))
+    }
+
+    /// At the end of a task no code runs, and the workflow waits in every scope
+    /// that it hasn't left.
+    pub(super) fn waits_in_its_scopes(&mut self, waits: bool) {
+        let bodies = &mut self.scope_bodies;
+        bodies.around = match waits {
+            true => bodies.opened.difference(&bodies.ended).cloned().collect(),
+            false => Vec::new(),
+        };
+    }
+
     /// Whether the body of `scope` has returned.
     pub(super) fn has_left(&self, scope: &str) -> bool {
         self.scope_bodies.ended.contains(scope)
@@ -71,7 +99,7 @@ impl WorkflowState {
     fn receive_run_cancellation(&mut self) -> Poll<Result<()>> {
         if self.cancellation_consumed
             || self.cancellation_shield_depth > 0
-            || self.scope_bodies.depth > 0
+            || !self.scope_bodies.around.is_empty()
         {
             return Poll::Ready(Ok(()));
         }
@@ -137,9 +165,9 @@ impl WorkflowContext {
         state()?.scope_bodies.opened.insert(scope.to_owned());
         let mut body = std::pin::pin!(body);
         let outcome = std::future::poll_fn(|cx| {
-            state()?.scope_bodies.depth += 1;
+            state()?.scope_bodies.around.push(scope.to_owned());
             let outcome = body.as_mut().poll(cx);
-            state()?.scope_bodies.depth -= 1;
+            state()?.scope_bodies.around.pop();
             outcome
         })
         .await;
