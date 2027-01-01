@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [6.25.0] - 2027-01-01
+
 ### Removed
 
 `patched()` and `get_version()` do the same without an option: a run that reaches a change for the first time takes the
