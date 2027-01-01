@@ -1370,22 +1370,39 @@ fn cooperative_intent_cannot_publish_a_terminal_result_after_an_ignored_pending_
     assert_eq!(decision.cancellation_delivery, Some(transport_delivery()));
 }
 
-#[test]
-fn cooperative_intent_cannot_publish_commands_after_an_ignored_pending_call() {
+/// A workflow that goes on with `next` while a step takes the cancellation.
+fn goes_on_beside_a_cancelled_step(
+    next: fn(&WorkflowContext) -> Result<()>,
+) -> Result<WorkflowTaskDecision> {
     let mut worker = cancellation_worker();
-    worker.register_workflow("cancel", |ctx, _input| async move {
+    worker.register_workflow("cancel", move |ctx, _input| async move {
         let mut timer = Box::pin(ctx.sleep(Duration::from_secs(5)));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         assert!(matches!(timer.as_mut().poll(&mut cx), Poll::Pending));
-        let _: Value = ctx.side_effect(|| json!("authored after pending timer"))?;
+        next(&ctx)?;
         Ok(Value::Null)
     });
+    worker.execute_workflow_task_decision_with_cancellation(
+        intent_task(vec![canonical_request()]),
+        Some(&original_observation()),
+    )
+}
+
+#[test]
+fn cooperative_intent_cannot_publish_commands_after_an_ignored_pending_call() {
+    let decision = goes_on_beside_a_cancelled_step(|ctx| ctx.upsert_memo(json!({"late": true})));
     assert!(
-        matches!(worker.execute_workflow_task_decision_with_cancellation(
-        intent_task(vec![canonical_request()]), Some(&original_observation()),
-    ), Err(Error::NonDeterministicReplay(ReplayFailure { reason, .. }))
+        matches!(decision, Err(Error::NonDeterministicReplay(ReplayFailure { reason, .. }))
         if reason == "cooperative_cancellation_pending_call_escaped")
     );
+}
+
+#[test]
+fn a_side_effect_waits_for_a_pending_cancellation() {
+    let decision = goes_on_beside_a_cancelled_step(|ctx| ctx.side_effect(|| panic!("it ran")));
+    let decision = decision.unwrap();
+    assert!(decision.commands.is_empty());
+    assert_eq!(decision.cancellation_delivery, Some(transport_delivery()));
 }
 
 #[test]
