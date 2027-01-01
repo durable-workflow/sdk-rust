@@ -22,6 +22,11 @@
   methods that return a `Result`: write `signal.arguments()?` instead of `signal.arguments`. A signal that no handler
   reads costs nothing, and one that the worker can't read fails only the queries that read it.
 
+### Fixed
+
+- **The worker's log says what happens with a run whose history doesn't fit the code:** it goes on by itself once a worker
+  with fitting code starts. The log asked for `dw workflow:repair`, which isn't needed.
+
 ## [6.25.0] - 2027-01-01
 
 ### Removed
