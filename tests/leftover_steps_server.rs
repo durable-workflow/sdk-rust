@@ -29,12 +29,24 @@ fn step(kind: &str, input: Value) -> ParallelOperation {
     }
 }
 
-/// Leaves a step open in a scope, cancels the scope from outside, and goes on.
+/// Leaves a step open in a scope, cancels the scope from outside or from
+/// inside, and goes on. With `error`, the scope's code ends with an error.
 async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
     let text = |index: usize| input[index].as_str().unwrap().to_owned();
-    let (left, open, then) = (text(0), text(1), text(2));
+    let (left, open, then, from) = (text(0), text(1), text(2), text(3));
     let (slow, awaits) = (open == "slow", then == "await");
-    let (scope, handle) = ctx
+    let inside = from != "outside";
+    // A scope around the one that is cancelled.
+    let outer = match from.as_str() {
+        "nested" => {
+            let opened = ctx.cancellation_scope(false, |at| async move { Ok(at) });
+            Some(opened.await?)
+        }
+        _ => None,
+    };
+    let scoped = outer
+        .as_ref()
+        .unwrap_or(&ctx)
         .cancellation_scope(false, |at| async move {
             let scope = at.current_cancellation_scope().expect("in a scope");
             let mut handle: Option<Open> = None;
@@ -51,6 +63,10 @@ async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
                     let members = vec![step("child", json!([-1])), step(&open, json!([20]))];
                     assert!(at.parallel(members).await.is_err());
                 }
+                "started-group" => {
+                    let members = vec![step(&open, json!([20])), step("child", json!([-1]))];
+                    assert!(at.start(at.parallel(members)).await.is_err());
+                }
                 _ => {
                     if open == "activity" {
                         let _open = at.start(at.activity("late", json!([20])));
@@ -66,10 +82,25 @@ async fn flow(ctx: WorkflowContext, input: Value) -> Result<Value> {
                     at.sleep(Duration::from_secs(1)).await?;
                 }
             }
+            if inside {
+                scope.cancel(Some("stop"))?;
+            }
+            if from == "error" {
+                return Err(Error::WorkerLoop("left".into()));
+            }
             Ok((scope, handle))
         })
-        .await?;
-    scope.cancel(Some("stop"))?;
+        .await;
+    let handle = match scoped {
+        Ok((scope, handle)) => {
+            if !inside {
+                scope.cancel(Some("stop"))?;
+            }
+            handle
+        }
+        Err(Error::WorkerLoop(_)) => None,
+        Err(error) => return Err(error),
+    };
     match then.as_str() {
         "step" => ctx.activity("after", json!([!slow])).await,
         "await" => {
@@ -129,67 +160,73 @@ async fn a_scope_cancels_the_steps_that_nobody_awaits() {
     });
     worker.register().await.unwrap();
     let running =
-        tokio::spawn(async move { worker.run_until(sleep(Duration::from_secs(60))).await });
+        tokio::spawn(async move { worker.run_until(sleep(Duration::from_secs(240))).await });
 
-    let mut runs = Vec::new();
-    for left in ["start", "race", "group"] {
-        for open in ["child", "slow", "activity"] {
-            for then in ["step", "end", "fail", "await"] {
-                if then == "await" && left == "group" {
-                    continue; // The workflow has no handle for it.
+    let mut wrong = Vec::new();
+    // One batch after the other, so that an activity slot is free for each run.
+    for from in ["outside", "inside", "error", "nested"] {
+        let mut runs = Vec::new();
+        for left in ["start", "race", "group", "started-group"] {
+            for open in ["child", "slow", "activity"] {
+                for then in ["step", "end", "fail", "await"] {
+                    if then == "await" && (left.ends_with("group") || from == "error") {
+                        continue; // The workflow has no handle for it.
+                    }
+                    let id = format!(
+                        "{left}-{open}-{then}-{from}-{}",
+                        durable_workflow::Uuid::new_v4()
+                    );
+                    let input = json!([left, open, then, from]);
+                    let run = client.start_workflow("flow", QUEUE, &id, input).await;
+                    runs.push((id, open, then, run.unwrap()));
                 }
-                let id = format!("{left}-{open}-{then}-{}", durable_workflow::Uuid::new_v4());
-                let input = json!([left, open, then]);
-                let run = client.start_workflow("flow", QUEUE, &id, input).await;
-                runs.push((id, open, then, run.unwrap()));
             }
         }
-    }
-    let mut wrong = Vec::new();
-    for (id, open, then, run) in runs {
-        let options = WorkflowResultOptions::new().timeout(Duration::from_secs(20));
-        let result = run.result(options).await;
-        let expected = match then {
-            "fail" => result.is_err(),
-            "await" => matches!(&result, Ok(value) if *value == json!("cancelled")),
-            _ => matches!(&result, Ok(value) if *value == json!("ended")),
-        };
-        if !expected {
-            wrong.push(format!("{id}: ended with {:.300}", format!("{result:?}")));
-        }
-        let run_id = run.run_id.clone().unwrap_or_default();
-        let page = client
-            .get_workflow_history(&id, &run_id, WorkflowHistoryOptions::default())
-            .await
-            .unwrap();
-        let kinds: Vec<_> = page
-            .events
-            .iter()
-            .map(|one| one.event_type.clone())
-            .collect();
-        let at = |kind: &str| kinds.iter().position(|one| one == kind);
-        let stopped = at(match open {
-            "activity" => "ActivityCancelled",
-            _ => "ChildCancellationRequested",
-        });
-        let delivered = at("CancellationScopeDelivered");
-        // The step stops while the workflow's next step runs, or before the run
-        // ends. The Server holds the delivery back for a child that's slow to stop.
-        let end = at(match then {
-            "fail" => "WorkflowFailed",
-            _ => "WorkflowCompleted",
-        });
-        let held = open == "slow" || id.starts_with("start") && then == "await";
-        let limit = match then {
-            "step" | "await" if !held => at("ActivityCompleted"),
-            _ => end,
-        };
-        if end.is_none()
-            || stopped.is_none()
-            || delivered.is_none()
-            || stopped.max(delivered) > limit
-        {
-            wrong.push(format!("{id}: {kinds:?}"));
+        for (id, open, then, run) in runs {
+            let options = WorkflowResultOptions::new().timeout(Duration::from_secs(20));
+            let result = run.result(options).await;
+            let expected = match then {
+                "fail" => result.is_err(),
+                "await" => matches!(&result, Ok(value) if *value == json!("cancelled")),
+                _ => matches!(&result, Ok(value) if *value == json!("ended")),
+            };
+            if !expected {
+                wrong.push(format!("{id}: ended with {:.300}", format!("{result:?}")));
+            }
+            let run_id = run.run_id.clone().unwrap_or_default();
+            let page = client
+                .get_workflow_history(&id, &run_id, WorkflowHistoryOptions::default())
+                .await
+                .unwrap();
+            let kinds: Vec<_> = page
+                .events
+                .iter()
+                .map(|one| one.event_type.clone())
+                .collect();
+            let at = |kind: &str| kinds.iter().position(|one| one == kind);
+            let stopped = at(match open {
+                "activity" => "ActivityCancelled",
+                _ => "ChildCancellationRequested",
+            });
+            let delivered = at("CancellationScopeDelivered");
+            // The step stops while the workflow's next step runs, or before the run
+            // ends. The Server holds the delivery back for a child that's slow to stop.
+            let end = at(match then {
+                "fail" => "WorkflowFailed",
+                _ => "WorkflowCompleted",
+            });
+            let held = open == "slow" || id.starts_with("start") && then == "await";
+            let limit = match then {
+                "step" | "await" if !held => at("ActivityCompleted"),
+                _ => end,
+            };
+            if end.is_none()
+                || stopped.is_none()
+                || delivered.is_none()
+                || stopped.max(delivered) > limit
+            {
+                wrong.push(format!("{id}: {kinds:?}"));
+            }
         }
     }
     running.abort();
