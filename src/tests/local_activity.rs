@@ -810,7 +810,7 @@ fn local_call_rejects_remote_and_unmarked_history() {
         let mut call = Box::pin(ctx.local_activity("work", json!([])));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         assert!(
-            matches!(call.as_mut().poll(&mut cx), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
+            matches!(ctx.outcome_or_fault(call.as_mut().poll(&mut cx)), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
             if f.reason == "activity_execution_mode_mismatch")
         );
     }

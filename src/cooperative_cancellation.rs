@@ -1339,11 +1339,12 @@ impl WorkflowState {
         else {
             return Ok(());
         };
-        let delivery = self
-            .cancellation_history
-            .delivery
-            .as_ref()
-            .expect("bound canonical delivery");
+        // The next step can have the cancellation of a scope, which a handle from
+        // outside it doesn't take.
+        let run = self.cancellation_history.delivery.as_ref();
+        let Some(delivery) = run.filter(|delivery| delivery.sequence == *sequence) else {
+            return Ok(());
+        };
         let here = *call_kind == CancellationCallKind::SelectionHandle
             && delivery.operation_sequence == Some(handle.base_sequence);
         let delivered = self.cancellation_history.delivery_index;

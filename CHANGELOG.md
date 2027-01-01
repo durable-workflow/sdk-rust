@@ -14,12 +14,33 @@
   - Any other step that ended by itself before the delivery keeps its result or its failure.
   - A step with the policy `Abandon` runs to its end, but the workflow never gets its result.
     Before, it got the result of an activity that had ended just before the cancellation was delivered at it.
+- **A workflow can no longer go on with the error that its code doesn't fit the history.** Calls such as `activity()` returned
+  `Error::NonDeterministicReplay` to the workflow's code. A workflow that handled every error, for example with a fallback,
+  went on from there and recorded steps that never should have happened. Now the task fails with the error's reason, and the
+  call never returns. Calls that don't wait, such as `side_effect()`, still return the error, but nothing that the workflow
+  does then is recorded. The run stays open until a worker with fitting code takes over.
 
 ### Fixed
 
 - **A scope's cancellation is no longer lost at a started step that ends first.** If the workflow cancelled a scope and then
   awaited a step that it had started there, and the step ended before the cancellation was delivered, the workflow left the
   scope with the step's result. Its cleanup never ran. Now it gets the cancellation at that step.
+- **More runs with cancelled scopes, started steps and groups no longer stand still.** Each of these stopped the run in a later
+  workflow task:
+  - **An update that arrived just before a scope's cancellation was delivered.** The worker took it for a step, and left out
+    what the workflow had decided in that task.
+  - **Two races in a cancelled scope** of which the first got its winner after the second.
+  - **The loser of a race in a cancelled scope, awaited** before the next step got the cancellation. The worker panicked.
+  - **A scope opened right after `start()`** in a cancelled scope, in the same task.
+  - **A delivery that began at a step which the workflow had only started so far,** for example at the first of two children.
+  - **A delivery that began at a member that its failed group had left behind,** or that named a condition which the group had
+    already cancelled.
+  - **The losing timer of a race in the cleanup, awaited after the scope.** The workflow got the cancellation while the timer
+    was open, and its own end in a later workflow task. Now it always waits for the timer's own end: the timer began after
+    the cancellation was delivered.
+- **A NUL character in the reason of a scope's cancellation no longer stops the run.** The Server refuses such a reason, and
+  with it the whole workflow task, each time. An update handler that passes on its caller's reason could stop a run like
+  this. Now `cancel` and `request_scope_cancellation` return an error, so only that update fails.
 
 ## [6.27.0] - 2027-01-01
 

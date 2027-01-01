@@ -479,6 +479,13 @@ impl Future for NexusServiceCall {
     type Output = Result<NexusOperationResult>;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let outcome = self.as_mut().poll_step();
+        self.ctx.unless_fault(outcome)
+    }
+}
+
+impl NexusServiceCall {
+    fn poll_step(mut self: Pin<&mut Self>) -> Poll<Result<NexusOperationResult>> {
         if self.suspended {
             return Poll::Pending;
         }

@@ -23,7 +23,19 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
             runs.push((name, run.await.unwrap()));
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let asked = |name: &str| name == "update" || workflow == TWO_SCOPES;
+        let asked = |name: &str| {
+            let outside = ["two children", "left member"];
+            name == "update"
+                || workflow == TWO_SCOPES
+                || outside.iter().any(|kind| name.starts_with(kind))
+        };
+        for (_, run) in runs
+            .iter()
+            .filter(|(name, _)| name == "update before signal")
+        {
+            run.update("note", json!([]), None).await.unwrap();
+            run.signal("go", json!([])).await.unwrap();
+        }
         for (_, run) in runs.iter().filter(|(name, _)| asked(name)) {
             run.update("ask", json!([]), None).await.unwrap();
         }
@@ -115,8 +127,24 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         "group",
     ];
     let awaited = steps.map(|step| ["at once", "later"].map(|when| vec![step, when]));
-    let ended = ["activity", "child"].map(|step| vec!["ends first", step]);
-    let cleanup = ["race", "group"].map(|step| vec!["cleanup", step]);
-    let inputs = [awaited.concat(), ended.to_vec(), cleanup.to_vec()].concat();
+    let losers = ["timer", "activity", "condition"].map(|next| vec!["loser", next]);
+    let scopes = ["activity", "timer", "child"].map(|step| vec!["scope", step]);
+    let others = [
+        vec!["race", "another race"],
+        vec!["two children", "awaiting one"],
+        vec!["failed group", "its scope"],
+        vec!["left member", "its scope"],
+        vec!["left member", "a scope around it"],
+        vec!["ended group", "its scope"],
+        vec!["ends first", "activity"],
+        vec!["ends first", "child"],
+        vec!["cleanup", "race"],
+        vec!["update", "signal"],
+        vec!["kept timer", "started"],
+        vec!["kept timer", "of a race"],
+        vec!["kept timer", "beside a step"],
+        vec!["cleanup", "group"],
+    ];
+    let inputs = [&awaited.concat()[..], &losers, &scopes, &others].concat();
     runs_return(LEFT, inputs, json!(true)).await;
 }

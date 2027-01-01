@@ -569,7 +569,7 @@ impl CancellationScope {
     /// members of a failed group, and also if the workflow ends right after it.
     /// A step with the policy `Abandon` runs on.
     pub fn cancel(&self, reason: Option<&str>) -> Result<()> {
-        self.request(reason, None)
+        self.ctx.or_fault(self.request(reason, None))
     }
 
     /// [`CancellationScope::cancel`] with a cleanup budget of 1 to 3600
@@ -579,7 +579,8 @@ impl CancellationScope {
         reason: Option<&str>,
         cleanup_timeout: Duration,
     ) -> Result<()> {
-        self.request(reason, Some(cleanup_timeout))
+        self.ctx
+            .or_fault(self.request(reason, Some(cleanup_timeout)))
     }
 
     fn request(&self, reason: Option<&str>, cleanup_timeout: Option<Duration>) -> Result<()> {
@@ -633,6 +634,12 @@ pub(super) fn request_arguments(
         return Err(Error::InvalidCooperativeCancellation(format!(
             "invalid_scope_cancellation_request: a scope cancellation reason is at most {MAX_REQUEST_REASON} characters"
         )));
+    }
+    // The Server would refuse the whole workflow task, each time.
+    if reason.is_some_and(|reason| reason.contains('\0')) {
+        return Err(Error::InvalidCooperativeCancellation(
+            "invalid_scope_cancellation_request: a scope cancellation reason must not contain a NUL character".into(),
+        ));
     }
     cleanup_timeout
         .map(|timeout| {
@@ -707,7 +714,14 @@ struct ScopeOpeningCall {
 impl Future for ScopeOpeningCall {
     type Output = Result<String>;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let outcome = self.as_mut().poll_step();
+        self.ctx.unless_fault(outcome)
+    }
+}
+
+impl ScopeOpeningCall {
+    fn poll_step(self: Pin<&mut Self>) -> Poll<Result<String>> {
         let mut state = match self.ctx.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
@@ -1035,6 +1049,7 @@ mod tests {
         );
         for (reason, timeout) in [
             (Some("x".repeat(1001)), None),
+            (Some("a\0b".to_owned()), None),
             (None, Some(Duration::ZERO)),
             (None, Some(Duration::from_secs(3601))),
         ] {

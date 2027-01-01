@@ -1043,8 +1043,9 @@ fn scoped_wait_cancellation(event: &HistoryEvent) -> bool {
 
 /// Whether `event` is a natural outcome of the frozen wait `member`, as in
 /// Native's `ScopedWaitCancellation::terminal`: a received or applied
-/// signal, a satisfied or timed-out condition, its timeout's fire (or, for a
-/// signal wait, its cancellation), or a cancelled selection that covers it.
+/// signal, a satisfied or timed-out condition or one that its group cancelled,
+/// its timeout's fire (or, for a signal wait, its cancellation), or a cancelled
+/// selection that covers it.
 fn natural_wait_outcome(event: &HistoryEvent, member: &Value) -> bool {
     let signal = member["kind"] == "signal";
     let Some((key, ..)) = wait_events(member["kind"].as_str().unwrap_or_default()) else {
@@ -1057,6 +1058,8 @@ fn natural_wait_outcome(event: &HistoryEvent, member: &Value) -> bool {
     match event.event_type.as_str() {
         "SignalReceived" | "SignalApplied" => signal && names,
         "ConditionWaitSatisfied" | "ConditionWaitTimedOut" => !signal && names,
+        // Its group ended first and cancelled it.
+        "ConditionWaitCancelled" => !signal && names,
         "TimerFired" => times,
         "TimerCancelled" => signal && times,
         "SelectionOperationCancelled" => p["member_base_sequence"]

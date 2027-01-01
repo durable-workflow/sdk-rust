@@ -629,23 +629,18 @@ impl WorkflowState {
             return Ok(false);
         }
         let replay = self.scope_delivery.as_ref().expect("read above");
-        if replay.contexts.contains_key(request.context.scope_id())
-            || self.only_starts_in_scope(
-                index,
-                sequence,
-                CancellationCallKind::Parallel,
-                span,
-                &request,
-            )
-            || self.shield_holds(&request.context)
-        {
+        if replay.contexts.contains_key(request.context.scope_id()) {
             return Ok(false);
         }
-        if !self.scope_request_authored(request.context.request_id()) {
+        let kind = CancellationCallKind::Parallel;
+        let starts = self.only_starts_in_scope(index, sequence, kind, span, &request);
+        if !starts && self.shield_holds(&request.context) {
+            return Ok(false);
+        }
+        if starts || !self.scope_request_authored(request.context.request_id()) {
             // A started group that's prepared as the boundary stays open until
             // the workflow made the request again and awaits the group.
-            let prepared =
-                self.scope_prepared_at(&request, sequence, CancellationCallKind::Parallel, span);
+            let prepared = self.scope_prepared_at(&request, sequence, kind, span);
             if prepared {
                 self.matched_recorded_pending = true;
                 self.command_cursor = scoped_group_end(
@@ -831,16 +826,19 @@ impl WorkflowState {
             .any(ended)
     }
 
-    /// Leave the selection at `base` behind. A winner that was recorded while
-    /// its cancellation was being delivered must not answer a later selection.
+    /// The winner of the selection at `base`. Members of a selection that was
+    /// cancelled can end late, and then history has its winner behind that of a
+    /// later one.
+    pub(super) fn selection_marker(&self, base: u64) -> Option<&SelectionMarker> {
+        self.selection_markers
+            .iter()
+            .find(|marker| marker.selection_group_base_sequence == base)
+    }
+
+    /// Leave the selection at `base` behind.
     pub(super) fn pass_selection(&mut self, base: u64) {
-        if self
-            .selection_markers
-            .get(self.selection_marker_cursor)
-            .is_some_and(|marker| marker.selection_group_base_sequence == base)
-        {
-            self.selection_marker_cursor += 1;
-        }
+        self.selection_markers
+            .retain(|marker| marker.selection_group_base_sequence != base);
     }
 
     fn validate_scoped_group_members(
@@ -950,26 +948,18 @@ impl WorkflowState {
             || self.next_scope_cancellation_sequence(),
             |command| Ok(command.sequence()),
         )?;
-        if self.only_starts_in_scope(index, sequence, kind, 1, request)
-            || self.shield_holds(&request.context)
-        {
+        let starts = self.only_starts_in_scope(index, sequence, kind, 1, request);
+        if !starts && self.shield_holds(&request.context) {
             return Ok(false);
         }
         let replay = self.scope_delivery.as_ref().expect("read above");
-        if !self.scope_request_authored(request.context.request_id()) {
-            // A call started before workflow code made the request, and
-            // prepared as its boundary, stays open until it is awaited: a
-            // delivery that waited for a child's close is delivered there.
+        if starts || !self.scope_request_authored(request.context.request_id()) {
+            // A call that only starts here, and that the delivery was prepared
+            // at, stays open until it is awaited: a delivery that waited for a
+            // child's close is delivered there.
             let prepared_here = path.is_empty()
                 && index < self.recorded_commands.len()
-                && replay
-                    .canonical
-                    .preparations
-                    .get(request.context.scope_id())
-                    .is_some_and(|prepared| {
-                        prepared.boundary.sequence == sequence
-                            && prepared.boundary.call_kind == kind
-                    });
+                && self.scope_prepared_at(request, sequence, kind, 1);
             if prepared_here {
                 self.matched_recorded_pending = true;
                 self.command_cursor = index + 1;
@@ -1072,7 +1062,9 @@ impl WorkflowState {
         }
         let replay = self.scope_delivery.as_ref().unwrap();
         if let Some((context, _)) = replay.contexts.get(&scope) {
-            if self.shield_holds(context) {
+            if self.shield_holds(context)
+                || replay.cleanup_timers.contains_key(&handle.base_sequence)
+            {
                 return Ok(false);
             }
             let range = handle.base_sequence..handle.base_sequence + handle.size as u64;
@@ -1426,12 +1418,15 @@ impl WorkflowState {
 
     /// The scope's cancellation of the task that still has to see its delivery
     /// at `sequence`, or at the group that this step belongs to.
+    /// A member that its group left behind doesn't take one: the workflow gets
+    /// that where it waits next.
     pub(super) fn scope_delivery_at(&self, sequence: u64) -> Option<&ScopedCancellationContext> {
         let replay = self.scope_delivery.as_ref()?;
         let (first, delivered) = replay.canonical.deliveries.range(..=sequence).next_back()?;
         let covers = delivered.boundary.call_kind != CancellationCallKind::SelectionHandle
             && sequence < first + delivered.boundary.sequence_span
-            && !replay.consumed.contains(first);
+            && !replay.consumed.contains(first)
+            && !replay.left_members.contains(first);
         covers.then_some(&delivered.context)
     }
 
@@ -1485,10 +1480,12 @@ impl WorkflowState {
         let Some(delivered) = replay.canonical.deliveries.get(&sequence).cloned() else {
             return Ok(None);
         };
+        let left = replay.left_members.contains(&sequence);
         if replay.consumed.contains(&sequence)
             || delivered.boundary.call_kind != kind
-            || !replay.boundary_states[delivered.context.scope_id()]
-                .contains_key(&replay.active_scope)
+            || !left
+                && !replay.boundary_states[delivered.context.scope_id()]
+                    .contains_key(&replay.active_scope)
         {
             return Err(invalid(
                 sequence,
@@ -1497,7 +1494,7 @@ impl WorkflowState {
         }
         // A member that the workflow left takes it while the workflow waits
         // elsewhere. So that's not where the workflow sees it.
-        if !replay.left_members.contains(&sequence) {
+        if !left {
             self.observe_cancellation_delivery(Some(&delivered.event));
         }
         let replay = self.scope_delivery.as_mut().unwrap();
@@ -1511,7 +1508,11 @@ impl WorkflowState {
                     None => (scope, (context, authority)),
                 }
             }));
-        let active_context = replay.contexts[&replay.active_scope].0.clone();
+        // The member's own scope can have its cancellation from before. Then this
+        // one only reaches the scopes around it.
+        let Some((active_context, _)) = replay.contexts.get(&replay.active_scope).cloned() else {
+            return Ok(None);
+        };
         Ok(Some(Error::CancellationScopeRequested(Box::new(
             CancellationScopeRequested {
                 context: active_context.with_replay(replay_clock::active_binding()),
@@ -1580,7 +1581,7 @@ impl WorkflowContext {
         let scope = &self.cancellation_scope_id;
         let replay = state.scope_delivery.as_ref();
         let cleans_up = replay.is_some_and(|replay| replay.cleanup_timers.contains_key(&sequence));
-        if state.scope_delivered(scope) && !(cleans_up && state.shielded_from_delivered(scope)) {
+        if state.scope_delivered(scope) && !cleans_up {
             return Poll::Ready(state.scope_cancellation(scope, &self.state).and_then(Err));
         }
         if let Some(error) = state.delivered_to_started(&self.cancellation_scope_id, sequence, kind)

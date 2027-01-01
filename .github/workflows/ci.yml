@@ -11,6 +11,32 @@ permissions:
   contents: read
 
 jobs:
+  # A pull request that only adds the record of a checked package changes no
+  # source, and the checks of that source have passed before the record exists.
+  changes:
+    name: Changed files
+    runs-on: ubuntu-latest
+    concurrency:
+      group: ${{ github.workflow }}-changes-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+    timeout-minutes: 5
+    outputs:
+      record_only: ${{ steps.changes.outputs.record_only }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Look for anything but the record of a package
+        id: changes
+        if: ${{ github.event_name == 'pull_request' }}
+        run: |
+          changed=$(git diff --name-status --no-renames HEAD^1 HEAD)
+          echo "$changed"
+          if [ -n "$changed" ] && ! grep -Evq '^A[[:space:]]release/approved-packages/[^/]+\.json$' <<< "$changed"; then
+            echo "record_only=true" >> "$GITHUB_OUTPUT"
+          fi
+
   action-policy:
     name: Central action policy preflight
     if: ${{ github.server_url == 'https://github.com' }}
@@ -50,6 +76,8 @@ jobs:
 
   completion-ack-fixture:
     name: Completion acknowledgement fixture
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-completion-ack-fixture-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -69,6 +97,8 @@ jobs:
 
   regression-corpus:
     name: Regression corpus
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-regression-corpus-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -138,6 +168,8 @@ jobs:
 
   test:
     name: Rust ${{ matrix.rust }}
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-test-${{ matrix.rust }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -234,6 +266,8 @@ jobs:
 
   protocol:
     name: Avro protocol
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-24.04
     concurrency:
       group: ${{ github.workflow }}-protocol-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -276,6 +310,8 @@ jobs:
 
   docs:
     name: Documentation
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-docs-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -323,6 +359,8 @@ jobs:
 
   package:
     name: Package
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-package-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -376,7 +414,8 @@ jobs:
 
   live-tests:
     name: Live tests on the published Server
-    needs: [action-policy]
+    needs: [changes, action-policy]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-live-tests-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -406,7 +445,8 @@ jobs:
 
   laravel:
     name: Laravel for Rust integration
-    needs: [action-policy]
+    needs: [changes, action-policy]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-laravel-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -498,6 +538,8 @@ jobs:
 
   quickstart:
     name: README first workflow
+    needs: [changes]
+    if: ${{ needs.changes.outputs.record_only != 'true' }}
     runs-on: ubuntu-latest
     concurrency:
       group: ${{ github.workflow }}-quickstart-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
@@ -535,7 +577,7 @@ jobs:
   target-branch-qualification:
     name: Target branch qualification
     if: ${{ always() }}
-    needs: [action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, live-tests, laravel, quickstart]
+    needs: [changes, action-policy, completion-ack-fixture, regression-corpus, test, protocol, docs, package, live-tests, laravel, quickstart]
     runs-on: ubuntu-latest
     timeout-minutes: 2
     steps:
@@ -546,6 +588,8 @@ jobs:
         run: test "$ACTION_POLICY_RESULT" = success
       - name: Require the supported Rust and package checks
         env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          RECORD_ONLY: ${{ needs.changes.outputs.record_only }}
           CORPUS_RESULT: ${{ needs.regression-corpus.result }}
           ACK_FIXTURE_RESULT: ${{ needs.completion-ack-fixture.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
@@ -556,12 +600,15 @@ jobs:
           LARAVEL_RESULT: ${{ needs.laravel.result }}
           QUICKSTART_RESULT: ${{ needs.quickstart.result }}
         run: |
-          test "$CORPUS_RESULT" = success
-          test "$ACK_FIXTURE_RESULT" = success
-          test "$DOCS_RESULT" = success
-          test "$PACKAGE_RESULT" = success
-          test "$PROTOCOL_RESULT" = success
-          test "$TEST_RESULT" = success
-          test "$LIVE_TESTS_RESULT" = success
-          test "$QUICKSTART_RESULT" = success
-          test "$LARAVEL_RESULT" = success
+          test "$CHANGES_RESULT" = success
+          expected=success
+          if [ "$RECORD_ONLY" = true ]; then expected=skipped; fi
+          test "$CORPUS_RESULT" = "$expected"
+          test "$ACK_FIXTURE_RESULT" = "$expected"
+          test "$DOCS_RESULT" = "$expected"
+          test "$PACKAGE_RESULT" = "$expected"
+          test "$PROTOCOL_RESULT" = "$expected"
+          test "$TEST_RESULT" = "$expected"
+          test "$LIVE_TESTS_RESULT" = "$expected"
+          test "$QUICKSTART_RESULT" = "$expected"
+          test "$LARAVEL_RESULT" = "$expected"

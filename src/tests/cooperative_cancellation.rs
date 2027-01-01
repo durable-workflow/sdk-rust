@@ -1628,7 +1628,7 @@ fn cooperative_parallel_does_not_hide_changed_later_leaf_details() {
     let mut call = Box::pin(ctx.parallel(nested_parallel_operations()));
     let mut cx = TaskContext::from_waker(noop_waker_ref());
     assert!(
-        matches!(call.as_mut().poll(&mut cx), Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure { reason, .. }))) if reason == "recorded_command_detail_mismatch")
+        matches!(ctx.outcome_or_fault(call.as_mut().poll(&mut cx)), Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure { reason, .. }))) if reason == "recorded_command_detail_mismatch")
     );
     assert!(ctx.take_commands().unwrap().is_empty());
 }
@@ -1668,7 +1668,7 @@ fn cooperative_parallel_rejects_changed_span_nesting_scalar_and_cleanup_scope() 
                 .map_ok(|_| ())
         };
         assert!(matches!(
-            outcome,
+            ctx.outcome_or_fault(outcome),
             Poll::Ready(Err(Error::NonDeterministicReplay(_)))
         ));
         assert!(ctx.take_commands().unwrap().is_empty());
@@ -1753,7 +1753,7 @@ fn cooperative_parallel_validates_recorded_timer_signal_and_condition_leaves() {
             ),
         ]));
         let mut cx = TaskContext::from_waker(noop_waker_ref());
-        match call.as_mut().poll(&mut cx) {
+        match ctx.outcome_or_fault(call.as_mut().poll(&mut cx)) {
             Poll::Ready(Err(Error::CooperativeCancellationRequested(_))) if changed < 2 => {
                 ctx.ensure_history_consumed().unwrap();
             }
@@ -1956,7 +1956,7 @@ fn cooperative_selection_handle_rejects_changed_public_identity_and_member_range
         }
         let mut wait = Box::pin(handle.await_result());
         assert!(
-            matches!(wait.as_mut().poll(&mut cx), Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure { reason, .. }))) if reason == "cooperative_cancellation_call_mismatch")
+            matches!(ctx.outcome_or_fault(wait.as_mut().poll(&mut cx)), Poll::Ready(Err(Error::NonDeterministicReplay(ReplayFailure { reason, .. }))) if reason == "cooperative_cancellation_call_mismatch")
         );
         assert!(!ctx.is_cancellation_requested().unwrap());
         assert!(ctx.take_commands().unwrap().is_empty());
@@ -2019,7 +2019,7 @@ fn cooperative_selection_handle_cannot_hide_delivery_inside_a_cleanup_shield() {
             .await_result(),
     );
     assert!(matches!(
-        wait.as_mut().poll(&mut cx),
+        ctx.outcome_or_fault(wait.as_mut().poll(&mut cx)),
         Poll::Ready(Err(Error::NonDeterministicReplay(_)))
     ));
 }
@@ -2332,7 +2332,7 @@ fn cooperative_replay_cannot_shield_away_a_committed_authored_delivery() {
     let mut timer = Box::pin(ctx.sleep(Duration::from_secs(5)));
     let mut cx = TaskContext::from_waker(noop_waker_ref());
     assert!(matches!(
-        timer.as_mut().poll(&mut cx),
+        ctx.outcome_or_fault(timer.as_mut().poll(&mut cx)),
         Poll::Ready(Err(Error::NonDeterministicReplay(_)))
     ));
 }
