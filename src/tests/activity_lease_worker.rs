@@ -141,6 +141,44 @@ async fn provisional_activity_retries_the_same_admission_before_running_once() {
     assert_eq!(server.request_count(RELEASE), 0);
 }
 
+/// The Server starts the attempt, and its answer is lost. By then the
+/// reservation is over, but nobody else runs the activity.
+#[tokio::test]
+async fn a_lost_admission_is_repeated_after_the_reservation() {
+    let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(|path, body, number| {
+            let (status, answer) = provisional_replies(path, body, number)?;
+            let mut answer: Value = serde_json::from_str(&answer).unwrap();
+            if path == POLL {
+                answer["task"]["lease_expires_at"] = json!(timestamp(Duration::from_millis(300)));
+            }
+            Some((status, answer.to_string()))
+        }),
+        drop_request: Some(|path, number| {
+            let lost = path == ADMIT && number == 1;
+            if lost {
+                std::thread::sleep(Duration::from_millis(400));
+            }
+            lost
+        }),
+        concurrent_requests: true,
+        ..MockWorkerBehavior::default()
+    });
+    let mut worker = worker(&server);
+    let ran = Arc::new(AtomicUsize::new(0));
+    let calls = Arc::clone(&ran);
+    worker.register_activity("LeaseActivity", move |_ctx, _args| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(true)) }
+    });
+
+    worker.register().await.unwrap();
+    worker.poll_activity_once().await.unwrap();
+
+    assert_eq!(ran.load(Ordering::SeqCst), 1);
+    assert_identical_requests(&server, ADMIT, 2);
+}
+
 fn slow_admission(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
     match path {
         POLL => {

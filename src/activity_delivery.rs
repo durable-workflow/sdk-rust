@@ -83,7 +83,6 @@ impl<'a> Delivery<'a> {
         client: &Client,
         registration: &Registration,
         release: bool,
-        deadline: tokio::time::Instant,
         stop: Option<&AtomicBool>,
     ) -> Result<Value> {
         let (operation, outcome) = if release {
@@ -101,23 +100,20 @@ impl<'a> Delivery<'a> {
             "registration_token": registration.0,
         });
         // Repeat an ambiguous acknowledgement with the same reservation and
-        // incarnation until the reservation ends: the Server may have started
-        // the attempt already, so giving up early would cost the attempt. A
-        // stopping worker tries twice, to recover the disposition of an admit
-        // request in flight through the normal drain window.
+        // incarnation. The Server may have started the attempt already, and
+        // nobody else runs it then, so the end of the reservation doesn't end
+        // the tries: the Server's answer does. A stopping worker tries twice, to
+        // recover the disposition of an admit request in flight through the
+        // normal drain window.
         let mut attempt = 0;
         loop {
-            let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-            if remaining.is_zero() {
-                return Err(abandoned());
-            }
             let result = client
                 .request_json_unresolved_with_timeout::<Value, _>(
                     reqwest::Method::POST,
                     &path,
                     RequestProtocol::DefaultWorker,
                     Some(&body),
-                    remaining.min(Duration::from_secs(10)),
+                    Duration::from_secs(10),
                 )
                 .await;
             match result {
@@ -146,7 +142,7 @@ impl<'a> Delivery<'a> {
                             || client.outlasts(&error)) =>
                 {
                     attempt += 1;
-                    tokio::time::sleep(crate::worker_outage_delay(attempt).min(remaining)).await;
+                    tokio::time::sleep(crate::worker_outage_delay(attempt)).await;
                 }
                 Err(error) => return Err(error),
             }
@@ -202,6 +198,10 @@ impl Worker {
         let delivery = Delivery::from_wire(&wire["task"], &self.worker_id)?;
         let deadline = crate::poll_lease_deadline(wire, times.arrived)
             .ok_or_else(|| Error::WorkerLoop("invalid provisional activity deadline".into()))?;
+        if deadline <= tokio::time::Instant::now() {
+            // The Server returns it to the queue.
+            return Err(abandoned());
+        }
         let release = self
             .run_stop
             .as_ref()
@@ -211,7 +211,6 @@ impl Worker {
                 &self.client,
                 registration,
                 release,
-                deadline,
                 self.run_stop.as_deref(),
             )
             .await?;
