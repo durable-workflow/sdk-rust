@@ -215,13 +215,18 @@ fn handled_all_failure_is_not_replaced_by_a_lower_index_run_close_cancellation()
         assert_eq!(failure_message(&error), "Failed:boom");
     }
 
-    // The same event without the run_closed reason is an observed outcome.
+    // The same event without the run_closed reason is an outcome. After the
+    // failure it changes nothing, and before it, the workflow observed it.
     let mut observed = history.clone();
     observed[3]
         .payload
         .as_object_mut()
         .unwrap()
         .remove("cancellation_reason");
+    let ctx = workflow_context(observed.clone());
+    let error = poll_ready(ctx.parallel(operations())).expect_err("handled failure");
+    assert_eq!(failure_message(&error), "Failed:boom");
+    observed.swap(2, 3);
     let ctx = workflow_context(observed);
     let error = poll_ready(ctx.parallel(operations())).expect_err("observed cancellation");
     assert_eq!(failure_message(&error), "Cancelled:activity was cancelled");

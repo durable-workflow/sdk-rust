@@ -247,7 +247,16 @@ impl Clock {
         clock
     }
 
-    fn advance(&mut self, time: Option<Timestamp>) {
+    pub(super) fn time(&self) -> Option<Timestamp> {
+        self.time
+    }
+
+    /// Set the time back to `before`. Returns what it was, if it was later.
+    pub(super) fn set_back(&mut self, before: Option<Timestamp>) -> Option<Timestamp> {
+        std::mem::replace(&mut self.time, before).filter(|time| Some(*time) > before)
+    }
+
+    pub(super) fn advance(&mut self, time: Option<Timestamp>) {
         self.time = self.time.max(time);
     }
 

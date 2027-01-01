@@ -18,6 +18,8 @@ pub(super) struct Starting {
     now: bool,
     /// How many commands the task had before the step.
     commands_before: usize,
+    /// The workflow's time before the step.
+    time_before: Option<wire_time::Timestamp>,
     place: Option<Place>,
     /// The request to cancel the scope of the step, and whether a shield holds
     /// it back. The workflow can reach the request after the step (sdk-rust#747).
@@ -47,10 +49,25 @@ impl WorkflowContext {
         if let Ok(mut state) = self.state.lock() {
             state.starting.now = true;
             state.starting.commands_before = state.commands.len();
+            state.starting.time_before = state.replay_clock.time();
             state.starting.place = None;
             state.starting.request = None;
             state.starting.leaves_scope = false;
             state.starting.delivers |= !state.scope_delivers();
+        }
+    }
+
+    /// History can have the end of the step already, which the first run only
+    /// sees where it awaits the step. So its time counts from there, too.
+    pub(super) fn hold_time_of_start(&self) -> Option<wire_time::Timestamp> {
+        let mut state = self.state.lock().ok()?;
+        let before = state.starting.time_before;
+        state.replay_clock.set_back(before)
+    }
+
+    pub(super) fn see_time_of_start(&self, time: wire_time::Timestamp) {
+        if let Ok(mut state) = self.state.lock() {
+            state.replay_clock.advance(Some(time));
         }
     }
 

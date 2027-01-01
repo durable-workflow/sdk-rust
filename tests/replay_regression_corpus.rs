@@ -92,6 +92,8 @@ mod lost_wait;
 #[path = "replay_regression_corpus/recording.rs"]
 mod recording;
 
+#[path = "replay_regression_corpus/replayed_steps.rs"]
+mod replayed_steps;
 #[path = "replay_regression_corpus/run_in_a_scope.rs"]
 mod run_in_a_scope;
 #[path = "replay_regression_corpus/selection_pairs.rs"]
@@ -697,6 +699,15 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == caught_refusals::WORKFLOW_TYPE {
         return caught_refusals::execute(fixture);
+    }
+    if [
+        replayed_steps::STEP_AGAIN,
+        replayed_steps::TIME,
+        replayed_steps::TWO_SCOPES,
+    ]
+    .contains(&workflow_type)
+    {
+        return replayed_steps::execute(fixture);
     }
     if workflow_type == run_in_a_scope::WORKFLOW_TYPE {
         return run_in_a_scope::execute(fixture);
@@ -2669,13 +2680,28 @@ async fn run_close_cancellations_never_resolve_a_member_on_cold_replay() {
         if name != "replay-regressions/run-closed-all-handled-failure.json" {
             continue;
         }
-        // Without the run_closed reason the same event is an outcome the
-        // workflow observed, so the recorded close no longer replays.
+        // Without the run_closed reason the same event is an outcome. It came
+        // after the failure that ended the group, so it changes nothing. Ahead
+        // of that failure it's what the workflow observed, and the recorded
+        // close no longer replays.
         let mut observed = fixture.clone();
         for event in observed["history"].as_array_mut().expect("history") {
             if let Some(payload) = event["payload"].as_object_mut() {
                 payload.remove("cancellation_reason");
             }
+        }
+        observed["id"] = json!(format!("{}-late", fixture["id"].as_str().unwrap()));
+        let late = execute_fixture_delivery(&observed, "delivery-late").await;
+        assert_eq!(late.as_ref(), Ok(&first), "{name}: a later cancellation");
+        let events = observed["history"].as_array_mut().expect("history");
+        let failed = events
+            .iter()
+            .position(|event| event["event_type"] == "ActivityFailed")
+            .expect("the failure");
+        assert_eq!(events[failed + 1]["event_type"], "ActivityCancelled");
+        events.swap(failed, failed + 1);
+        for (index, event) in events.iter_mut().enumerate() {
+            event["sequence"] = json!(index + 1);
         }
         observed["id"] = json!(format!("{}-observed", fixture["id"].as_str().unwrap()));
         assert!(

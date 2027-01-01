@@ -1,0 +1,330 @@
+//! Workflows in which a replay could take one step for another, or read another
+//! time than the first run. Each task replays the run from its start.
+
+use durable_workflow::{
+    json, ActivityOptions, ActivityRetryPolicy, ChildWorkflowOptions, Client, ConditionWaitOptions,
+    Error, ParallelOperation, Result, StartedCall, Value, Worker, WorkflowContext,
+};
+use std::future::Future;
+use std::sync::Mutex;
+use std::time::Duration;
+
+/// Takes a step in a scope again after the scope's cancellation arrived. Then
+/// the cleanup in the same scope begins with a timer.
+pub const STEP_AGAIN: &str = "corpus.step-again-before-cleanup";
+/// Reads its time beside a step, and returns what it read.
+pub const TIME: &str = "corpus.time-beside-a-step";
+/// Waits inside a scope for a step of the scope around it. Both are cancelled
+/// at once, and the cleanup stands in the inner one.
+pub const TWO_SCOPES: &str = "corpus.cleanup-of-two-scopes";
+/// Ends after a second.
+pub const SUB: &str = "corpus.short-child";
+
+const HOUR: Duration = Duration::from_secs(3600);
+
+fn seconds(count: u64) -> Duration {
+    Duration::from_secs(count)
+}
+
+fn timer(count: u64) -> ParallelOperation {
+    ParallelOperation::timer(seconds(count))
+}
+
+fn condition() -> ParallelOperation {
+    ParallelOperation::condition(never(), || Ok(false))
+}
+
+fn work(how: &str) -> ParallelOperation {
+    ParallelOperation::activity("work", json!([how]))
+}
+
+fn never() -> ConditionWaitOptions {
+    ConditionWaitOptions::new("never", "sha256:never").timeout(HOUR)
+}
+
+/// Every one of these steps returns the scope's cancellation.
+async fn step_again(at: &WorkflowContext, step: &str, queue: &str) -> Result<()> {
+    match step {
+        "activity" => at.activity("work", json!(["at once"])).await.map(drop),
+        "timer" => at.sleep(seconds(1)).await,
+        "child" => {
+            let options = ChildWorkflowOptions::new(queue);
+            let child = at.start_child_workflow(SUB, options, json!([]));
+            child.await.map(drop)
+        }
+        "condition" => at.wait_condition(never(), || Ok(false)).await.map(drop),
+        "signal" => at.wait_signal("never").await.map(drop),
+        "group" => at.parallel(vec![timer(1), timer(1)]).await.map(drop),
+        "race" => at.select(vec![work("at once"), timer(1)]).await.map(drop),
+        _ => {
+            let inner = at.cancellation_scope(false, |at| async move { at.sleep(HOUR).await });
+            inner.await
+        }
+    }
+}
+
+async fn steps_again(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let text = |index: usize| input[index].as_str().unwrap().to_owned();
+    let (step, cleanup, queue) = (text(0), text(1), text(2));
+    let scoped = ctx.cancellation_scope(false, |at| async move {
+        let race = at.select(vec![condition(), timer(1)]).await?;
+        at.current_cancellation_scope().unwrap().cancel(None)?;
+        assert!(at.sleep(HOUR).await.is_err());
+        let again = match step.as_str() {
+            "lost condition" => race.handles[0].await_result().await.map(drop),
+            _ => step_again(&at, &step, &queue).await,
+        };
+        let cancelled = matches!(again, Err(Error::CancellationScopeRequested(_)));
+        let _shield = at.cancellation_shield()?;
+        match cleanup.as_str() {
+            "timer" => at.sleep(seconds(1)).await?,
+            "group" => drop(at.parallel(vec![timer(1), work("at once")]).await?),
+            _ => drop(at.select(vec![timer(1), condition()]).await?),
+        }
+        Ok(cancelled)
+    });
+    let cancelled = scoped.await?;
+    ctx.activity("work", json!(["at once"])).await?;
+    Ok(json!(cancelled))
+}
+
+/// What the workflow read, and what a side effect recorded at the first read.
+struct Reads {
+    ctx: WorkflowContext,
+    all: Mutex<Vec<(&'static str, String, String)>>,
+}
+
+impl Reads {
+    fn note(&self, when: &'static str) -> Result<()> {
+        let now = self.ctx.replay_now()?.to_string();
+        let first = now.clone();
+        let first = self.ctx.side_effect(move || first)?;
+        self.all.lock().unwrap().push((when, first, now));
+        Ok(())
+    }
+
+    /// Starts a step, and awaits it after `later`.
+    async fn beside<F, T>(&self, step: F, later: Duration) -> Result<()>
+    where
+        F: Future<Output = Result<T>> + Unpin,
+        T: Unpin,
+    {
+        let started: StartedCall<F> = self.ctx.start(step);
+        self.note("started")?;
+        self.ctx.sleep(later).await?;
+        self.note("slept")?;
+        started.await?;
+        self.note("awaited")
+    }
+}
+
+/// Leaves a child that takes its time to stop, and cancels its scope. Returns
+/// whether the scope was cancelled before.
+async fn leaves_a_child(
+    at: WorkflowContext,
+    how: String,
+    options: ChildWorkflowOptions,
+) -> Result<(WorkflowContext, bool)> {
+    let once = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
+    let fails = ParallelOperation::activity_with_options("work", once, json!(["fail once"]));
+    let child = ParallelOperation::child_workflow(SUB, options, json!(["slow"]));
+    match how.as_str() {
+        "left race" => drop(at.select(vec![child, timer(1)]).await?),
+        _ => {
+            let group = vec![child, fails];
+            let failed = match how.as_str() {
+                "left group" => at.parallel(group).await,
+                "left propagating group" => at.parallel_propagate(group).await,
+                _ => at.parallel_cancel_remaining(group).await,
+            };
+            assert!(matches!(failed, Err(Error::ParallelFailed(_))));
+        }
+    }
+    at.sleep(seconds(1)).await?;
+    let asked = at.is_cancellation_requested()?;
+    at.throw_if_cancellation_requested()?;
+    at.current_cancellation_scope().unwrap().cancel(None)?;
+    Ok((at, asked))
+}
+
+async fn reads_its_time(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let reads = Reads {
+        ctx: ctx.clone(),
+        all: Mutex::default(),
+    };
+    reads.note("begin")?;
+    let twice = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(2));
+    let (early, late) = (seconds(3), seconds(1));
+    match input[0].as_str().unwrap() {
+        "retry" => {
+            let args = json!(["fail once"]);
+            ctx.activity_with_options("work", twice, args).await?;
+        }
+        "heartbeat" => drop(ctx.activity("work", json!(["with heartbeats"])).await?),
+        "update" => ctx.sleep(seconds(4)).await?,
+        "cancelled loser" => {
+            let race = ctx.select(vec![work("at once"), timer(3600)]).await?;
+            reads.note("decided")?;
+            race.handles[1].cancel().await?;
+            reads.note("cancelled")?;
+            assert!(race.handles[1].await_result().await.is_err());
+        }
+        "deadline" => {
+            let end = ctx.replay_now()?.as_second() + 5;
+            while ctx.replay_now()?.as_second() < end {
+                let args = json!(["fail once"]);
+                let call = ctx.activity_with_options("work", twice.clone(), args);
+                call.await?;
+                reads.note("tried")?;
+            }
+        }
+        "activity" => {
+            let step = || ctx.activity("work", json!(["at once"]));
+            reads.beside(step(), early).await?;
+            let slow = ctx.activity("work", json!(["with heartbeats"]));
+            reads.beside(slow, late).await?;
+        }
+        "child" => {
+            let options = ChildWorkflowOptions::new(input[1].as_str().unwrap());
+            let step = || ctx.start_child_workflow(SUB, options.clone(), json!([]));
+            reads.beside(step(), early).await?;
+            reads.beside(step(), Duration::from_millis(1)).await?;
+        }
+        "timer" => {
+            reads.beside(ctx.sleep(seconds(1)), early).await?;
+            reads.beside(ctx.sleep(seconds(4)), late).await?;
+        }
+        "condition" => {
+            let limit = |count| never().timeout(seconds(count));
+            let wait = |count| ctx.wait_condition(limit(count), || Ok(false));
+            reads.beside(wait(1), early).await?;
+            reads.beside(wait(4), late).await?;
+            let is_true = ctx.wait_condition(limit(4), || Ok(true));
+            reads.beside(is_true, late).await?;
+        }
+        "second failure" => {
+            let once = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
+            let fails = |how: &str| {
+                ParallelOperation::activity_with_options("work", once.clone(), json!([how]))
+            };
+            let group = vec![fails("fail late"), fails("fail once"), timer(1)];
+            let Err(Error::ParallelFailed(failed)) = ctx.parallel(group).await else {
+                return Ok(json!("no failure"));
+            };
+            reads.note("failed")?;
+            let failed = json!([failed.member_path, failed.completed.len()]);
+            let first = failed.clone();
+            let first: Value = ctx.side_effect(move || first)?;
+            ctx.sleep(early).await?;
+            if first != failed {
+                return Ok(json!(format!("{first}, then {failed}")));
+            }
+        }
+        "left group" | "left race" | "left propagating group" | "left cancelled group" => {
+            let options = ChildWorkflowOptions::new(input[1].as_str().unwrap());
+            let how = input[0].as_str().unwrap().to_owned();
+            let left = ctx.cancellation_scope(false, |at| leaves_a_child(at, how, options));
+            let (at, asked) = left.await?;
+            reads.note("left")?;
+            ctx.sleep(early).await?;
+            let after = at.activity("work", json!(["at once"])).await;
+            assert!(matches!(after, Err(Error::CancellationScopeRequested(_))));
+            reads.note("step in the scope")?;
+            if asked {
+                return Ok(json!("the cancellation was there too early"));
+            }
+        }
+        _ => {
+            let group = |count| ctx.parallel(vec![timer(count), work("at once")]);
+            reads.beside(group(1), early).await?;
+            reads.beside(group(4), late).await?;
+        }
+    }
+    reads.note("after")?;
+    ctx.sleep(seconds(1)).await?;
+    reads.note("end")?;
+    let reads = reads.all.into_inner().unwrap();
+    let wrong = |(when, first, now): &(&str, String, String)| {
+        (first != now).then(|| format!("{when}: {first}, then {now}"))
+    };
+    let mut wrong: Vec<String> = reads.iter().filter_map(wrong).collect();
+    let back = reads.windows(2).filter(|pair| pair[1].1 < pair[0].1);
+    wrong.extend(back.map(|pair| format!("{}: back to {}", pair[1].0, pair[1].1)));
+    Ok(json!(wrong))
+}
+
+async fn two_scopes(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let inside = |outer: WorkflowContext| async move {
+        let around = outer.clone();
+        let inner = |at| cleans_up_inside(at, around, input);
+        outer.cancellation_scope(false, inner).await
+    };
+    let stopped = ctx.cancellation_scope(false, inside).await;
+    assert!(matches!(stopped, Err(Error::CancellationScopeRequested(_))));
+    ctx.activity("work", json!(["after"])).await?;
+    Ok(json!(true))
+}
+
+async fn cleans_up_inside(at: WorkflowContext, outer: WorkflowContext, input: Value) -> Result<()> {
+    let stopped = match input[0].as_str().unwrap() {
+        "step" => outer.sleep(HOUR).await,
+        _ => outer
+            .parallel(vec![timer(3600), timer(3600)])
+            .await
+            .map(drop),
+    };
+    let _shield = at.cancellation_shield()?;
+    let nobody = ActivityOptions::new().task_queue("nobody");
+    let long = ParallelOperation::activity_with_options("work", nobody, json!(["long"]));
+    match input[1].as_str().unwrap() {
+        "timer" => at.sleep(seconds(1)).await?,
+        "activity" => drop(at.activity("work", json!(["release"])).await?),
+        "group" => drop(at.parallel(vec![work("release"), timer(1)]).await?),
+        "race" => drop(at.select(vec![timer(1), long]).await?),
+        _ => drop(at.select(vec![long, timer(1)]).await?),
+    }
+    stopped
+}
+
+pub fn worker(client: Client, queue: &str) -> Worker {
+    let mut worker = Worker::new(client, queue);
+    worker.register_workflow(STEP_AGAIN, steps_again);
+    worker.register_workflow(TIME, reads_its_time);
+    worker.register_update(TIME, "ask", |_, _: Value| async { Ok(Value::Null) });
+    worker.register_workflow(TWO_SCOPES, two_scopes);
+    worker.register_update(TWO_SCOPES, "ask", |ctx, _: Value| async move {
+        let events = ctx.history_events().iter();
+        for opened in events.filter(|event| event.event_type == "CancellationScopeOpened") {
+            let scope = opened.payload["scope_id"].as_str().unwrap();
+            ctx.request_scope_cancellation(scope, None)?;
+        }
+        Ok(Value::Null)
+    });
+    worker.register_workflow(SUB, |ctx, input: Value| async move {
+        if input[0] == "slow" {
+            let stopped = ctx.sleep(HOUR).await;
+            let _shield = ctx.cancellation_shield()?;
+            ctx.sleep(seconds(1)).await?;
+            stopped?;
+        }
+        ctx.sleep(seconds(1)).await?;
+        Ok(Value::Null)
+    });
+    worker.register_activity("work", |ctx, how: Value| async move {
+        if how[0] == "with heartbeats" {
+            for _ in 0..3 {
+                ctx.heartbeat(json!([])).await?;
+                tokio::time::sleep(seconds(1)).await;
+            }
+        }
+        if how[0] == "fail late" {
+            tokio::time::sleep(seconds(2)).await;
+            return Err(Error::WorkerLoop("late".into()));
+        }
+        if how[0] == "fail once" && ctx.attempt_number == 1 {
+            return Err(Error::WorkerLoop("once".into()));
+        }
+        Ok(Value::Null)
+    });
+    worker
+}

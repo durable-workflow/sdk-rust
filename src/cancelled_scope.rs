@@ -93,7 +93,7 @@ impl WorkflowState {
 
     /// Whether a shield holds back the cancellation of `scope`, which the
     /// workflow already received.
-    fn shielded_from_delivered(&self, scope: &str) -> bool {
+    pub(super) fn shielded_from_delivered(&self, scope: &str) -> bool {
         self.scope_delivery
             .as_ref()
             .and_then(|replay| replay.contexts.get(scope))
@@ -107,6 +107,29 @@ impl WorkflowState {
                 .scope_delivery
                 .as_ref()
                 .is_some_and(|replay| replay.contexts.contains_key(scope))
+    }
+
+    /// The cancellation of `scope`, which the workflow already received. It
+    /// sees it here.
+    pub(super) fn scope_cancellation(
+        &mut self,
+        scope: &str,
+        state: &Arc<Mutex<WorkflowState>>,
+    ) -> Result<Error> {
+        self.see_scope_cancellation(scope);
+        let replay = self.scope_delivery.as_ref().expect("scope was delivered");
+        let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
+            Error::InvalidCooperativeCancellation(
+                "scoped request lacks its consumed original delivery".into(),
+            )
+        })?;
+        let (context, _) = &replay.contexts[scope];
+        Ok(Error::CancellationScopeRequested(Box::new(
+            CancellationScopeRequested {
+                context: context.clone().with_replay(Some(Arc::downgrade(state))),
+                delivery: delivered.boundary.clone(),
+            },
+        )))
     }
 
     /// `scope`, or the nearest scope around it that isn't cancelled.
@@ -178,12 +201,18 @@ impl WorkflowContext {
         state.scope_delivered(scope) && !state.shielded_from_delivered(scope)
     }
 
-    /// Whether the next recorded step belongs to this context's scope.
+    /// Whether the next recorded step was started in this context's scope. A
+    /// timer of the scope's cleanup names the scope, too, but it isn't that step.
     pub(super) fn next_step_is_in_scope(&self, state: &WorkflowState) -> bool {
         let scope = &self.cancellation_scope_id;
+        let cleans_up = |recorded: &&RecordedCommand| {
+            let replay = state.scope_delivery.as_ref();
+            replay.is_some_and(|replay| replay.cleanup_timers.contains_key(&recorded.sequence()))
+        };
         state
             .recorded_commands
             .get(state.command_cursor)
+            .filter(|recorded| !cleans_up(recorded))
             .is_some_and(|recorded| match recorded {
                 RecordedCommand::CancellationScope {
                     parent_scope_id, ..
@@ -218,20 +247,7 @@ impl WorkflowContext {
         if !state.scope_delivered(scope) {
             return Ok(());
         }
-        let replay = state.scope_delivery.as_ref().expect("scope was delivered");
-        let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
-            Error::InvalidCooperativeCancellation(
-                "scoped request lacks its consumed original delivery".into(),
-            )
-        })?;
-        let cancelled_scope = delivered.context.scope_id().to_owned();
-        let cancelled = Error::CancellationScopeRequested(Box::new(CancellationScopeRequested {
-            context: replay.contexts[scope]
-                .0
-                .clone()
-                .with_replay(Some(Arc::downgrade(&self.state))),
-            delivery: delivered.boundary.clone(),
-        }));
+        let cancelled = state.scope_cancellation(scope, &self.state)?;
         let at = state.command_cursor + state.commands.len();
         let steps = &mut state.steps_after_delivery;
         if steps.at != at {
@@ -240,7 +256,7 @@ impl WorkflowContext {
         steps.count += 1;
         if steps.count > MAX_STEPS_AFTER_DELIVERY {
             state.refuse_step(Error::CancelledScopeLoop(format!(
-                "workflow tried more than {MAX_STEPS_AFTER_DELIVERY} steps in the cancelled scope {cancelled_scope}: \
+                "workflow tried more than {MAX_STEPS_AFTER_DELIVERY} steps in the cancelled scope {scope}: \
                  return from the scope's body when a step returns its cancellation, and run cleanup after the scope or under cancellation_shield()"
             )));
         }
@@ -248,8 +264,7 @@ impl WorkflowContext {
     }
 
     /// Shielded cleanup that starts after its scope's cancellation arrived
-    /// belongs to the nearest scope that isn't cancelled, or to the run. A timer
-    /// stays in the cancelled scope, where the Server takes it as cleanup.
+    /// belongs to the nearest scope that isn't cancelled, or to the run.
     pub(super) fn leave_cancelled_scope(&mut self) {
         if self.cancellation_scope_id == "root" {
             return;
@@ -264,6 +279,27 @@ impl WorkflowContext {
             _ => return,
         };
         self.cancellation_scope_id = scope;
+    }
+
+    /// The same for a timer. It stays in the cancelled scope, where the Server
+    /// takes it as cleanup. Not if the scope has a cancellation of its own, and
+    /// that of a scope around it arrived instead: there the Server takes none.
+    pub(super) fn leave_scope_cancelled_around(&mut self) {
+        let cancelled_around = self.state.lock().is_ok_and(|state| {
+            let scope = self.cancellation_scope_id.as_str();
+            let replay = state.scope_delivery.as_ref();
+            replay.is_some_and(|replay| {
+                let own = replay.contexts.get(scope);
+                let delivered = replay.consumed_delivery_for_scope(scope);
+                own.zip(delivered).is_some_and(|((own, _), delivered)| {
+                    let (own, delivered) = (own.root_context(), delivered.context.root_context());
+                    own.root_request_id() != delivered.root_request_id()
+                })
+            })
+        });
+        if cancelled_around {
+            self.leave_cancelled_scope();
+        }
     }
 
     /// The scope a new scope opens in. A shielded one opens outside its
@@ -292,7 +328,9 @@ impl WorkflowContext {
     /// A parallel group or selection starts with its first member's scope.
     pub(super) fn group_context(&self, first: &ParallelOperation) -> Self {
         let mut ctx = self.clone();
-        if !matches!(first, ParallelOperation::Timer(_)) {
+        if matches!(first, ParallelOperation::Timer(_)) {
+            ctx.leave_scope_cancelled_around();
+        } else {
             ctx.leave_cancelled_scope();
         }
         ctx

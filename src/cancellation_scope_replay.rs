@@ -952,21 +952,7 @@ impl WorkflowState {
                 Err(_) if !fenced => return Ok(false),
                 _ => {}
             }
-            let replay = self.scope_delivery.as_ref().unwrap();
-            let delivered = replay.consumed_delivery_for_scope(&scope).ok_or_else(|| {
-                Error::InvalidCooperativeCancellation(
-                    "scoped request lacks its consumed original delivery".into(),
-                )
-            })?;
-            return Err(Error::CancellationScopeRequested(Box::new(
-                CancellationScopeRequested {
-                    context: replay.contexts[&scope]
-                        .0
-                        .clone()
-                        .with_replay(Some(Arc::downgrade(&handle.ctx.state))),
-                    delivery: delivered.boundary.clone(),
-                },
-            )));
+            return Err(self.scope_cancellation(&scope, &handle.ctx.state)?);
         }
         if intended {
             self.matched_recorded_pending = true;
@@ -1055,20 +1041,17 @@ impl WorkflowState {
             return Some(Ok(true));
         }
         if !replay.consumed.contains(&sequence) {
-            return match self.consume_scope_delivery(sequence, kind) {
+            let cancelled = self.consume_scope_delivery(sequence, kind);
+            self.see_scope_cancellation(scope);
+            return match cancelled {
                 Ok(cancelled) => cancelled.map(Err),
                 Err(error) => Some(Err(error)),
             };
         }
-        Some(Err(Error::CancellationScopeRequested(Box::new(
-            CancellationScopeRequested {
-                context: replay.contexts[scope]
-                    .0
-                    .clone()
-                    .with_replay(Some(Arc::downgrade(&handle.ctx.state))),
-                delivery: prepared.boundary,
-            },
-        ))))
+        Some(
+            self.scope_cancellation(scope, &handle.ctx.state)
+                .and_then(Err),
+        )
     }
 
     /// The workflow waits at this step for the cancellation. If a delivery has
@@ -1417,6 +1400,45 @@ impl WorkflowState {
         covers.then_some(&delivered.context)
     }
 
+    /// The workflow sees the cancellation of `scope`, which it received before.
+    pub(super) fn see_scope_cancellation(&mut self, scope: &str) {
+        let replay = self.scope_delivery.as_ref();
+        let delivered = replay.and_then(|replay| replay.consumed_delivery_for_scope(scope));
+        if let Some(event) = delivered.map(|delivered| delivered.event.clone()) {
+            self.observe_cancellation_delivery(Some(&event));
+        }
+    }
+
+    /// The place in history where the cancellation of `scope` arrived.
+    pub(super) fn scope_cancelled_at(&self, scope: &str) -> Option<u64> {
+        let replay = self.scope_delivery.as_ref()?;
+        let delivered = replay.consumed_delivery_for_scope(scope)?;
+        delivered.event.raw["sequence"].as_u64()
+    }
+
+    /// Whether the cancellation of `scope` arrived so far. If a member that the
+    /// workflow left took it, replay knows of it before it gets there.
+    pub(super) fn scope_cancellation_arrived(&self, scope: &str) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        if !replay.contexts.contains_key(scope) {
+            return false;
+        }
+        let left = replay
+            .consumed_delivery_for_scope(scope)
+            .filter(|delivered| replay.left_members.contains(&delivered.boundary.sequence));
+        let next = self.recorded_commands.get(self.command_cursor);
+        let (Some(delivered), Some(next)) = (left, next) else {
+            return true;
+        };
+        let (next, delivery) = (Some(next.sequence()), &delivered.event.raw["id"]);
+        let mut events = self.history_events.iter();
+        let first = events
+            .find(|event| durable_event_sequence(event) == next || event.raw["id"] == *delivery);
+        first.is_none_or(|event| event.raw["id"] == *delivery)
+    }
+
     pub(super) fn consume_scope_delivery(
         &mut self,
         sequence: u64,
@@ -1438,7 +1460,11 @@ impl WorkflowState {
                 "committed scope delivery changed its original call or membership",
             ));
         }
-        self.observe_cancellation_delivery(Some(&delivered.event));
+        // A member that the workflow left takes it while the workflow waits
+        // elsewhere. So that's not where the workflow sees it.
+        if !replay.left_members.contains(&sequence) {
+            self.observe_cancellation_delivery(Some(&delivered.event));
+        }
         let replay = self.scope_delivery.as_mut().unwrap();
         replay.consumed.insert(sequence);
         let states = replay.boundary_states[delivered.context.scope_id()].clone();
