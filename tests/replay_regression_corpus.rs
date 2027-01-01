@@ -677,7 +677,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if workflow_type == loser_then_cancelled::WORKFLOW_TYPE {
         return loser_then_cancelled::execute(fixture);
     }
-    if workflow_type == left_group::WORKFLOW_TYPE {
+    if [left_group::WORKFLOW_TYPE, left_group::INNER].contains(&workflow_type) {
         return left_group::execute(fixture).await;
     }
     if workflow_type == lost_wait::WORKFLOW_TYPE {
