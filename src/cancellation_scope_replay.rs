@@ -589,13 +589,7 @@ impl WorkflowState {
                 "prepared scope changed its original authored group",
             ));
         }
-        self.scope_delivery.as_mut().unwrap().intent = Some(ScopeDeliveryIntent {
-            context: request.context,
-            boundary,
-            command_count: self.commands.len(),
-            commands_end: None,
-        });
-        self.matched_recorded_pending = true;
+        self.deliver_at(request.context, boundary);
         self.command_cursor = scoped_group_end(
             &self.recorded_commands,
             index,
@@ -1077,7 +1071,14 @@ impl WorkflowState {
         ))))
     }
 
+    /// The workflow waits at this step for the cancellation. If a delivery has
+    /// begun in a scope inside this one, that ends first: the Server delivers
+    /// from the inside out. The step there takes it (`deliver_to_started_steps`).
     fn deliver_at(&mut self, context: ScopedCancellationContext, boundary: CancellationDelivery) {
+        self.matched_recorded_pending = true;
+        if self.delivery_begun_inside(context.scope_id()) {
+            return;
+        }
         let command_count = self.commands.len();
         if let Some(replay) = &mut self.scope_delivery {
             replay.intent = Some(ScopeDeliveryIntent {
@@ -1087,7 +1088,26 @@ impl WorkflowState {
                 commands_end: None,
             });
         }
-        self.matched_recorded_pending = true;
+    }
+
+    fn delivery_begun_inside(&self, scope: &str) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        let around = |inner: &str| {
+            let mut openings = replay.tree.openings.values();
+            openings
+                .find(|opening| opening.scope_id == inner && !opening.shield_parent)
+                .map(|opening| opening.parent_scope_id.as_str())
+        };
+        let canonical = &replay.canonical;
+        canonical.preparations.values().any(|prepared| {
+            !canonical
+                .deliveries
+                .contains_key(&prepared.boundary.sequence)
+                && std::iter::successors(around(prepared.context.scope_id()), |id| around(id))
+                    .any(|id| id == scope)
+        })
     }
 
     /// Whether `scope` (or an ancestor it isn't shielded from) holds a
