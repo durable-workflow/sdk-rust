@@ -1,0 +1,3849 @@
+{
+  "started_at": "2027-01-01T02:13:53.015572+00:00",
+  "outcome": "pass",
+  "mode": "pre-publication",
+  "expected_server": {
+    "version": "3.84.0",
+    "revision": "618758a552be82a8a05a10a6b19a024d3efcf9ac",
+    "release_tag": "3.84.0"
+  },
+  "harness_commit": "364c6adc89d6bc0900800dab3b3549f26ca52a55",
+  "server": {
+    "index": "ghcr.io/durable-workflow/server@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573",
+    "executed_manifest": "ghcr.io/durable-workflow/server@sha256:b6db1462c309fc1e1b9707a69c7f711618b528831e95fbd8fa1cd4fd6c7d487d",
+    "platform": "linux/amd64",
+    "other_manifests": [
+      {
+        "digest": "sha256:26c72f29869d945ca023483f60f0ff680c7cea812e11c8b90bd081cca0e8c8c2",
+        "platform": {
+          "architecture": "arm64",
+          "os": "linux"
+        }
+      }
+    ],
+    "image": {
+      "id": "sha256:b6db1462c309fc1e1b9707a69c7f711618b528831e95fbd8fa1cd4fd6c7d487d",
+      "repo_digests": [
+        "ghcr.io/durable-workflow/server@sha256:b6db1462c309fc1e1b9707a69c7f711618b528831e95fbd8fa1cd4fd6c7d487d"
+      ],
+      "os": "linux",
+      "architecture": "amd64",
+      "content_sha256": "8d1f4d0f192506fb4111d1b99a7ae34c6856888858b1f8d41cd44db90978ae4e"
+    },
+    "image_by_index": {
+      "id": "sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573",
+      "repo_digests": [
+        "durableworkflow/server@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573",
+        "ghcr.io/durable-workflow/server@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573"
+      ],
+      "os": "linux",
+      "architecture": "amd64",
+      "content_sha256": "8d1f4d0f192506fb4111d1b99a7ae34c6856888858b1f8d41cd44db90978ae4e"
+    },
+    "labels": {
+      "dev.durable-workflow.release.run-id": "53044069936",
+      "dev.durable-workflow.release.tag": "3.84.0",
+      "org.opencontainers.image.licenses": "MIT",
+      "org.opencontainers.image.revision": "618758a552be82a8a05a10a6b19a024d3efcf9ac",
+      "org.opencontainers.image.source": "https://github.com/durable-workflow/server",
+      "org.opencontainers.image.title": "Durable Workflow Server (native)"
+    }
+  },
+  "package": {
+    "mode": "pre-publication",
+    "package": "durable-workflow",
+    "version": "6.25.0",
+    "commit": "364c6adc89d6bc0900800dab3b3549f26ca52a55",
+    "crate_file": "durable-workflow-6.25.0.crate",
+    "crate_sha256": "cfb80165f1d6ab2cd26a56c304f2be9e984b246099ac5d65512d7ab2324f4e26",
+    "crate_size": 1159982,
+    "files": [
+      ".cargo_vcs_info.json",
+      "CHANGELOG.md",
+      "Cargo.lock",
+      "Cargo.toml",
+      "Cargo.toml.orig",
+      "LICENSE",
+      "README.md",
+      "docs/migrate-4-to-5.md",
+      "docs/migrate-5-to-6.md",
+      "examples/AVRO_VALUE_BENCHMARK.md",
+      "examples/CHECKPOINTED_BATCH.md",
+      "examples/WORKER_LATENCY.md",
+      "examples/activity_options.rs",
+      "examples/audit_interceptor.rs",
+      "examples/avro_value_benchmark.rs",
+      "examples/checkpointed_batch.rs",
+      "examples/condition_search_attributes.rs",
+      "examples/continue_as_new.rs",
+      "examples/first_workflow.rs",
+      "examples/hello_world.rs",
+      "examples/local_activities.rs",
+      "examples/metrics_prometheus.rs",
+      "examples/nexus_cooperation.rs",
+      "examples/order.rs",
+      "examples/parallel_saga.rs",
+      "examples/polyglot_positional_worker.rs",
+      "examples/runtime_payloads.rs",
+      "examples/sticky_execution.rs",
+      "examples/worker_latency.rs",
+      "examples/worker_sessions.rs",
+      "examples/workflow_pagination.rs",
+      "examples/workflow_testing.rs",
+      "schema/avro-value-benchmark-v1.json",
+      "schema/avro-value-v1-golden.json",
+      "schema/durable_workflow.protocol.Value.v1.avsc",
+      "schema/protected-value-v1-vectors.json",
+      "schema/protected-value-v1.avsc",
+      "src/activity_cancellation.rs",
+      "src/activity_checkpoint.rs",
+      "src/activity_delivery.rs",
+      "src/activity_error.rs",
+      "src/activity_lease.rs",
+      "src/activity_lease/authority.rs",
+      "src/activity_lease/authority/session.rs",
+      "src/activity_retry.rs",
+      "src/applied_messages.rs",
+      "src/argument_comparison.rs",
+      "src/avro_decode.rs",
+      "src/avro_encode.rs",
+      "src/avro_json.rs",
+      "src/avro_json/tests.rs",
+      "src/avro_json/transport.rs",
+      "src/avro_json_numbers.rs",
+      "src/avro_value_de.rs",
+      "src/cancellation_context.rs",
+      "src/cancellation_scope.rs",
+      "src/cancellation_scope_history.rs",
+      "src/cancellation_scope_replay.rs",
+      "src/cancelled_scope.rs",
+      "src/client_payload.rs",
+      "src/console.rs",
+      "src/constructors.rs",
+      "src/cooperative_cancellation.rs",
+      "src/decided_selection.rs",
+      "src/deliver_on_stop.rs",
+      "src/error_debug.rs",
+      "src/external_signal.rs",
+      "src/failure_causes.rs",
+      "src/failure_reporting.rs",
+      "src/guide.rs",
+      "src/guide/activities.md",
+      "src/guide/cancellation.md",
+      "src/guide/connection.md",
+      "src/guide/errors.md",
+      "src/guide/messages.md",
+      "src/guide/observing.md",
+      "src/guide/operations.md",
+      "src/guide/other_workflows.md",
+      "src/guide/parallel.md",
+      "src/guide/starting.md",
+      "src/guide/telemetry.md",
+      "src/guide/testing.md",
+      "src/guide/versioning.md",
+      "src/guide/workers.md",
+      "src/history_loader.rs",
+      "src/interceptors.rs",
+      "src/lease_credential.rs",
+      "src/leaving_a_scope.rs",
+      "src/lib.rs",
+      "src/local_activity.rs",
+      "src/local_activity/failure_details.rs",
+      "src/metrics.rs",
+      "src/metrics/prometheus.rs",
+      "src/metrics/routes.rs",
+      "src/metrics/tests.rs",
+      "src/namespaces.rs",
+      "src/nexus.rs",
+      "src/pagination.rs",
+      "src/parallel_policy.rs",
+      "src/payload_protection.rs",
+      "src/payload_protection_guide.md",
+      "src/prepared_payload.rs",
+      "src/query_authority.rs",
+      "src/raw_request.rs",
+      "src/recorded_value.rs",
+      "src/refused_token.rs",
+      "src/register_again.rs",
+      "src/replay_clock.rs",
+      "src/replay_clock/tests.rs",
+      "src/run_activities.rs",
+      "src/runtime_payloads.rs",
+      "src/runtime_uploads.rs",
+      "src/schedules.rs",
+      "src/server_capabilities_digest.rs",
+      "src/server_link.rs",
+      "src/server_retry_after.rs",
+      "src/server_version.rs",
+      "src/signal_types.rs",
+      "src/signal_with_start.rs",
+      "src/signal_with_start/tests.rs",
+      "src/started_step.rs",
+      "src/sticky_worker.rs",
+      "src/sticky_workflow_cache.rs",
+      "src/stop_signal.rs",
+      "src/task_containment.rs",
+      "src/telemetry.rs",
+      "src/telemetry/carrier.rs",
+      "src/terminal_failure_detail.rs",
+      "src/testing/environment.rs",
+      "src/testing/history.rs",
+      "src/testing/mod.rs",
+      "src/testing/portable_history.rs",
+      "src/testing/portable_history/tests.rs",
+      "src/testing/run.rs",
+      "src/testing/runner.rs",
+      "src/tests/activity_cancellation_policies.rs",
+      "src/tests/activity_lease_worker.rs",
+      "src/tests/activity_result_binding.rs",
+      "src/tests/avro_decode_limits.rs",
+      "src/tests/avro_encode_depth.rs",
+      "src/tests/avro_json.rs",
+      "src/tests/caller_argument_errors.rs",
+      "src/tests/cancellation_scope_admission.rs",
+      "src/tests/cancellation_scope_authoring.rs",
+      "src/tests/cancellation_scope_history.rs",
+      "src/tests/cancellation_scope_opening.rs",
+      "src/tests/cancellation_scope_replay.rs",
+      "src/tests/cancellation_scope_replay/descendants.rs",
+      "src/tests/cancellation_scope_replay/run_scopes.rs",
+      "src/tests/cancelled_groups.rs",
+      "src/tests/cancelled_scope_steps.rs",
+      "src/tests/caught_refusals.rs",
+      "src/tests/child_workflow_id_conflict.rs",
+      "src/tests/child_workflow_policies.rs",
+      "src/tests/completion_limits.rs",
+      "src/tests/condition_fingerprint.rs",
+      "src/tests/continue_as_new_target.rs",
+      "src/tests/cooperative_cancellation.rs",
+      "src/tests/decided_selection.rs",
+      "src/tests/early_signal.rs",
+      "src/tests/external_signal.rs",
+      "src/tests/finish_activities.rs",
+      "src/tests/fixtures/cooperative-cancellation-context.json",
+      "src/tests/fixtures/formal-compensation-v1.json",
+      "src/tests/fixtures/scope-cancelled-before-a-nested-step.json",
+      "src/tests/fixtures/scope-opened-after-the-request.json",
+      "src/tests/fixtures/scoped-run-cancellation-context.json",
+      "src/tests/fixtures/server-history-event-types.json",
+      "src/tests/fixtures/stopping/activity-scope.json",
+      "src/tests/fixtures/stopping/activity.json",
+      "src/tests/fixtures/stopping/child-scope.json",
+      "src/tests/fixtures/stopping/child.json",
+      "src/tests/formal_compensation.rs",
+      "src/tests/history_pages.rs",
+      "src/tests/history_transaction_limit.rs",
+      "src/tests/interceptors.rs",
+      "src/tests/late_scope_delivery.rs",
+      "src/tests/late_tasks.rs",
+      "src/tests/local_activity.rs",
+      "src/tests/message_delivery.rs",
+      "src/tests/namespaces.rs",
+      "src/tests/nexus.rs",
+      "src/tests/observation_side_effect.rs",
+      "src/tests/open_local_activity.rs",
+      "src/tests/outer_after_inner.rs",
+      "src/tests/passed_before_a_cancellation.rs",
+      "src/tests/path_segments.rs",
+      "src/tests/payload_decode_recovery.rs",
+      "src/tests/protected_client.rs",
+      "src/tests/protected_diagnostics.rs",
+      "src/tests/protected_steps.rs",
+      "src/tests/query_failed_run.rs",
+      "src/tests/query_unfinished_steps.rs",
+      "src/tests/refused_registration.rs",
+      "src/tests/rejoin.rs",
+      "src/tests/replayed_query_scopes.rs",
+      "src/tests/run_closed_settlement.rs",
+      "src/tests/run_with_turns.rs",
+      "src/tests/runtime_payloads.rs",
+      "src/tests/runtime_uploads.rs",
+      "src/tests/schedules.rs",
+      "src/tests/scope_cancelled_before_a_nested_step.rs",
+      "src/tests/scope_opened_after_the_request.rs",
+      "src/tests/server_fields.rs",
+      "src/tests/server_history_events.rs",
+      "src/tests/shielded_await.rs",
+      "src/tests/signal_clock.rs",
+      "src/tests/signal_types.rs",
+      "src/tests/started_steps.rs",
+      "src/tests/static_credentials.rs",
+      "src/tests/task_containment.rs",
+      "src/tests/timeout_cleanup_start.rs",
+      "src/tests/typed_activity_arguments.rs",
+      "src/tests/typed_signal_readers.rs",
+      "src/tests/unanswered_control_request.rs",
+      "src/tests/undeclared_signal.rs",
+      "src/tests/unencodable_values.rs",
+      "src/tests/unfit_signals.rs",
+      "src/tests/update_beside_a_waiting_delivery.rs",
+      "src/tests/update_replay_faults.rs",
+      "src/tests/update_validation.rs",
+      "src/tests/version_marker_contract.rs",
+      "src/tests/version_usage.rs",
+      "src/tests/worker_capacity.rs",
+      "src/tests/worker_session.rs",
+      "src/tests/worker_transient_outage.rs",
+      "src/timeout_cleanup.rs",
+      "src/tls.rs",
+      "src/transport_error.rs",
+      "src/unencodable.rs",
+      "src/unfit_signals.rs",
+      "src/update_outcome.rs",
+      "src/update_outcome/tests.rs",
+      "src/update_replay.rs",
+      "src/update_scope.rs",
+      "src/update_validation.rs",
+      "src/version_usage.rs",
+      "src/waiting.rs",
+      "src/wire_time.rs",
+      "src/wire_time/tests.rs",
+      "src/worker_capacity.rs",
+      "src/worker_list.rs",
+      "src/worker_payload.rs",
+      "src/worker_session.rs",
+      "src/workflow_hydration.rs",
+      "src/workflow_lease.rs",
+      "src/workflow_logging.rs",
+      "src/workflow_logging/tests.rs",
+      "tests/fixtures/activity-failure-causes-v1.json",
+      "tests/fixtures/auth-configuration/static-credentials-v1.json",
+      "tests/fixtures/avro-json/avro-json-value-v1.json",
+      "tests/fixtures/avro-json/avro-json-value-v2.json",
+      "tests/fixtures/replay-regressions/published-php-complete-explicit-backoff.json",
+      "tests/fixtures/sdk-metrics-contract.json",
+      "tests/fixtures/shared/argument-comparison-cases-v1.json",
+      "tests/fixtures/update-argument-decode-recovery-v1.json",
+      "tests/fixtures/wire-time-chrono-reference.json",
+      "tests/fixtures/workflow-task-completion-limits-v1-vectors.json"
+    ],
+    "file_count": 258,
+    "file_list_sha256": "d9fa5e1f186a173b6861e8a5880f4b2ce1fb23ad808e3a4b25458e4910793959",
+    "vcs_info": {
+      "git": {
+        "sha1": "364c6adc89d6bc0900800dab3b3549f26ca52a55"
+      },
+      "path_in_vcs": ""
+    },
+    "cargo_version": "cargo 1.89.0 (c24e10642 2025-06-23)",
+    "rust_image": {
+      "id": "sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff",
+      "repo_digests": [
+        "rust@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff"
+      ],
+      "os": "linux",
+      "architecture": "amd64",
+      "content_sha256": "d26f612ab093bc85fd17705dd990e83bada2897236785b18313c4f590f0818cf"
+    },
+    "product_train": "6.25.0",
+    "verified_source_files": 256,
+    "unpacked": "package/durable-workflow-6.25.0",
+    "crate_sha256_after_cells": "cfb80165f1d6ab2cd26a56c304f2be9e984b246099ac5d65512d7ab2324f4e26"
+  },
+  "build": {
+    "rust_image": {
+      "id": "sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff",
+      "repo_digests": [
+        "rust@sha256:948f9b08a66e7fe01b03a98ef1c7568292e07ec2e4fe90d88c07bb14563c84ff"
+      ],
+      "os": "linux",
+      "architecture": "amd64",
+      "content_sha256": "d26f612ab093bc85fd17705dd990e83bada2897236785b18313c4f590f0818cf"
+    },
+    "toolchain": [
+      "rustc 1.89.0 (29483883e 2025-08-04)",
+      "cargo 1.89.0 (c24e10642 2025-06-23)"
+    ],
+    "network": "none",
+    "binary_sha256": "00ace752e44894c96b3fd08d7f2320be3b7af9e7bd40cc086fd5bb4981b38cdd"
+  },
+  "crate": {
+    "mode": "pre-publication",
+    "version": "6.25.0",
+    "sha256": "cfb80165f1d6ab2cd26a56c304f2be9e984b246099ac5d65512d7ab2324f4e26",
+    "lock_checksum": "cfb80165f1d6ab2cd26a56c304f2be9e984b246099ac5d65512d7ab2324f4e26",
+    "lock_source": "registry+https://github.com/rust-lang/crates.io-index",
+    "registry_published": false,
+    "source_commit": "364c6adc89d6bc0900800dab3b3549f26ca52a55",
+    "installed_files": 258,
+    "verified_source_files": 256,
+    "product_train": "6.25.0"
+  },
+  "python_image": {
+    "id": "sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3",
+    "repo_digests": [
+      "python@sha256:1881c05f01b230414fa4b1fc23f0ac4890a34d1ebdfddbf8e06324dc0bf02ff3"
+    ],
+    "os": "linux",
+    "architecture": "amd64",
+    "content_sha256": "8f478cdf56d612569a41dd5a45136039309e7ffdac38dc38c9833badab0f6a6c"
+  },
+  "cells": {
+    "lifecycle": {
+      "cell": "lifecycle",
+      "deadline_unix": 1798770306,
+      "kill_after_seconds": 10,
+      "cluster_info": {
+        "version": "3.84.0",
+        "implementation": "rust",
+        "development": false
+      },
+      "driver_exit": 0,
+      "history_exit": 0,
+      "same_worker_running_after_cases": true,
+      "binary_unchanged": true,
+      "driver": {
+        "cases": {
+          "after-timeout": {
+            "final_run_id": "01MB7GF85Z6TZNBNF2X0FE5Y7K",
+            "original_run_id": "01MB7GF84MWHMQYNME34WRGPR4",
+            "result": {
+              "bigint": 9223372036854775807,
+              "false": false,
+              "nil": null,
+              "step": 1,
+              "unicode": "雪☃",
+              "zero": 0
+            },
+            "status": "completed",
+            "workflow_id": "lifecycle-after-timeout"
+          },
+          "cancel": {
+            "described": {
+              "closed_reason": "cancelled",
+              "failure": null
+            },
+            "final_run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+            "original_run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+            "status": "cancelled",
+            "terminal": {
+              "reason": "cancelled",
+              "run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+              "sdk_error": "cancelled"
+            },
+            "workflow_id": "lifecycle-cancel"
+          },
+          "continue": {
+            "final_run_id": "01MB7GF5D35D1DMWA4B5P5GKXY",
+            "original_run_id": "01MB7GF5CFQ9MVHRM8JH8JHKA7",
+            "result": {
+              "bigint": 9223372036854775807,
+              "false": false,
+              "nil": null,
+              "step": 1,
+              "unicode": "雪☃",
+              "zero": 0
+            },
+            "status": "completed",
+            "workflow_id": "lifecycle-continue"
+          },
+          "regular": {
+            "final_run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+            "original_run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+            "query_before_signal": {
+              "approvals": [],
+              "input": [
+                "regular",
+                0,
+                "ada"
+              ],
+              "run_status": "waiting"
+            },
+            "result": {
+              "approved_by": "operator",
+              "bigint": 9223372036854775807,
+              "greeting": "hello ada"
+            },
+            "status": "completed",
+            "workflow_id": "lifecycle-regular"
+          },
+          "reject": {
+            "described": {
+              "closed_reason": "failed",
+              "error": "activity failed (activity): rejected bob",
+              "exception": {
+                "class": "durable_workflow::ActivityFailure",
+                "message": "activity failed (activity): rejected bob",
+                "type": "ActivityFailed"
+              },
+              "failure": {
+                "activity_failures": [
+                  {
+                    "activity_attempt_id": "01MB7GF57JCJ1QCRQAQ5EYS1AG",
+                    "activity_class": "qualification.reject",
+                    "activity_execution_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                    "activity_type": "qualification.reject",
+                    "event_sequence": 5,
+                    "event_type": "ActivityFailed",
+                    "exception_type": "QualificationRejected",
+                    "failure_category": "activity",
+                    "failure_id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                    "failure_type": "QualificationRejected",
+                    "message": "rejected bob",
+                    "non_retryable": true
+                  }
+                ],
+                "event_sequence": 6,
+                "exception": {
+                  "class": "durable_workflow::ActivityFailure",
+                  "message": "activity failed (activity): rejected bob",
+                  "type": "ActivityFailed"
+                },
+                "exception_class": "durable_workflow::ActivityFailure",
+                "exception_type": "ActivityFailed",
+                "failure_category": "application",
+                "failures": [
+                  {
+                    "event_sequence": 5,
+                    "exception_payload": {
+                      "message": "rejected bob",
+                      "type": "QualificationRejected"
+                    },
+                    "exception_type": "QualificationRejected",
+                    "failure_category": "activity",
+                    "failure_type": "QualificationRejected",
+                    "handled": false,
+                    "history_authority": "typed_history",
+                    "id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                    "message": "rejected bob",
+                    "non_retryable": true,
+                    "propagation_kind": "activity",
+                    "source_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                    "source_kind": "activity_execution"
+                  },
+                  {
+                    "event_sequence": 6,
+                    "exception_class": "durable_workflow::ActivityFailure",
+                    "exception_payload": {
+                      "class": "durable_workflow::ActivityFailure",
+                      "message": "activity failed (activity): rejected bob",
+                      "type": "ActivityFailed"
+                    },
+                    "exception_type": "ActivityFailed",
+                    "failure_category": "application",
+                    "handled": false,
+                    "history_authority": "typed_history",
+                    "id": "01MB7GF5AEVDYVZH9S088J84XF",
+                    "message": "activity failed (activity): rejected bob",
+                    "non_retryable": true,
+                    "propagation_kind": "terminal",
+                    "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                    "source_kind": "workflow_run"
+                  }
+                ],
+                "message": "activity failed (activity): rejected bob",
+                "non_retryable": true,
+                "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                "source_kind": "workflow_run"
+              },
+              "failures": [
+                {
+                  "event_sequence": 5,
+                  "exception_payload": {
+                    "message": "rejected bob",
+                    "type": "QualificationRejected"
+                  },
+                  "exception_type": "QualificationRejected",
+                  "failure_category": "activity",
+                  "failure_type": "QualificationRejected",
+                  "handled": false,
+                  "history_authority": "typed_history",
+                  "id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                  "message": "rejected bob",
+                  "non_retryable": true,
+                  "propagation_kind": "activity",
+                  "source_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                  "source_kind": "activity_execution"
+                },
+                {
+                  "event_sequence": 6,
+                  "exception_class": "durable_workflow::ActivityFailure",
+                  "exception_payload": {
+                    "class": "durable_workflow::ActivityFailure",
+                    "message": "activity failed (activity): rejected bob",
+                    "type": "ActivityFailed"
+                  },
+                  "exception_type": "ActivityFailed",
+                  "failure_category": "application",
+                  "handled": false,
+                  "history_authority": "typed_history",
+                  "id": "01MB7GF5AEVDYVZH9S088J84XF",
+                  "message": "activity failed (activity): rejected bob",
+                  "non_retryable": true,
+                  "propagation_kind": "terminal",
+                  "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                  "source_kind": "workflow_run"
+                }
+              ]
+            },
+            "exception_detail_surfaced": true,
+            "final_run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+            "original_run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+            "status": "failed",
+            "terminal": {
+              "exception": {
+                "class": "durable_workflow::ActivityFailure",
+                "message": "activity failed (activity): rejected bob",
+                "type": "ActivityFailed"
+              },
+              "exception_type": "ActivityFailed",
+              "message": "activity failed (activity): rejected bob",
+              "non_retryable": true,
+              "reason": "failed",
+              "sdk_error": "failed"
+            },
+            "workflow_id": "lifecycle-reject"
+          },
+          "timeout": {
+            "described": {
+              "closed_reason": "timed_out",
+              "failure": {
+                "event_sequence": 5,
+                "exception": {
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                  "type": "workflow_timed_out"
+                },
+                "exception_type": "workflow_timed_out",
+                "failure_category": "timeout",
+                "failures": [
+                  {
+                    "event_sequence": 5,
+                    "exception_payload": {
+                      "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00."
+                    },
+                    "exception_type": "workflow_timed_out",
+                    "failure_category": "timeout",
+                    "handled": false,
+                    "history_authority": "typed_history",
+                    "id": "01MB7GF7SZ29S8C153CXNY97JS",
+                    "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                    "non_retryable": false,
+                    "propagation_kind": "timeout",
+                    "reason": "run_timeout",
+                    "source_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                    "source_kind": "workflow_run"
+                  }
+                ],
+                "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                "non_retryable": false,
+                "reason": "run_timeout",
+                "source_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                "source_kind": "workflow_run"
+              }
+            },
+            "final_run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+            "original_run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+            "status": "failed",
+            "terminal": {
+              "reason": "run_timeout",
+              "run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+              "sdk_error": "timed_out"
+            },
+            "workflow_id": "lifecycle-timeout"
+          }
+        },
+        "cell": "lifecycle",
+        "outcome": "pass",
+        "problems": []
+      },
+      "history": {
+        "outcome": "pass",
+        "problems": [],
+        "cases": {
+          "after-timeout": {
+            "event_types": {
+              "01MB7GF84MWHMQYNME34WRGPR4": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "WorkflowContinuedAsNew"
+              ],
+              "01MB7GF85Z6TZNBNF2X0FE5Y7K": [
+                "WorkflowStarted",
+                "WorkflowCompleted"
+              ]
+            },
+            "timeout_events": [],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 2,
+                "event_type": "WorkflowCompleted",
+                "timestamp": "2027-01-01T02:15:13.382000Z",
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                },
+                "payload": {
+                  "output": {
+                    "codec": "avro",
+                    "blob": "wwHioz3/VYAiNw4MDGJpZ2ludAT+//////////8BCmZhbHNlAgAGbmlsAAhzdGVwBAIOdW5pY29kZQoM6Zuq4piDCHplcm8EAAA="
+                  },
+                  "payload_codec": "avro",
+                  "task": {
+                    "id": "01MB7GF864NB59ZR9C4RGJH8S3",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:13.348000Z",
+                    "leased_at": "2027-01-01T02:15:13.357000Z",
+                    "lease_expires_at": "2027-01-01T02:16:13.357000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:13.348000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:13.348000Z",
+                    "lease_owner": "qualification-installed"
+                  },
+                  "command": {
+                    "type": "complete_workflow",
+                    "source": "worker_protocol",
+                    "principal_type": "auth:token",
+                    "principal_id": "legacy-token",
+                    "principal_label": "Admin"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "lifecycle-after-timeout",
+              "run_id": "01MB7GF85Z6TZNBNF2X0FE5Y7K",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "completed",
+              "commands_scope": "selected_run",
+              "commands": [],
+              "status_bucket": "completed",
+              "is_current_run": true,
+              "run_count": 2,
+              "is_terminal": true,
+              "closed_reason": "completed",
+              "run_number": 2,
+              "continued_from_run_id": "01MB7GF84MWHMQYNME34WRGPR4",
+              "payload_codec": "avro",
+              "input": [
+                "continue",
+                1
+              ],
+              "output": {
+                "bigint": 9223372036854775807,
+                "false": false,
+                "nil": null,
+                "step": 1,
+                "unicode": "雪☃",
+                "zero": 0
+              },
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwEChBjb250aW51ZQQCAA=="
+              },
+              "output_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNw4MDGJpZ2ludAT+//////////8BCmZhbHNlAgAGbmlsAAhzdGVwBAIOdW5pY29kZQoM6Zuq4piDCHplcm8EAAA="
+              },
+              "started_at": "2027-01-01T02:15:13.343000Z",
+              "closed_at": "2027-01-01T02:15:13.382000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 30,
+              "execution_deadline_at": "2027-01-01T02:16:13+00:00",
+              "run_deadline_at": "2027-01-01T02:15:43+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:13+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "run_not_failed"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "lifecycle-after-timeout",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GF85Z6TZNBNF2X0FE5Y7K",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "completed",
+                "status_bucket": "completed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 2,
+                "run_count": 2,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:13.343000Z",
+                "closed_at": "2027-01-01T02:15:13.382000Z",
+                "last_progress_at": "2027-01-01T02:15:13+00:00",
+                "wait_kind": null,
+                "wait_reason": null
+              }
+            }
+          },
+          "cancel": {
+            "event_types": {
+              "01MB7GF7X953WQ6ENZDBZ8GM9D": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "TimerScheduled",
+                "CooperativeCancellationRequested",
+                "TimerCancelled",
+                "CooperativeCancellationDelivered",
+                "WorkflowCancelled"
+              ]
+            },
+            "timeout_events": [],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 7,
+                "event_type": "WorkflowCancelled",
+                "timestamp": "2027-01-01T02:15:13.214000Z",
+                "principal": null,
+                "payload": {
+                  "workflow_command_id": "01MB7GF7Z2977QH4K8N1MWRE1N",
+                  "workflow_instance_id": "lifecycle-cancel",
+                  "workflow_run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+                  "failure_id": "01MB7GF81YQR8VPYV7QZHWFR78",
+                  "failure_category": "cancelled",
+                  "closed_reason": "cancelled",
+                  "exception_type": "workflow_cancelled",
+                  "message": "Workflow cancelled: qualification cancellation",
+                  "cancellation_cleanup": {
+                    "request_id": "01MB7GF7Z2977QH4K8N1MWRE1N",
+                    "outcome": "completed",
+                    "cleanup_deadline_at": "2027-01-01T02:25:13.122000Z",
+                    "delivery_history_event_id": "01MB7GF80Y2469W444VNGDHWYH",
+                    "delivery_sequence": 1,
+                    "finished_at": "2027-01-01T02:15:13.213000Z",
+                    "steps": 0
+                  },
+                  "reason": "qualification cancellation"
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "lifecycle-cancel",
+              "run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "cancelled",
+              "commands_scope": "selected_run",
+              "commands": [
+                {
+                  "id": "01MB7GF7X953WQ6ENZDBZ8GM9E",
+                  "sequence": 1,
+                  "type": "start",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "started_new",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:13.065Z",
+                  "applied_at": "2027-01-01T02:15:13.065Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows",
+                  "request_fingerprint": "sha256:21c358308406004aee4ed80483fc8e37729ca43598132fe6c6583d83200e218b"
+                },
+                {
+                  "id": "01MB7GF7Z2977QH4K8N1MWRE1N",
+                  "sequence": 2,
+                  "type": "request_cancellation",
+                  "target_scope": "run",
+                  "requested_run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+                  "resolved_run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "cancellation_requested",
+                  "reason": "qualification cancellation",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:13.122Z",
+                  "applied_at": "2027-01-01T02:15:13.122Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows/lifecycle-cancel/runs/01MB7GF7X953WQ6ENZDBZ8GM9D/cancel",
+                  "request_fingerprint": "sha256:e0b398949cfbb717db25a096687e75295ffe5cd951ee56eb7ba860d531cf4fe1"
+                }
+              ],
+              "status_bucket": "failed",
+              "is_current_run": true,
+              "run_count": 1,
+              "is_terminal": true,
+              "closed_reason": "cancelled",
+              "run_number": 1,
+              "continued_from_run_id": null,
+              "payload_codec": "avro",
+              "input": [
+                "cancel",
+                0
+              ],
+              "output": null,
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwECgxjYW5jZWwEAAA="
+              },
+              "output_envelope": null,
+              "started_at": "2027-01-01T02:15:13.065000Z",
+              "closed_at": "2027-01-01T02:15:13.213000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 30,
+              "execution_deadline_at": "2027-01-01T02:16:13+00:00",
+              "run_deadline_at": "2027-01-01T02:15:43+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:13+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "run_not_failed"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "stop_reason": "qualification cancellation",
+              "cleanup_steps": 0,
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "lifecycle-cancel",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "cancelled",
+                "status_bucket": "failed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 1,
+                "run_count": 1,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:13.065000Z",
+                "closed_at": "2027-01-01T02:15:13.213000Z",
+                "last_progress_at": "2027-01-01T02:15:13+00:00",
+                "wait_kind": null,
+                "wait_reason": null
+              }
+            }
+          },
+          "continue": {
+            "event_types": {
+              "01MB7GF5CFQ9MVHRM8JH8JHKA7": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "WorkflowContinuedAsNew"
+              ],
+              "01MB7GF5D35D1DMWA4B5P5GKXY": [
+                "WorkflowStarted",
+                "WorkflowCompleted"
+              ]
+            },
+            "timeout_events": [],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 2,
+                "event_type": "WorkflowCompleted",
+                "timestamp": "2027-01-01T02:15:10.523000Z",
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                },
+                "payload": {
+                  "output": {
+                    "codec": "avro",
+                    "blob": "wwHioz3/VYAiNw4MDGJpZ2ludAT+//////////8BCmZhbHNlAgAGbmlsAAhzdGVwBAIOdW5pY29kZQoM6Zuq4piDCHplcm8EAAA="
+                  },
+                  "payload_codec": "avro",
+                  "task": {
+                    "id": "01MB7GF5D5DH101N1EKT39ECSH",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:10.501000Z",
+                    "leased_at": "2027-01-01T02:15:10.506000Z",
+                    "lease_expires_at": "2027-01-01T02:16:10.506000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:10.501000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:10.501000Z",
+                    "lease_owner": "qualification-installed"
+                  },
+                  "command": {
+                    "type": "complete_workflow",
+                    "source": "worker_protocol",
+                    "principal_type": "auth:token",
+                    "principal_id": "legacy-token",
+                    "principal_label": "Admin"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "lifecycle-continue",
+              "run_id": "01MB7GF5D35D1DMWA4B5P5GKXY",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "completed",
+              "commands_scope": "selected_run",
+              "commands": [],
+              "status_bucket": "completed",
+              "is_current_run": true,
+              "run_count": 2,
+              "is_terminal": true,
+              "closed_reason": "completed",
+              "run_number": 2,
+              "continued_from_run_id": "01MB7GF5CFQ9MVHRM8JH8JHKA7",
+              "payload_codec": "avro",
+              "input": [
+                "continue",
+                1
+              ],
+              "output": {
+                "bigint": 9223372036854775807,
+                "false": false,
+                "nil": null,
+                "step": 1,
+                "unicode": "雪☃",
+                "zero": 0
+              },
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwEChBjb250aW51ZQQCAA=="
+              },
+              "output_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNw4MDGJpZ2ludAT+//////////8BCmZhbHNlAgAGbmlsAAhzdGVwBAIOdW5pY29kZQoM6Zuq4piDCHplcm8EAAA="
+              },
+              "started_at": "2027-01-01T02:15:10.499000Z",
+              "closed_at": "2027-01-01T02:15:10.522000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 30,
+              "execution_deadline_at": "2027-01-01T02:16:10+00:00",
+              "run_deadline_at": "2027-01-01T02:15:40+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:10+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "run_not_failed"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "lifecycle-continue",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GF5D35D1DMWA4B5P5GKXY",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "completed",
+                "status_bucket": "completed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 2,
+                "run_count": 2,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:10.499000Z",
+                "closed_at": "2027-01-01T02:15:10.522000Z",
+                "last_progress_at": "2027-01-01T02:15:10+00:00",
+                "wait_kind": null,
+                "wait_reason": null
+              }
+            }
+          },
+          "regular": {
+            "event_types": {
+              "01MB7GF4QTJVEY0WNGKWNRGAB1": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "ActivityScheduled",
+                "ActivityStarted",
+                "ActivityCompleted",
+                "SignalWaitOpened",
+                "SignalReceived",
+                "SignalApplied",
+                "MessageCursorAdvanced",
+                "WorkflowCompleted"
+              ]
+            },
+            "timeout_events": [],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 10,
+                "event_type": "WorkflowCompleted",
+                "timestamp": "2027-01-01T02:15:10.181000Z",
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                },
+                "payload": {
+                  "output": {
+                    "codec": "avro",
+                    "blob": "wwHioz3/VYAiNw4GFmFwcHJvdmVkX2J5ChBvcGVyYXRvcgxiaWdpbnQE/v//////////ARBncmVldGluZwoSaGVsbG8gYWRhAA=="
+                  },
+                  "payload_codec": "avro",
+                  "task": {
+                    "id": "01MB7GF51NPQ6VQV44NXXKTGPC",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:10.133000Z",
+                    "leased_at": "2027-01-01T02:15:10.146000Z",
+                    "lease_expires_at": "2027-01-01T02:16:10.146000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:10.133000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:10.133000Z",
+                    "lease_owner": "qualification-installed"
+                  },
+                  "command": {
+                    "type": "complete_workflow",
+                    "source": "worker_protocol",
+                    "principal_type": "auth:token",
+                    "principal_id": "legacy-token",
+                    "principal_label": "Admin"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "lifecycle-regular",
+              "run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "completed",
+              "commands_scope": "selected_run",
+              "commands": [
+                {
+                  "id": "01MB7GF4QTJVEY0WNGKWNRGAB2",
+                  "sequence": 1,
+                  "type": "start",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "started_new",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:09.818Z",
+                  "applied_at": "2027-01-01T02:15:09.818Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows",
+                  "request_fingerprint": "sha256:d890f77cc480fb59bacd3947f8374553133b88e9cf836d04ff8df9702d7337c8"
+                },
+                {
+                  "id": "01MB7GF51H25A492BC4FNA5MAS",
+                  "sequence": 2,
+                  "type": "signal",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+                  "target_name": "approve",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "signal_received",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:10.129Z",
+                  "applied_at": "2027-01-01T02:15:10.147Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows/lifecycle-regular/signal/approve",
+                  "request_fingerprint": "sha256:50299e44595823c6b96a8ed6c519577ad8f5b32f5eef454c7a527ddc9ceeb71f",
+                  "request_id": "sdk-rust-signal-9f9efbc5575949f4bdfab76a4b619068"
+                }
+              ],
+              "status_bucket": "completed",
+              "is_current_run": true,
+              "run_count": 1,
+              "is_terminal": true,
+              "closed_reason": "completed",
+              "run_number": 1,
+              "continued_from_run_id": null,
+              "payload_codec": "avro",
+              "input": [
+                "regular",
+                0,
+                "ada"
+              ],
+              "output": {
+                "approved_by": "operator",
+                "bigint": 9223372036854775807,
+                "greeting": "hello ada"
+              },
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwGCg5yZWd1bGFyBAAKBmFkYQA="
+              },
+              "output_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNw4GFmFwcHJvdmVkX2J5ChBvcGVyYXRvcgxiaWdpbnQE/v//////////ARBncmVldGluZwoSaGVsbG8gYWRhAA=="
+              },
+              "started_at": "2027-01-01T02:15:09.818000Z",
+              "closed_at": "2027-01-01T02:15:10.180000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 30,
+              "execution_deadline_at": "2027-01-01T02:16:09+00:00",
+              "run_deadline_at": "2027-01-01T02:15:39+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:09+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "run_not_failed"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "lifecycle-regular",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "completed",
+                "status_bucket": "completed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 1,
+                "run_count": 1,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:09.818000Z",
+                "closed_at": "2027-01-01T02:15:10.180000Z",
+                "last_progress_at": "2027-01-01T02:15:09+00:00",
+                "wait_kind": null,
+                "wait_reason": null
+              }
+            }
+          },
+          "reject": {
+            "event_types": {
+              "01MB7GF55J5ZWSNS1RTDD1P7EV": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "ActivityScheduled",
+                "ActivityStarted",
+                "ActivityFailed",
+                "WorkflowFailed"
+              ]
+            },
+            "timeout_events": [],
+            "failure_events": [
+              {
+                "sequence": 6,
+                "event_type": "WorkflowFailed",
+                "timestamp": "2027-01-01T02:15:10.415000Z",
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                },
+                "payload": {
+                  "failure_id": "01MB7GF5AEVDYVZH9S088J84XF",
+                  "source_kind": "workflow_run",
+                  "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                  "failure_category": "application",
+                  "non_retryable": true,
+                  "exception_type": "ActivityFailed",
+                  "exception_class": "durable_workflow::ActivityFailure",
+                  "message": "activity failed (activity): rejected bob",
+                  "exception": {
+                    "class": "durable_workflow::ActivityFailure",
+                    "type": "ActivityFailed",
+                    "message": "activity failed (activity): rejected bob",
+                    "code": 0,
+                    "file": "",
+                    "line": 0,
+                    "trace": [],
+                    "properties": {
+                      "activity_attempt_id": "01MB7GF57JCJ1QCRQAQ5EYS1AG",
+                      "activity_class": "qualification.reject",
+                      "activity_code": 0,
+                      "activity_exception": {
+                        "code": 0,
+                        "message": "rejected bob",
+                        "non_retryable": true,
+                        "type": "QualificationRejected"
+                      },
+                      "activity_exception_class": null,
+                      "activity_exception_type": "QualificationRejected",
+                      "activity_execution_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                      "activity_non_retryable": true,
+                      "activity_type": "qualification.reject",
+                      "attempt_number": 1,
+                      "failure_category": "activity",
+                      "failure_id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                      "reason": "activity",
+                      "timeout_kind": null
+                    }
+                  },
+                  "task": {
+                    "id": "01MB7GF59E0GH73W3E1YBA40VS",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:10.382000Z",
+                    "leased_at": "2027-01-01T02:15:10.391000Z",
+                    "lease_expires_at": "2027-01-01T02:16:10.391000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:10.382000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:10.382000Z",
+                    "lease_owner": "qualification-installed"
+                  },
+                  "failed_step_sequence": 1,
+                  "failed_step_kind": "activity",
+                  "command": {
+                    "type": "fail_workflow",
+                    "source": "worker_protocol",
+                    "principal_type": "auth:token",
+                    "principal_id": "legacy-token",
+                    "principal_label": "Admin"
+                  }
+                }
+              }
+            ],
+            "terminal_events": [
+              {
+                "sequence": 6,
+                "event_type": "WorkflowFailed",
+                "timestamp": "2027-01-01T02:15:10.415000Z",
+                "principal": {
+                  "type": "auth:token",
+                  "id": "legacy-token",
+                  "label": "Admin"
+                },
+                "payload": {
+                  "failure_id": "01MB7GF5AEVDYVZH9S088J84XF",
+                  "source_kind": "workflow_run",
+                  "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                  "failure_category": "application",
+                  "non_retryable": true,
+                  "exception_type": "ActivityFailed",
+                  "exception_class": "durable_workflow::ActivityFailure",
+                  "message": "activity failed (activity): rejected bob",
+                  "exception": {
+                    "class": "durable_workflow::ActivityFailure",
+                    "type": "ActivityFailed",
+                    "message": "activity failed (activity): rejected bob",
+                    "code": 0,
+                    "file": "",
+                    "line": 0,
+                    "trace": [],
+                    "properties": {
+                      "activity_attempt_id": "01MB7GF57JCJ1QCRQAQ5EYS1AG",
+                      "activity_class": "qualification.reject",
+                      "activity_code": 0,
+                      "activity_exception": {
+                        "code": 0,
+                        "message": "rejected bob",
+                        "non_retryable": true,
+                        "type": "QualificationRejected"
+                      },
+                      "activity_exception_class": null,
+                      "activity_exception_type": "QualificationRejected",
+                      "activity_execution_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                      "activity_non_retryable": true,
+                      "activity_type": "qualification.reject",
+                      "attempt_number": 1,
+                      "failure_category": "activity",
+                      "failure_id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                      "reason": "activity",
+                      "timeout_kind": null
+                    }
+                  },
+                  "task": {
+                    "id": "01MB7GF59E0GH73W3E1YBA40VS",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:10.382000Z",
+                    "leased_at": "2027-01-01T02:15:10.391000Z",
+                    "lease_expires_at": "2027-01-01T02:16:10.391000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:10.382000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:10.382000Z",
+                    "lease_owner": "qualification-installed"
+                  },
+                  "failed_step_sequence": 1,
+                  "failed_step_kind": "activity",
+                  "command": {
+                    "type": "fail_workflow",
+                    "source": "worker_protocol",
+                    "principal_type": "auth:token",
+                    "principal_id": "legacy-token",
+                    "principal_label": "Admin"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "lifecycle-reject",
+              "run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "failed",
+              "commands_scope": "selected_run",
+              "commands": [
+                {
+                  "id": "01MB7GF55J5ZWSNS1RTDD1P7EW",
+                  "sequence": 1,
+                  "type": "start",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "started_new",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:10.258Z",
+                  "applied_at": "2027-01-01T02:15:10.258Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows",
+                  "request_fingerprint": "sha256:6a2b8a1131584b800009c5e26d9d28897887d9b51fbef6a465380b9bb615c657"
+                }
+              ],
+              "status_bucket": "failed",
+              "is_current_run": true,
+              "run_count": 1,
+              "is_terminal": true,
+              "closed_reason": "failed",
+              "run_number": 1,
+              "continued_from_run_id": null,
+              "payload_codec": "avro",
+              "input": [
+                "reject",
+                0,
+                "bob"
+              ],
+              "output": null,
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwGCgxyZWplY3QEAAoGYm9iAA=="
+              },
+              "output_envelope": null,
+              "started_at": "2027-01-01T02:15:10.258000Z",
+              "closed_at": "2027-01-01T02:15:10.414000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 30,
+              "execution_deadline_at": "2027-01-01T02:16:10+00:00",
+              "run_deadline_at": "2027-01-01T02:15:40+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:10+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "workflow_definition_unavailable_or_changed"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "error": "activity failed (activity): rejected bob",
+              "failure": {
+                "message": "activity failed (activity): rejected bob",
+                "exception_type": "ActivityFailed",
+                "exception_class": "durable_workflow::ActivityFailure",
+                "failure_category": "application",
+                "non_retryable": true,
+                "source_kind": "workflow_run",
+                "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                "event_sequence": 6,
+                "exception": {
+                  "type": "ActivityFailed",
+                  "class": "durable_workflow::ActivityFailure",
+                  "message": "activity failed (activity): rejected bob"
+                },
+                "activity_failures": [
+                  {
+                    "event_sequence": 5,
+                    "event_type": "ActivityFailed",
+                    "activity_type": "qualification.reject",
+                    "activity_class": "qualification.reject",
+                    "activity_execution_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                    "activity_attempt_id": "01MB7GF57JCJ1QCRQAQ5EYS1AG",
+                    "failure_id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                    "failure_category": "activity",
+                    "exception_type": "QualificationRejected",
+                    "message": "rejected bob",
+                    "non_retryable": true,
+                    "failure_type": "QualificationRejected"
+                  }
+                ],
+                "failures": [
+                  {
+                    "id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                    "source_kind": "activity_execution",
+                    "source_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                    "propagation_kind": "activity",
+                    "failure_category": "activity",
+                    "non_retryable": true,
+                    "handled": false,
+                    "exception_type": "QualificationRejected",
+                    "failure_type": "QualificationRejected",
+                    "message": "rejected bob",
+                    "exception_payload": {
+                      "type": "QualificationRejected",
+                      "message": "rejected bob"
+                    },
+                    "event_sequence": 5,
+                    "history_authority": "typed_history"
+                  },
+                  {
+                    "id": "01MB7GF5AEVDYVZH9S088J84XF",
+                    "source_kind": "workflow_run",
+                    "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                    "propagation_kind": "terminal",
+                    "failure_category": "application",
+                    "non_retryable": true,
+                    "handled": false,
+                    "exception_type": "ActivityFailed",
+                    "exception_class": "durable_workflow::ActivityFailure",
+                    "message": "activity failed (activity): rejected bob",
+                    "exception_payload": {
+                      "type": "ActivityFailed",
+                      "class": "durable_workflow::ActivityFailure",
+                      "message": "activity failed (activity): rejected bob"
+                    },
+                    "event_sequence": 6,
+                    "history_authority": "typed_history"
+                  }
+                ]
+              },
+              "exception": {
+                "type": "ActivityFailed",
+                "class": "durable_workflow::ActivityFailure",
+                "message": "activity failed (activity): rejected bob"
+              },
+              "failures": [
+                {
+                  "id": "01MB7GF59C495H3GNJ01ZRK1W5",
+                  "source_kind": "activity_execution",
+                  "source_id": "01MB7GF56SHYSNXP75DBNMQSS2",
+                  "propagation_kind": "activity",
+                  "failure_category": "activity",
+                  "non_retryable": true,
+                  "handled": false,
+                  "exception_type": "QualificationRejected",
+                  "failure_type": "QualificationRejected",
+                  "message": "rejected bob",
+                  "exception_payload": {
+                    "type": "QualificationRejected",
+                    "message": "rejected bob"
+                  },
+                  "event_sequence": 5,
+                  "history_authority": "typed_history"
+                },
+                {
+                  "id": "01MB7GF5AEVDYVZH9S088J84XF",
+                  "source_kind": "workflow_run",
+                  "source_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                  "propagation_kind": "terminal",
+                  "failure_category": "application",
+                  "non_retryable": true,
+                  "handled": false,
+                  "exception_type": "ActivityFailed",
+                  "exception_class": "durable_workflow::ActivityFailure",
+                  "message": "activity failed (activity): rejected bob",
+                  "exception_payload": {
+                    "type": "ActivityFailed",
+                    "class": "durable_workflow::ActivityFailure",
+                    "message": "activity failed (activity): rejected bob"
+                  },
+                  "event_sequence": 6,
+                  "history_authority": "typed_history"
+                }
+              ],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "lifecycle-reject",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "failed",
+                "status_bucket": "failed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 1,
+                "run_count": 1,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:10.258000Z",
+                "closed_at": "2027-01-01T02:15:10.414000Z",
+                "last_progress_at": "2027-01-01T02:15:10+00:00",
+                "wait_kind": null,
+                "wait_reason": null,
+                "exception": {
+                  "type": "ActivityFailed",
+                  "class": "durable_workflow::ActivityFailure",
+                  "message": "activity failed (activity): rejected bob"
+                }
+              }
+            }
+          },
+          "timeout": {
+            "event_types": {
+              "01MB7GF5GQ8CT1DAVYM5923XPC": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "TimerScheduled",
+                "TimerCancelled",
+                "WorkflowTimedOut"
+              ]
+            },
+            "timeout_events": [
+              {
+                "sequence": 5,
+                "event_type": "WorkflowTimedOut",
+                "timestamp": "2027-01-01T02:15:12.960000Z",
+                "principal": null,
+                "payload": {
+                  "failure_id": "01MB7GF7SZ29S8C153CXNY97JS",
+                  "timeout_kind": "run_timeout",
+                  "failure_category": "timeout",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                  "exception_type": "workflow_timed_out",
+                  "execution_deadline_at": "2027-01-01T02:16:10+00:00",
+                  "run_deadline_at": "2027-01-01T02:15:12+00:00",
+                  "task": {
+                    "id": "01MB7GF7RJ95YC35J2JFJ2TF2V",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 1,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:12.914000Z",
+                    "leased_at": "2027-01-01T02:15:12.925000Z",
+                    "lease_expires_at": "2027-01-01T02:16:12.925000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:12.915000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:12.915000Z",
+                    "lease_owner": "qualification-installed"
+                  }
+                }
+              }
+            ],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 5,
+                "event_type": "WorkflowTimedOut",
+                "timestamp": "2027-01-01T02:15:12.960000Z",
+                "principal": null,
+                "payload": {
+                  "failure_id": "01MB7GF7SZ29S8C153CXNY97JS",
+                  "timeout_kind": "run_timeout",
+                  "failure_category": "timeout",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                  "exception_type": "workflow_timed_out",
+                  "execution_deadline_at": "2027-01-01T02:16:10+00:00",
+                  "run_deadline_at": "2027-01-01T02:15:12+00:00",
+                  "task": {
+                    "id": "01MB7GF7RJ95YC35J2JFJ2TF2V",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 1,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:12.914000Z",
+                    "leased_at": "2027-01-01T02:15:12.925000Z",
+                    "lease_expires_at": "2027-01-01T02:16:12.925000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:12.915000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:12.915000Z",
+                    "lease_owner": "qualification-installed"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "lifecycle-timeout",
+              "run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "failed",
+              "commands_scope": "selected_run",
+              "commands": [
+                {
+                  "id": "01MB7GF5GQ8CT1DAVYM5923XPD",
+                  "sequence": 1,
+                  "type": "start",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "started_new",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:10.615Z",
+                  "applied_at": "2027-01-01T02:15:10.615Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows",
+                  "request_fingerprint": "sha256:7be97232e9878cb3b17b97e7a5171718f6bcdc9c4e9ad9f70b284b4adb6d06f4"
+                }
+              ],
+              "status_bucket": "failed",
+              "is_current_run": true,
+              "run_count": 1,
+              "is_terminal": true,
+              "closed_reason": "timed_out",
+              "run_number": 1,
+              "continued_from_run_id": null,
+              "payload_codec": "avro",
+              "input": [
+                "timeout",
+                0
+              ],
+              "output": null,
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwECg50aW1lb3V0BAAA"
+              },
+              "output_envelope": null,
+              "started_at": "2027-01-01T02:15:10.615000Z",
+              "closed_at": "2027-01-01T02:15:12.957000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 2,
+              "execution_deadline_at": "2027-01-01T02:16:10+00:00",
+              "run_deadline_at": "2027-01-01T02:15:12+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:12+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "unsupported_history"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "error": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+              "failure": {
+                "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                "reason": "run_timeout",
+                "exception_type": "workflow_timed_out",
+                "failure_category": "timeout",
+                "non_retryable": false,
+                "source_kind": "workflow_run",
+                "source_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                "event_sequence": 5,
+                "exception": {
+                  "type": "workflow_timed_out",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00."
+                },
+                "failures": [
+                  {
+                    "id": "01MB7GF7SZ29S8C153CXNY97JS",
+                    "source_kind": "workflow_run",
+                    "source_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                    "propagation_kind": "timeout",
+                    "reason": "run_timeout",
+                    "failure_category": "timeout",
+                    "non_retryable": false,
+                    "handled": false,
+                    "exception_type": "workflow_timed_out",
+                    "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                    "exception_payload": {
+                      "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00."
+                    },
+                    "event_sequence": 5,
+                    "history_authority": "typed_history"
+                  }
+                ]
+              },
+              "exception": {
+                "type": "workflow_timed_out",
+                "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00."
+              },
+              "failures": [
+                {
+                  "id": "01MB7GF7SZ29S8C153CXNY97JS",
+                  "source_kind": "workflow_run",
+                  "source_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                  "propagation_kind": "timeout",
+                  "reason": "run_timeout",
+                  "failure_category": "timeout",
+                  "non_retryable": false,
+                  "handled": false,
+                  "exception_type": "workflow_timed_out",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00.",
+                  "exception_payload": {
+                    "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00."
+                  },
+                  "event_sequence": 5,
+                  "history_authority": "typed_history"
+                }
+              ],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "lifecycle-timeout",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "failed",
+                "status_bucket": "failed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 1,
+                "run_count": 1,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:10.615000Z",
+                "closed_at": "2027-01-01T02:15:12.957000Z",
+                "last_progress_at": "2027-01-01T02:15:12+00:00",
+                "wait_kind": null,
+                "wait_reason": null,
+                "exception": {
+                  "type": "workflow_timed_out",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:12+00:00."
+                }
+              }
+            }
+          }
+        }
+      },
+      "acknowledgements": [
+        {
+          "time": 1798769709.897499,
+          "path": "/api/worker/workflow-tasks/01MB7GF4QX2X0324R5EWGZPM2G/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF4QX2X0324R5EWGZPM2G",
+            "run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GF4SYJXW2HK89BEDMGYN6"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.0094066,
+          "path": "/api/worker/workflow-tasks/01MB7GF4W9S3APJTB44W61SZ5S/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF4W9S3APJTB44W61SZ5S",
+            "run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.1893783,
+          "path": "/api/worker/workflow-tasks/01MB7GF51NPQ6VQV44NXXKTGPC/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF51NPQ6VQV44NXXKTGPC",
+            "run_id": "01MB7GF4QTJVEY0WNGKWNRGAB1",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.3065152,
+          "path": "/api/worker/workflow-tasks/01MB7GF55MQKK36E80JRTCM9FD/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF55MQKK36E80JRTCM9FD",
+            "run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GF56TPPN832KSJXAPS6CD"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.4251773,
+          "path": "/api/worker/workflow-tasks/01MB7GF59E0GH73W3E1YBA40VS/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF59E0GH73W3E1YBA40VS",
+            "run_id": "01MB7GF55J5ZWSNS1RTDD1P7EV",
+            "run_status": "failed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.5058181,
+          "path": "/api/worker/workflow-tasks/01MB7GF5CGDZQ5Q7TP1BZR5F6A/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF5CGDZQ5Q7TP1BZR5F6A",
+            "run_id": "01MB7GF5CFQ9MVHRM8JH8JHKA7",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GF5D5DH101N1EKT39ECSH"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.528861,
+          "path": "/api/worker/workflow-tasks/01MB7GF5D5DH101N1EKT39ECSH/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF5D5DH101N1EKT39ECSH",
+            "run_id": "01MB7GF5D35D1DMWA4B5P5GKXY",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769710.6647747,
+          "path": "/api/worker/workflow-tasks/01MB7GF5GS3K5YCGTWMTAYM1SW/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF5GS3K5YCGTWMTAYM1SW",
+            "run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GF5HXG95NQJRCBTG3A211"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769712.9687877,
+          "path": "/api/worker/workflow-tasks/01MB7GF7RJ95YC35J2JFJ2TF2V/fail",
+          "status": 409,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": "WorkflowTaskWaitingForHistory",
+          "response": {
+            "task_id": "01MB7GF7RJ95YC35J2JFJ2TF2V",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": false,
+            "run_id": "01MB7GF5GQ8CT1DAVYM5923XPC",
+            "run_status": "failed",
+            "created_task_ids": [],
+            "reason": "run_timed_out",
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769713.1171699,
+          "path": "/api/worker/workflow-tasks/01MB7GF7XDFWRNKCJENN50DP2R/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF7XDFWRNKCJENN50DP2R",
+            "run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GF7YMQ4YXFBNPEZZQYRPH"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769713.2220545,
+          "path": "/api/worker/workflow-tasks/01MB7GF7Z4BGR7XTVC5D101E3R/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF7Z4BGR7XTVC5D101E3R",
+            "run_id": "01MB7GF7X953WQ6ENZDBZ8GM9D",
+            "run_status": "cancelled",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769713.3568778,
+          "path": "/api/worker/workflow-tasks/01MB7GF84NXK62ZDA5D00N5QHV/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF84NXK62ZDA5D00N5QHV",
+            "run_id": "01MB7GF84MWHMQYNME34WRGPR4",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GF864NB59ZR9C4RGJH8S3"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769713.3889246,
+          "path": "/api/worker/workflow-tasks/01MB7GF864NB59ZR9C4RGJH8S3/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GF864NB59ZR9C4RGJH8S3",
+            "run_id": "01MB7GF85Z6TZNBNF2X0FE5Y7K",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        }
+      ],
+      "outcome": "pass"
+    },
+    "deadline": {
+      "cell": "deadline",
+      "deadline_unix": 1798770316,
+      "kill_after_seconds": 10,
+      "cluster_info": {
+        "version": "3.84.0",
+        "implementation": "rust",
+        "development": false
+      },
+      "driver_exit": 0,
+      "history_exit": 0,
+      "same_worker_running_after_cases": true,
+      "binary_unchanged": true,
+      "driver": {
+        "cases": {
+          "execution": {
+            "described": {
+              "closed_reason": "timed_out",
+              "failure": {
+                "event_sequence": 7,
+                "exception": {
+                  "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                  "type": "workflow_timed_out"
+                },
+                "exception_type": "workflow_timed_out",
+                "failure_category": "timeout",
+                "failures": [
+                  {
+                    "event_sequence": 7,
+                    "exception_payload": {
+                      "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00."
+                    },
+                    "exception_type": "workflow_timed_out",
+                    "failure_category": "timeout",
+                    "handled": false,
+                    "history_authority": "typed_history",
+                    "id": "01MB7GFP62EACX85ZFTHEF5614",
+                    "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                    "non_retryable": false,
+                    "propagation_kind": "timeout",
+                    "reason": "execution_timeout",
+                    "source_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                    "source_kind": "workflow_run"
+                  }
+                ],
+                "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                "non_retryable": false,
+                "reason": "execution_timeout",
+                "source_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                "source_kind": "workflow_run"
+              }
+            },
+            "final_run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+            "next": {
+              "final_run_id": "01MB7GFP83ZV7AA4JSV73QRN7W",
+              "original_run_id": "01MB7GFP7B7AVEECHQCPNN0CZ4",
+              "result": {
+                "bigint": 9223372036854775807,
+                "false": false,
+                "nil": null,
+                "step": 1,
+                "unicode": "雪☃",
+                "zero": 0
+              },
+              "status": "completed",
+              "workflow_id": "after-execution"
+            },
+            "original_run_id": "01MB7GFGZ9S3MP06QAQNZ36P3Q",
+            "receipt": {
+              "delay_seconds": 3.0,
+              "failure_type": "WorkflowTaskWaitingForHistory",
+              "path": "/api/worker/workflow-tasks/01MB7GFK75ZKKQR8ZQ9C2JC4W2/fail",
+              "request_attempt": 1,
+              "response": {
+                "created_task_ids": [],
+                "outcome": "completed",
+                "protocol_version": "1.20",
+                "reason": "run_timed_out",
+                "recorded": false,
+                "run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                "run_status": "failed",
+                "task_id": "01MB7GFK75ZKKQR8ZQ9C2JC4W2",
+                "workflow_task_attempt": 1
+              },
+              "status": 409,
+              "time": 1798769727.6923535
+            },
+            "status": "failed",
+            "terminal": {
+              "reason": "execution_timeout",
+              "run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+              "sdk_error": "timed_out"
+            },
+            "workflow_id": "deadline-execution"
+          },
+          "run": {
+            "described": {
+              "closed_reason": "timed_out",
+              "failure": {
+                "event_sequence": 8,
+                "exception": {
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                  "type": "workflow_timed_out"
+                },
+                "exception_type": "workflow_timed_out",
+                "failure_category": "timeout",
+                "failures": [
+                  {
+                    "event_sequence": 8,
+                    "exception_payload": {
+                      "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00."
+                    },
+                    "exception_type": "workflow_timed_out",
+                    "failure_category": "timeout",
+                    "handled": false,
+                    "history_authority": "typed_history",
+                    "id": "01MB7GFGTFNBES7BB9G82KZMDK",
+                    "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                    "non_retryable": false,
+                    "propagation_kind": "timeout",
+                    "reason": "run_timeout",
+                    "source_id": "01MB7GFDQASZAWNTX655BVQX39",
+                    "source_kind": "workflow_run"
+                  }
+                ],
+                "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                "non_retryable": false,
+                "reason": "run_timeout",
+                "source_id": "01MB7GFDQASZAWNTX655BVQX39",
+                "source_kind": "workflow_run"
+              }
+            },
+            "final_run_id": "01MB7GFDQASZAWNTX655BVQX39",
+            "next": {
+              "final_run_id": "01MB7GFGWRMSVMXGWC81ZFZJF8",
+              "original_run_id": "01MB7GFGVZ4AZEGK8YQA2PF3V8",
+              "result": {
+                "bigint": 9223372036854775807,
+                "false": false,
+                "nil": null,
+                "step": 1,
+                "unicode": "雪☃",
+                "zero": 0
+              },
+              "status": "completed",
+              "workflow_id": "after-run"
+            },
+            "original_run_id": "01MB7GFDQASZAWNTX655BVQX39",
+            "receipt": {
+              "delay_seconds": 3.0,
+              "failure_type": "WorkflowTaskWaitingForHistory",
+              "path": "/api/worker/workflow-tasks/01MB7GFDV628WGGRCNQSDVKR16/fail",
+              "request_attempt": 1,
+              "response": {
+                "created_task_ids": [],
+                "outcome": "completed",
+                "protocol_version": "1.20",
+                "reason": "run_timed_out",
+                "recorded": false,
+                "run_id": "01MB7GFDQASZAWNTX655BVQX39",
+                "run_status": "failed",
+                "task_id": "01MB7GFDV628WGGRCNQSDVKR16",
+                "workflow_task_attempt": 1
+              },
+              "status": 409,
+              "time": 1798769722.203204
+            },
+            "status": "failed",
+            "terminal": {
+              "reason": "run_timeout",
+              "run_id": "01MB7GFDQASZAWNTX655BVQX39",
+              "sdk_error": "timed_out"
+            },
+            "workflow_id": "deadline-run"
+          }
+        },
+        "cell": "deadline",
+        "outcome": "pass"
+      },
+      "history": {
+        "outcome": "pass",
+        "problems": [],
+        "cases": {
+          "execution": {
+            "event_types": {
+              "01MB7GFGZ9S3MP06QAQNZ36P3Q": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "TimerScheduled",
+                "TimerFired",
+                "WorkflowContinuedAsNew"
+              ],
+              "01MB7GFK4NKVWHAB4RTZATNGS1": [
+                "WorkflowStarted",
+                "TimerScheduled",
+                "SignalReceived",
+                "SignalApplied",
+                "MessageCursorAdvanced",
+                "TimerCancelled",
+                "WorkflowTimedOut"
+              ],
+              "next:01MB7GFP83ZV7AA4JSV73QRN7W": [
+                "WorkflowStarted",
+                "WorkflowCompleted"
+              ]
+            },
+            "timeout_events": [
+              {
+                "sequence": 7,
+                "event_type": "WorkflowTimedOut",
+                "timestamp": "2027-01-01T02:15:27.682000Z",
+                "principal": null,
+                "payload": {
+                  "failure_id": "01MB7GFP62EACX85ZFTHEF5614",
+                  "timeout_kind": "execution_timeout",
+                  "failure_category": "timeout",
+                  "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                  "exception_type": "workflow_timed_out",
+                  "execution_deadline_at": "2027-01-01T02:15:27+00:00",
+                  "run_deadline_at": "2027-01-01T02:15:28+00:00",
+                  "task": {
+                    "id": "01MB7GFK75ZKKQR8ZQ9C2JC4W2",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:24.645000Z",
+                    "leased_at": "2027-01-01T02:15:24.654000Z",
+                    "lease_expires_at": "2027-01-01T02:16:24.654000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:24.645000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:24.645000Z",
+                    "lease_owner": "qualification-installed"
+                  }
+                }
+              }
+            ],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 7,
+                "event_type": "WorkflowTimedOut",
+                "timestamp": "2027-01-01T02:15:27.682000Z",
+                "principal": null,
+                "payload": {
+                  "failure_id": "01MB7GFP62EACX85ZFTHEF5614",
+                  "timeout_kind": "execution_timeout",
+                  "failure_category": "timeout",
+                  "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                  "exception_type": "workflow_timed_out",
+                  "execution_deadline_at": "2027-01-01T02:15:27+00:00",
+                  "run_deadline_at": "2027-01-01T02:15:28+00:00",
+                  "task": {
+                    "id": "01MB7GFK75ZKKQR8ZQ9C2JC4W2",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:24.645000Z",
+                    "leased_at": "2027-01-01T02:15:24.654000Z",
+                    "lease_expires_at": "2027-01-01T02:16:24.654000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:24.645000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:24.645000Z",
+                    "lease_owner": "qualification-installed"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "deadline-execution",
+              "run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "failed",
+              "commands_scope": "selected_run",
+              "commands": [
+                {
+                  "id": "01MB7GFK729FRQ1V3AX0XQ6MAS",
+                  "sequence": 1,
+                  "type": "signal",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                  "target_name": "__durable_workflow_message_stream",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "signal_received",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:24.642Z",
+                  "applied_at": "2027-01-01T02:15:24.655Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows/deadline-execution/message-streams/qualification/messages",
+                  "request_fingerprint": "sha256:d21cb6acadfd7cf0db725a71285f4c71ce69a817eb5ebbbc62c33c336a02e0b6"
+                }
+              ],
+              "status_bucket": "failed",
+              "is_current_run": true,
+              "run_count": 2,
+              "is_terminal": true,
+              "closed_reason": "timed_out",
+              "run_number": 2,
+              "continued_from_run_id": "01MB7GFGZ9S3MP06QAQNZ36P3Q",
+              "payload_codec": "avro",
+              "input": [
+                "exec-timeout",
+                1
+              ],
+              "output": null,
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwEChhleGVjLXRpbWVvdXQEAgA="
+              },
+              "output_envelope": null,
+              "started_at": "2027-01-01T02:15:24.565000Z",
+              "closed_at": "2027-01-01T02:15:27.680000Z",
+              "execution_timeout_seconds": 5,
+              "run_timeout_seconds": 4,
+              "execution_deadline_at": "2027-01-01T02:15:27+00:00",
+              "run_deadline_at": "2027-01-01T02:15:28+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:27+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "unsupported_history"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "error": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+              "failure": {
+                "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                "reason": "execution_timeout",
+                "exception_type": "workflow_timed_out",
+                "failure_category": "timeout",
+                "non_retryable": false,
+                "source_kind": "workflow_run",
+                "source_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                "event_sequence": 7,
+                "exception": {
+                  "type": "workflow_timed_out",
+                  "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00."
+                },
+                "failures": [
+                  {
+                    "id": "01MB7GFP62EACX85ZFTHEF5614",
+                    "source_kind": "workflow_run",
+                    "source_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                    "propagation_kind": "timeout",
+                    "reason": "execution_timeout",
+                    "failure_category": "timeout",
+                    "non_retryable": false,
+                    "handled": false,
+                    "exception_type": "workflow_timed_out",
+                    "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                    "exception_payload": {
+                      "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00."
+                    },
+                    "event_sequence": 7,
+                    "history_authority": "typed_history"
+                  }
+                ]
+              },
+              "exception": {
+                "type": "workflow_timed_out",
+                "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00."
+              },
+              "failures": [
+                {
+                  "id": "01MB7GFP62EACX85ZFTHEF5614",
+                  "source_kind": "workflow_run",
+                  "source_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                  "propagation_kind": "timeout",
+                  "reason": "execution_timeout",
+                  "failure_category": "timeout",
+                  "non_retryable": false,
+                  "handled": false,
+                  "exception_type": "workflow_timed_out",
+                  "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00.",
+                  "exception_payload": {
+                    "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00."
+                  },
+                  "event_sequence": 7,
+                  "history_authority": "typed_history"
+                }
+              ],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "deadline-execution",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "failed",
+                "status_bucket": "failed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 2,
+                "run_count": 2,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:24.565000Z",
+                "closed_at": "2027-01-01T02:15:27.680000Z",
+                "last_progress_at": "2027-01-01T02:15:27+00:00",
+                "wait_kind": null,
+                "wait_reason": null,
+                "exception": {
+                  "type": "workflow_timed_out",
+                  "message": "Workflow execution deadline expired at 2027-01-01T02:15:27+00:00."
+                }
+              }
+            }
+          },
+          "run": {
+            "event_types": {
+              "01MB7GFDQASZAWNTX655BVQX39": [
+                "StartAccepted",
+                "WorkflowStarted",
+                "TimerScheduled",
+                "SignalReceived",
+                "SignalApplied",
+                "MessageCursorAdvanced",
+                "TimerCancelled",
+                "WorkflowTimedOut"
+              ],
+              "next:01MB7GFGWRMSVMXGWC81ZFZJF8": [
+                "WorkflowStarted",
+                "WorkflowCompleted"
+              ]
+            },
+            "timeout_events": [
+              {
+                "sequence": 8,
+                "event_type": "WorkflowTimedOut",
+                "timestamp": "2027-01-01T02:15:22.191000Z",
+                "principal": null,
+                "payload": {
+                  "failure_id": "01MB7GFGTFNBES7BB9G82KZMDK",
+                  "timeout_kind": "run_timeout",
+                  "failure_category": "timeout",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                  "exception_type": "workflow_timed_out",
+                  "execution_deadline_at": "2027-01-01T02:16:19+00:00",
+                  "run_deadline_at": "2027-01-01T02:15:21+00:00",
+                  "task": {
+                    "id": "01MB7GFDV628WGGRCNQSDVKR16",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:19.142000Z",
+                    "leased_at": "2027-01-01T02:15:19.152000Z",
+                    "lease_expires_at": "2027-01-01T02:16:19.152000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:19.142000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:19.142000Z",
+                    "lease_owner": "qualification-installed"
+                  }
+                }
+              }
+            ],
+            "failure_events": [],
+            "terminal_events": [
+              {
+                "sequence": 8,
+                "event_type": "WorkflowTimedOut",
+                "timestamp": "2027-01-01T02:15:22.191000Z",
+                "principal": null,
+                "payload": {
+                  "failure_id": "01MB7GFGTFNBES7BB9G82KZMDK",
+                  "timeout_kind": "run_timeout",
+                  "failure_category": "timeout",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                  "exception_type": "workflow_timed_out",
+                  "execution_deadline_at": "2027-01-01T02:16:19+00:00",
+                  "run_deadline_at": "2027-01-01T02:15:21+00:00",
+                  "task": {
+                    "id": "01MB7GFDV628WGGRCNQSDVKR16",
+                    "type": "workflow",
+                    "status": "leased",
+                    "attempt_count": 1,
+                    "repair_count": 0,
+                    "queue": "qualification-sdk",
+                    "connection": "sqlite",
+                    "available_at": "2027-01-01T02:15:19.142000Z",
+                    "leased_at": "2027-01-01T02:15:19.152000Z",
+                    "lease_expires_at": "2027-01-01T02:16:19.152000Z",
+                    "last_dispatch_attempt_at": "2027-01-01T02:15:19.142000Z",
+                    "last_dispatched_at": "2027-01-01T02:15:19.142000Z",
+                    "lease_owner": "qualification-installed"
+                  }
+                }
+              }
+            ],
+            "describe": {
+              "workflow_id": "deadline-run",
+              "run_id": "01MB7GFDQASZAWNTX655BVQX39",
+              "workflow_type": "qualification.lifecycle",
+              "namespace": "default",
+              "task_queue": "qualification-sdk",
+              "status": "failed",
+              "commands_scope": "selected_run",
+              "commands": [
+                {
+                  "id": "01MB7GFDQASZAWNTX655BVQX3A",
+                  "sequence": 1,
+                  "type": "start",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GFDQASZAWNTX655BVQX39",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "started_new",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:19.018Z",
+                  "applied_at": "2027-01-01T02:15:19.018Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows",
+                  "request_fingerprint": "sha256:bba053030253a0792f8c201181d1cd7acf78034567c161873a4459cb8da717d3"
+                },
+                {
+                  "id": "01MB7GFDV34QND4BEPY0KK8G15",
+                  "sequence": 2,
+                  "type": "signal",
+                  "target_scope": "instance",
+                  "resolved_run_id": "01MB7GFDQASZAWNTX655BVQX39",
+                  "target_name": "__durable_workflow_message_stream",
+                  "source": "control_plane",
+                  "status": "accepted",
+                  "outcome": "signal_received",
+                  "workflow_type": "qualification.lifecycle",
+                  "workflow_class": "qualification.lifecycle",
+                  "payload_preview_omitted": false,
+                  "accepted_at": "2027-01-01T02:15:19.139Z",
+                  "applied_at": "2027-01-01T02:15:19.153Z",
+                  "context": {
+                    "caller": {
+                      "type": "server",
+                      "label": "Standalone Server"
+                    },
+                    "auth": {
+                      "status": "authorized",
+                      "method": "token",
+                      "role": "admin"
+                    },
+                    "principal": {
+                      "type": "auth:token",
+                      "id": "legacy-token",
+                      "label": "Admin"
+                    }
+                  },
+                  "caller_label": "Standalone Server",
+                  "principal_type": "auth:token",
+                  "principal_id": "legacy-token",
+                  "principal_label": "Admin",
+                  "principal": {
+                    "type": "auth:token",
+                    "id": "legacy-token",
+                    "label": "Admin"
+                  },
+                  "auth_status": "authorized",
+                  "auth_method": "token",
+                  "request_method": "POST",
+                  "request_path": "/api/workflows/deadline-run/message-streams/qualification/messages",
+                  "request_fingerprint": "sha256:1a8d88c78ec1205daab8d008874e48729b0221f737f710782a0739b1929eb9ea"
+                }
+              ],
+              "status_bucket": "failed",
+              "is_current_run": true,
+              "run_count": 1,
+              "is_terminal": true,
+              "closed_reason": "timed_out",
+              "run_number": 1,
+              "continued_from_run_id": null,
+              "payload_codec": "avro",
+              "input": [
+                "timeout",
+                0
+              ],
+              "output": null,
+              "memo": {},
+              "input_envelope": {
+                "codec": "avro",
+                "blob": "wwHioz3/VYAiNwwECg50aW1lb3V0BAAA"
+              },
+              "output_envelope": null,
+              "started_at": "2027-01-01T02:15:19.018000Z",
+              "closed_at": "2027-01-01T02:15:22.189000Z",
+              "execution_timeout_seconds": 60,
+              "run_timeout_seconds": 2,
+              "execution_deadline_at": "2027-01-01T02:16:19+00:00",
+              "run_deadline_at": "2027-01-01T02:15:21+00:00",
+              "business_key": null,
+              "resume_step_sequence": null,
+              "recovery_kind": null,
+              "compatibility": null,
+              "compatibility_status": "compatible",
+              "compatibility_supported_in_fleet": true,
+              "compatibility_fleet_reason": null,
+              "definition_routing": {
+                "pinning_enabled": true,
+                "worker_pinned": false,
+                "recorded_fingerprint": null,
+                "workflow_type": "qualification.lifecycle",
+                "task_queue": "qualification-sdk",
+                "required_build_id": null,
+                "status": "not_worker_pinned",
+                "blocked": false,
+                "runnable_task": false,
+                "eligible_worker_count": 1,
+                "matching_worker_count": 0,
+                "changed_worker_count": 0,
+                "missing_fingerprint_count": 1,
+                "entry_validation_unavailable_count": 0,
+                "workers": [
+                  {
+                    "worker_id": "qualification-installed",
+                    "fingerprint": null
+                  }
+                ],
+                "workers_truncated": false,
+                "resolution": "Recorded build, namespace, type and replay-capability guards remain in force."
+              },
+              "payload_previews": {
+                "input_omitted": false,
+                "output_omitted": false,
+                "max_encoded_bytes": 2097152
+              },
+              "last_progress_at": "2027-01-01T02:15:22+00:00",
+              "wait_kind": null,
+              "wait_reason": null,
+              "task_attention": null,
+              "search_attributes": {},
+              "actions": {
+                "can_signal": false,
+                "can_query": true,
+                "can_update": false,
+                "can_cancel": false,
+                "can_terminate": false,
+                "can_repair": false,
+                "can_archive": true,
+                "can_redrive": false,
+                "redrive_blocked_reason": "unsupported_history"
+              },
+              "updates_scope": "selected_run",
+              "updates": [],
+              "error": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+              "failure": {
+                "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                "reason": "run_timeout",
+                "exception_type": "workflow_timed_out",
+                "failure_category": "timeout",
+                "non_retryable": false,
+                "source_kind": "workflow_run",
+                "source_id": "01MB7GFDQASZAWNTX655BVQX39",
+                "event_sequence": 8,
+                "exception": {
+                  "type": "workflow_timed_out",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00."
+                },
+                "failures": [
+                  {
+                    "id": "01MB7GFGTFNBES7BB9G82KZMDK",
+                    "source_kind": "workflow_run",
+                    "source_id": "01MB7GFDQASZAWNTX655BVQX39",
+                    "propagation_kind": "timeout",
+                    "reason": "run_timeout",
+                    "failure_category": "timeout",
+                    "non_retryable": false,
+                    "handled": false,
+                    "exception_type": "workflow_timed_out",
+                    "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                    "exception_payload": {
+                      "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00."
+                    },
+                    "event_sequence": 8,
+                    "history_authority": "typed_history"
+                  }
+                ]
+              },
+              "exception": {
+                "type": "workflow_timed_out",
+                "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00."
+              },
+              "failures": [
+                {
+                  "id": "01MB7GFGTFNBES7BB9G82KZMDK",
+                  "source_kind": "workflow_run",
+                  "source_id": "01MB7GFDQASZAWNTX655BVQX39",
+                  "propagation_kind": "timeout",
+                  "reason": "run_timeout",
+                  "failure_category": "timeout",
+                  "non_retryable": false,
+                  "handled": false,
+                  "exception_type": "workflow_timed_out",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00.",
+                  "exception_payload": {
+                    "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00."
+                  },
+                  "event_sequence": 8,
+                  "history_authority": "typed_history"
+                }
+              ],
+              "control_plane": {
+                "schema": "durable-workflow.v2.control-plane-response",
+                "version": 1,
+                "operation": "describe_run",
+                "workflow_id": "deadline-run",
+                "contract": {
+                  "schema": "durable-workflow.v2.control-plane-response.contract",
+                  "version": 1,
+                  "legacy_field_policy": "reject_non_canonical",
+                  "legacy_fields": {
+                    "query": "query_name",
+                    "signal": "signal_name",
+                    "update": "update_name",
+                    "wait_policy": "wait_for"
+                  },
+                  "required_fields": [
+                    "workflow_id"
+                  ],
+                  "success_fields": [
+                    "run_id"
+                  ],
+                  "rejection_fields": [
+                    "workflow_id",
+                    "run_id",
+                    "reason",
+                    "message",
+                    "retryable",
+                    "error_id",
+                    "exception"
+                  ],
+                  "rejection_reasons": [
+                    "instance_not_found",
+                    "run_not_found",
+                    "workflow_history_unreadable",
+                    "control_plane_internal_error"
+                  ]
+                },
+                "run_id": "01MB7GFDQASZAWNTX655BVQX39",
+                "workflow_type": "qualification.lifecycle",
+                "namespace": "default",
+                "business_key": null,
+                "status": "failed",
+                "status_bucket": "failed",
+                "is_terminal": true,
+                "task_queue": "qualification-sdk",
+                "run_number": 1,
+                "run_count": 1,
+                "is_current_run": true,
+                "compatibility": null,
+                "started_at": "2027-01-01T02:15:19.018000Z",
+                "closed_at": "2027-01-01T02:15:22.189000Z",
+                "last_progress_at": "2027-01-01T02:15:22+00:00",
+                "wait_kind": null,
+                "wait_reason": null,
+                "exception": {
+                  "type": "workflow_timed_out",
+                  "message": "Workflow run deadline expired at 2027-01-01T02:15:21+00:00."
+                }
+              }
+            }
+          }
+        }
+      },
+      "acknowledgements": [
+        {
+          "time": 1798769719.094436,
+          "path": "/api/worker/workflow-tasks/01MB7GFDQCD78YG1EFM19VJJQ9/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFDQCD78YG1EFM19VJJQ9",
+            "run_id": "01MB7GFDQASZAWNTX655BVQX39",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GFDSAFEYT2YH3STWTPZ1H"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769722.203204,
+          "path": "/api/worker/workflow-tasks/01MB7GFDV628WGGRCNQSDVKR16/fail",
+          "status": 409,
+          "delay_seconds": 3.0,
+          "request_attempt": 1,
+          "failure_type": "WorkflowTaskWaitingForHistory",
+          "response": {
+            "task_id": "01MB7GFDV628WGGRCNQSDVKR16",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": false,
+            "run_id": "01MB7GFDQASZAWNTX655BVQX39",
+            "run_status": "failed",
+            "created_task_ids": [],
+            "reason": "run_timed_out",
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769722.2704315,
+          "path": "/api/worker/workflow-tasks/01MB7GFGW0NGE2DEBREVN7X54C/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFGW0NGE2DEBREVN7X54C",
+            "run_id": "01MB7GFGVZ4AZEGK8YQA2PF3V8",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GFGWSDH9QYG8FC9KZCY0Y"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769722.2850575,
+          "path": "/api/worker/workflow-tasks/01MB7GFGWSDH9QYG8FC9KZCY0Y/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFGWSDH9QYG8FC9KZCY0Y",
+            "run_id": "01MB7GFGWRMSVMXGWC81ZFZJF8",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769722.4088802,
+          "path": "/api/worker/workflow-tasks/01MB7GFGZAFDH9PTX8N54ENV85/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFGZAFDH9PTX8N54ENV85",
+            "run_id": "01MB7GFGZ9S3MP06QAQNZ36P3Q",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GFH10W9GNSA1AJB6BAVY0"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769724.5703988,
+          "path": "/api/worker/workflow-tasks/01MB7GFK3NCNXANR73BT38PPG3/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFK3NCNXANR73BT38PPG3",
+            "run_id": "01MB7GFGZ9S3MP06QAQNZ36P3Q",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GFK4PPBXH1HM5SWZA66KT"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769724.5889268,
+          "path": "/api/worker/workflow-tasks/01MB7GFK4PPBXH1HM5SWZA66KT/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFK4PPBXH1HM5SWZA66KT",
+            "run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+            "run_status": "waiting",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GFK584AG4E1PBYSBD51FR"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769727.6923535,
+          "path": "/api/worker/workflow-tasks/01MB7GFK75ZKKQR8ZQ9C2JC4W2/fail",
+          "status": 409,
+          "delay_seconds": 3.0,
+          "request_attempt": 1,
+          "failure_type": "WorkflowTaskWaitingForHistory",
+          "response": {
+            "task_id": "01MB7GFK75ZKKQR8ZQ9C2JC4W2",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": false,
+            "run_id": "01MB7GFK4NKVWHAB4RTZATNGS1",
+            "run_status": "failed",
+            "created_task_ids": [],
+            "reason": "run_timed_out",
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769727.758086,
+          "path": "/api/worker/workflow-tasks/01MB7GFP7CJZFBK5S6RVWM2XTZ/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFP7CJZFBK5S6RVWM2XTZ",
+            "run_id": "01MB7GFP7B7AVEECHQCPNN0CZ4",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [
+              "01MB7GFP87H6XPZ0Z6GY40THGK"
+            ],
+            "protocol_version": "1.20"
+          }
+        },
+        {
+          "time": 1798769727.7897177,
+          "path": "/api/worker/workflow-tasks/01MB7GFP87H6XPZ0Z6GY40THGK/complete",
+          "status": 200,
+          "delay_seconds": 0,
+          "request_attempt": 1,
+          "failure_type": null,
+          "response": {
+            "task_id": "01MB7GFP87H6XPZ0Z6GY40THGK",
+            "run_id": "01MB7GFP83ZV7AA4JSV73QRN7W",
+            "run_status": "completed",
+            "workflow_task_attempt": 1,
+            "outcome": "completed",
+            "recorded": true,
+            "reason": null,
+            "created_task_ids": [],
+            "protocol_version": "1.20"
+          }
+        }
+      ],
+      "outcome": "pass"
+    }
+  },
+  "checks_outcome": "pass",
+  "cleanup": {
+    "pass": true,
+    "errors": [],
+    "local_leftovers": [],
+    "leftover_containers": [],
+    "leftover_networks": []
+  },
+  "finished_at": "2027-01-01T02:15:30.460786+00:00"
+}
