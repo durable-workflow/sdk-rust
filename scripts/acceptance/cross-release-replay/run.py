@@ -398,7 +398,8 @@ def refuse_exchanged_results(binary, env, left, directory):
     (directory / "controls").mkdir()
     path = directory / "controls" / f"{REORDER}.json"
     write_json(path, control)
-    offline = reorder_mismatch(control, invoke(binary, {}, "replay", str(path)).get("failure"))
+    replayed = invoke(binary, {}, "replay", str(path))
+    offline = reorder_mismatch(control, replayed.get("failure"))
     with tempfile.TemporaryDirectory(prefix="sdk-rust-reorder-value-") as temporary:
         value = Path(temporary) / "result.json"
         write_json(value, replacement)
@@ -407,9 +408,9 @@ def refuse_exchanged_results(binary, env, left, directory):
             line = read_worker_line(stream)
             if not line.startswith(b"control "):
                 raise RuntimeError("the worker went on with exchanged results")
-            live = reorder_mismatch(prefix, json.loads(line.removeprefix(b"control ")))
-    if offline != expected or live != expected:
-        raise RuntimeError(f"exchanged results: expected {expected}, offline {offline}, live {live}")
+            live = json.loads(line.removeprefix(b"control "))
+    if offline != expected or live != replayed["message"]:
+        raise RuntimeError(f"exchanged results: expected {expected}, offline {replayed}, live {live}")
     write_json(directory / f"{REORDER}.expected.json", expected)
     write_json(directory / f"{REORDER}.receipt.json", {"run_id": run["run_id"], "offline": offline, "live": live})
     print(f"{directory.name} {REORDER}: refused offline and by the worker", flush=True)

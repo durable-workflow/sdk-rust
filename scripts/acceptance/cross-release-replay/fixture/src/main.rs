@@ -1,5 +1,10 @@
 use durable_workflow::{
-    decode_avro_value, json,
+    decode_avro_value,
+    interceptors::{
+        InterceptorFuture, WorkerInterceptor, WorkflowTaskInterceptorContext, WorkflowTaskNext,
+        WorkflowTaskOutcome,
+    },
+    json,
     testing::{WorkflowEnvironment, WorkflowHistory},
     AvroValue, ChildWorkflowOptions, Client, ConditionWaitOptions, Error, PayloadEnvelope,
     ReplayFailure, Result, Value, Worker, WorkflowContext,
@@ -70,18 +75,11 @@ async fn run_family(
             let first = ctx.activity(ECHO, json!(["first"])).await?;
             // The restarted specimen observes the second recorded completion at
             // the first call. The Native history and worker transport stay intact.
-            let inject = control_result.is_some();
             let first = control_result.unwrap_or(first);
             if first == "first" {
                 ctx.activity(SECOND, json!(["second"])).await?
             } else {
-                let timer = ctx.sleep(Duration::from_secs(1)).await;
-                if inject {
-                    if let Err(Error::NonDeterministicReplay(failure)) = &timer {
-                        println!("control {}", failure_record(failure));
-                    }
-                }
-                timer?;
+                ctx.sleep(Duration::from_secs(1)).await?;
                 first
             }
         }
@@ -137,6 +135,25 @@ fn configured_worker(
     worker
 }
 
+/// Prints why a workflow task failed.
+struct PrintFailure;
+
+impl WorkerInterceptor for PrintFailure {
+    fn execute_workflow_task<'a>(
+        &'a self,
+        _context: &'a WorkflowTaskInterceptorContext,
+        next: WorkflowTaskNext<'a>,
+    ) -> InterceptorFuture<'a, Result<WorkflowTaskOutcome>> {
+        Box::pin(async move {
+            let outcome = next.run().await;
+            if let Err(Error::WorkflowTaskFailed(failure)) = &outcome {
+                println!("control {}", json!(failure.message()));
+            }
+            outcome
+        })
+    }
+}
+
 fn failure_record(failure: &ReplayFailure) -> Value {
     json!({
         "reason": failure.reason, "sequence": failure.sequence,
@@ -173,9 +190,13 @@ async fn main() -> Result<()> {
     let args: Vec<String> = env::args().skip(1).collect();
     let result = match args.as_slice() {
         [command] if command == "worker" => {
-            let worker = configured_worker(live_client()?, control_result()?, None).worker_id(
-                env::var("DW_REPLAY_WORKER_ID").expect("unique fixture worker identity"),
-            );
+            let control = control_result()?;
+            let prints = control.is_some().then_some(PrintFailure);
+            let worker = configured_worker(live_client()?, control, None)
+                .interceptors(prints)
+                .worker_id(
+                    env::var("DW_REPLAY_WORKER_ID").expect("unique fixture worker identity"),
+                );
             worker.register().await?;
             println!("registered");
             let mut stop =
@@ -236,7 +257,7 @@ async fn main() -> Result<()> {
                     "after_checkpoint_activity": *activity.lock().expect("fixture observation lock"),
                 }),
                 Err(Error::NonDeterministicReplay(failure)) => {
-                    json!({"failure": failure_record(&failure)})
+                    json!({"failure": failure_record(&failure), "message": failure.to_string()})
                 }
                 Err(error) => return Err(error),
             }
