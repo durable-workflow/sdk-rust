@@ -716,8 +716,10 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if [
         condition_waits::WORKFLOW_TYPE,
         condition_waits::THEN_CANCELLED,
+        condition_waits::HANDLES,
     ]
     .contains(&workflow_type)
+        && fixture.get("history_export").is_some()
     {
         return condition_waits::execute(fixture);
     }
@@ -772,6 +774,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
             | "corpus.nexus-result"
             | "corpus.schedule-origin-window"
             | update_beside_a_delivery::WORKFLOW_TYPE
+            | condition_waits::HANDLES
             | "corpus.nexus-cancellation"
             | "corpus.declared-signal"
             | "corpus.run-closed-selection"
@@ -804,7 +807,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     if input != json!([])
         && !matches!(
             workflow_type,
-            "corpus.typed-replayed" | "corpus.update-snapshot"
+            "corpus.typed-replayed" | "corpus.update-snapshot" | condition_waits::HANDLES
         )
     {
         return Err(format!(
@@ -856,6 +859,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         "last_history_sequence",
         "total_history_events",
         "replay_clock",
+        "started_at",
     ] {
         if let Some(value) = fixture["worker_task"].get(field) {
             task[field] = value.clone();
@@ -1064,6 +1068,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         }
         update_beside_a_delivery::WORKFLOW_TYPE => {
             update_beside_a_delivery::register(&mut worker);
+        }
+        condition_waits::HANDLES => {
+            condition_waits::register(&mut worker);
         }
         "corpus.schedule-origin-window" => {
             // .github#243: the window comes from the recorded occurrence.

@@ -1,12 +1,14 @@
 //! Workflows that wait for conditions and read messages: for the live test, and
 //! for the recorded runs in the corpus, so this code can't change.
 use durable_workflow::{
-    json, ConditionWaitOptions, Error, ParallelOperation, Result, Value, Worker, WorkflowContext,
+    json, CancellationScope, ChildWorkflowOptions, ConditionWaitOptions, Error, ParallelOperation,
+    ParallelResult, Result, Value, Worker, WorkflowContext,
 };
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 pub const WORKFLOW_TYPE: &str = "corpus.condition-waits";
+pub const HANDLES: &str = "corpus.awaited-handles";
 pub const THEN_CANCELLED: &str = "corpus.condition-then-cancelled";
 
 /// What replays saw that the first run hadn't.
@@ -167,6 +169,121 @@ async fn condition_then_cancelled(ctx: WorkflowContext) -> Result<Value> {
     Ok(json!(stopped?))
 }
 
+/// Cancels the scope, and lets a step in it take the cancellation.
+async fn stop(scope: &CancellationScope) -> Result<()> {
+    scope.cancel(Some("stop"))?;
+    match scope.context().sleep(Duration::from_secs(60)).await {
+        Err(Error::CancellationScopeRequested(_)) => Ok(()),
+        outcome => panic!("the step didn't take the cancellation: {outcome:?}"),
+    }
+}
+
+/// A race ends, and the workflow awaits a member of it with its handle.
+async fn awaits_a_handle(
+    ctx: WorkflowContext,
+    input: Value,
+    differences: Differences,
+) -> Result<Value> {
+    let mut run = Run {
+        ctx: ctx.clone(),
+        notes: Vec::new(),
+        differences,
+    };
+    let (member, kind) = (input[0].as_str().unwrap(), input[1].as_str().unwrap());
+    // The scope is cancelled before the race, or between it and the await.
+    let scope = match kind {
+        "wins" | "loses" | "cancelled" | "run-stops" => None,
+        _ => Some(ctx.open_cancellation_scope(false).await?),
+    };
+    let at = scope.as_ref().map_or(&ctx, |scope| scope.context());
+    let mut shield = None;
+    if kind == "in-cleanup" {
+        stop(scope.as_ref().unwrap()).await?;
+        shield = Some(at.cancellation_shield()?);
+        run.note("stopped", Value::Null)?;
+    }
+    let condition = |limit| {
+        let votes = options("voted").timeout(Duration::from_secs(limit));
+        ParallelOperation::condition(votes, run.votes(1))
+    };
+    let first = match member {
+        "condition" => condition(input[2].as_u64().unwrap()),
+        "activity" => ParallelOperation::activity("slow", json!([])),
+        "child" => {
+            let here = ChildWorkflowOptions::new(input[4].as_str().unwrap());
+            ParallelOperation::child_workflow("corpus.slow-child", here, json!([]))
+        }
+        _ => timer(3),
+    };
+    let other = match (member, kind) {
+        ("timer", _) => ParallelOperation::activity("echo", json!([])),
+        (_, "wins" | "in-cleanup" | "before-cleanup") => timer(60),
+        _ => timer(1),
+    };
+    let race = at.select(vec![first, other]).await?;
+    run.note("raced", json!(race.index))?;
+    // The step ends before the workflow awaits it, or while it does.
+    if let Some(pause) = input[3].as_u64() {
+        ctx.sleep(Duration::from_secs(pause)).await?;
+        run.note("paused", Value::Null)?;
+    }
+    match kind {
+        "cancelled" => race.handles[0].cancel().await?,
+        "before-cleanup" => {
+            stop(scope.as_ref().unwrap()).await?;
+            run.note("stopped", Value::Null)?;
+        }
+        // The cancellation arrives while the new wait is open. In the cleanup,
+        // `input[5]` is a shield.
+        "scope-stops" | "run-stops" | "run-stops-scope" => {
+            let stopped = race.handles[0].await_result().await;
+            assert!(stopped.is_err(), "{stopped:?}");
+            run.note("stopped", Value::Null)?;
+        }
+        // The same, but another step takes the cancellation.
+        "scope-stops-beside" => {
+            let waiting = at.start(race.handles[0].await_result());
+            let stopped = at.sleep(Duration::from_secs(60)).await;
+            assert!(stopped.is_err(), "{stopped:?}");
+            let stopped = waiting.await;
+            assert!(stopped.is_err(), "{stopped:?}");
+            run.note("stopped", Value::Null)?;
+        }
+        // The workflow awaits the condition only in the cleanup, or its new wait
+        // has ended before.
+        "scope-stops-before" | "scope-stops-after" | "run-stops-scope-before" => {
+            if kind == "scope-stops-after" {
+                let limit = race.handles[0].await_result().await?;
+                run.note("ended", json!(format!("{limit:?}")))?;
+            }
+            let stopped = at.sleep(Duration::from_secs(60)).await;
+            assert!(stopped.is_err(), "{stopped:?}");
+            run.note("stopped", Value::Null)?;
+        }
+        _ => {}
+    }
+    if input[5] == true {
+        shield = Some(at.cancellation_shield()?);
+    }
+    for label in ["awaited", "again"] {
+        let ended = match race.handles[0].await_result().await {
+            Ok(ParallelResult::Condition(ended)) => json!(ended),
+            Ok(_) => json!("ended"),
+            Err(Error::DurableOperationCancelled(_)) => json!("cancelled"),
+            Err(Error::CancellationScopeRequested(_)) => json!("scope cancelled"),
+            Err(error) => return Err(error),
+        };
+        // The result of a cancelled run doesn't show that.
+        if kind.starts_with("run-stops-scope") {
+            assert_eq!(ended, "scope cancelled");
+        }
+        run.note(label, ended)?;
+    }
+    drop(shield);
+    run.step("last").await?;
+    Ok(json!(run.notes))
+}
+
 /// Registers the workflows and returns what the replays saw differently.
 pub fn register(worker: &mut Worker) -> Differences {
     worker.register_workflow(THEN_CANCELLED, |ctx, _| condition_then_cancelled(ctx));
@@ -175,7 +292,11 @@ pub fn register(worker: &mut Worker) -> Differences {
     worker.register_workflow(WORKFLOW_TYPE, move |ctx, input| {
         waits(ctx, input, found.clone())
     });
-    for workflow in [WORKFLOW_TYPE, THEN_CANCELLED] {
+    let found = differences.clone();
+    worker.register_workflow(HANDLES, move |ctx, input| {
+        awaits_a_handle(ctx, input, found.clone())
+    });
+    for workflow in [WORKFLOW_TYPE, THEN_CANCELLED, HANDLES] {
         worker.register_update(workflow, "edit", |ctx, _| async move {
             Ok(json!(ctx.signals("vote").len()))
         });

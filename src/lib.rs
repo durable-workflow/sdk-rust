@@ -18769,8 +18769,8 @@ pub struct DurableOperationHandle {
     shape: ParallelShape,
     /// Set if the selection was decided when it began and started nothing else.
     unstarted: Option<decided_selection::UnstartedMember>,
-    /// The member's conditions whose waits ended with the selection.
-    lost: Option<decided_selection::LostConditions>,
+    /// The member, if it's a condition, whose wait ended with the selection.
+    raced: Option<decided_selection::RacedCondition>,
     /// Set for a losing signal member of a decided selection: it takes no more
     /// signals, leaving them to later `wait_signal` calls.
     lost_signal: bool,
@@ -18797,6 +18797,10 @@ impl DurableOperationHandle {
     /// A losing signal member takes no more signals and returns
     /// [`Error::DurableOperationCancelled`]; read subsequent signals of that
     /// name with [`wait_signal`](WorkflowContext::wait_signal).
+    ///
+    /// For a losing condition, this is always a new wait, and its time limit
+    /// starts anew. A condition that is true by now returns at once.
+    /// If its scope was cancelled, it returns that cancellation instead.
     pub fn await_result(&self) -> DurableOperationAwaitCall {
         DurableOperationAwaitCall {
             handle: self.clone(),
@@ -19323,7 +19327,7 @@ impl SelectCall {
                 selection_group_id: group_id.to_owned(),
                 shape: member.shape.clone(),
                 unstarted: None,
-                lost: None,
+                raced: None,
                 lost_signal: false,
             })
             .collect()
@@ -19338,27 +19342,25 @@ impl SelectCall {
     ) -> SelectionResult {
         let mut leaves = std::mem::take(&mut self.leaves).into_iter();
         for (position, handle) in handles.iter_mut().enumerate() {
-            let mut waits = Vec::new();
-            let mut lost_signal = false;
-            for (sequence, leaf) in (handle.base_sequence..).zip(leaves.by_ref().take(handle.size))
-            {
+            for leaf in leaves.by_ref().take(handle.size) {
                 if position == winner {
+                    // This task can have found it true, and then history doesn't
+                    // have its result yet.
+                    if let Some(ParallelResult::Condition(result)) = &value {
+                        handle.raced = Some(decided_selection::RacedCondition::won(*result));
+                    }
                     continue;
                 }
-                match leaf {
-                    SelectionLeaf {
-                        call: ParallelLeafCall::Condition(call),
-                        outcome: None,
-                    } => waits.push((sequence, call.anew())),
-                    SelectionLeaf {
-                        call: ParallelLeafCall::Signal(_),
-                        ..
-                    } => lost_signal = true,
+                match leaf.call {
+                    // Its first limit can pass at any time after the race. So
+                    // whether it has passed by now says nothing.
+                    ParallelLeafCall::Condition(call) if handle.kind == "condition" => {
+                        handle.raced = Some(decided_selection::RacedCondition::lost(call));
+                    }
+                    ParallelLeafCall::Signal(_) => handle.lost_signal = true,
                     _ => {}
                 }
             }
-            handle.lost = decided_selection::LostConditions::new(waits);
-            handle.lost_signal = lost_signal;
         }
         let winner = handles[winner].clone();
         SelectionResult {
@@ -19538,12 +19540,10 @@ fn recorded_command(state: &WorkflowState, sequence: u64) -> Option<&RecordedCom
         .find(|command| command.sequence() == sequence)
 }
 
-/// The outcome of a selection's member. `waited` has the results of the
-/// conditions that the workflow waited for anew.
+/// The outcome of a selection's member.
 fn recorded_selection_member_outcome(
     state: &WorkflowState,
     handle: &DurableOperationHandle,
-    waited: &BTreeMap<u64, ConditionWaitResult>,
 ) -> Result<Option<ParallelResult>> {
     for event in state.history_events.iter() {
         let Some(sequence) = durable_event_sequence(event) else {
@@ -19614,12 +19614,10 @@ fn recorded_selection_member_outcome(
                 },
                 None => return Ok(None),
             },
-            RecordedCommand::ConditionWait { result, .. } => {
-                match waited.get(&sequence).or(result.as_ref()) {
-                    Some(result) => MemberResult::Other(ParallelAvroResult::Condition(*result)),
-                    None => return Ok(None),
-                }
-            }
+            RecordedCommand::ConditionWait { result, .. } => match result {
+                Some(result) => MemberResult::Other(ParallelAvroResult::Condition(*result)),
+                None => return Ok(None),
+            },
             other => {
                 return Err(command_mismatch(
                     other,
@@ -19783,11 +19781,15 @@ impl DurableOperationAwaitCall {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
-        // The selection ended this condition's wait. Awaiting it is a new wait.
-        if let Some(lost) = self.handle.lost_condition(&state)? {
+        // The selection ended this condition's wait. If it lost, awaiting it is
+        // a new wait.
+        if let Some(raced) = &self.handle.raced {
             drop(state);
-            let waited = std::task::ready!(lost.poll(cx))?;
-            return self.poll_lost(waited);
+            let ended = std::task::ready!(raced.poll(&self.handle.ctx, cx))?;
+            return Poll::Ready(ended.map_or_else(
+                || Err(decided_selection::cancelled(&self.handle)),
+                |ended| Ok(ParallelResult::Condition(ended)),
+            ));
         }
         // A scoped selection's handle takes only its scope's cancellation
         // (Server #1808); the run's reaches it as a scope request.
@@ -19822,46 +19824,8 @@ impl DurableOperationAwaitCall {
                 )));
             }
         }
-        let outcome = recorded_selection_member_outcome(&state, &self.handle, &BTreeMap::new());
-        if let (Ok(None), Some(lost)) = (&outcome, &self.handle.lost) {
-            drop(state);
-            let waited = std::task::ready!(lost.poll(cx))?;
-            return self.poll_lost(waited);
-        }
+        let outcome = recorded_selection_member_outcome(&state, &self.handle);
         state.settle_handle(&self.handle, outcome)
-    }
-}
-
-impl DurableOperationAwaitCall {
-    /// The conditions of a member that lost have ended now, or were cancelled.
-    fn poll_lost(
-        &self,
-        waited: Option<BTreeMap<u64, ConditionWaitResult>>,
-    ) -> Poll<Result<ParallelResult>> {
-        let Some(waited) = waited else {
-            return Poll::Ready(Err(decided_selection::cancelled(&self.handle)));
-        };
-        let mut state = self
-            .handle
-            .ctx
-            .state
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let outcome = recorded_selection_member_outcome(&state, &self.handle, &waited);
-        state.settle_handle(&self.handle, outcome)
-    }
-}
-
-impl DurableOperationHandle {
-    /// The member's conditions, if nothing else is left of it.
-    fn lost_condition(
-        &self,
-        state: &WorkflowState,
-    ) -> Result<Option<decided_selection::LostConditions>> {
-        let Some(lost) = self.lost.as_ref().filter(|lost| lost.len() == self.size) else {
-            return Ok(None);
-        };
-        Ok((!selection_cancellation_for_handle(state, self)?).then(|| lost.clone()))
     }
 }
 
@@ -19985,15 +19949,12 @@ impl Future for CancelDurableOperationCall {
             }
             Ok(false) => {}
         }
+        // The selection ended the condition's wait itself.
+        if let Some(raced) = &self.handle.raced {
+            return Poll::Ready(raced.cancel());
+        }
         if recorded_selection_member_is_terminal(&state, &self.handle) {
             return Poll::Ready(Ok(()));
-        }
-        if let Some(lost) = &self.handle.lost {
-            lost.cancel()?;
-            // The selection ended the waits of its conditions itself.
-            if lost.len() == self.handle.size {
-                return Poll::Ready(Ok(()));
-            }
         }
         if !self.emitted {
             state.commands.push(json!({
@@ -21075,16 +21036,13 @@ impl Future for NextSignalTimeoutCall {
 }
 
 impl ConditionWaitCall {
-    /// The same condition for a new wait on its own.
-    fn anew(self) -> Self {
-        Self {
-            opened_wait: false,
-            resolved: false,
-            lost: false,
-            started_sequence: None,
-            parallel_group_path: Vec::new(),
-            ..self
-        }
+    /// Forget this wait, so that the next poll is a new one on its own.
+    fn renew(&mut self) {
+        self.opened_wait = false;
+        self.resolved = false;
+        self.lost = false;
+        self.started_sequence = None;
+        self.parallel_group_path.clear();
     }
 
     /// The workflow reaches a condition that history doesn't record yet.

@@ -952,7 +952,7 @@ impl WorkflowState {
                     && durable_event_sequence(event)
                         .is_some_and(|sequence| range.contains(&sequence))
             });
-            match recorded_selection_member_outcome(self, handle, &BTreeMap::new()) {
+            match recorded_selection_member_outcome(self, handle) {
                 Ok(Some(_)) => return Ok(false),
                 Err(error) if workflow_task_integrity_error(&error) => return Err(error),
                 Err(_) if !fenced => return Ok(false),

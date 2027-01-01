@@ -6,7 +6,7 @@ use durable_workflow::testing::WorkflowEnvironment;
 #[path = "../condition_waits/mod.rs"]
 mod workflow;
 
-pub(super) use workflow::{THEN_CANCELLED, WORKFLOW_TYPE};
+pub(super) use workflow::{register, HANDLES, THEN_CANCELLED, WORKFLOW_TYPE};
 
 pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
     let queue = fixture["workflow"]["task_queue"]

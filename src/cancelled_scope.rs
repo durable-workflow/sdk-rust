@@ -208,7 +208,16 @@ impl WorkflowContext {
         if self.next_step_is_in_scope(state) {
             return Ok(());
         }
+        self.cancellation_again(state)
+    }
+
+    /// The scope's cancellation once more, if the workflow already received it.
+    /// A shield doesn't change that.
+    pub(super) fn cancellation_again(&self, state: &mut WorkflowState) -> Result<()> {
         let scope = &self.cancellation_scope_id;
+        if !state.scope_delivered(scope) {
+            return Ok(());
+        }
         let replay = state.scope_delivery.as_ref().expect("scope was delivered");
         let delivered = replay.consumed_delivery_for_scope(scope).ok_or_else(|| {
             Error::InvalidCooperativeCancellation(

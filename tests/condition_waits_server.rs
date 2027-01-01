@@ -1,6 +1,7 @@
 //! Conditions and messages against a live Server, with workers that stop and
 //! start. Each worker replays the whole history, and must see the messages and
 //! the time that the first run saw.
+use durable_workflow::jiff::Timestamp;
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{
     json, CancelOptions, ChildWorkflowOptions, Client, ConditionWaitOptions, Error,
@@ -10,7 +11,7 @@ use std::{collections::BTreeSet, sync::Mutex, time::Duration};
 use tokio::{sync::oneshot, task::JoinHandle, time::sleep};
 
 mod condition_waits;
-use condition_waits::{register, Differences, THEN_CANCELLED, WORKFLOW_TYPE};
+use condition_waits::{register, Differences, HANDLES, THEN_CANCELLED, WORKFLOW_TYPE};
 
 const CLEANUP: &str = "corpus.condition-cleanup";
 const LOSERS: &str = "corpus.ended-losers";
@@ -381,6 +382,207 @@ async fn cancelling_a_loser_that_has_ended_sends_nothing() {
                 .all(|event| event["type"] != "SelectionOperationCancelled"),
             "{case}"
         );
+    }
+    running.stop().await;
+}
+
+/// A condition that lost waits anew with its whole limit, whenever its first one
+/// passes. Any other member has its own result, and the workflow's time is then
+/// the moment when it ended, or stays where it is if that is earlier.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_member_of_a_race_is_awaited_by_its_handle() {
+    let client = client();
+    let queue = format!("awaited-handles-{}", durable_workflow::Uuid::new_v4());
+    let running = Running::start(&queue);
+    // A name, the member, what becomes of it, its limit, the pause before the
+    // await, the result, and how many waits history has.
+    let cases = [
+        ("passes", "condition", "loses", 5, Some(1), "timed_out", 2),
+        ("passed", "condition", "loses", 2, Some(3), "timed_out", 2),
+        ("true", "condition", "loses", 20, Some(3), "satisfied", 2),
+        (
+            "cancelled",
+            "condition",
+            "cancelled",
+            2,
+            Some(3),
+            "cancelled",
+            1,
+        ),
+        ("won", "condition", "wins", 30, None, "satisfied", 1),
+        (
+            "won-later",
+            "condition",
+            "wins",
+            30,
+            Some(1),
+            "satisfied",
+            1,
+        ),
+        ("won-by-limit", "condition", "wins", 1, None, "timed_out", 1),
+        (
+            "won-in-cleanup",
+            "condition",
+            "in-cleanup",
+            30,
+            None,
+            "satisfied",
+            1,
+        ),
+        (
+            "won-before-cleanup",
+            "condition",
+            "before-cleanup",
+            30,
+            None,
+            "satisfied",
+            1,
+        ),
+        ("activity-late", "activity", "loses", 0, None, "ended", 0),
+        (
+            "activity-early",
+            "activity",
+            "loses",
+            0,
+            Some(4),
+            "ended",
+            0,
+        ),
+        ("child-late", "child", "loses", 0, None, "ended", 0),
+        ("child-early", "child", "loses", 0, Some(4), "ended", 0),
+        ("timer-late", "timer", "loses", 0, None, "ended", 0),
+        ("timer-early", "timer", "loses", 0, Some(4), "ended", 0),
+    ];
+    let id = |case: &str| format!("{case}-{queue}");
+    for (case, member, kind, limit, pause, ..) in cases {
+        let (id, input) = (id(case), json!([member, kind, limit, pause, queue]));
+        let started = client.start_workflow(HANDLES, &queue, &id, input);
+        started.await.unwrap();
+    }
+    sleep(Duration::from_millis(2500)).await;
+    for case in [
+        "true",
+        "won",
+        "won-later",
+        "won-in-cleanup",
+        "won-before-cleanup",
+    ] {
+        let id = id(case);
+        let voted = client.signal_workflow(&id, "vote", json!([]));
+        voted.await.unwrap();
+    }
+    for (case, member, _, _, _, expected, waits) in cases {
+        let id = id(case);
+        let result = result(&client, &id).await;
+        let export = replay(&client, &queue, &id).await;
+        let events = export["history_events"].as_array().unwrap();
+        let opened = events
+            .iter()
+            .filter(|event| event["type"] == "ConditionWaitOpened");
+        assert_eq!(opened.count(), waits, "{id}");
+        let notes = result.as_array().unwrap();
+        let values = |note: &Value| note.as_array().unwrap().clone();
+        let at = notes.iter().position(|note| note[0] == "awaited").unwrap();
+        assert_eq!(notes[at][1], expected, "{id}: {notes:?}");
+        let time = |value: &Value| value.as_str().unwrap().parse::<Timestamp>().unwrap();
+        let (before, after) = (time(&notes[at - 1][4]), time(&notes[at][4]));
+        assert!(before <= after, "{id}: {notes:?}");
+        assert_eq!(
+            values(&notes[at + 1])[1..],
+            values(&notes[at])[1..],
+            "{id}: awaited twice"
+        );
+        if case.starts_with("won") {
+            assert_eq!(after, before, "{id}: the race had seen it: {notes:?}");
+        }
+        if member != "condition" {
+            let ended = events.iter().find(|event| {
+                let kind = event["type"].as_str().unwrap();
+                event["payload"]["sequence"] == 1
+                    && ["ActivityCompleted", "ChildRunCompleted", "TimerFired"].contains(&kind)
+            });
+            let ended = time(&ended.unwrap()["recorded_at"]);
+            assert_eq!(after, before.max(ended), "{id}: {notes:?}");
+        }
+    }
+    running.stop().await;
+}
+
+/// A cleanup awaits a condition that lost. If its scope was cancelled, also by
+/// the run, it gets that cancellation again. After the run's own cancellation
+/// it waits anew. A result that's already there stays.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_cleanup_awaits_a_condition_that_lost() {
+    let client = client();
+    let queue = format!("awaited-in-cleanup-{}", durable_workflow::Uuid::new_v4());
+    let running = Running::start(&queue);
+    // What happens, the limit, the result in the cleanup, and how many waits
+    // history has.
+    let cases = [
+        ("scope-stops", 30, "scope cancelled", 2),
+        ("scope-stops-beside", 30, "scope cancelled", 2),
+        ("scope-stops-before", 30, "scope cancelled", 1),
+        ("scope-stops-after", 2, "timed_out", 2),
+        ("run-stops-scope", 30, "scope cancelled", 2),
+        ("run-stops-scope-before", 30, "scope cancelled", 1),
+        ("run-stops", 30, "satisfied", 3),
+    ];
+    let id = |kind: &str, shield: bool| format!("{kind}-{shield}-{queue}");
+    for shield in [false, true] {
+        for (kind, limit, ..) in cases {
+            let input = json!(["condition", kind, limit, null, queue, shield]);
+            let id = id(kind, shield);
+            let started = client.start_workflow(HANDLES, &queue, &id, input);
+            started.await.unwrap();
+        }
+    }
+    sleep(Duration::from_millis(4000)).await;
+    for shield in [false, true] {
+        for (kind, ..) in cases {
+            let handle = client.workflow_handle(id(kind, shield), None);
+            if kind.starts_with("run") {
+                handle.cancel(CancelOptions::new()).await.unwrap();
+            } else {
+                let stopped = handle.update("stop", json!([]), None).await;
+                stopped.unwrap();
+            }
+        }
+    }
+    sleep(Duration::from_millis(1500)).await;
+    for shield in [false, true] {
+        for (kind, _, expected, waits) in cases {
+            let id = id(kind, shield);
+            let handle = client.workflow_handle(id.clone(), None);
+            if kind == "run-stops" {
+                handle.signal("vote", json!([])).await.unwrap();
+            }
+            let options = WorkflowResultOptions::new().timeout(Duration::from_secs(20));
+            let ended = handle.result(options).await;
+            let export = replay(&client, &queue, &id).await;
+            let events = export["history_events"].as_array().unwrap();
+            let count = |kind| events.iter().filter(|event| event["type"] == kind).count();
+            assert_eq!(count("ConditionWaitOpened"), waits, "{id}");
+            // The run's cancellation ends the step after its scope, too.
+            let last = usize::from(!kind.starts_with("run-stops-scope"));
+            assert_eq!(count("ActivityCompleted"), last, "{id}");
+            match ended {
+                // A run that was cancelled ends as cancelled after its cleanup.
+                Err(Error::WorkflowCancelled(_)) if kind.starts_with("run") => {
+                    let satisfied = usize::from(expected == "satisfied");
+                    assert_eq!(count("ConditionWaitSatisfied"), satisfied, "{id}");
+                }
+                ended => {
+                    let notes = ended.unwrap();
+                    let notes = notes.as_array().unwrap();
+                    for label in ["awaited", "again"] {
+                        let note = notes.iter().find(|note| note[0] == label).unwrap();
+                        assert_eq!(note[1], expected, "{id}: {notes:?}");
+                    }
+                }
+            }
+        }
     }
     running.stop().await;
 }
