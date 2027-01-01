@@ -2,6 +2,32 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **A mistake in a call of the workflow's code no longer ends the run.** A wrong option, such as an empty task queue or a
+  negative limit, gave the workflow an error. If it passed the error on, the run failed for good. Now the workflow task fails,
+  and the run goes on when a worker with the corrected code takes over. The task's error names the call and the value. With
+  payload protection, the value stays in the worker's log.
+
+  **A workflow that handled such an error and went on now waits for a correction, too.** Nothing that it does after the
+  mistake is recorded. Failed steps, cancellations and time limits stay errors that the workflow can handle. In an update
+  handler, the mistake is an ordinary error, and only if the handler returns it, the update fails. In a query, only the query
+  fails.
+- **`Error::InvalidWorkflowCall`** is the error of a call that has no error of its own. Calls for streams, message streams and
+  sagas gave `Error::WorkerLoop` or `Error::Codec`.
+
+### Fixed
+
+- **An activity no longer stands still if the answer to its start is lost.** The worker asks the Server to start an activity
+  that it has reserved. If the answer hadn't arrived when the reservation ended, for example because the worker stood still for
+  a while, the worker gave the activity up. But the Server had started the attempt, so nobody ran the activity until its lease
+  of 300 seconds ended. **An activity with one allowed attempt then failed without ever having run.** Now the worker asks again
+  until the Server answers.
+- **A NUL character in a workflow's own texts is such a mistake, too.** The Server refuses a command with such a text, and with
+  it the whole workflow task, each time, without the place in the code. That covers names and types, task queues, IDs,
+  non-retryable error types, search attributes, change IDs and the options of a service operation.
+- **`error_workflow_stream()` takes any text as the reason.** Readers see "�" in place of a NUL. Before, it stopped the run.
+
 ## [6.28.0] - 2027-01-01
 
 ### Changed

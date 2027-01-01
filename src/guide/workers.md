@@ -53,6 +53,7 @@ The worker logs the error and goes on with its other tasks:
 | --- | --- |
 | An activity returns an error or panics | The activity's retry policy decides |
 | Workflow code panics | The Server tries again with a growing delay. Deploy fixed code, and the run goes on |
+| A call in workflow code is wrong, such as an activity with an empty task queue. Handling its error changes nothing | The same |
 | The Server refuses what a workflow asks for, such as a queue name that is too long | The same |
 | The workflow's code no longer matches its history | The run waits. Deploy matching code, then [repair](crate::guide::operations) the run |
 | A query panics | The caller gets the panic's message |

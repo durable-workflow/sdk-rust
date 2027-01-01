@@ -105,8 +105,5 @@ fn a_streams_error_reason_is_repaired() {
     let commands = worker
         .execute_workflow_task(workflow_task("failing-stream", Vec::new(), DEFAULT_CODEC))
         .unwrap();
-    assert_eq!(
-        commands[0]["workflow_stream"]["error_reason"],
-        "a\u{fffd}b"
-    );
+    assert_eq!(commands[0]["workflow_stream"]["error_reason"], "a\u{fffd}b");
 }
