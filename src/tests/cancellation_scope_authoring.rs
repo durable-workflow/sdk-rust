@@ -142,7 +142,7 @@ fn cancellation_scope_authoring_changed_parent_cannot_enter_body() {
             .await
     }));
     assert!(
-        matches!(poll(&mut scope), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
+        matches!(ctx.outcome_or_fault(poll(&mut scope)), Poll::Ready(Err(Error::NonDeterministicReplay(f)))
         if f.reason == "cancellation_scope_opening_changed")
     );
 }
@@ -224,7 +224,7 @@ fn cancellation_scope_authoring_timer_replay_checks_membership_and_consumes_open
         if root_command {
             timer = ctx.sleep(Duration::from_secs(1));
         }
-        let actual = poll(&mut timer);
+        let actual = ctx.outcome_or_fault(poll(&mut timer));
         if root_command {
             assert!(
                 matches!(actual,Poll::Ready(Err(Error::NonDeterministicReplay(f)))
@@ -279,7 +279,7 @@ fn cancellation_scope_authoring_refuses_a_closed_history() {
             Ok(())
         }));
         assert!(
-            matches!(poll(&mut scope),Poll::Ready(Err(Error::NonDeterministicReplay(f)))
+            matches!(ctx.outcome_or_fault(poll(&mut scope)),Poll::Ready(Err(Error::NonDeterministicReplay(f)))
             if f.reason == "cancellation_scope_opening_changed")
         );
     }

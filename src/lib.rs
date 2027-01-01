@@ -66,6 +66,7 @@ mod recorded_value;
 mod refused_token;
 mod register_again;
 mod replay_clock;
+mod replay_fault;
 mod run_activities;
 mod runtime_payloads;
 mod runtime_uploads;
@@ -13271,6 +13272,13 @@ impl Worker {
                         "QueryWorkflowStateUnavailable",
                     )
                 })?;
+                if let Some(error) = workflow_context.replay_fault().filter(|_| !frontier) {
+                    return Err(QueryTaskExecutionFailure::new(
+                        "query_workflow_state_unavailable",
+                        format!("workflow replay failed before query: {error}"),
+                        "QueryWorkflowStateUnavailable",
+                    ));
+                }
                 match outcome {
                     // The replay stopped at a side effect past the recorded
                     // history: the state there is what the run has committed
@@ -13619,7 +13627,14 @@ impl Worker {
         let _clock = replay_clock::Guard::enter(ctx);
         let outcome = future.as_mut().poll(&mut cx);
         // An error of the replay fails the task.
-        if !matches!(&outcome, Poll::Ready(Err(error)) if workflow_task_integrity_error(error)) {
+        let fault = ctx
+            .state
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?
+            .task_has_fault();
+        if !fault
+            && !matches!(&outcome, Poll::Ready(Err(error)) if workflow_task_integrity_error(error))
+        {
             ctx.deliver_to_started_steps(outcome.is_ready())?;
         }
         Ok(outcome)
@@ -15050,6 +15065,10 @@ impl WorkflowContext {
     /// Passing this result to [`Saga::finish`] compensates already registered
     /// forward steps before the cancellation remains the initiating outcome.
     pub fn throw_if_cancellation_requested(&self) -> Result<()> {
+        self.or_fault(self.requested_cancellation())
+    }
+
+    fn requested_cancellation(&self) -> Result<()> {
         let mut state = self
             .state
             .lock()
@@ -15444,6 +15463,14 @@ impl WorkflowContext {
         T: Serialize + DeserializeOwned,
         F: FnOnce() -> T,
     {
+        self.or_fault(self.take_side_effect(callback))
+    }
+
+    fn take_side_effect<T, F>(&self, callback: F) -> Result<T>
+    where
+        T: Serialize + DeserializeOwned,
+        F: FnOnce() -> T,
+    {
         {
             let mut state = self
                 .state
@@ -15492,6 +15519,13 @@ impl WorkflowContext {
     where
         F: FnOnce() -> AvroValue,
     {
+        self.or_fault(self.take_side_effect_avro_value(callback))
+    }
+
+    fn take_side_effect_avro_value<F>(&self, callback: F) -> Result<AvroValue>
+    where
+        F: FnOnce() -> AvroValue,
+    {
         {
             let mut state = self
                 .state
@@ -15537,6 +15571,15 @@ impl WorkflowContext {
         items: &[WorkflowStreamAppendItem],
         max_pending_items: Option<u64>,
     ) -> Result<()> {
+        self.or_fault(self.append_items(stream_name.into(), items, max_pending_items))
+    }
+
+    fn append_items(
+        &self,
+        stream_name: String,
+        items: &[WorkflowStreamAppendItem],
+        max_pending_items: Option<u64>,
+    ) -> Result<()> {
         if let Some(error) = unencodable::stream_item(items) {
             self.refuse_value(&error);
             return Err(error);
@@ -15552,7 +15595,6 @@ impl WorkflowContext {
                     .to_string(),
             ));
         }
-        let stream_name = stream_name.into();
         if stream_name.is_empty() {
             return Err(Error::Codec(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
@@ -15614,7 +15656,7 @@ impl WorkflowContext {
         stream_name: impl Into<String>,
         retention_seconds: Option<u64>,
     ) -> Result<()> {
-        self.finish_workflow_stream(stream_name.into(), None, retention_seconds)
+        self.or_fault(self.finish_workflow_stream(stream_name.into(), None, retention_seconds))
     }
 
     /// Mark a run-scoped output stream errored at a deterministic command boundary.
@@ -15630,7 +15672,11 @@ impl WorkflowContext {
                 "workflow_stream_error_invalid: error reason must not be empty".to_string(),
             ));
         }
-        self.finish_workflow_stream(stream_name.into(), Some(error_reason), retention_seconds)
+        self.or_fault(self.finish_workflow_stream(
+            stream_name.into(),
+            Some(error_reason),
+            retention_seconds,
+        ))
     }
 
     fn finish_workflow_stream(
@@ -15704,6 +15750,10 @@ impl WorkflowContext {
     /// `SearchAttributesUpserted` event occupies the same deterministic command
     /// stream as activities, timers, conditions, and other durable operations.
     pub fn upsert_search_attributes(&self, update: SearchAttributeUpdate) -> Result<()> {
+        self.or_fault(self.update_search_attributes(update))
+    }
+
+    fn update_search_attributes(&self, update: SearchAttributeUpdate) -> Result<()> {
         let (attributes, attribute_types) = update.into_wire_parts();
         let mut state = self
             .state
@@ -15775,16 +15825,15 @@ impl WorkflowContext {
         min_supported: i32,
         max_supported: i32,
     ) -> Result<i32> {
-        self.select_version(change_id, min_supported, max_supported)
+        self.or_fault(self.select_version(change_id.into(), min_supported, max_supported))
     }
 
     fn select_version(
         &self,
-        change_id: impl Into<String>,
+        change_id: String,
         min_supported: i32,
         max_supported: i32,
     ) -> Result<i32> {
-        let change_id = change_id.into();
         // The Server refuses these too.
         let named = change_id.trim_matches(|end: char| end.is_whitespace() || end == '\0');
         if named.is_empty() || named != change_id {
@@ -15908,12 +15957,12 @@ impl WorkflowContext {
 
     /// Record or replay the standard `-1` (legacy) / `1` (patched) marker.
     pub fn patched(&self, change_id: impl Into<String>) -> Result<bool> {
-        Ok(self.select_version(change_id, -1, 1)? == 1)
+        Ok(self.get_version(change_id, -1, 1)? == 1)
     }
 
     /// Keep a patch marker in history after the legacy branch has been removed.
     pub fn deprecate_patch(&self, change_id: impl Into<String>) -> Result<()> {
-        self.select_version(change_id, -1, 1).map(|_| ())
+        self.get_version(change_id, -1, 1).map(|_| ())
     }
 
     /// Merge non-indexed workflow memo metadata through durable history.
@@ -15921,6 +15970,10 @@ impl WorkflowContext {
     /// Avro `null` deletes a key. The SDK encodes the complete patch in the
     /// public Avro payload envelope consumed by Server and Cloud runtimes.
     pub fn upsert_memo<T: Serialize>(&self, entries: T) -> Result<()> {
+        self.or_fault(self.update_memo(entries))
+    }
+
+    fn update_memo<T: Serialize>(&self, entries: T) -> Result<()> {
         let entries =
             canonical_memo_entries(self.encodable(AvroValue::from_serialize(&entries))?, true)?;
         let mut state = self
@@ -19961,6 +20014,13 @@ impl Future for CancelDurableOperationCall {
     type Output = Result<()>;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let outcome = self.as_mut().poll_step();
+        self.handle.ctx.unless_fault(outcome)
+    }
+}
+
+impl CancelDurableOperationCall {
+    fn poll_step(mut self: Pin<&mut Self>) -> Poll<Result<()>> {
         // The answer mustn't depend on when the member ends.
         if !matches!(
             self.handle.kind.as_str(),
@@ -20538,22 +20598,19 @@ impl Future for TimerCall {
     type Output = Result<()>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
-        let source = self.source;
-        self.poll_history(cx)
-            .map(|result| result.map_err(|error| replay_error_at(error, source)))
-    }
-}
-
-impl TimerCall {
-    fn poll_history(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         let this = self.get_mut();
-        let outcome = Pin::new(&mut *this).poll_step(cx);
+        let source = this.source;
+        let outcome = Pin::new(&mut *this)
+            .poll_step(cx)
+            .map(|result| result.map_err(|error| replay_error_at(error, source)));
         if !this.parallel_group_path.is_empty() {
             return outcome;
         }
         this.ctx.leave_scope(outcome)
     }
+}
 
+impl TimerCall {
     fn poll_step(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         if self.matched_pending {
             return self
@@ -24083,6 +24140,7 @@ mod tests {
     mod query_unfinished_steps;
     mod refused_registration;
     mod rejoin;
+    mod replay_fault;
     mod replayed_query_scopes;
     mod run_closed_settlement;
     mod runtime_payloads;
@@ -25357,7 +25415,7 @@ mod tests {
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
             assert!(matches!(
-                selection.as_mut().poll(&mut task_context),
+                ctx.outcome_or_fault(selection.as_mut().poll(&mut task_context)),
                 Poll::Ready(Err(Error::NonDeterministicReplay(_)))
             ));
         }
@@ -25403,7 +25461,7 @@ mod tests {
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
         assert!(matches!(
-            selection.as_mut().poll(&mut task_context),
+            ctx.outcome_or_fault(selection.as_mut().poll(&mut task_context)),
             Poll::Ready(Err(Error::NonDeterministicReplay(_)))
         ));
     }
@@ -28842,7 +28900,7 @@ mod tests {
             let ctx = workflow_context(history);
             let mut call = Box::pin(ctx.activity_with_options("flaky", options, json!([])));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            match call.as_mut().poll(&mut task_context) {
+            match ctx.outcome_or_fault(call.as_mut().poll(&mut task_context)) {
                 Poll::Ready(Err(Error::NonDeterministicReplay(failure))) if refused => {
                     assert_eq!(failure.reason, "activity_execution_mode_mismatch");
                     assert_eq!(failure.sequence, Some(1));
@@ -28883,7 +28941,7 @@ mod tests {
                 Box::pin(ctx.activity_with_options("flaky", retry_activity_options(), json!([])));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
             let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-                call.as_mut().poll(&mut task_context)
+                ctx.outcome_or_fault(call.as_mut().poll(&mut task_context))
             else {
                 panic!("local history must not replay as a remote activity: {nested}/{field}/{terminal_only}");
             };
@@ -29385,7 +29443,10 @@ mod tests {
             let ctx = workflow_context(history.clone());
             let mut wait = Box::pin(ctx.wait_condition(options, || Ok(false)));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
-            match (wait.as_mut().poll(&mut task_context), expected_reason) {
+            match (
+                ctx.outcome_or_fault(wait.as_mut().poll(&mut task_context)),
+                expected_reason,
+            ) {
                 (Poll::Ready(Err(Error::NonDeterministicReplay(failure))), Some(reason)) => {
                     assert_eq!(failure.reason, reason);
                     assert_eq!(failure.sequence, Some(12));
@@ -29680,7 +29741,7 @@ mod tests {
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
         let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-            activity.as_mut().poll(&mut task_context)
+            ctx.outcome_or_fault(activity.as_mut().poll(&mut task_context))
         else {
             panic!("reordered durable command must be rejected");
         };
@@ -29766,7 +29827,7 @@ mod tests {
         let mut pending = false;
         for _ in 0..calls {
             let mut call = Box::pin(ctx.next_signal(name));
-            match call.as_mut().poll(&mut task_context) {
+            match ctx.outcome_or_fault(call.as_mut().poll(&mut task_context)) {
                 Poll::Ready(value) => values.push(value),
                 Poll::Pending => {
                     pending = true;
@@ -30150,7 +30211,7 @@ mod tests {
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
         let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-            signal.as_mut().poll(&mut task_context)
+            ctx.outcome_or_fault(signal.as_mut().poll(&mut task_context))
         else {
             panic!("condition history must not resolve as a typed signal wait");
         };
@@ -30158,16 +30219,19 @@ mod tests {
         assert_eq!(failure.expected.as_deref(), Some("condition wait"));
     }
 
-    #[tokio::test]
-    async fn replay_reports_the_authored_activity_before_a_recorded_timer() {
+    #[test]
+    fn replay_reports_the_authored_activity_before_a_recorded_timer() {
         let history = vec![history_event(
             "TimerScheduled",
             json!({"sequence": 1, "timer_id": "timer-1", "delay_seconds": 5}),
         )];
         let ctx = workflow_context(history.clone());
+        let mut task_context = TaskContext::from_waker(noop_waker_ref());
         let authored_line = line!() + 1;
-        let result = ctx.activity("hello", json!([])).await;
-        let Err(Error::NonDeterministicReplay(failure)) = result else {
+        let mut call = Box::pin(ctx.activity("hello", json!([])));
+        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
+            ctx.outcome_or_fault(call.as_mut().poll(&mut task_context))
+        else {
             panic!("activity reordered before a recorded timer must fail");
         };
         assert_eq!(failure.reason, "recorded_command_mismatch");
@@ -30179,8 +30243,10 @@ mod tests {
         assert!(!failure.message.contains("src/lib.rs"));
 
         let ctx = workflow_context(history);
-        let result = ctx.activity_avro_value("hello", json!([])).await;
-        let Err(Error::NonDeterministicReplay(failure)) = result else {
+        let mut call = Box::pin(ctx.activity_avro_value("hello", json!([])));
+        let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
+            ctx.outcome_or_fault(call.as_mut().poll(&mut task_context))
+        else {
             panic!("the Avro wrapper must preserve the determinism error");
         };
         assert!(!failure.message.contains("Authored at"));
@@ -30230,7 +30296,7 @@ mod tests {
         let authored_line = line!() + 1;
         let mut timer_first = Box::pin(reordered.sleep(Duration::from_secs(5)));
         let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-            timer_first.as_mut().poll(&mut task_context)
+            reordered.outcome_or_fault(timer_first.as_mut().poll(&mut task_context))
         else {
             panic!("timer cannot consume signal-wait-first history");
         };
@@ -30259,7 +30325,7 @@ mod tests {
         let reordered = workflow_context(timer_then_signal);
         let mut signal_first = Box::pin(reordered.wait_signal("go"));
         let Poll::Ready(Err(Error::NonDeterministicReplay(failure))) =
-            signal_first.as_mut().poll(&mut task_context)
+            reordered.outcome_or_fault(signal_first.as_mut().poll(&mut task_context))
         else {
             panic!("signal wait cannot consume timer-first history");
         };

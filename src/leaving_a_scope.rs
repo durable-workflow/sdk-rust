@@ -146,15 +146,18 @@ impl WorkflowContext {
         state()?.scope_bodies.ended.insert(scope.to_owned());
         if let Err(error) = &outcome {
             std::future::poll_fn(|_| {
-                let mut state = state()?;
-                if !state.names_run_cancellation(error) {
-                    return Poll::Ready(Ok(()));
-                }
-                if state.starting.now() {
-                    state.starting.leaves_scope = true;
-                    return Poll::Ready(Ok(()));
-                }
-                state.receive_run_cancellation()
+                let received = {
+                    let mut state = state()?;
+                    if !state.names_run_cancellation(error) {
+                        return Poll::Ready(Ok(()));
+                    }
+                    if state.starting.now() {
+                        state.starting.leaves_scope = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    state.receive_run_cancellation()
+                };
+                self.unless_fault(received)
             })
             .await?;
         }
@@ -164,6 +167,11 @@ impl WorkflowContext {
     /// What a call returns to the code that awaits it. Outside every body, an
     /// error of a step in an ended scope leaves the scope here.
     pub(super) fn leave_scope<T>(&self, outcome: Poll<Result<T>>) -> Poll<Result<T>> {
+        let outcome = self.leave_ended_scope(self.unless_fault(outcome));
+        self.unless_fault(outcome)
+    }
+
+    fn leave_ended_scope<T>(&self, outcome: Poll<Result<T>>) -> Poll<Result<T>> {
         let Poll::Ready(Err(Error::CancellationScopeRequested(scoped))) = &outcome else {
             return outcome;
         };

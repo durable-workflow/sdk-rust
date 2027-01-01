@@ -569,7 +569,7 @@ impl CancellationScope {
     /// members of a failed group, and also if the workflow ends right after it.
     /// A step with the policy `Abandon` runs on.
     pub fn cancel(&self, reason: Option<&str>) -> Result<()> {
-        self.request(reason, None)
+        self.ctx.or_fault(self.request(reason, None))
     }
 
     /// [`CancellationScope::cancel`] with a cleanup budget of 1 to 3600
@@ -579,7 +579,8 @@ impl CancellationScope {
         reason: Option<&str>,
         cleanup_timeout: Duration,
     ) -> Result<()> {
-        self.request(reason, Some(cleanup_timeout))
+        self.ctx
+            .or_fault(self.request(reason, Some(cleanup_timeout)))
     }
 
     fn request(&self, reason: Option<&str>, cleanup_timeout: Option<Duration>) -> Result<()> {
@@ -713,7 +714,14 @@ struct ScopeOpeningCall {
 impl Future for ScopeOpeningCall {
     type Output = Result<String>;
 
-    fn poll(self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+    fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let outcome = self.as_mut().poll_step();
+        self.ctx.unless_fault(outcome)
+    }
+}
+
+impl ScopeOpeningCall {
+    fn poll_step(self: Pin<&mut Self>) -> Poll<Result<String>> {
         let mut state = match self.ctx.state.lock() {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),

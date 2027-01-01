@@ -148,7 +148,7 @@ fn a_step_recorded_by_another_task_is_still_a_changed_workflow() {
         step(3, 1, "t2"),
     ]);
     assert!(matches!(
-        wait(&ctx),
+        ctx.outcome_or_fault(wait(&ctx)),
         Poll::Ready(Err(Error::NonDeterministicReplay(_)))
     ));
 }

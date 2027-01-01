@@ -455,6 +455,13 @@ impl Future for ExternalSignalCall {
     type Output = Result<ExternalSignalResult>;
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
+        let outcome = self.as_mut().poll_step();
+        self.ctx.unless_fault(outcome)
+    }
+}
+
+impl ExternalSignalCall {
+    fn poll_step(mut self: Pin<&mut Self>) -> Poll<Result<ExternalSignalResult>> {
         if self.matched_pending || self.submitted {
             return Poll::Pending;
         }

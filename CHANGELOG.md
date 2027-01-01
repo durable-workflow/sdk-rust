@@ -14,6 +14,11 @@
   - Any other step that ended by itself before the delivery keeps its result or its failure.
   - A step with the policy `Abandon` runs to its end, but the workflow never gets its result.
     Before, it got the result of an activity that had ended just before the cancellation was delivered at it.
+- **A workflow can no longer go on with the error that its code doesn't fit the history.** Calls such as `activity()` returned
+  `Error::NonDeterministicReplay` to the workflow's code. A workflow that handled every error, for example with a fallback,
+  went on from there and recorded steps that never should have happened. Now the task fails with the error's reason, and the
+  call never returns. Calls that don't wait, such as `side_effect()`, still return the error, but nothing that the workflow
+  does then is recorded. The run stays open until a worker with fitting code takes over.
 
 ### Fixed
 
