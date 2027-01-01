@@ -46,7 +46,7 @@ impl WorkflowState {
         };
     }
 
-    /// Whether the body of `scope` has returned.
+    /// Whether the body of `scope` has returned, or the workflow dropped it.
     pub(super) fn has_left(&self, scope: &str) -> bool {
         self.scope_bodies.ended.contains(scope)
     }
@@ -153,6 +153,20 @@ impl WorkflowState {
     }
 }
 
+/// The body of a scope. It ends when it returns, or when the workflow drops it.
+struct Body<'a> {
+    ctx: &'a WorkflowContext,
+    scope: &'a str,
+}
+
+impl Drop for Body<'_> {
+    fn drop(&mut self) {
+        if let Ok(mut state) = self.ctx.state.lock() {
+            state.scope_bodies.ended.insert(self.scope.to_owned());
+        }
+    }
+}
+
 impl WorkflowContext {
     /// Run the body of a scope, and give the code around the outermost scope
     /// the run's cancellation with the scope's error.
@@ -163,6 +177,7 @@ impl WorkflowContext {
     ) -> Result<T> {
         let state = || self.state.lock().map_err(|_| Error::WorkflowStatePoisoned);
         state()?.scope_bodies.opened.insert(scope.to_owned());
+        let open = Body { ctx: self, scope };
         let mut body = std::pin::pin!(body);
         let outcome = std::future::poll_fn(|cx| {
             state()?.scope_bodies.around.push(scope.to_owned());
@@ -171,7 +186,7 @@ impl WorkflowContext {
             outcome
         })
         .await;
-        state()?.scope_bodies.ended.insert(scope.to_owned());
+        drop(open);
         if let Err(error) = &outcome {
             std::future::poll_fn(|_| {
                 let received = {

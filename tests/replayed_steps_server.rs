@@ -24,7 +24,11 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
         }
         tokio::time::sleep(Duration::from_secs(1)).await;
         let asked = |name: &str| {
-            let outside = ["two children", "left member"];
+            let outside = [
+                "two children",
+                "left member",
+                "cancelled with a dropped scope",
+            ];
             name == "update"
                 || workflow == TWO_SCOPES
                 || outside.iter().any(|kind| name.starts_with(kind))
@@ -61,7 +65,14 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
             }
             let run_id = run.run_id.as_ref().unwrap();
             let export = client.export_workflow_history(&run.workflow_id, run_id);
-            let history = WorkflowHistory::from_export(export.await.unwrap()).unwrap();
+            let export = export.await.unwrap();
+            if name.starts_with("cancelled with a dropped scope") {
+                let events = export["history_events"].as_array().unwrap();
+                let last = |kind| events.iter().rposition(|event| event["type"] == kind);
+                let delivered = last("CancellationScopeDelivered");
+                assert!(delivered < last("TimerFired"), "{name}: the step went on");
+            }
+            let history = WorkflowHistory::from_export(export).unwrap();
             let offline = worker(Client::new("http://127.0.0.1:9").unwrap(), &queue);
             let replay = WorkflowEnvironment::from_worker(offline).replay(&history);
             assert!(replay.unwrap().completed, "{name}");
@@ -164,6 +175,8 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         vec!["cancelled around a shielded scope", "child"],
         vec!["cancelled around a shielded scope", "timer"],
         vec!["cancelled around a shielded scope", "loser"],
+        vec!["stopping after a dropped scope", "a step"],
+        vec!["cancelled with a dropped scope", "a step"],
         vec!["stopping loser", "in a shield"],
         vec!["stopping loser", "in a shielded scope"],
         vec!["loser in a cleanup", "timer"],

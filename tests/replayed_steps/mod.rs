@@ -357,6 +357,18 @@ async fn started_before(
     })
 }
 
+/// A timer wins against a shielded scope, which the workflow drops then.
+async fn drops_a_shielded_scope(run: &WorkflowContext, at: &WorkflowContext) -> Result<()> {
+    let mut timer = run.start(run.sleep(seconds(3)));
+    let waits = at.cancellation_scope(true, |at| async move { at.sleep(HOUR).await });
+    let mut waits = std::pin::pin!(waits);
+    std::future::poll_fn(|cx| {
+        assert!(waits.as_mut().poll(cx).is_pending());
+        Pin::new(&mut timer).poll(cx)
+    })
+    .await
+}
+
 async fn awaited_in_a_shielded_scope(
     ctx: &WorkflowContext,
     step: impl Future<Output = Result<()>>,
@@ -567,6 +579,27 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
             ctx.activity("work", json!(["at once"])).await?;
             return Ok(json!(true));
         }
+        // The workflow drops a shielded scope before its body returns. So the scope
+        // holds nothing back any more, neither the run's cancellation nor a scope's.
+        "stopping after a dropped scope" => {
+            let step = ctx.start(ctx.activity("work", json!(["until it is cancelled"])));
+            drops_a_shielded_scope(&ctx, &ctx).await?;
+            assert!(step.await.is_err_and(|error| error.is_cancellation()));
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
+        "cancelled with a dropped scope" => {
+            let run = &ctx;
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                let step = at.start(at.activity("work", json!(["until it is cancelled"])));
+                drops_a_shielded_scope(run, &at).await?;
+                // An update has cancelled the scope, so the step stops during this wait.
+                run.sleep(seconds(4)).await?;
+                step.await.map(drop)
+            });
+            cancelled(scoped.await);
+        }
         // The same with the cancellation of a scope around it.
         "cancelled around a shielded scope" => {
             let scoped = ctx.cancellation_scope(false, |at| async move {
@@ -721,6 +754,9 @@ pub fn worker(client: Client, queue: &str) -> Worker {
         worker.register_update(workflow, "ask", |ctx, _: Value| async move {
             let events = ctx.history_events().iter();
             for opened in events.filter(|event| event.event_type == "CancellationScopeOpened") {
+                if opened.payload["shield_parent"] == true {
+                    continue;
+                }
                 let scope = opened.payload["scope_id"].as_str().unwrap();
                 ctx.request_scope_cancellation(scope, None)?;
             }
@@ -742,6 +778,10 @@ pub fn worker(client: Client, queue: &str) -> Worker {
     worker.register_activity("work", |ctx, how: Value| async move {
         if how[0] == "for eight seconds" {
             tokio::time::sleep(seconds(8)).await;
+        }
+        while how[0] == "until it is cancelled" {
+            ctx.heartbeat(json!([])).await?;
+            tokio::time::sleep(seconds(1)).await;
         }
         if how[0] == "with heartbeats" {
             for _ in 0..3 {
