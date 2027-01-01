@@ -100,15 +100,16 @@ async fn effects(ctx: WorkflowContext, input: Value) -> Result<Value> {
                 effect(&at, kind, "after the group")?;
                 at.sleep(HOUR).await
             }
-            // Only after the delivery is the scope cancelled. The side effect of the way
-            // that is dropped doesn't run.
+            // The workflow gets the cancellation at the await, so it isn't cancelled here
+            // yet, neither before the delivery nor after it.
             "started and asked" => {
                 let _child = at.start(child());
                 let asked = at.is_cancellation_requested()?;
                 effect(&at, kind, if asked { "asked, yes" } else { "asked, no" })?;
                 at.sleep(HOUR).await
             }
-            // The same, because the child wins the race then.
+            // Only after the delivery does the child win the race. The side effect of the way
+            // that is dropped doesn't run.
             "started and raced" => {
                 let mut child = at.start(child());
                 let won = poll_fn(|cx| {

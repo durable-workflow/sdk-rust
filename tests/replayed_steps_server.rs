@@ -181,6 +181,7 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         vec!["stopping after a dropped scope", "a step"],
         vec!["cancelled with a dropped scope", "a step"],
         vec!["asks before it awaits", "a step"],
+        vec!["records after a start", "a step"],
         vec!["stopping after a start", "open activity"],
         vec!["stopping after a start", "open timer"],
         vec!["stopping after a start", "open child"],

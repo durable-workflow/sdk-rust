@@ -579,6 +579,23 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
             });
             cancelled(scoped.await);
         }
+        // The start takes the cancellation, but the workflow gets it only at the await. Until
+        // then it isn't cancelled, and a side effect between the two runs once.
+        "records after a start" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                {
+                    let _shield = at.cancellation_shield()?;
+                    at.sleep(seconds(1)).await?;
+                    at.current_cancellation_scope().unwrap().cancel(None)?;
+                    at.sleep(seconds(1)).await?;
+                }
+                let started = at.start(at.activity("work", json!(["at once"])));
+                let asked = at.is_cancellation_requested()?;
+                assert!(!at.side_effect(|| asked)? && !asked);
+                started.await.map(drop)
+            });
+            cancelled(scoped.await);
+        }
         // The run is cancelled in a shield. Then the workflow awaits a step that it started
         // before. The cancellation arrives there, also if the step has ended since.
         "stopping after a start" => {
