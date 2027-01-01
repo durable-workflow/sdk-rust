@@ -135,6 +135,7 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         vec!["failed group", "its scope"],
         vec!["left member", "its scope"],
         vec!["left member", "a scope around it"],
+        vec!["ended group", "its scope"],
         vec!["ends first", "activity"],
         vec!["ends first", "child"],
         vec!["cleanup", "race"],

@@ -488,6 +488,17 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
                 Err(_) => ctx.sleep(seconds(3)).await?,
             }
         }
+        // A group that ended before the cancellation keeps its own result.
+        "ended group" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                let group = at.start(at.parallel(vec![timer(1), work("at once")]));
+                at.sleep(seconds(4)).await?;
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                cancelled(at.sleep(HOUR).await);
+                Ok(Box::pin(async { group.await.map(drop) }) as Step)
+            });
+            scoped.await?.await?;
+        }
         // The step has ended by the time the Server would stop it.
         "ends first" => {
             let scoped = ctx.cancellation_scope(false, |at| async move {
