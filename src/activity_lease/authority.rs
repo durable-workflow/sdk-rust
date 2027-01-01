@@ -66,7 +66,6 @@ struct State {
     captured: Clock,
     lease_until: Clock,
     business_until: Option<Clock>,
-    business_deadline: Option<Timestamp>,
     heartbeat_until: Option<Clock>,
     heartbeat_interval: Option<i64>,
     heartbeat_time: Option<Timestamp>,
@@ -172,7 +171,6 @@ impl State {
             business_until: business_deadline
                 .map(|bound| until(captured, bound, server_time))
                 .transpose()?,
-            business_deadline,
             heartbeat_until: heartbeat_deadline
                 .map(|bound| until(captured, bound, server_time))
                 .transpose()?,
@@ -262,13 +260,6 @@ impl State {
         }
         let server = timestamp(&reply["server_time"])?;
         self.lease(reply, server, asked)?;
-        if let Some(deadline) = self.business_deadline {
-            let observed = until(asked, deadline, server)?;
-            self.business_until = Some(
-                self.business_until
-                    .map_or(observed, |original| original.min(observed)),
-            );
-        }
         self.observe_progress(reply, server, asked)?;
         self.remaining().map(|_| ())
     }
@@ -1116,6 +1107,20 @@ mod tests {
             assert_eq!(state.heartbeat_until, Some(after(answered, 10)));
             assert_eq!(state.business_until, Some(after(answered, 30)));
         }
+    }
+
+    #[test]
+    fn a_renewal_by_a_server_whose_clock_is_ahead_takes_nothing_from_a_limit() {
+        let arrived = Clock::now() - Duration::from_secs(6);
+        let task =
+            json!({"lease_expires_at": at(300.0), "deadlines": {"start_to_close": at(60.0)}});
+        let mut state =
+            State::delivery(&task, &at(0.0), "worker", "default", &polled(arrived)).unwrap();
+        let asked = after(arrived, 1);
+        let reply = json!({"server_time": at(6.0), "lease_expires_at": at(306.0)});
+        state.renewal(&reply, asked).unwrap();
+        assert_eq!(state.business_until, Some(after(arrived, 60)));
+        assert_eq!(state.lease_until, after(asked, 300));
     }
 
     #[test]
