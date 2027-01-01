@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 import re
 import subprocess
+import tempfile
 import unittest
 
 import yaml
@@ -21,7 +22,7 @@ import yaml
 GATE = 'target-branch-qualification'
 GATE_NAME = 'Target branch qualification'
 OPTIONAL = set()
-EXPRESSION = re.compile(r'^\$\{\{\s*(needs\.([a-z-]+)\.result|inputs\.([a-z_]+)|github\.server_url == \'https://github\.com\')\s*\}\}$')
+EXPRESSION = re.compile(r'^\$\{\{\s*(needs\.([a-z-]+)\.result|needs\.changes\.outputs\.record_only|inputs\.([a-z_]+)|github\.server_url == \'https://github\.com\')\s*\}\}$')
 
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -187,7 +188,7 @@ class GateTest(unittest.TestCase):
     def test_gate_needs_every_other_job(self):
         self.assertEqual(set(self.jobs) - {GATE}, set(self.gate['needs']))
 
-    def run_gate(self, results, inputs=None, server_url='https://github.com'):
+    def run_gate(self, results, inputs=None, server_url='https://github.com', record_only=''):
         """Run the gate's steps as GitHub would; return True when all pass."""
         inputs = inputs or {}
         for step in self.gate['steps']:
@@ -201,6 +202,8 @@ class GateTest(unittest.TestCase):
                 self.assertIsNotNone(match, f'unmodelled gate expression {value}')
                 if match.group(2):
                     env[name] = results.get(match.group(2), '')
+                elif 'record_only' in value:
+                    env[name] = record_only
                 else:
                     raw = inputs.get(match.group(3), '')
                     env[name] = str(raw).lower() if isinstance(raw, bool) else str(raw)
@@ -224,6 +227,52 @@ class GateTest(unittest.TestCase):
             for result in ('failure', 'cancelled', 'skipped', ''):
                 with self.subTest(job=job, result=result or 'missing'):
                     self.assertFalse(self.run_gate(self.ordinary_results() | {job: result}))
+
+    def test_a_record_needs_only_the_checks_that_still_run(self):
+        runs = {'changes', 'action-policy'}
+        results = {job: 'success' if job in runs else 'skipped' for job in set(self.jobs) - {GATE}}
+        self.assertTrue(self.run_gate(results, record_only='true'))
+        self.assertFalse(self.run_gate(results))
+        for job in results:
+            with self.subTest(job=job):
+                self.assertFalse(self.run_gate(results | {job: 'failure'}, record_only='true'))
+
+    def test_only_a_record_skips_the_jobs(self):
+        for job in set(self.jobs) - {GATE, 'changes', 'action-policy'}:
+            with self.subTest(job=job):
+                self.assertIn('changes', self.jobs[job]['needs'])
+                contexts = [{'needs': {'changes': {'outputs': {'record_only': value}}}} for value in ('true', '')]
+                self.assertEqual([False, True], evaluate(self.jobs[job]['if'], contexts))
+
+    def record_only(self, *changed, before=()):
+        """What the first job finds for a pull request that changes these files."""
+        (step,) = [step for step in self.jobs['changes']['steps'] if step.get('id') == 'changes']
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            env = {'PATH': '/usr/bin:/bin', 'HOME': directory, 'GITHUB_OUTPUT': str(root / 'output')}
+            git = ['git', '-C', directory, '-c', 'user.name=t', '-c', 'user.email=t@example.com']
+            subprocess.run(git + ['init', '-q'], env=env, check=True)
+            for text, names in (('old', before), ('new', changed)):
+                for name in names:
+                    path = root / name
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text)
+                    subprocess.run(git + ['add', name], env=env, check=True)
+                subprocess.run(git + ['commit', '-q', '--allow-empty', '-m', text], env=env, check=True)
+            subprocess.run(['bash', '--noprofile', '--norc', '-eo', 'pipefail', '-c', step['run']],
+                           cwd=directory, env=env, check=True, stdout=subprocess.DEVNULL)
+            output = root / 'output'
+            return output.read_text() if output.exists() else ''
+
+    def test_a_record_is_told_from_other_changes(self):
+        record = ['release/approved-packages/1.2.3.json', 'release/approved-packages/1.2.3.summary.json']
+        self.assertEqual('record_only=true\n', self.record_only(*record))
+        for other in ('src/lib.rs', 'release/approved-packages/nested/1.2.3.json',
+                      'release/approved-packages/build.rs', 'src/release/approved-packages/1.2.3.json'):
+            with self.subTest(other=other):
+                self.assertEqual('', self.record_only(*record, other))
+        self.assertEqual('', self.record_only())
+        self.assertEqual('', self.record_only(*record, before=record), 'a record that is there is changed')
 
     def test_policy_preflight_is_only_waived_off_github_com(self):
         results = self.ordinary_results() | {'action-policy': 'skipped'}
