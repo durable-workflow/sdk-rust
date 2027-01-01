@@ -1658,7 +1658,8 @@ impl CommittedCancellationScopeHistory {
     }
 
     /// The request a call in `scope` delivers: the outermost undelivered
-    /// request of `scope` or an ancestor it is not shielded from. Native
+    /// request of `scope` or an ancestor it is not shielded from that came
+    /// `in_time` for the call. If none did, the outermost one. Native
     /// prepares that request, and a descendant scope that already holds a
     /// request under another root keeps it, with
     /// `CancellationScopeRequestConflicted` recording the competing root.
@@ -1666,28 +1667,29 @@ impl CommittedCancellationScopeHistory {
         &'a self,
         scope: &str,
         scopes: &cancellation_scope::CancellationScopeHistory,
+        in_time: impl Fn(&ScopeRequest) -> bool,
     ) -> Result<Option<&'a ScopeRequest>> {
         let addresses: BTreeMap<_, _> = scopes
             .openings
             .values()
             .map(|opening| (opening.scope_id.as_str(), opening))
             .collect();
-        let mut id = scope;
-        let mut request = self.pending_requests.get(scope);
-        // A cancellation that is already on its way to a step arrives first,
-        // also if a scope around it is cancelled meanwhile (sdk-rust#740).
-        let prepared =
-            |request: &&ScopeRequest| self.preparations.contains_key(request.context.scope_id());
-        while let Some(opening) = addresses.get(id).filter(|opening| !opening.shield_parent) {
-            id = &opening.parent_scope_id;
-            if request.as_ref().is_some_and(prepared) {
-                break;
+        let (mut id, mut outermost, mut arrives) = (scope, None, None);
+        loop {
+            if let Some(request) = self.pending_requests.get(id) {
+                // A cancellation that is already on its way to a step arrives first,
+                // also if a scope around it is cancelled meanwhile (sdk-rust#740).
+                if self.preparations.contains_key(id) {
+                    return Ok(Some(request));
+                }
+                outermost = Some(request);
+                arrives = outermost.filter(|request| in_time(request)).or(arrives);
             }
-            if let Some(ancestor) = self.pending_requests.get(id) {
-                request = Some(ancestor);
+            match addresses.get(id) {
+                Some(opening) if !opening.shield_parent => id = &opening.parent_scope_id,
+                _ => return Ok(arrives.or(outermost)),
             }
         }
-        Ok(request)
     }
 }
 

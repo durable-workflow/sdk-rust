@@ -22,6 +22,10 @@ pub const TWO_SCOPES: &str = "corpus.cleanup-of-two-scopes";
 /// Goes on after the cancellation of a scope, with a step that the scope left
 /// behind.
 pub const LEFT: &str = "corpus.step-that-a-scope-left";
+/// Cancels the innermost of several scopes and awaits a step there. The scopes
+/// around it or the run are cancelled, too. Returns what it got in each of them,
+/// from the inside out.
+pub const NESTED: &str = "corpus.nested-cancellations";
 /// Ends after a second.
 pub const SUB: &str = "corpus.short-child";
 
@@ -45,6 +49,72 @@ fn work(how: &str) -> ParallelOperation {
 
 fn never() -> ConditionWaitOptions {
     ConditionWaitOptions::new("never", "sha256:never").timeout(HOUR)
+}
+
+async fn in_the_innermost(at: &WorkflowContext, step: &str, late: &str) -> Result<()> {
+    let options = || ActivityOptions::new().task_queue(late);
+    let activity = |options| at.activity_with_options("work", options, json!(["now"]));
+    let child = ChildWorkflowOptions::new(late);
+    let member = || ParallelOperation::activity_with_options("work", options(), json!(["now"]));
+    let abandoned = || {
+        options()
+            .cancellation_policy(CancellationPolicy::Abandon)
+            .schedule_to_close_timeout(HOUR)
+    };
+    async fn cancelled<T: Unpin>(
+        at: &WorkflowContext,
+        step: impl Future<Output = Result<T>> + Unpin,
+    ) -> Result<()> {
+        let started = at.start(step);
+        at.sleep(seconds(1)).await?;
+        at.current_cancellation_scope().unwrap().cancel(None)?;
+        started.await.map(drop)
+    }
+    match step {
+        "child" => cancelled(at, at.start_child_workflow(SUB, child, json!(["now"]))).await,
+        "timer" => cancelled(at, at.sleep(seconds(4))).await,
+        "group" => cancelled(at, at.parallel(vec![member(), member()])).await,
+        "abandoned activity" => cancelled(at, activity(abandoned())).await,
+        // An update cancels the scope while the workflow awaits the step.
+        "awaited activity" => activity(options()).await.map(drop),
+        _ => cancelled(at, activity(options())).await,
+    }
+}
+
+fn in_scopes<'a>(
+    at: WorkflowContext,
+    input: &'a Value,
+    left: u64,
+    got: &'a Mutex<Vec<String>>,
+) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>> {
+    Box::pin(async move {
+        let text = |index: usize| input[index].as_str().unwrap();
+        let step = if left == 0 {
+            in_the_innermost(&at, text(0), text(3)).await
+        } else {
+            let shielded = left == 1 && input[2] == true;
+            at.cancellation_scope(shielded, |at| in_scopes(at, input, left - 1, got))
+                .await?;
+            if at.current_cancellation_scope().is_none() && input[1] != 1 {
+                return Ok(());
+            }
+            at.sleep(HOUR).await
+        };
+        got.lock().unwrap().push(match step {
+            Ok(()) => "its own end".into(),
+            Err(error) if error.is_cancellation() => "the cancellation".into(),
+            Err(error) => format!("{error:?}"),
+        });
+        Ok(())
+    })
+}
+
+/// Takes the step in the innermost scope, the number of scopes, whether the
+/// innermost one is shielded, and the task queue of the step.
+async fn nested_cancellations(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let got = Mutex::default();
+    in_scopes(ctx, &input, input[1].as_u64().unwrap(), &got).await?;
+    Ok(json!(got.into_inner().unwrap()))
 }
 
 /// Starts the step, and awaits it after a shield in which the run is cancelled.
@@ -892,6 +962,17 @@ pub fn worker(client: Client, queue: &str) -> Worker {
             Ok(Value::Null)
         });
     }
+    worker.register_workflow(NESTED, nested_cancellations);
+    worker.register_update(NESTED, "cancel", |ctx, scopes: Value| async move {
+        let events = ctx.history_events().iter();
+        let opened = events.filter(|event| event.event_type == "CancellationScopeOpened");
+        let opened: Vec<_> = opened.collect();
+        for scope in scopes.as_array().unwrap() {
+            let scope = &opened[scope.as_u64().unwrap() as usize].payload["scope_id"];
+            ctx.request_scope_cancellation(scope.as_str().unwrap(), None)?;
+        }
+        Ok(Value::Null)
+    });
     worker.register_workflow(SUB, |ctx, input: Value| async move {
         if input[0] == "slow" || input[0] == "very slow" {
             let stopped = ctx.sleep(HOUR).await;

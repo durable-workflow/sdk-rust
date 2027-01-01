@@ -349,14 +349,14 @@ fn descendant_pending_selection_is_the_outermost_request_over_a_competing_root()
     let prepared = fixtures["competing"]["scope_id"].as_str().unwrap();
     for scope in ["desc-grandchild", "desc-child", prepared] {
         let selected = committed
-            .pending_request_for_scope(scope, &scopes)
+            .pending_request_for_scope(scope, &scopes, |_| true)
             .unwrap()
             .expect("a pending request");
         assert_eq!(selected.context.scope_id(), prepared, "{scope}");
     }
     // A shielded scope is outside its parent's cancellation.
     assert!(committed
-        .pending_request_for_scope("desc-shield-child", &scopes)
+        .pending_request_for_scope("desc-shield-child", &scopes, |_| true)
         .unwrap()
         .is_none());
 }

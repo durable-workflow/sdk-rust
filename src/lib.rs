@@ -20898,7 +20898,8 @@ impl ConditionWaitCall {
             return Poll::Pending;
         }
         state.matched_recorded_pending = true;
-        let requested = alone && state.scope_request_pending(&ctx.cancellation_scope_id)?;
+        let requested =
+            alone && state.scope_request_pending(&ctx.cancellation_scope_id, sequence)?;
         let lost = self.lost || self.selection_resolved(&state);
         if !lost {
             state.observation_pending = true;

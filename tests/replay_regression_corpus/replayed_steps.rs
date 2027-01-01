@@ -6,7 +6,7 @@ use super::*;
 #[path = "../replayed_steps/mod.rs"]
 mod workflows;
 
-pub(super) use workflows::{LEFT, STEP_AGAIN, TIME, TWO_SCOPES};
+pub(super) use workflows::{LEFT, NESTED, STEP_AGAIN, TIME, TWO_SCOPES};
 
 pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
     recording::replay_recording(fixture, workflows::worker)
