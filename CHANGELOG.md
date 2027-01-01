@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A scope's cancellation reaches the open members of a group that was started with `start()`.** If a member had failed and
+  the workflow had gone on, cancelling the scope left the other members running: a child workflow or an activity went on to its
+  end.
+
 ## [6.26.0] - 2027-01-01
 
 ### Removed

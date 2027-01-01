@@ -516,7 +516,6 @@ impl WorkflowState {
         };
         let span = descriptors.len() as u64;
         if !replay.contexts.contains_key(request.context.scope_id())
-            && !self.starting.now()
             && self.group_ended_before(&descriptors[0].group_path[0], &request)
         {
             self.leave_open(descriptors, sequence, &request);

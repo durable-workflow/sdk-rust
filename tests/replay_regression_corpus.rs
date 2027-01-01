@@ -83,6 +83,8 @@ mod clock_of_every_step;
 mod condition_waits;
 #[path = "replay_regression_corpus/error_text.rs"]
 mod error_text;
+#[path = "replay_regression_corpus/left_group.rs"]
+mod left_group;
 #[path = "replay_regression_corpus/loser_then_cancelled.rs"]
 mod loser_then_cancelled;
 #[path = "replay_regression_corpus/lost_wait.rs"]
@@ -674,6 +676,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == loser_then_cancelled::WORKFLOW_TYPE {
         return loser_then_cancelled::execute(fixture);
+    }
+    if workflow_type == left_group::WORKFLOW_TYPE {
+        return left_group::execute(fixture).await;
     }
     if workflow_type == lost_wait::WORKFLOW_TYPE {
         return lost_wait::execute(fixture);
