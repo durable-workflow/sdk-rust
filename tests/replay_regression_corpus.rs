@@ -42,6 +42,8 @@ mod cleanup_timers;
 mod many_results;
 #[path = "replay_regression_corpus/many_steps.rs"]
 mod many_steps;
+#[path = "replay_regression_corpus/panic_in_a_drop.rs"]
+mod panic_in_a_drop;
 #[path = "replay_regression_corpus/patch_in_a_failed_run.rs"]
 mod patch_in_a_failed_run;
 #[path = "replay_regression_corpus/query_beside_an_unreadable_signal.rs"]
@@ -681,6 +683,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == many_results::WORKFLOW_TYPE {
         return many_results::execute(fixture);
+    }
+    if workflow_type == panic_in_a_drop::WORKFLOW_TYPE {
+        return panic_in_a_drop::execute(fixture).await;
     }
     if workflow_type == many_steps::WORKFLOW_TYPE {
         return many_steps::execute(fixture).await;

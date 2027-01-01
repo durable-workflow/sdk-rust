@@ -1,0 +1,33 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "rust-panic-in-a-drop",
+  "protocol_version": "1.20",
+  "bindings": [
+    "rust"
+  ],
+  "description": "A value of the workflow panics when the worker drops it at the timer. The task still records the local activity and the timer. Before, the panic failed the task, and each new try ran the local activity again.",
+  "workflow": {
+    "type": "corpus.panic-in-a-drop",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "command_sequence": [
+    {
+      "type": "record_local_activity"
+    },
+    {
+      "type": "start_timer"
+    }
+  ],
+  "expected": {
+    "command_sequence": [
+      {
+        "type": "record_local_activity"
+      },
+      {
+        "type": "start_timer"
+      }
+    ]
+  }
+}
