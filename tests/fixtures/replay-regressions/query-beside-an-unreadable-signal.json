@@ -1,0 +1,72 @@
+{
+  "$schema": "https://raw.githubusercontent.com/durable-workflow/.github/main/regression-corpus/evidence-schema.json",
+  "fixture_schema": "durable-workflow.replay-regression/v1",
+  "id": "query-beside-an-unreadable-signal",
+  "description": "A run got a signal whose arguments the worker can't read. A query that only reads the signal's name gets its answer, and one that reads the arguments fails. SDK 6.25.0 failed both.",
+  "protocol_version": "1.24",
+  "bindings": [
+    "rust"
+  ],
+  "workflow": {
+    "type": "corpus.query-beside-an-unreadable-signal",
+    "input": [],
+    "payload_codec": "avro"
+  },
+  "worker_task": {
+    "query_task_id": "signal-query",
+    "query_task_attempt": 1,
+    "workflow_id": "order-1",
+    "run_id": "01m47mzvj3fzggw9shywzxs59p",
+    "payload_codec": "avro",
+    "run_status": "running",
+    "namespace": "default"
+  },
+  "history": [
+    {
+      "sequence": 1,
+      "event_type": "StartAccepted",
+      "payload": {}
+    },
+    {
+      "sequence": 2,
+      "event_type": "WorkflowStarted",
+      "payload": {}
+    },
+    {
+      "sequence": 3,
+      "event_type": "TimerScheduled",
+      "payload": {
+        "sequence": 1,
+        "delay_seconds": 300
+      }
+    },
+    {
+      "sequence": 4,
+      "event_type": "SignalReceived",
+      "payload": {
+        "signal_id": "commit",
+        "signal_name": "adjust",
+        "payload_codec": "avro",
+        "arguments": {
+          "codec": "avro",
+          "blob": "wwHioz3/VYAiNww="
+        }
+      }
+    }
+  ],
+  "expected": {
+    "names": [
+      {
+        "outcome": "complete",
+        "result": [
+          "adjust"
+        ]
+      }
+    ],
+    "arguments": [
+      {
+        "outcome": "fail"
+      }
+    ]
+  }
+}

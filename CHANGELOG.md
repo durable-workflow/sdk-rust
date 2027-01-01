@@ -2,6 +2,13 @@
 
 ## [Unreleased]
 
+### Removed
+
+- **The payload reference of a workflow stream's item:** `payload_reference` of `WorkflowStreamAppendItem` and
+  `WorkflowStreamItem`, and `WorkflowStreamAppendItem::from_reference()`. Put a reference of your own into the item's
+  payload. The Server always refused the field from a client, and from version 3.84.0 on it also refuses a workflow task
+  with it.
+
 ### Changed
 
 - **The message of a failed workflow task says more.** For a recorded value that the workflow can't read, it has the activity,
@@ -11,6 +18,9 @@
   ([.github#1095](https://github.com/durable-workflow/.github/issues/1095)). It can quote a value that is otherwise encrypted.
   The Server gets the error's type and a fixed sentence, and no causes. If your workflow or client reads the message of a
   failed activity or workflow, for example of an `ActivityError`, let it go by the type instead. The worker logs the text.
+- **A query decodes a signal's arguments when it reads them.** `QuerySignal::arguments` and `arguments_avro_value()` are now
+  methods that return a `Result`: write `signal.arguments()?` instead of `signal.arguments`. A signal that no handler
+  reads costs nothing, and one that the worker can't read fails only the queries that read it.
 
 ## [6.25.0] - 2027-01-01
 
@@ -28,11 +38,6 @@ public names go:
 - `testing::HistoryExportRevision` and `Client::export_workflow_history_with_revision()`. Use
   `Client::export_workflow_history()`.
 - The last argument of `testing::WorkflowHistory::from_portable_export()` and `from_portable_export_json()`.
-
-A workflow stream's item has no payload reference any more: `payload_reference` of `WorkflowStreamAppendItem` and
-`WorkflowStreamItem`, and `WorkflowStreamAppendItem::from_reference()`, are gone. Put a reference of your own into the
-item's payload. The Server always refused the field from a client, and from version 3.84.0 on it also refuses a workflow
-task with it.
 
 Errors that nothing produces any more are gone: `Error::RunFromAnOlderRelease`, and of `SearchAttributeUpdateError` all
 except `NonFiniteFloat` and `DeleteAtStart`.
@@ -68,9 +73,6 @@ has them is refused with an error that says so.
   with corrected code. Some mistakes used to end the run with an error of the SDK, and others didn't.
 - **A replay test also compares why a failed run failed.** If the workflow now fails with an error of another type,
   `WorkflowEnvironment::replay` reports it. The message may differ.
-- **A query decodes a signal's arguments when it reads them.** `QuerySignal::arguments` and `arguments_avro_value()` are now
-  methods that return a `Result`: write `signal.arguments()?` instead of `signal.arguments`. A signal that no handler
-  reads costs nothing, and one that the worker can't read fails only the queries that read it.
 
 ## [6.24.0] - 2026-12-31
 

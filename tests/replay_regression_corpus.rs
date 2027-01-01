@@ -44,6 +44,8 @@ mod many_results;
 mod many_steps;
 #[path = "replay_regression_corpus/patch_in_a_failed_run.rs"]
 mod patch_in_a_failed_run;
+#[path = "replay_regression_corpus/query_beside_an_unreadable_signal.rs"]
+mod query_beside_an_unreadable_signal;
 #[path = "replay_regression_corpus/redrive_successor_strictness.rs"]
 mod redrive_successor_strictness;
 mod server_fields;
@@ -658,6 +660,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if workflow_type == cancellation_scope_queries::WORKFLOW_TYPE {
         return cancellation_scope_queries::execute(fixture).await;
+    }
+    if workflow_type == query_beside_an_unreadable_signal::WORKFLOW_TYPE {
+        return query_beside_an_unreadable_signal::execute(fixture).await;
     }
     if workflow_type == cancelled_groups::WORKFLOW_TYPE {
         return cancelled_groups::execute(fixture);

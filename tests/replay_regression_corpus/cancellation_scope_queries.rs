@@ -23,6 +23,7 @@ struct Progress {
 
 pub(super) fn query_task(task: &Value) -> bool {
     task["workflow_type"] == WORKFLOW_TYPE
+        || task["workflow_type"] == query_beside_an_unreadable_signal::WORKFLOW_TYPE
         || task["workflow_type"] == cancelled_run_query::WORKFLOW_TYPE
         || task["workflow_type"] == cancelled_run_query::STOPPING_WORKFLOW_TYPE
 }
