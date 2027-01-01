@@ -1,7 +1,7 @@
 //! Every replay takes the same way as the first run, and reads the same time.
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
-use durable_workflow::{json, Client, Uuid, Value, WorkflowResultOptions};
+use durable_workflow::{json, CancelOptions, Client, Error, Uuid, Value, WorkflowResultOptions};
 use std::time::{Duration, Instant};
 
 mod replayed_steps;
@@ -39,13 +39,23 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
         for (_, run) in runs.iter().filter(|(name, _)| asked(name)) {
             run.update("ask", json!([]), None).await.unwrap();
         }
+        let stopping = runs.iter().filter(|(name, _)| name.starts_with("stopping"));
+        for (_, run) in stopping {
+            run.cancel(CancelOptions::new()).await.unwrap();
+        }
         let mut wrong = Vec::new();
         let end = Instant::now() + Duration::from_secs(40);
         for (name, run) in &runs {
             let left = end.saturating_duration_since(Instant::now());
             let options = WorkflowResultOptions::new().timeout(left.max(Duration::from_secs(1)));
             let result: Result<Value, _> = run.result(options).await;
-            if !matches!(&result, Ok(result) if *result == expected) {
+            let ended = match &result {
+                Ok(result) => *result == expected,
+                Err(error) => {
+                    name.starts_with("stopping") && matches!(error, Error::WorkflowCancelled(_))
+                }
+            };
+            if !ended {
                 wrong.push(format!("{name}: {:.400}", format!("{result:?}")));
                 continue;
             }
@@ -144,6 +154,10 @@ async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
         vec!["kept timer", "of a race"],
         vec!["kept timer", "beside a step"],
         vec!["cleanup", "group"],
+        vec!["cleanup", "race that begins with a timer"],
+        vec!["stopping child", "the run"],
+        vec!["loser in a cleanup", "timer"],
+        vec!["loser in a cleanup", "child"],
     ];
     let inputs = [&awaited.concat()[..], &losers, &scopes, &others].concat();
     runs_return(LEFT, inputs, json!(true)).await;
