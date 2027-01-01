@@ -163,6 +163,100 @@ fn slow_admission(path: &str, body: &str, number: usize) -> Option<(&'static str
     }
 }
 
+/// The Server that admits the activity has a clock of its own, `AHEAD` seconds
+/// before or after that of the Server that answered the poll.
+fn admitted_elsewhere<const AHEAD: i64>(
+    path: &str,
+    body: &str,
+    number: usize,
+) -> Option<(&'static str, String)> {
+    let elsewhere = |after: i64| {
+        let now = crate::wire_time::parse_instant(&timestamp(Duration::ZERO)).unwrap();
+        let time = now + jiff::SignedDuration::from_secs(AHEAD + after);
+        json!(crate::wire_time::format_micros(time))
+    };
+    match path {
+        ADMIT => {
+            let receipt = json!({"task_id":"lease-task","activity_attempt_id":"lease-attempt",
+                "lease_owner":"lease-worker","outcome":"admitted","attempt_number":1,
+                "lease_expires_at":elsewhere(10),
+                "deadlines":{"heartbeat":elsewhere(1),"start_to_close":elsewhere(3)}});
+            Some(("200 OK", receipt.to_string()))
+        }
+        POLL => {
+            let mut wire = delivery();
+            wire["task"]["admission_required"] = json!(true);
+            wire["task"]["lease_expires_at"] = json!(timestamp(Duration::from_secs(10)));
+            wire["task"]["retry_policy"] =
+                json!({"heartbeat_timeout": 1, "start_to_close_timeout": 3});
+            Some(("200 OK", wire.to_string()))
+        }
+        RENEW => {
+            let mut wire = renewal();
+            wire["server_time"] = elsewhere(0);
+            wire["lease_expires_at"] = elsewhere(10);
+            Some(("200 OK", wire.to_string()))
+        }
+        _ => provisional_replies(path, body, number),
+    }
+}
+
+#[tokio::test]
+async fn an_admission_by_a_server_with_another_clock_gives_the_whole_limits() {
+    for elsewhere in [admitted_elsewhere::<-5>, admitted_elsewhere::<5>] {
+        for (runs, completed) in [(700, 1), (1_300, 0)] {
+            let server = server(elsewhere);
+            let mut worker = worker(&server);
+            worker.register_activity("LeaseActivity", move |_ctx, _args| async move {
+                tokio::time::sleep(Duration::from_millis(runs)).await;
+                Ok(json!(true))
+            });
+            worker.register().await.unwrap();
+            worker.poll_activity_once().await.unwrap();
+            assert_eq!(server.request_count(COMPLETE), completed, "{runs} ms");
+        }
+    }
+}
+
+/// The poll waited longer than a lease, and the admission's answer takes most of
+/// one. No renewal gets through.
+fn late_admission(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    let lease = Duration::from_millis(1_500);
+    match path {
+        POLL => {
+            std::thread::sleep(Duration::from_millis(1_600));
+            let mut wire = delivery();
+            wire["task"]["admission_required"] = json!(true);
+            wire["task"]["lease_expires_at"] = json!(timestamp(Duration::from_secs(10)));
+            wire["task"]["retry_policy"] = json!({"start_to_close_timeout": 10});
+            Some(("200 OK", wire.to_string()))
+        }
+        ADMIT => {
+            let receipt = json!({"task_id":"lease-task","activity_attempt_id":"lease-attempt",
+                "lease_owner":"lease-worker","outcome":"admitted","attempt_number":1,
+                "lease_expires_at":timestamp(lease),
+                "deadlines":{"start_to_close":timestamp(Duration::from_secs(10))}});
+            std::thread::sleep(Duration::from_millis(900));
+            Some(("200 OK", receipt.to_string()))
+        }
+        RENEW => Some(("503 Service Unavailable", json!({}).to_string())),
+        _ => provisional_replies(path, body, number),
+    }
+}
+
+#[tokio::test]
+async fn a_slow_admission_does_not_make_the_lease_longer() {
+    let server = server(late_admission);
+    let mut worker = worker(&server);
+    worker.register_activity("LeaseActivity", |_ctx, _args| async {
+        tokio::time::sleep(Duration::from_millis(900)).await;
+        Ok(json!(true))
+    });
+    worker.register().await.unwrap();
+    worker.poll_activity_once().await.unwrap();
+    assert_eq!(server.request_count(COMPLETE), 0);
+}
+
 #[tokio::test]
 async fn admission_latency_does_not_overstate_the_admitted_heartbeat_interval() {
     let server = server(slow_admission);

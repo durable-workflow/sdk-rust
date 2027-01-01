@@ -124,21 +124,28 @@ impl State {
         Ok((bound, interval))
     }
 
-    /// `arrived` is when the poll's reply arrived. The reply's `server_time` is
-    /// from just before that, however long the poll waited for a task. The
-    /// reply's own time on the network isn't charged here. The first renewal
+    /// `times.arrived` is when the poll's reply arrived. The reply's
+    /// `server_time` is from just before that, however long the poll waited for
+    /// a task. The reply's own time on the network isn't charged here. The first renewal
     /// measures from its own start, and [`State::unconfirmed`] covers a renewal
-    /// that fails. The admission may come from another Server, with a clock of
-    /// its own: a heartbeat is due one interval from now at the latest.
+    /// that fails.
+    ///
+    /// An admission may come from another Server, with a clock of its own. The
+    /// activity's limits count from its answer, so that the worker ends no
+    /// function before the Server does. The lease counts from the request, so
+    /// that the worker never holds the activity longer than the Server says.
     fn delivery(
         task: &Value,
         server_time: &Value,
         worker: &str,
         namespace: &str,
-        arrived: Clock,
+        times: &crate::PollTimes,
     ) -> Result<Self> {
-        let captured = arrived;
-        let server_time = timestamp(server_time)?;
+        let polled = timestamp(server_time)?;
+        let (server_time, captured, leased) = match &times.admission {
+            Some(admission) => (admission.at, admission.answered, admission.asked),
+            None => (polled, times.arrived, times.arrived),
+        };
         let lease_expiry = timestamp(&task["lease_expires_at"])?;
         let grant = duration(lease_expiry, server_time)?;
         if grant > Duration::from_secs(86_400) {
@@ -161,17 +168,13 @@ impl State {
         let (heartbeat_deadline, heartbeat_interval) = Self::heartbeat_terms(task, deadlines)?;
         let state = Self {
             captured,
-            lease_until: until(captured, lease_expiry, server_time)?,
+            lease_until: until(leased, lease_expiry, server_time)?,
             business_until: business_deadline
                 .map(|bound| until(captured, bound, server_time))
                 .transpose()?,
             business_deadline,
             heartbeat_until: heartbeat_deadline
-                .zip(heartbeat_interval)
-                .map(|(bound, seconds)| {
-                    let latest = later_by(Clock::now(), interval(seconds)?.unsigned_abs())?;
-                    Ok::<_, Error>(until(captured, bound, server_time)?.min(latest))
-                })
+                .map(|bound| until(captured, bound, server_time))
                 .transpose()?,
             heartbeat_time: heartbeat_deadline
                 .zip(heartbeat_interval)
@@ -185,7 +188,7 @@ impl State {
             heartbeat_interval,
             asked: captured,
             grant,
-            session: session::Session::delivery(task, server_time, captured, worker, namespace)?,
+            session: session::Session::delivery(task, polled, times.arrived, worker, namespace)?,
         };
         state.remaining()?;
         Ok(state)
@@ -311,7 +314,7 @@ impl Authority {
         wire: &Value,
         worker: &str,
         queue: &str,
-        arrived: Clock,
+        times: &crate::PollTimes,
     ) -> Result<Self> {
         let task = &wire["task"];
         for name in [
@@ -360,7 +363,7 @@ impl Authority {
                 &wire["server_time"],
                 worker,
                 &client.namespace,
-                arrived,
+                times,
             )?),
             active: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
@@ -838,13 +841,7 @@ impl Lease {
         if wire["task"].is_null() {
             return Ok(None);
         }
-        let authority = Arc::new(Authority::delivery(
-            client,
-            wire,
-            worker,
-            queue,
-            times.arrived,
-        )?);
+        let authority = Arc::new(Authority::delivery(client, wire, worker, queue, &times)?);
         // A refusal or a changed identity still ends the claim before the
         // callback starts. A timeout, transport error, 429 or 5xx does not:
         // the poll's own grant stays valid, so the callback starts under it and
@@ -1025,6 +1022,14 @@ mod tests {
         json!(wire_time::format_micros(time))
     }
 
+    fn polled(arrived: Clock) -> crate::PollTimes {
+        crate::PollTimes {
+            sent: arrived,
+            arrived,
+            admission: None,
+        }
+    }
+
     /// A lease of 60 s and a session of as long, with a heartbeat every 10 s.
     fn state(arrived: Clock) -> State {
         let mut session = crate::WorkerSessionOptions::new("session")
@@ -1037,7 +1042,7 @@ mod tests {
         session["ttl_expires_at"] = at(3600.0);
         let task = json!({"lease_expires_at": at(60.0), "worker_session": session,
             "retry_policy": {"heartbeat_timeout": 10}, "deadlines": {"heartbeat": at(10.0)}});
-        State::delivery(&task, &at(0.0), "worker", "default", arrived).unwrap()
+        State::delivery(&task, &at(0.0), "worker", "default", &polled(arrived)).unwrap()
     }
 
     /// An answer of a Server whose clock says `server`; the leases end at `expiry`.
@@ -1092,13 +1097,25 @@ mod tests {
     }
 
     #[test]
-    fn an_admission_by_a_server_whose_clock_is_ahead_gives_one_interval() {
-        let polled = Clock::now();
-        let task = json!({"lease_expires_at": at(62.0), "deadlines": {"heartbeat": at(12.0)},
-            "retry_policy": {"heartbeat_timeout": 10}});
-        let state = State::delivery(&task, &at(0.0), "worker", "default", polled).unwrap();
-        let due = state.heartbeat_until.unwrap();
-        assert!(due >= after(polled, 10) && due <= after(Clock::now(), 10));
+    fn an_admission_counts_the_lease_from_its_request_and_the_limits_from_its_answer() {
+        let arrived = Clock::now() - Duration::from_secs(6);
+        let (asked, answered) = (after(arrived, 1), after(arrived, 5));
+        // Admitted by a clock that is behind and by one that is ahead.
+        for clock in [-100.0, 100.0] {
+            let mut times = polled(arrived);
+            times.admission = Some(crate::activity_delivery::Admission {
+                at: timestamp(&at(clock)).unwrap(),
+                asked,
+                answered,
+            });
+            let task = json!({"lease_expires_at": at(clock + 60.0),
+                "retry_policy": {"heartbeat_timeout": 10},
+                "deadlines": {"heartbeat": at(clock + 10.0), "start_to_close": at(clock + 30.0)}});
+            let state = State::delivery(&task, &at(0.0), "worker", "default", &times).unwrap();
+            assert_eq!(state.lease_until, after(asked, 60));
+            assert_eq!(state.heartbeat_until, Some(after(answered, 10)));
+            assert_eq!(state.business_until, Some(after(answered, 30)));
+        }
     }
 
     #[test]

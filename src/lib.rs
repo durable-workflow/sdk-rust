@@ -6376,7 +6376,12 @@ impl Client {
             )
             .await?;
         let arrived = tokio::time::Instant::now();
-        Ok((wire, PollTimes { sent, arrived }))
+        let times = PollTimes {
+            sent,
+            arrived,
+            admission: None,
+        };
+        Ok((wire, times))
     }
 
     async fn resolve_activity_task_poll(
@@ -6387,7 +6392,10 @@ impl Client {
         times: PollTimes,
     ) -> Result<worker_session::SessionPollResponse> {
         let ready_age = metrics::ready_age_from_poll(&wire);
-        let lease_deadline = poll_lease_deadline(&wire, times.arrived);
+        let lease_deadline = match &times.admission {
+            Some(admission) => lease_deadline(&wire, admission.at, admission.asked),
+            None => poll_lease_deadline(&wire, times.arrived),
+        };
         let lease =
             activity_lease::authority::Lease::confirm(self, &wire, worker_id, task_queue, times)
                 .await?;
@@ -7854,6 +7862,7 @@ impl Outage {
 pub(crate) struct PollTimes {
     pub(crate) sent: tokio::time::Instant,
     pub(crate) arrived: tokio::time::Instant,
+    pub(crate) admission: Option<activity_delivery::Admission>,
 }
 
 /// The delivered activity lease's end on the local clock, measured from when
@@ -7862,10 +7871,19 @@ fn poll_lease_deadline(
     wire: &Value,
     arrived: tokio::time::Instant,
 ) -> Option<tokio::time::Instant> {
-    let parse = |value: &Value| wire_time::parse_instant(value.as_str()?);
-    let expires = parse(&wire["task"]["lease_expires_at"])?;
-    let server = parse(&wire["server_time"])?;
-    arrived.checked_add(wire_time::until(expires, server)?)
+    let server = wire_time::parse_instant(wire["server_time"].as_str()?)?;
+    lease_deadline(wire, server, arrived)
+}
+
+/// The end of a lease that began at `server` by the Server's clock and at
+/// `local` by this worker's.
+fn lease_deadline(
+    wire: &Value,
+    server: wire_time::Timestamp,
+    local: tokio::time::Instant,
+) -> Option<tokio::time::Instant> {
+    let expires = wire_time::parse_instant(wire["task"]["lease_expires_at"].as_str()?)?;
+    local.checked_add(wire_time::until(expires, server)?)
 }
 
 fn worker_storage_admission_body(error: &Error) -> Option<Value> {
@@ -12140,7 +12158,8 @@ impl Worker {
         self.client.release_worker_poll();
         let delivered = task_containment::DeliveredActivityTask::new(&wire["task"]);
         let accepted = Box::pin(async {
-            self.settle_activity_delivery(&mut wire, times, &registration)
+            let times = self
+                .settle_activity_delivery(&mut wire, times, &registration)
                 .await?;
             client
                 .resolve_activity_task_poll(wire, &self.worker_id, &self.task_queue, times)
