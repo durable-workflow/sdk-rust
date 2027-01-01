@@ -47,6 +47,31 @@ fn never() -> ConditionWaitOptions {
     ConditionWaitOptions::new("never", "sha256:never").timeout(HOUR)
 }
 
+/// Starts the step, and awaits it after a shield in which the run is cancelled.
+async fn awaited_late<T, F>(ctx: &WorkflowContext, step: F) -> Result<()>
+where
+    T: std::fmt::Debug + Unpin,
+    F: Future<Output = Result<T>> + Unpin,
+{
+    let started = ctx.start(step);
+    {
+        let _shield = ctx.cancellation_shield()?;
+        ctx.sleep(seconds(12)).await?;
+    }
+    // A replay, which knows that the cancellation arrives at the step, sees the same.
+    let before = ctx.is_cancellation_requested()? || ctx.cancellation_context()?.is_some();
+    ctx.throw_if_cancellation_requested()?;
+    let noted = ctx.side_effect(|| before)?;
+    assert!(!before && !noted);
+    let stopped = started.await;
+    assert!(ctx.is_cancellation_requested()? && ctx.cancellation_context()?.is_some());
+    assert!(
+        stopped.as_ref().is_err_and(Error::is_cancellation),
+        "{stopped:?}"
+    );
+    Ok(())
+}
+
 /// Every one of these steps returns the scope's cancellation.
 async fn step_again(at: &WorkflowContext, step: &str, queue: &str) -> Result<()> {
     match step {
@@ -534,6 +559,63 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
             ctx.activity("work", json!(["at once"])).await?;
             return Ok(json!(true));
         }
+        // The workflow cancels a scope in a shield and asks for that before it awaits a step.
+        "asks before it awaits" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                let started = at.start(at.activity("work", json!(["until it is cancelled"])));
+                {
+                    let _shield = at.cancellation_shield()?;
+                    at.sleep(seconds(1)).await?;
+                    at.current_cancellation_scope().unwrap().cancel(None)?;
+                    at.sleep(seconds(1)).await?;
+                }
+                // No replay knows of the cancellation here yet.
+                let before = at.is_cancellation_requested()?;
+                assert!(!at.side_effect(|| before)? && !before);
+                at.throw_if_cancellation_requested().unwrap();
+                let stopped = started.await.map(drop);
+                assert!(at.is_cancellation_requested()?);
+                stopped
+            });
+            cancelled(scoped.await);
+        }
+        // The run is cancelled in a shield. Then the workflow awaits a step that it started
+        // before. The cancellation arrives there, also if the step has ended since.
+        "stopping after a start" => {
+            let child = |how: &str| {
+                let options = ChildWorkflowOptions::new(&queue)
+                    .cancellation_policy(CancellationPolicy::WaitCancellationCompleted);
+                ctx.start_child_workflow(SUB, options, json!([how]))
+            };
+            let work = |how: &str| ctx.activity("work", json!([how]));
+            match when.as_str() {
+                "open activity" => awaited_late(&ctx, work("until it is cancelled")).await,
+                "open timer" => awaited_late(&ctx, ctx.sleep(HOUR)).await,
+                "open child" => awaited_late(&ctx, child("slow")).await,
+                "ended activity" => awaited_late(&ctx, work("for eight seconds")).await,
+                "failed activity" => {
+                    let once = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
+                    let fails = ctx.activity_with_options(
+                        "work",
+                        once,
+                        json!(["fail after eight seconds"]),
+                    );
+                    awaited_late(&ctx, fails).await
+                }
+                "ended timer" => awaited_late(&ctx, ctx.sleep(seconds(8))).await,
+                "ended child" => awaited_late(&ctx, child("later")).await,
+                // It ended before the request, so the next step gets the cancellation.
+                _ => {
+                    let started = ctx.start(work("at once"));
+                    ctx.sleep(HOUR).await.unwrap_err();
+                    let _shield = ctx.cancellation_shield()?;
+                    started.await.map(drop)
+                }
+            }?;
+            let _shield = ctx.cancellation_shield()?;
+            ctx.activity("work", json!(["at once"])).await?;
+            return Ok(json!(true));
+        }
         // The run is cancelled in a shield. Then the workflow awaits a step of the run in a
         // scope that it has cancelled itself. The run's cancellation comes first.
         "stopping loser" => {
@@ -740,8 +822,11 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
 }
 
 async fn does_as_told(ctx: ActivityContext, how: Value) -> Result<Value> {
-    if how[0] == "for eight seconds" {
+    if how[0] == "for eight seconds" || how[0] == "fail after eight seconds" {
         tokio::time::sleep(seconds(8)).await;
+    }
+    if how[0] == "fail after eight seconds" {
+        return Err(Error::WorkerLoop("late".into()));
     }
     if how[0] == "until it is cancelled" {
         // The heartbeat fails then.

@@ -416,6 +416,7 @@ impl WorkflowContext {
             Poll::Pending => None,
         };
         let time = self.hold_time_of_start();
+        let arrives = self.hold_cancellation_of_start();
         let step = self.end_start(output.is_none());
         let leaves = output.is_some()
             && self
@@ -427,6 +428,7 @@ impl WorkflowContext {
             output,
             step,
             time: time.map(|time| (self.clone(), time)),
+            arrives: arrives.then(|| self.clone()),
             leaves: leaves.then(|| self.clone()),
             cancelled: false,
         }
@@ -442,6 +444,8 @@ pub struct StartedCall<F: Future> {
     step: Option<started_step::StartedStep>,
     /// When the step ended, if history has that before the workflow awaits it.
     time: Option<(WorkflowContext, wire_time::Timestamp)>,
+    /// Set if the output is the run's cancellation.
+    arrives: Option<WorkflowContext>,
     /// Set if the output is the run's cancellation, from the call's scope.
     leaves: Option<WorkflowContext>,
     /// Whether the scope's cancellation arrives here in place of the output.
@@ -480,6 +484,9 @@ where
         if let Some(output) = self.output.take() {
             if let Some((ctx, time)) = self.time.take() {
                 ctx.see_time_of_start(time);
+            }
+            if let Some(ctx) = self.arrives.take() {
+                ctx.see_cancellation_of_start();
             }
             return Poll::Ready(output);
         }

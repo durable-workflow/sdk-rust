@@ -20,6 +20,8 @@ pub(super) struct Starting {
     commands_before: usize,
     /// The workflow's time before the step.
     time_before: Option<wire_time::Timestamp>,
+    /// Whether the run's cancellation had arrived before the step.
+    cancelled_before: bool,
     place: Option<Place>,
     /// The request to cancel the scope of the step, and whether a shield holds
     /// it back. The workflow can reach the request after the step (sdk-rust#747).
@@ -50,6 +52,7 @@ impl WorkflowContext {
             state.starting.now = true;
             state.starting.commands_before = state.commands.len();
             state.starting.time_before = state.replay_clock.time();
+            state.starting.cancelled_before = state.cancel_requested;
             state.starting.place = None;
             state.starting.request = None;
             state.starting.leaves_scope = false;
@@ -71,13 +74,34 @@ impl WorkflowContext {
         }
     }
 
+    /// The same if history has the run's cancellation at the step: the workflow
+    /// can ask for it only from where it awaits the step.
+    pub(super) fn hold_cancellation_of_start(&self) -> bool {
+        self.state.lock().is_ok_and(|mut state| {
+            let arrives = state.cancel_requested && !state.starting.cancelled_before;
+            state.cancel_requested &= !arrives;
+            arrives
+        })
+    }
+
+    pub(super) fn see_cancellation_of_start(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cancel_requested = true;
+        }
+    }
+
     pub(super) fn end_start(&self, open: bool) -> Option<StartedStep> {
         let mut state = self.state.lock().ok()?;
         state.starting.now = false;
         state.starting.delivers &= state.scope_delivers();
         let place = state.starting.place.take()?;
         let request = state.starting.request.take();
-        if !open && request.is_none() {
+        // The run's cancellation can arrive at a step that ended after the request.
+        let of_the_run = place.scope == "root"
+            && state
+                .cancellation_history
+                .eligible(place.sequence, place.span);
+        if !open && request.is_none() && !of_the_run {
             return None;
         }
         if let Some((request, shielded)) = request.filter(|_| open) {

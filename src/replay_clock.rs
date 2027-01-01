@@ -398,6 +398,10 @@ impl WorkflowState {
         self.replay_clock.advance(event.and_then(recorded_time));
     }
 
+    pub(super) fn time_has_reached(&self, event: &HistoryEvent) -> bool {
+        recorded_time(event).is_none_or(|at| self.replay_clock.time >= Some(at))
+    }
+
     pub(super) fn cancellation_time(&self) -> Result<Timestamp> {
         self.replay_clock
             .time
