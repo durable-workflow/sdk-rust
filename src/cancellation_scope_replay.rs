@@ -80,11 +80,19 @@ fn steps_found_open(
     boundary_states: &BoundaryStates,
     tree: &cancellation_scope::CancellationScopeHistory,
 ) -> BTreeSet<u64> {
-    let at = |event: &HistoryEvent| {
-        history
-            .iter()
-            .position(|row| row.raw["id"] == event.raw["id"])
-    };
+    if canonical.deliveries.is_empty() {
+        return BTreeSet::new();
+    }
+    let (mut places, mut ends) = (HashMap::new(), HashMap::new());
+    for (place, event) in history.iter().enumerate() {
+        places.entry(event.raw["id"].as_str()).or_insert(place);
+        if scope_operation_terminal(&event.event_type) {
+            if let Some(sequence) = durable_event_sequence(event) {
+                ends.entry(sequence).or_insert(place);
+            }
+        }
+    }
+    let at = |event: &HistoryEvent| places.get(&event.raw["id"].as_str()).copied();
     let deliveries: Vec<_> = canonical
         .deliveries
         .values()
@@ -95,10 +103,6 @@ fn steps_found_open(
             Some((prepared, at, &delivered.boundary, scopes))
         })
         .collect();
-    let ends = |sequence, event: &HistoryEvent| {
-        durable_event_sequence(event) == Some(sequence)
-            && scope_operation_terminal(&event.event_type)
-    };
     let found_open = |(begin, event): (usize, &HistoryEvent)| {
         let begins = matches!(
             event.event_type.as_str(),
@@ -106,7 +110,7 @@ fn steps_found_open(
         );
         let sequence = durable_event_sequence(event).filter(|_| begins)?;
         let scope = tree.memberships.get(&sequence)?;
-        let end = history.iter().position(|event| ends(sequence, event));
+        let end = ends.get(&sequence).copied();
         // The delivery waits until such a step has stopped.
         let waits = [&event.payload, &event.payload["activity"]]
             .iter()
