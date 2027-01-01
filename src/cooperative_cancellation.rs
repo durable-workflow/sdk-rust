@@ -1424,7 +1424,10 @@ impl WorkflowContext {
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
         Ok(
-            if state.cancellation_consumed && self.cancellation_scope_id == "root" {
+            if state.cancellation_consumed
+                && state.cancel_requested
+                && self.cancellation_scope_id == "root"
+            {
                 state
                     .cancellation_history
                     .request

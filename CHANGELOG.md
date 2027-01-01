@@ -47,6 +47,14 @@
   awaited a step that it had started before the scope. A cancellation of the run or of a scope around it arrived there, and a
   cleanup that passed the error on with `?` lost its remaining steps. Now the await gives the step's own result, also for the
   loser of a race, and the cancellation arrives after the shielded scope.
+- **The run's cancellation is no longer lost at a started step that stops.** The workflow awaited a child workflow from `start()`
+  after the run had been cancelled. The child stopped because of that, and the await returned the child's own failure, so the
+  cancelled run could end as failed. Now the await returns the cancellation, also if an activity or a timer ended by itself
+  after the request.
+- **A replay no longer knows a cancellation before the workflow got it.** If the cancellation of the run or of a scope arrived at a
+  step from `start()`, `is_cancellation_requested()`, `throw_if_cancellation_requested()` and `cancellation_context()` said so
+  from `start()` on in the next replay, and not from the await on. Code that asked in between took another way than before, and
+  could skip its cleanup.
 - **The run's cancellation is no longer lost at the loser of a race.** The run was cancelled during a shielded scope, and after
   it the workflow awaited the loser. It didn't get the cancellation there, but waited for the loser's own end, and the run could
   end as completed. Now the await returns the cancellation, and the loser stops. A later await of the same loser returns it again.

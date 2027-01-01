@@ -18,8 +18,10 @@ pub(super) struct Starting {
     now: bool,
     /// How many commands the task had before the step.
     commands_before: usize,
-    /// The workflow's time before the step.
-    time_before: Option<wire_time::Timestamp>,
+    /// How far the workflow had come in history before the step.
+    seen_before: replay_clock::Seen,
+    /// Whether the run's cancellation had arrived before the step.
+    cancelled_before: bool,
     place: Option<Place>,
     /// The request to cancel the scope of the step, and whether a shield holds
     /// it back. The workflow can reach the request after the step (sdk-rust#747).
@@ -49,7 +51,8 @@ impl WorkflowContext {
         if let Ok(mut state) = self.state.lock() {
             state.starting.now = true;
             state.starting.commands_before = state.commands.len();
-            state.starting.time_before = state.replay_clock.time();
+            state.starting.seen_before = state.replay_clock.seen();
+            state.starting.cancelled_before = state.cancel_requested;
             state.starting.place = None;
             state.starting.request = None;
             state.starting.leaves_scope = false;
@@ -58,16 +61,32 @@ impl WorkflowContext {
     }
 
     /// History can have the end of the step already, which the first run only
-    /// sees where it awaits the step. So its time counts from there, too.
-    pub(super) fn hold_time_of_start(&self) -> Option<wire_time::Timestamp> {
+    /// sees where it awaits the step. So its time and place count from there, too.
+    pub(super) fn hold_what_start_saw(&self) -> Option<replay_clock::Seen> {
         let mut state = self.state.lock().ok()?;
-        let before = state.starting.time_before;
+        let before = state.starting.seen_before;
         state.replay_clock.set_back(before)
     }
 
-    pub(super) fn see_time_of_start(&self, time: wire_time::Timestamp) {
+    pub(super) fn see_what_start_saw(&self, seen: replay_clock::Seen) {
         if let Ok(mut state) = self.state.lock() {
-            state.replay_clock.advance(Some(time));
+            state.replay_clock.advance(Some(seen));
+        }
+    }
+
+    /// The same if history has the run's cancellation at the step: the workflow
+    /// can ask for it only from where it awaits the step.
+    pub(super) fn hold_cancellation_of_start(&self) -> bool {
+        self.state.lock().is_ok_and(|mut state| {
+            let arrives = state.cancel_requested && !state.starting.cancelled_before;
+            state.cancel_requested &= !arrives;
+            arrives
+        })
+    }
+
+    pub(super) fn see_cancellation_of_start(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.cancel_requested = true;
         }
     }
 
@@ -77,7 +96,12 @@ impl WorkflowContext {
         state.starting.delivers &= state.scope_delivers();
         let place = state.starting.place.take()?;
         let request = state.starting.request.take();
-        if !open && request.is_none() {
+        // The run's cancellation can arrive at a step that ended after the request.
+        let of_the_run = place.scope == "root"
+            && state
+                .cancellation_history
+                .eligible(place.sequence, place.span);
+        if !open && request.is_none() && !of_the_run {
             return None;
         }
         if let Some((request, shielded)) = request.filter(|_| open) {

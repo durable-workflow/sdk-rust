@@ -1298,6 +1298,59 @@ fn cooperative_intent_replays_committed_delivery_with_the_original_observation()
     assert_eq!(*delivered.lock().unwrap(), Some(observation));
 }
 
+/// The run is cancelled in a shield, and then the workflow awaits a step that it started
+/// before. A step that ended after the request takes the cancellation, as at every await.
+#[test]
+fn the_runs_cancellation_arrives_at_a_started_step_that_has_ended_since() {
+    for kind in ["activity", "timer"] {
+        for since in [true, false] {
+            let mut worker = cancellation_worker();
+            worker.register_workflow("cancel", move |ctx, _input| async move {
+                let started: std::pin::Pin<Box<dyn Future<Output = Result<()>> + Send>> = match kind
+                {
+                    "activity" => {
+                        let started = ctx.start(ctx.activity("forward", json!([])));
+                        Box::pin(async move { started.await.map(drop) })
+                    }
+                    _ => Box::pin(ctx.start(ctx.sleep(Duration::from_secs(5)))),
+                };
+                {
+                    let _shield = ctx.cancellation_shield()?;
+                    ctx.sleep(Duration::from_secs(5)).await?;
+                }
+                started.await?;
+                Ok(Value::Null)
+            });
+            let fired = |sequence: u64| {
+                let timer = format!("timer-{sequence}");
+                event(
+                    "TimerFired",
+                    json!({"sequence":sequence, "timer_id":timer, "delay_seconds":5}),
+                )
+            };
+            let mut step = match kind {
+                "activity" => completed_activity(1, "forward", json!("done")),
+                _ => vec![scheduled_timer(1), fired(1)],
+            };
+            let ended = step.pop().unwrap();
+            let mut events = step;
+            events.extend([scheduled_timer(2), ended, canonical_request()]);
+            if since {
+                events.swap(2, 3);
+            }
+            events.push(fired(2));
+            let decision = worker.execute_workflow_task_decision_with_cancellation(
+                intent_task(events),
+                Some(&original_observation()),
+            );
+            let decision = decision.unwrap();
+            let arrives = CancellationDelivery::from_payload(&canonical_delivery(1, kind).payload);
+            let expected = since.then(|| arrives.unwrap());
+            assert_eq!(decision.cancellation_delivery, expected, "{kind} {since}");
+        }
+    }
+}
+
 #[test]
 fn cooperative_intent_cannot_publish_a_terminal_result_after_an_ignored_pending_call() {
     let mut worker = cancellation_worker();

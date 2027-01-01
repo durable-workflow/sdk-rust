@@ -2264,6 +2264,39 @@ async fn runs_of_the_previous_release_go_on() {
     }
 }
 
+/// Servers that share a database can have different clocks. So a cancellation can
+/// carry the time of an event before it, or an earlier one.
+#[tokio::test]
+async fn a_cancellation_arrives_at_its_place_in_history_whatever_its_time() {
+    for (run, cancellation) in [
+        ("asked-before", "CooperativeCancellationDelivered"),
+        ("asked-in-a-scope-before", "CancellationScopeDeliver"),
+    ] {
+        let name = format!("{run}-a-started-step-is-awaited.json");
+        let paths = fixture_paths().unwrap();
+        let path = paths.iter().find(|path| path.ends_with(&name)).unwrap();
+        let recorded = fs::read_to_string(path).unwrap();
+        for before in ["TimerFired", "TimerScheduled"] {
+            let mut fixture: Value = serde_json::from_str(&recorded).unwrap();
+            let history = fixture["history"].as_array_mut().unwrap();
+            let kind = |event: &Value| event["type"].as_str().unwrap().to_owned();
+            let timer = history.iter().rposition(|event| kind(event) == before);
+            let timer = timer.unwrap();
+            let time = history[timer]["recorded_at"].clone();
+            let mut moved = 0;
+            for event in &mut history[timer..] {
+                if kind(event).starts_with(cancellation) {
+                    event["recorded_at"] = time.clone();
+                    moved += 1;
+                }
+            }
+            assert!(moved > 0);
+            let result = execute_fixture(&fixture).await;
+            result.unwrap_or_else(|error| panic!("{name} {before}: {error}"));
+        }
+    }
+}
+
 /// How the cleanup of a cancelled run ended says nothing about its steps. A
 /// replay goes on when a Server gives an outcome or a reason that is new.
 #[tokio::test]

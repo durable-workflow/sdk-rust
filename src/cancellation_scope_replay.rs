@@ -1459,27 +1459,17 @@ impl WorkflowState {
         delivered.event.raw["sequence"].as_u64()
     }
 
-    /// Whether the cancellation of `scope` arrived so far. If a member that the
-    /// workflow left took it, replay knows of it before it gets there.
+    /// Whether the cancellation of `scope` arrived so far. Replay can know of it
+    /// before the workflow gets there: if a member that the workflow left took it,
+    /// or a step that the workflow started and awaits later.
     pub(super) fn scope_cancellation_arrived(&self, scope: &str) -> bool {
         let Some(replay) = &self.scope_delivery else {
             return false;
         };
-        if !replay.contexts.contains_key(scope) {
-            return false;
-        }
-        let left = replay
-            .consumed_delivery_for_scope(scope)
-            .filter(|delivered| replay.left_members.contains(&delivered.boundary.sequence));
-        let next = self.recorded_commands.get(self.command_cursor);
-        let (Some(delivered), Some(next)) = (left, next) else {
-            return true;
-        };
-        let (next, delivery) = (Some(next.sequence()), &delivered.event.raw["id"]);
-        let mut events = self.history_events.iter();
-        let first = events
-            .find(|event| durable_event_sequence(event) == next || event.raw["id"] == *delivery);
-        first.is_none_or(|event| event.raw["id"] == *delivery)
+        replay.contexts.contains_key(scope)
+            && replay
+                .consumed_delivery_for_scope(scope)
+                .is_none_or(|delivered| self.has_come_to(&delivered.event))
     }
 
     pub(super) fn consume_scope_delivery(
