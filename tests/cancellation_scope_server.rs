@@ -1151,11 +1151,11 @@ impl Drop for DeliveryHold {
 }
 
 /// Server #1808: the abandoned activity completes after the scope's
-/// preparation and before its delivery (the proxy holds the delivery), so
-/// awaiting it returns its result.
+/// preparation and before its delivery (the proxy holds the delivery).
+/// Awaiting it still returns the scope's cancellation.
 #[tokio::test]
 #[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
-async fn server_scope_abandon_returns_an_outcome_recorded_before_the_delivery() {
+async fn server_scope_abandon_is_cancelled_by_a_delivery_that_follows_its_outcome() {
     let client = client();
     let queue = queue();
     let hold = DeliveryHold::start();
@@ -1185,8 +1185,7 @@ async fn server_scope_abandon_returns_an_outcome_recorded_before_the_delivery() 
     task.await.unwrap();
     println!("abandon held result: {result}");
     assert_eq!(
-        result["activity"],
-        json!({"ok": "abandoned work done"}),
+        result["activity"]["scope_cancelled"], result["scope"],
         "{result}"
     );
     assert_eq!(result["after"], 13, "{result}");
@@ -1207,11 +1206,11 @@ async fn server_scope_abandon_returns_an_outcome_recorded_before_the_delivery() 
 
 /// An update cancels the scope while the run awaits the abandoned activity,
 /// and the activity completes before the next workflow task delivers it:
-/// its outcome lies between the update's request and the delivery
-/// (sdk-go#424's replay fix), and awaiting it returns that outcome.
+/// its outcome lies between the update's request and the delivery. Awaiting
+/// it returns the scope's cancellation, which arrives at it.
 #[tokio::test]
 #[ignore = "requires Native Server 3.67.0 or later (scoped abandon activities)"]
-async fn server_scope_abandon_reads_an_outcome_between_an_update_request_and_the_delivery() {
+async fn server_scope_abandon_is_cancelled_after_an_outcome_behind_an_update_request() {
     let client = client();
     let queue = queue();
     let worker = scope_worker(&client, &queue, CancellationPolicy::TryCancel);
@@ -1240,8 +1239,7 @@ async fn server_scope_abandon_reads_an_outcome_between_an_update_request_and_the
     println!("abandon update result: {result}");
     assert_eq!(scope, result["scope"], "{result}");
     assert_eq!(
-        result["activity"],
-        json!({"ok": "abandoned work done"}),
+        result["activity"]["scope_cancelled"], result["scope"],
         "{result}"
     );
     let export = export(&client, &handle, "scope-abandon-update").await;

@@ -701,6 +701,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         return caught_refusals::execute(fixture);
     }
     if [
+        replayed_steps::LEFT,
         replayed_steps::STEP_AGAIN,
         replayed_steps::TIME,
         replayed_steps::TWO_SCOPES,
@@ -1598,11 +1599,8 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
                     .await?;
                 let first_cancelled =
                     matches!(one.await, Err(Error::CancellationScopeRequested(_)));
-                let second_cancelled = matches!(
-                    two.await,
-                    Err(Error::ActivityFailed(ref failure))
-                        if failure.kind == durable_workflow::ActivityFailureKind::Cancelled
-                );
+                let second_cancelled =
+                    matches!(two.await, Err(Error::CancellationScopeRequested(_)));
                 Ok(json!({
                     "first_cancelled": first_cancelled,
                     "second_cancelled": second_cancelled,

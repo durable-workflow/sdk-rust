@@ -344,6 +344,16 @@ impl WorkflowContext {
     /// returns the same [`Error::CancellationScopeRequested`] at once. Run cleanup
     /// in the body under [`WorkflowContext::cancellation_shield`], or after the scope.
     ///
+    /// A step that is still open when the scope's cancellation is delivered gives the
+    /// workflow that cancellation, at each await, then and later, also in a shield:
+    /// never its own result, and never a failure of its own. The step at which the
+    /// workflow gets the cancellation counts as open, even if it had just ended. With
+    /// `WaitCancellationCompleted`, the Server asks the step to stop and delivers the
+    /// cancellation when it has ended, however it ended. Any other step that ended by
+    /// itself before the delivery keeps its result or its failure. A step with the
+    /// policy `Abandon` runs to its end, but the workflow never gets its result. A
+    /// started group or race that is still open gives the cancellation as a whole.
+    ///
     /// If the whole run is cancelled, its cancellation arrives with the scope's
     /// error where that leaves the outermost scope, also as the `source()` of
     /// another error. The steps after it are cleanup steps and need no shield. If
@@ -418,6 +428,7 @@ impl WorkflowContext {
             step,
             time: time.map(|time| (self.clone(), time)),
             leaves: leaves.then(|| self.clone()),
+            cancelled: false,
         }
     }
 }
@@ -433,6 +444,8 @@ pub struct StartedCall<F: Future> {
     time: Option<(WorkflowContext, wire_time::Timestamp)>,
     /// Set if the output is the run's cancellation, from the call's scope.
     leaves: Option<WorkflowContext>,
+    /// Whether the scope's cancellation arrives here in place of the output.
+    cancelled: bool,
 }
 
 impl<F: Future + Unpin> Future for StartedCall<F>
@@ -455,6 +468,14 @@ where
                 }
             }
             self.leaves = None;
+        }
+        // The step ended after its scope's cancellation was requested. So the
+        // cancellation arrives here, as if it were still open.
+        if self.output.is_some() && self.step.take().is_some_and(|step| step.awaited()) {
+            self.cancelled = true;
+        }
+        if self.cancelled {
+            return Poll::Pending;
         }
         if let Some(output) = self.output.take() {
             if let Some((ctx, time)) = self.time.take() {

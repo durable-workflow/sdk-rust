@@ -101,7 +101,7 @@ impl WorkflowState {
     }
 
     /// Whether the workflow received the cancellation of `scope`.
-    fn scope_delivered(&self, scope: &str) -> bool {
+    pub(super) fn scope_delivered(&self, scope: &str) -> bool {
         scope != "root"
             && self
                 .scope_delivery

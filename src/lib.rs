@@ -16578,6 +16578,7 @@ impl WorkflowState {
         }
         recorded_commands.sort_by_key(RecordedCommand::sequence);
         if let Some(replay) = &scope_delivery {
+            replay.forget_ends(&mut recorded_commands);
             // In the order of history, because one can directly follow another.
             let run = cancellation_history.delivery.as_ref();
             let end = run.map_or(u64::MAX, |delivery| delivery.sequence);
@@ -16826,7 +16827,6 @@ enum RecordedCommand {
     Activity {
         sequence: u64,
         activity_type: Option<String>,
-        cancellation_policy: String,
         execution_mode: RecordedSnapshotValue<Option<String>>,
         outcome: Option<ActivityOutcome>,
         /// History sequence of the `ActivityCompleted` event that recorded the result.
@@ -17183,11 +17183,8 @@ fn required_selection_usize_allow_zero(payload: &Value, field: &str) -> Result<u
         })
 }
 
-fn recorded_activity_cancellation_policy(
-    events: &[&HistoryEvent],
-    sequence: u64,
-) -> Result<String> {
-    let mut policy: Option<String> = None;
+fn check_activity_cancellation_policy(events: &[&HistoryEvent], sequence: u64) -> Result<()> {
+    let mut policy: Option<&str> = None;
     for event in events.iter().filter(|event| {
         matches!(
             event.event_type.as_str(),
@@ -17217,7 +17214,7 @@ fn recorded_activity_cancellation_policy(
                     "Activity history contains an invalid cancellation policy",
                 ));
             };
-            if let Some(previous) = policy.as_deref() {
+            if let Some(previous) = policy {
                 if previous != incoming {
                     return Err(invalid_recorded_history(
                         "activity_cancellation_policy_history_conflict",
@@ -17228,11 +17225,11 @@ fn recorded_activity_cancellation_policy(
                     ));
                 }
             }
-            policy = Some(incoming.to_string());
+            policy = Some(incoming);
         }
-        policy.get_or_insert_with(|| "try_cancel".to_string());
+        policy.get_or_insert("try_cancel");
     }
-    Ok(policy.unwrap_or_else(|| "try_cancel".to_string()))
+    Ok(())
 }
 
 fn recorded_child_policy_value<'a>(
@@ -18071,6 +18068,8 @@ pub struct ParallelCall {
     leaves: Vec<ParallelLeaf>,
     /// The condition members that an earlier history has no record of.
     pending_scope_delivery: bool,
+    /// Whether the scope's cancellation found the group open.
+    cancelled: bool,
     worker_session: Option<WorkerSessionOptions>,
     failure_policy: Option<ParallelFailurePolicy>,
 }
@@ -18083,6 +18082,7 @@ impl ParallelCall {
             shape: None,
             leaves: Vec::new(),
             pending_scope_delivery: false,
+            cancelled: false,
             worker_session: None,
             failure_policy: None,
         }
@@ -18234,6 +18234,9 @@ impl ParallelCall {
         if let Some(error) = delivered {
             return Poll::Ready(Err(error));
         }
+        if self.cancelled && ctx.group_is_cancelled(base, self.leaves.len(), false)? {
+            return Poll::Pending;
+        }
         for (index, leaf) in self.leaves.iter_mut().enumerate() {
             if leaf.result.is_some() || leaf.failure.is_some() {
                 continue;
@@ -18250,6 +18253,10 @@ impl ParallelCall {
             .position(|(_, error)| workflow_task_integrity_error(error))
         {
             return Poll::Ready(Err(failures.remove(position).1));
+        }
+        self.cancelled = ctx.group_is_cancelled(base, self.leaves.len(), false)?;
+        if self.cancelled {
+            return Poll::Pending;
         }
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         if state.cancellation_delivery_intent.is_some() {
@@ -18884,6 +18891,8 @@ pub struct SelectCall {
     leaves: Vec<SelectionLeaf>,
     group_id: Option<String>,
     pending_scope_delivery: bool,
+    /// Whether the scope's cancellation found the group open.
+    cancelled: bool,
     /// The winner's position in a selection that was decided when it began.
     decided: Option<(usize, Vec<DurableOperationHandle>)>,
 }
@@ -18897,6 +18906,7 @@ impl SelectCall {
             leaves: Vec::new(),
             group_id: None,
             pending_scope_delivery: false,
+            cancelled: false,
             decided: None,
         }
     }
@@ -18983,6 +18993,16 @@ impl Future for SelectCall {
 }
 
 impl SelectCall {
+    fn is_cancelled(&self) -> Result<bool> {
+        match self.members.first() {
+            Some(first) => {
+                let (base, size) = (first.base_sequence, self.leaves.len());
+                self.ctx.group_is_cancelled(base, size, true)
+            }
+            None => Ok(false),
+        }
+    }
+
     fn poll_group(
         mut self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
@@ -19011,6 +19031,9 @@ impl SelectCall {
             }));
         }
         if self.pending_scope_delivery {
+            return Poll::Pending;
+        }
+        if self.cancelled && self.is_cancelled()? {
             return Poll::Pending;
         }
 
@@ -19052,6 +19075,10 @@ impl SelectCall {
             }
         }
         self.members = members;
+        self.cancelled = self.is_cancelled()?;
+        if self.cancelled {
+            return Poll::Pending;
+        }
 
         if self
             .ctx
@@ -20280,7 +20307,6 @@ impl ActivityCall {
             match recorded {
                 RecordedCommand::Activity {
                     activity_type,
-                    cancellation_policy,
                     execution_mode,
                     outcome,
                     result_history_sequence,
@@ -20340,52 +20366,25 @@ impl ActivityCall {
                             return Poll::Ready(Err(error));
                         }
                     }
-                    // Server #1808: a scoped abandon activity that finished
-                    // before its scope's delivery returns its outcome.
-                    let abandoned_outcome = match state.replay_abandoned_outcome_at(
+                    if let Err(error) = state.replay_cancellation_at(cursor, call_kind) {
+                        return Poll::Ready(Err(error));
+                    }
+                    match state.prepare_scalar_cancellation(
                         cursor,
                         call_kind,
-                        &cancellation_policy,
+                        &self.parallel_group_path,
                     ) {
-                        Ok(consumed) => consumed,
+                        Ok(true) => {
+                            self.scheduled = true;
+                            self.pending_sequence = (self.parallel_group_path.is_empty()
+                                && !self.local)
+                                .then_some(sequence);
+                            return Poll::Pending;
+                        }
+                        Ok(false) => {}
                         Err(error) => return Poll::Ready(Err(error)),
-                    };
-                    if !abandoned_outcome {
-                        if let Err(error) = state.replay_cancellation_at(cursor, call_kind) {
-                            return Poll::Ready(Err(error));
-                        }
-                        match state.prepare_scalar_cancellation(
-                            cursor,
-                            call_kind,
-                            &self.parallel_group_path,
-                        ) {
-                            Ok(true) => {
-                                self.scheduled = true;
-                                self.pending_sequence = (self.parallel_group_path.is_empty()
-                                    && !self.local)
-                                    .then_some(sequence);
-                                return Poll::Pending;
-                            }
-                            Ok(false) => {}
-                            Err(error) => return Poll::Ready(Err(error)),
-                        }
                     }
-                    // A scoped abandon activity that a delivery at another
-                    // call left running is still open here when history
-                    // records its outcome after that delivery: awaiting it
-                    // returns the scope's cancellation, as it did live.
-                    let outcome = if !abandoned_outcome
-                        && cancellation_policy == "abandon"
-                        && self.parallel_group_path.is_empty()
-                        && state.abandoned_outcome_follows_delivery(sequence)
-                    {
-                        None
-                    } else {
-                        outcome
-                    };
-                    if !abandoned_outcome {
-                        state.command_cursor += 1;
-                    }
+                    state.command_cursor += 1;
                     if let Some(outcome) = outcome {
                         state.consume_replay_sequence(sequence, &self.parallel_group_path);
                         return Poll::Ready(
@@ -22754,10 +22753,10 @@ fn recorded_commands(
                     .and_then(Value::as_u64)
                     .filter(|sequence| (1..=i64::MAX as u64).contains(sequence));
                 let execution_mode = recorded_activity_execution_mode(&activity_events, sequence)?;
+                check_activity_cancellation_policy(&activity_events, sequence)?;
                 return Ok(RecordedCommand::Activity {
                     sequence,
                     activity_type,
-                    cancellation_policy: recorded_activity_cancellation_policy(&activity_events, sequence)?,
                     execution_mode,
                     outcome,
                     result_history_sequence,

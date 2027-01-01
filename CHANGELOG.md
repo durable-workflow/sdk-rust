@@ -2,6 +2,25 @@
 
 ## [Unreleased]
 
+### Changed
+
+- **A step that is still open when its scope is cancelled now always gives the scope's cancellation.** This is about steps
+  that the workflow started with `start()` and awaits later. Before, the same await could give the cancellation at first, and
+  in a later workflow task the step's own failure or result, for example `ActivityFailed` with the kind `Cancelled`. The run
+  then stood still. Now, when the cancellation of a scope is delivered:
+  - A step that is still open gives the workflow that cancellation, at each await, then and later. A started group or race
+    does so as a whole.
+  - The step at which the workflow gets the cancellation counts as open, even if it had just ended.
+  - Any other step that ended by itself before the delivery keeps its result or its failure.
+  - A step with the policy `Abandon` runs to its end, but the workflow never gets its result.
+    Before, it got the result of an activity that had ended just before the cancellation was delivered at it.
+
+### Fixed
+
+- **A scope's cancellation is no longer lost at a started step that ends first.** If the workflow cancelled a scope and then
+  awaited a step that it had started there, and the step ended before the cancellation was delivered, the workflow left the
+  scope with the step's result. Its cleanup never ran. Now it gets the cancellation at that step.
+
 ## [6.27.0] - 2027-01-01
 
 ### Fixed

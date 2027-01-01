@@ -2,10 +2,10 @@
 
 use durable_workflow::testing::{WorkflowEnvironment, WorkflowHistory};
 use durable_workflow::{json, Client, Uuid, Value, WorkflowResultOptions};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 mod replayed_steps;
-use replayed_steps::{worker, STEP_AGAIN, TIME, TWO_SCOPES};
+use replayed_steps::{worker, LEFT, STEP_AGAIN, TIME, TWO_SCOPES};
 
 async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
     let client = Client::builder(std::env::var("DURABLE_WORKFLOW_SERVER_URL").unwrap())
@@ -28,8 +28,10 @@ async fn runs_return(workflow: &str, inputs: Vec<Vec<&str>>, expected: Value) {
             run.update("ask", json!([]), None).await.unwrap();
         }
         let mut wrong = Vec::new();
+        let end = Instant::now() + Duration::from_secs(40);
         for (name, run) in &runs {
-            let options = WorkflowResultOptions::new().timeout(Duration::from_secs(40));
+            let left = end.saturating_duration_since(Instant::now());
+            let options = WorkflowResultOptions::new().timeout(left.max(Duration::from_secs(1)));
             let result: Result<Value, _> = run.result(options).await;
             if !matches!(&result, Ok(result) if *result == expected) {
                 wrong.push(format!("{name}: {:.400}", format!("{result:?}")));
@@ -98,4 +100,23 @@ async fn a_cleanup_in_two_cancelled_scopes_leaves_both() {
     let cleanups = ["timer", "activity", "group", "race", "race won late"];
     let inputs = ["step", "steps"].map(|step| cleanups.map(|cleanup| vec![step, cleanup]));
     runs_return(TWO_SCOPES, inputs.concat(), json!(true)).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_run_goes_on_after_a_scope_that_left_a_step_behind() {
+    let steps = [
+        "activity",
+        "abandoned activity",
+        "timer",
+        "condition",
+        "child",
+        "abandoned child",
+        "group",
+    ];
+    let awaited = steps.map(|step| ["at once", "later"].map(|when| vec![step, when]));
+    let ended = ["activity", "child"].map(|step| vec!["ends first", step]);
+    let cleanup = ["race", "group"].map(|step| vec!["cleanup", step]);
+    let inputs = [awaited.concat(), ended.to_vec(), cleanup.to_vec()].concat();
+    runs_return(LEFT, inputs, json!(true)).await;
 }

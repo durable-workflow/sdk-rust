@@ -2,10 +2,12 @@
 //! time than the first run. Each task replays the run from its start.
 
 use durable_workflow::{
-    json, ActivityOptions, ActivityRetryPolicy, ChildWorkflowOptions, Client, ConditionWaitOptions,
-    Error, ParallelOperation, Result, StartedCall, Value, Worker, WorkflowContext,
+    json, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions, Client,
+    ConditionWaitOptions, Error, ParallelOperation, Result, StartedCall, Value, Worker,
+    WorkflowContext,
 };
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -17,6 +19,9 @@ pub const TIME: &str = "corpus.time-beside-a-step";
 /// Waits inside a scope for a step of the scope around it. Both are cancelled
 /// at once, and the cleanup stands in the inner one.
 pub const TWO_SCOPES: &str = "corpus.cleanup-of-two-scopes";
+/// Goes on after the cancellation of a scope, with a step that the scope left
+/// behind.
+pub const LEFT: &str = "corpus.step-that-a-scope-left";
 /// Ends after a second.
 pub const SUB: &str = "corpus.short-child";
 
@@ -286,12 +291,127 @@ async fn cleans_up_inside(at: WorkflowContext, outer: WorkflowContext, input: Va
     stopped
 }
 
+type Step = Pin<Box<dyn Future<Output = Result<()>> + Send>>;
+
+fn step(at: &WorkflowContext, kind: &str, queue: &str) -> Step {
+    let slow = json!(["with heartbeats"]);
+    let abandoned = ActivityOptions::new()
+        .cancellation_policy(CancellationPolicy::Abandon)
+        .schedule_to_close_timeout(HOUR);
+    let child = ChildWorkflowOptions::new(queue);
+    let started = |call| at.start(call);
+    match kind {
+        "activity" => {
+            let call = at.start(at.activity("work", slow));
+            Box::pin(async { call.await.map(drop) })
+        }
+        "abandoned activity" => {
+            let call = at.start(at.activity_with_options("work", abandoned, slow));
+            Box::pin(async { call.await.map(drop) })
+        }
+        "timer" => Box::pin(at.start(at.sleep(seconds(2)))),
+        "group" => {
+            let call = at.start(at.parallel(vec![timer(2), work("at once")]));
+            Box::pin(async { call.await.map(drop) })
+        }
+        "condition" => {
+            let call = at.start(at.wait_condition(never(), || Ok(false)));
+            Box::pin(async { call.await.map(drop) })
+        }
+        "child" => {
+            let call = started(at.start_child_workflow(SUB, child, json!(["slow"])));
+            Box::pin(async { call.await.map(drop) })
+        }
+        _ => {
+            let child = child.cancellation_policy(CancellationPolicy::Abandon);
+            let call = started(at.start_child_workflow(SUB, child, json!([])));
+            Box::pin(async { call.await.map(drop) })
+        }
+    }
+}
+
+async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
+    let text = |index: usize| input[index].as_str().unwrap().to_owned();
+    let (kind, when, queue) = (text(0), text(1), text(2));
+    let cancelled = |outcome: Result<()>| {
+        let cancelled = matches!(outcome, Err(Error::CancellationScopeRequested(_)));
+        assert!(cancelled, "{outcome:?}");
+    };
+    match kind.as_str() {
+        // The cleanup of an inner scope leaves a child to the outer one.
+        "cleanup" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                let shield = at.cancellation_shield()?;
+                let inner = at.cancellation_scope(false, |at| async move {
+                    at.current_cancellation_scope().unwrap().cancel(None)?;
+                    cancelled(at.sleep(HOUR).await);
+                    let _shield = at.cancellation_shield()?;
+                    let options = ChildWorkflowOptions::new(&queue);
+                    let child = ParallelOperation::child_workflow(SUB, options, json!(["slow"]));
+                    if when == "race" {
+                        let race = at.select(vec![child, timer(1)]).await?;
+                        assert_eq!(race.index, 1);
+                        return Ok(());
+                    }
+                    let once = ActivityOptions::new().retry_policy(ActivityRetryPolicy::new(1));
+                    let args = json!(["fail once"]);
+                    let fails = ParallelOperation::activity_with_options("work", once, args);
+                    let failed = at.parallel(vec![child, fails]).await;
+                    assert!(
+                        matches!(failed, Err(Error::ParallelFailed(_))),
+                        "{failed:?}"
+                    );
+                    Ok(())
+                });
+                inner.await?;
+                drop(shield);
+                at.sleep(HOUR).await
+            });
+            cancelled(scoped.await);
+        }
+        // The step has ended by the time the Server would stop it.
+        "ends first" => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                if when == "activity" {
+                    let call = at.start(at.activity("work", json!(["at once"])));
+                    return call.await.map(drop);
+                }
+                let options = ChildWorkflowOptions::new(&queue);
+                let call = at.start(at.start_child_workflow(SUB, options, json!([])));
+                call.await.map(drop)
+            });
+            cancelled(scoped.await);
+        }
+        _ => {
+            let scoped = ctx.cancellation_scope(false, |at| async move {
+                at.current_cancellation_scope().unwrap().cancel(None)?;
+                let shield = at.cancellation_shield()?;
+                let started = step(&at, &kind, &queue);
+                drop(shield);
+                cancelled(at.activity("work", json!(["at once"])).await.map(drop));
+                Ok(started)
+            });
+            let started = scoped.await?;
+            if when == "later" {
+                ctx.sleep(seconds(4)).await?;
+            }
+            cancelled(started.await);
+            ctx.sleep(seconds(4)).await?;
+        }
+    }
+    ctx.activity("work", json!(["at once"])).await?;
+    Ok(json!(true))
+}
+
 pub fn worker(client: Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client, queue);
     worker.register_workflow(STEP_AGAIN, steps_again);
     worker.register_workflow(TIME, reads_its_time);
     worker.register_update(TIME, "ask", |_, _: Value| async { Ok(Value::Null) });
     worker.register_workflow(TWO_SCOPES, two_scopes);
+    worker.register_workflow(LEFT, goes_on);
     worker.register_update(TWO_SCOPES, "ask", |ctx, _: Value| async move {
         let events = ctx.history_events().iter();
         for opened in events.filter(|event| event.event_type == "CancellationScopeOpened") {
