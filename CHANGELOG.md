@@ -4,6 +4,16 @@
 
 ### Fixed
 
+- **Awaiting the condition that won a race no longer stops the run.** If a signal or an update had made the condition true and
+  the workflow called `await_result()` on its handle before its next step, the run stood still. The winner's handle now has
+  the result at once.
+- **Waiting again for a condition that lost its race no longer stops the run.** If its first limit passed while the workflow
+  waited again, no workflow task succeeded any more. Now `await_result()` on such a condition is always a new wait, and its
+  limit starts anew. If the first limit had passed before, the wait used to end at once. A condition that is true by now still
+  returns at once.
+- **The cleanup of a cancelled scope no longer waits again for a condition that lost its race.** `await_result()` now returns
+  the scope's cancellation at once, also in a shield. It used to open a new wait, and the run could stand still. To wait in
+  the cleanup, call `wait_condition()`. After the run's cancellation, a condition outside every scope still waits anew.
 - **A scope's cancellation reaches the open members of a group that was started with `start()`.** If a member had failed and
   the workflow had gone on, cancelling the scope left the other members running: a child workflow or an activity went on to its
   end.

@@ -1,5 +1,5 @@
 //! A selection that is decided when it begins (.github#942), and what becomes
-//! of the conditions of a member that loses.
+//! of a condition that loses.
 //!
 //! If a member already has its result, it wins at once, the first one in the
 //! list, and the selection starts nothing else: a signal that has arrived, a
@@ -7,8 +7,9 @@
 //! conditions. The workflow awaits this member alone. In history it's a step of
 //! its own, without the selection, and replay finds the winner by it.
 //!
-//! The end of a selection ends the waits of its losing conditions. Awaiting
-//! such a handle waits for the condition anew.
+//! The end of a selection ends the wait of a losing condition. Awaiting its
+//! handle waits for the condition anew. The winner's handle has its result. The Server takes no group with a
+//! condition in a selection, so that is a member of its own.
 
 use super::*;
 
@@ -302,7 +303,7 @@ impl SelectCall {
                     selection_group_id: group_id.clone(),
                     shape: member.shape.clone(),
                     unstarted: Some(UnstartedMember::new(state)),
-                    lost: None,
+                    raced: None,
                     lost_signal: false,
                 }
             })
@@ -310,76 +311,58 @@ impl SelectCall {
     }
 }
 
-/// The conditions of a member that lost its selection, by their sequence.
+/// A condition after its selection.
 #[derive(Clone)]
-pub(super) struct LostConditions {
-    lost: Arc<Mutex<Lost>>,
-    count: usize,
+pub(super) struct RacedCondition(Arc<Mutex<Raced>>);
+
+enum Raced {
+    /// It lost, so awaiting it waits for it anew.
+    Lost(ConditionWaitCall),
+    Ended(ConditionWaitResult),
+    Cancelled,
 }
 
-struct Lost {
-    waits: BTreeMap<u64, (ConditionWaitCall, Option<ConditionWaitResult>)>,
-    cancelled: bool,
-}
-
-impl LostConditions {
-    pub(super) fn new(waits: Vec<(u64, ConditionWaitCall)>) -> Option<Self> {
-        if waits.is_empty() {
-            return None;
-        }
-        let count = waits.len();
-        let waits = waits
-            .into_iter()
-            .map(|(sequence, call)| (sequence, (call, None)))
-            .collect();
-        Some(Self {
-            lost: Arc::new(Mutex::new(Lost {
-                waits,
-                cancelled: false,
-            })),
-            count,
-        })
+impl RacedCondition {
+    pub(super) fn won(result: ConditionWaitResult) -> Self {
+        Self(Arc::new(Mutex::new(Raced::Ended(result))))
     }
 
-    /// The number of conditions.
-    pub(super) fn len(&self) -> usize {
-        self.count
+    pub(super) fn lost(mut wait: ConditionWaitCall) -> Self {
+        wait.renew();
+        Self(Arc::new(Mutex::new(Raced::Lost(wait))))
     }
 
+    /// Cancel it, unless it already has its result.
     pub(super) fn cancel(&self) -> Result<()> {
-        self.lost
-            .lock()
-            .map_err(|_| Error::WorkflowStatePoisoned)?
-            .cancelled = true;
+        let mut raced = self.0.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        if let Raced::Lost(_) = *raced {
+            *raced = Raced::Cancelled;
+        }
         Ok(())
     }
 
-    /// Wait for the conditions anew. `None` once they are cancelled.
+    /// Its result, or `None` once it is cancelled. If its scope is cancelled,
+    /// that is the answer of every await, as for the scope's other steps.
     pub(super) fn poll(
         &self,
+        ctx: &WorkflowContext,
         cx: &mut TaskContext<'_>,
-    ) -> Poll<Result<Option<BTreeMap<u64, ConditionWaitResult>>>> {
-        let mut lost = self.lost.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        if lost.cancelled {
-            return Poll::Ready(Ok(None));
-        }
-        let mut waiting = false;
-        for (call, result) in lost.waits.values_mut() {
-            if result.is_none() {
-                match Pin::new(call).poll(cx) {
-                    Poll::Ready(outcome) => *result = Some(outcome?),
-                    Poll::Pending => waiting = true,
-                }
+    ) -> Poll<Result<Option<ConditionWaitResult>>> {
+        let mut raced = self.0.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        if let Raced::Lost(wait) = &mut *raced {
+            let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+            ctx.cancellation_again(&mut state)?;
+            drop(state);
+            let outcome = std::task::ready!(Pin::new(&mut *wait).poll(cx));
+            if outcome.is_err() {
+                // After the run's cancellation, the cleanup can wait anew.
+                wait.renew();
             }
+            *raced = Raced::Ended(outcome?);
         }
-        if waiting {
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(Some(
-            lost.waits
-                .iter()
-                .filter_map(|(sequence, (_, result))| Some((*sequence, (*result)?)))
-                .collect(),
-        )))
+        Poll::Ready(Ok(match *raced {
+            Raced::Ended(result) => Some(result),
+            _ => None,
+        }))
     }
 }
