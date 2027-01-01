@@ -2,6 +2,8 @@
 
 ## [Unreleased]
 
+## [6.26.0] - 2027-01-01
+
 ### Removed
 
 - **The payload reference of a workflow stream's item:** `payload_reference` of `WorkflowStreamAppendItem` and
