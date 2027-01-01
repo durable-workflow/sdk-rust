@@ -15469,6 +15469,8 @@ impl WorkflowContext {
     /// the cancellation of its scope. The worker delivers that first and then runs
     /// the workflow again, and only then the callback. So pass the error on with `?`.
     /// With `unwrap()`, the run goes on as well, but Rust writes the panic to stderr.
+    /// If your Cargo profile sets `panic = "abort"`, `unwrap()` ends the whole worker
+    /// there, and again each time a worker takes the task.
     pub fn side_effect<T, F>(&self, callback: F) -> Result<T>
     where
         T: Serialize + DeserializeOwned,
@@ -15817,6 +15819,9 @@ impl WorkflowContext {
     }
 
     /// Record a UUIDv4 once and return the same UUID on every replay.
+    ///
+    /// This is a [side effect](Self::side_effect) and returns the same errors, so
+    /// pass them on with `?`, too.
     pub fn uuid_v4(&self) -> Result<Uuid> {
         self.side_effect(Uuid::new_v4)
     }
