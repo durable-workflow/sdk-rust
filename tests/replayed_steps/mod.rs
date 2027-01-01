@@ -2,9 +2,9 @@
 //! time than the first run. Each task replays the run from its start.
 
 use durable_workflow::{
-    json, ActivityOptions, ActivityRetryPolicy, CancellationPolicy, ChildWorkflowOptions, Client,
-    ConditionWaitOptions, Error, ParallelOperation, Result, StartedCall, Value, Worker,
-    WorkflowContext,
+    json, ActivityContext, ActivityOptions, ActivityRetryPolicy, CancellationPolicy,
+    ChildWorkflowOptions, Client, ConditionWaitOptions, Error, ParallelOperation, Result,
+    StartedCall, Value, Worker, WorkflowContext,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -739,6 +739,33 @@ async fn goes_on(ctx: WorkflowContext, input: Value) -> Result<Value> {
     Ok(json!(true))
 }
 
+async fn does_as_told(ctx: ActivityContext, how: Value) -> Result<Value> {
+    if how[0] == "for eight seconds" {
+        tokio::time::sleep(seconds(8)).await;
+    }
+    if how[0] == "until it is cancelled" {
+        // The heartbeat fails then.
+        loop {
+            ctx.heartbeat(json!([])).await?;
+            tokio::time::sleep(seconds(1)).await;
+        }
+    }
+    if how[0] == "with heartbeats" {
+        for _ in 0..3 {
+            ctx.heartbeat(json!([])).await?;
+            tokio::time::sleep(seconds(1)).await;
+        }
+    }
+    if how[0] == "fail late" {
+        tokio::time::sleep(seconds(2)).await;
+        return Err(Error::WorkerLoop("late".into()));
+    }
+    if how[0] == "fail once" && ctx.attempt_number == 1 {
+        return Err(Error::WorkerLoop("once".into()));
+    }
+    Ok(Value::Null)
+}
+
 pub fn worker(client: Client, queue: &str) -> Worker {
     let mut worker = Worker::new(client, queue);
     worker.register_workflow(STEP_AGAIN, steps_again);
@@ -775,28 +802,6 @@ pub fn worker(client: Client, queue: &str) -> Worker {
         ctx.sleep(seconds(long)).await?;
         Ok(Value::Null)
     });
-    worker.register_activity("work", |ctx, how: Value| async move {
-        if how[0] == "for eight seconds" {
-            tokio::time::sleep(seconds(8)).await;
-        }
-        while how[0] == "until it is cancelled" {
-            ctx.heartbeat(json!([])).await?;
-            tokio::time::sleep(seconds(1)).await;
-        }
-        if how[0] == "with heartbeats" {
-            for _ in 0..3 {
-                ctx.heartbeat(json!([])).await?;
-                tokio::time::sleep(seconds(1)).await;
-            }
-        }
-        if how[0] == "fail late" {
-            tokio::time::sleep(seconds(2)).await;
-            return Err(Error::WorkerLoop("late".into()));
-        }
-        if how[0] == "fail once" && ctx.attempt_number == 1 {
-            return Err(Error::WorkerLoop("once".into()));
-        }
-        Ok(Value::Null)
-    });
+    worker.register_activity("work", does_as_told);
     worker
 }
