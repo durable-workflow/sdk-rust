@@ -110,7 +110,9 @@ fn worker(client: Client, queue: &str) -> Worker {
         stopped.map(|()| Value::Null)
     });
     worker.register_activity("release", |_, _| async { Ok(Value::Null) });
-    worker.register_activity("fails", |_, _| async { Err::<Value, _>(Error::Codec("no".into())) });
+    worker.register_activity("fails", |_, _| async {
+        Err::<Value, _>(Error::Codec("no".into()))
+    });
     worker
 }
 
