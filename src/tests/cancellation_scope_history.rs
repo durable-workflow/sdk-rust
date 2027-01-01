@@ -954,7 +954,7 @@ fn scope_history_pending_ancestor_and_original_preparation_survive_replacement()
     )
     .unwrap();
     let request = committed
-        .pending_request_for_scope("desc-grandchild", &scopes)
+        .pending_request_for_scope("desc-grandchild", &scopes, |_| true)
         .unwrap()
         .unwrap();
     assert_eq!(

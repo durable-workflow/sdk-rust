@@ -639,14 +639,18 @@ impl WorkflowState {
         if replay.intent.is_some() {
             return Ok(true);
         }
+        let span = descriptors.len() as u64;
+        let in_time = |request: &ScopeRequest| {
+            !self.group_ended_before(&descriptors[0].group_path[0], request)
+                && self.in_time(sequence..sequence + span, request)
+        };
         let Some(request) = replay
             .canonical
-            .pending_request_for_scope(&replay.active_scope, &replay.tree)?
+            .pending_request_for_scope(&replay.active_scope, &replay.tree, in_time)?
             .cloned()
         else {
             return Ok(false);
         };
-        let span = descriptors.len() as u64;
         if !replay.contexts.contains_key(request.context.scope_id())
             && self.group_ended_before(&descriptors[0].group_path[0], &request)
         {
@@ -679,15 +683,7 @@ impl WorkflowState {
             return Ok(prepared);
         }
         let replay = self.scope_delivery.as_ref().expect("read above");
-        let resolved = |sequence| {
-            self.ended_before(sequence, &request) || self.passed_since(sequence, &request)
-        };
-        if (sequence..sequence + span).all(resolved)
-            || descriptors[0]
-                .group_path
-                .first()
-                .is_some_and(|group| self.group_ended_before(group, &request))
-        {
+        if !self.in_time(sequence..sequence + span, &request) {
             return Ok(false);
         }
         // Recorded commands are in replay order, where a grouped condition
@@ -756,6 +752,12 @@ impl WorkflowState {
                 self.leave_step_open(sequence, kind, request);
             }
         }
+    }
+
+    /// Whether the cancellation that `request` asks for can still be delivered at
+    /// one of these steps.
+    fn in_time(&self, mut steps: std::ops::Range<u64>, request: &ScopeRequest) -> bool {
+        steps.any(|step| !self.ended_before(step, request) && !self.passed_since(step, request))
     }
 
     /// Whether this request comes too late for the step: it had ended, or the
@@ -967,20 +969,27 @@ impl WorkflowState {
             self.matched_recorded_pending = true;
             return Ok(true);
         }
-        let Some(request) = replay
-            .canonical
-            .pending_request_for_scope(&replay.active_scope, &replay.tree)?
+        let recorded = self.recorded_commands.get(index);
+        let sequence = recorded.map(RecordedCommand::sequence);
+        let in_time = |request: &ScopeRequest| {
+            let too_late = |group| self.group_ended_before(group, request);
+            sequence.is_none_or(|sequence| self.in_time(sequence..sequence + 1, request))
+                && !path.first().is_some_and(too_late)
+        };
+        let Some(request) = replay.canonical.pending_request_for_scope(
+            &replay.active_scope,
+            &replay.tree,
+            in_time,
+        )?
         else {
             return Ok(false);
         };
         if replay.contexts.contains_key(request.context.scope_id()) {
             return Ok(false);
         }
+        let in_time = in_time(request);
         let request = &request.clone();
-        let sequence = self.recorded_commands.get(index).map_or_else(
-            || self.next_scope_cancellation_sequence(),
-            |command| Ok(command.sequence()),
-        )?;
+        let sequence = sequence.map_or_else(|| self.next_scope_cancellation_sequence(), Ok)?;
         let starts = self.only_starts_in_scope(index, sequence, kind, 1, request);
         if !starts && self.shield_holds(&request.context) {
             return Ok(false);
@@ -999,12 +1008,7 @@ impl WorkflowState {
             }
             return Ok(prepared_here);
         }
-        if self.ended_before(sequence, request)
-            || self.passed_since(sequence, request)
-            || path
-                .first()
-                .is_some_and(|group| self.group_ended_before(group, request))
-        {
+        if !in_time {
             return Ok(false);
         }
         if !scalar(kind) || !path.is_empty() {
@@ -1105,7 +1109,12 @@ impl WorkflowState {
             self.matched_recorded_pending = true;
             return Ok(true);
         }
-        let Some(request) = self.request_at_started(&scope)? else {
+        let base = handle.base_sequence;
+        let in_time = |request: &ScopeRequest| {
+            let mut members = base..base + handle.size as u64;
+            !members.any(|sequence| self.ended_before(sequence, request))
+        };
+        let Some(request) = self.request_at_started(&scope, in_time)? else {
             return Ok(false);
         };
         let replay = self.scope_delivery.as_ref().unwrap();
@@ -1114,8 +1123,7 @@ impl WorkflowState {
         {
             return Ok(false);
         }
-        let mut members = handle.base_sequence..handle.base_sequence + handle.size as u64;
-        if members.any(|sequence| self.ended_before(sequence, &request)) {
+        if !in_time(&request) {
             return Ok(false);
         }
         validate_selection_delivery_handle(self, handle)?;
@@ -1235,7 +1243,7 @@ impl WorkflowState {
 
     /// Whether `scope` (or an ancestor it isn't shielded from) holds a
     /// request that replay has not delivered yet.
-    pub(super) fn scope_request_pending(&self, scope: &str) -> Result<bool> {
+    pub(super) fn scope_request_pending(&self, scope: &str, sequence: u64) -> Result<bool> {
         if scope == "root" {
             return Ok(false);
         }
@@ -1244,7 +1252,9 @@ impl WorkflowState {
         };
         Ok(replay
             .canonical
-            .pending_request_for_scope(scope, &replay.tree)?
+            .pending_request_for_scope(scope, &replay.tree, |request| {
+                self.in_time(sequence..sequence + 1, request)
+            })?
             .is_some_and(|request| {
                 !replay.contexts.contains_key(request.context.scope_id())
                     && !self.shield_holds(&request.context)
@@ -1288,14 +1298,12 @@ impl WorkflowState {
                 self.matched_recorded_pending = true;
                 return Ok(true);
             }
-            if let Some(request) = self.request_at_started(scope)? {
+            let in_time = |request: &ScopeRequest| self.in_time(sequence..sequence + span, request);
+            if let Some(request) = self.request_at_started(scope, in_time)? {
                 let replay = self.scope_delivery.as_ref().unwrap();
                 if !replay.contexts.contains_key(request.context.scope_id())
                     && self.scope_request_authored(request.context.request_id())
-                    && !(sequence..sequence + span).all(|sequence| {
-                        self.ended_before(sequence, &request)
-                            || self.passed_since(sequence, &request)
-                    })
+                    && self.in_time(sequence..sequence + span, &request)
                 {
                     if !scalar(kind) && kind != CancellationCallKind::Parallel {
                         return Err(Error::CancellationScopeExecutionUnavailable);

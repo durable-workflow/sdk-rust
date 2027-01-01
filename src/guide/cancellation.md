@@ -126,6 +126,8 @@ worker.register_workflow("order", |ctx, _input| async move {
   `CancellationPolicy::Abandon` runs on.
 - Scopes can be nested. Cancelling the run also cancels its scopes, except those that you
   opened with `cancellation_scope(true, …)`.
+- If several nested scopes are cancelled, the cancellation of the outermost one that was requested before
+  the step's end arrives at the step. The others follow at the next step.
 - To keep a step or the scope's handle for later code, return it from the closure.
 
 ### Clean up a scope

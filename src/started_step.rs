@@ -350,13 +350,14 @@ impl WorkflowState {
     pub(super) fn request_at_started(
         &self,
         scope: &str,
+        in_time: impl Fn(&cancellation_scope_history::ScopeRequest) -> bool,
     ) -> Result<Option<cancellation_scope_history::ScopeRequest>> {
         let Some(replay) = &self.scope_delivery else {
             return Ok(None);
         };
         let pending = replay
             .canonical
-            .pending_request_for_scope(scope, &replay.tree)?;
+            .pending_request_for_scope(scope, &replay.tree, in_time)?;
         if pending.is_none_or(|request| !self.shield_holds(&request.context)) {
             return Ok(pending.cloned());
         }

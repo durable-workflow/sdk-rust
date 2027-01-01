@@ -702,6 +702,7 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
     }
     if [
         replayed_steps::LEFT,
+        replayed_steps::NESTED,
         replayed_steps::STEP_AGAIN,
         replayed_steps::TIME,
         replayed_steps::TWO_SCOPES,

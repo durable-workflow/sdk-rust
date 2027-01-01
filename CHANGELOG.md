@@ -25,6 +25,12 @@
 - **A scope's cancellation is no longer lost at a started step that ends first.** If the workflow cancelled a scope and then
   awaited a step that it had started there, and the step ended before the cancellation was delivered, the workflow left the
   scope with the step's result. Its cleanup never ran. Now it gets the cancellation at that step.
+- **The cancellation of an inner scope is no longer lost if the scope around it is cancelled later.** A workflow cancelled a
+  scope and awaited a step in it. Then the worker was lost, the step ended, and after that the scope around it was cancelled,
+  too, for example together with the run. The next worker delivered only the outer cancellation: the workflow got the step's
+  result, and the inner scope's cleanup never ran. Now, of the requests that reach the step in time, the outermost one is
+  delivered at it, and the others follow at the next step. In time means: requested before the step's end. A run that has
+  gone on with the step's result already keeps it.
 - **More runs with cancelled scopes, started steps and groups no longer stand still.** Each of these stopped the run in a later
   workflow task:
   - **An update that arrived just before a scope's cancellation was delivered.** The worker took it for a step, and left out
