@@ -2133,11 +2133,11 @@ impl Worker {
             // An uncertain observation, delivery or canonical refresh cannot become
             // an application failure or be published as a workflow-task decision.
             let workflow_failed = AtomicBool::new(false);
-            let replay = completion_worker.replay_workflow_claim(
+            let replay = Box::pin(completion_worker.replay_workflow_claim(
                 &claim,
                 failure_details_limit,
                 &workflow_failed,
-            );
+            ));
             let replay = self.observe_workflow_task(&claim.task, replay).await;
             let decision = match replay {
                 (Ok(Some(decision)), _) => Ok(decision),

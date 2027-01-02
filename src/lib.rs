@@ -11544,9 +11544,11 @@ impl Worker {
             refused.accept_registration();
         }
         let registered_worker_id = registration.worker_id.clone();
+        // Large futures are in boxes here and below. Otherwise each caller's own future holds
+        // them too, and a build without optimizations runs out of stack.
         let primary = tokio::select! {
-            primary = self.run_registered_until(stop, registration, on_registered) => primary,
-            never = self.keep_worker_sessions() => match never {},
+            primary = Box::pin(self.run_registered_until(stop, registration, on_registered)) => primary,
+            never = Box::pin(self.keep_worker_sessions()) => match never {},
         };
         if self.registrations.id_taken() {
             // The registration and its sessions belong to the other process.
@@ -12191,7 +12193,7 @@ impl Worker {
         );
         self.lane_activity
             .claimed(console::ActivityLabel::of(&task.task));
-        let operation = worker.execute_polled_activity(task, &mut task_metrics);
+        let operation = Box::pin(worker.execute_polled_activity(task, &mut task_metrics));
         let Some(lease) = lease else {
             return operation.await.map(|_| ManagedPollOutcome::Handled);
         };
