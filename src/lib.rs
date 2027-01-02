@@ -18300,6 +18300,11 @@ impl ParallelCall {
                 .state
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
+            // First of all: in a cancelled scope no group starts, so the next
+            // recorded one isn't this one.
+            group.end_step_after_delivery(&mut state)?;
+            let cursor = state.command_cursor;
+            group.validate_scope_membership(&mut state, cursor)?;
             let recorded_policy = state.recorded_parallel_policies.instead_of(
                 &descriptors[0].group_path[0].parallel_group_id,
                 self.failure_policy,
@@ -18318,11 +18323,6 @@ impl ParallelCall {
                         self.failure_policy,
                     )?;
                 }
-            }
-            let cursor = state.command_cursor;
-            group.validate_scope_membership(&mut state, cursor)?;
-            if state.recorded_commands.get(cursor).is_none() {
-                group.end_step_after_delivery(&mut state)?;
             }
             if state.prepare_parallel_scope_cancellation(&descriptors)? {
                 self.pending_scope_delivery = true;
@@ -19099,12 +19099,22 @@ impl SelectCall {
         self.ctx
             .encodable_members(operations.iter().map(|(_, operation)| operation));
         let (descriptors, members) = selection_descriptors(operations, base_sequence)?;
+        let group = self.ctx.group_context(&descriptors[0].operation);
+        {
+            let mut state = self
+                .ctx
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?;
+            // First of all: in a cancelled scope no race starts, so the next
+            // recorded step isn't this one's.
+            group.end_step_after_delivery(&mut state)?;
+        }
         if let Some(index) = self.recorded_member(&descriptors, &members)? {
             self.decided = Some((index, self.unstarted_handles(index, descriptors, &members)));
             return Ok(());
         }
         let group_id = format!("select-calls:{base_sequence}:{}", descriptors.len());
-        let group = self.ctx.group_context(&descriptors[0].operation);
         let authoring = {
             let mut state = self
                 .ctx
@@ -19113,9 +19123,6 @@ impl SelectCall {
                 .map_err(|_| Error::WorkflowStatePoisoned)?;
             let cursor = state.command_cursor;
             group.validate_scope_membership(&mut state, cursor)?;
-            if state.recorded_commands.get(cursor).is_none() {
-                group.end_step_after_delivery(&mut state)?;
-            }
             match state.prepare_parallel_scope_cancellation(&descriptors) {
                 Ok(true) => {
                     self.pending_scope_delivery = true;
@@ -20931,7 +20938,7 @@ impl ConditionWaitCall {
         let ctx = self.ctx.clone();
         let alone = self.parallel_group_path.is_empty();
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
-        if alone && ctx.scope_is_over(&state) && !ctx.next_step_is_in_scope(&state) {
+        if alone && ctx.scope_is_over(&state) {
             drop(state);
             return self.poll_condition_after_delivery(&options);
         }
