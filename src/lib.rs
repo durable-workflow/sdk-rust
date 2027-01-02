@@ -35,6 +35,7 @@ mod local_activity;
 pub mod metrics;
 mod namespaces;
 mod nexus;
+mod open_conditions;
 pub mod pagination;
 mod parallel_policy;
 pub use parallel_policy::ParallelFailurePolicy;
@@ -13686,9 +13687,14 @@ impl Worker {
     ) -> Result<Poll<Result<AvroValue>>> {
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         let _clock = replay_clock::Guard::enter(ctx);
-        let polled = std::panic::AssertUnwindSafe(|| future.as_mut().poll(&mut cx));
+        let polled = std::panic::AssertUnwindSafe(|| loop {
+            let outcome = future.as_mut().poll(&mut cx);
+            if outcome.is_ready() || !ctx.check_open_conditions()? {
+                return Ok::<_, Error>(outcome);
+            }
+        });
         let outcome = match std::panic::catch_unwind(polled) {
-            Ok(outcome) => outcome,
+            Ok(outcome) => outcome?,
             // The code can't handle the refused side effect. All of this pass is
             // dropped, and the next one runs the side effect.
             Err(_) if ctx.stopped_side_effect()? => Poll::Pending,
@@ -15477,8 +15483,9 @@ impl WorkflowContext {
         ConditionWaitCall {
             ctx: self.clone(),
             options,
-            predicate: Box::new(predicate),
+            predicate: Arc::new(Mutex::new(Box::new(predicate))),
             opened_wait: false,
+            open: None,
             resolved: false,
             lost: false,
             started_sequence: None,
@@ -16450,6 +16457,7 @@ struct WorkflowState {
     local_activity_requests: Vec<local_activity::Request>,
     /// Where `commands` end a condition that something else can have ended.
     contested_ends: Vec<usize>,
+    open_conditions: Vec<std::sync::Weak<open_conditions::OpenCondition>>,
     message_stream_messages: HashMap<String, UnreadMessages>,
     message_stream_cursors: HashMap<String, u64>,
     /// The message streams that history names.
@@ -16873,6 +16881,7 @@ impl WorkflowState {
             commands: Vec::new(),
             local_activity_requests: Vec::new(),
             contested_ends: Vec::new(),
+            open_conditions: Vec::new(),
             message_stream_messages: HashMap::new(),
             message_stream_cursors,
             message_stream_names,
@@ -18172,8 +18181,9 @@ fn parallel_leaf_call(
             ParallelLeafCall::Condition(ConditionWaitCall {
                 ctx: ctx.clone(),
                 options,
-                predicate,
+                predicate: Arc::new(Mutex::new(predicate)),
                 opened_wait: false,
+                open: None,
                 resolved: false,
                 lost: false,
                 started_sequence: None,
@@ -18359,6 +18369,9 @@ impl ParallelCall {
     fn poll_members(&mut self, cx: &mut TaskContext<'_>) -> Poll<Result<()>> {
         let this = self;
         let outcome = this.poll_group(cx);
+        if matches!(outcome, Poll::Ready(Err(_))) {
+            this.leaves.clear();
+        }
         this.ctx.leave_scope(outcome)
     }
 
@@ -19147,6 +19160,9 @@ impl Future for SelectCall {
     fn poll(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let outcome = Pin::new(&mut *this).poll_group(cx);
+        if outcome.is_ready() {
+            this.leaves.clear();
+        }
         this.ctx.leave_scope(outcome)
     }
 }
@@ -20377,6 +20393,15 @@ impl ActivityCall {
         self: Pin<&mut Self>,
         cx: &mut TaskContext<'_>,
     ) -> Poll<Result<(RecordedValue, Option<u64>)>> {
+        if self.local && !self.scheduled {
+            let state = self.ctx.state.lock();
+            let state = state.map_err(|_| Error::WorkflowStatePoisoned)?;
+            let runs = state.command_cursor >= state.recorded_commands.len();
+            drop(state);
+            if runs {
+                self.ctx.check_open_conditions()?;
+            }
+        }
         let source = self.source;
         self.poll_history(cx)
             .map(|result| result.map_err(|error| replay_error_at(error, source)))
@@ -20854,8 +20879,10 @@ impl TimerCall {
 pub struct ConditionWaitCall {
     ctx: WorkflowContext,
     options: ConditionWaitOptions,
-    predicate: Box<dyn Fn() -> Result<bool> + Send + 'static>,
+    predicate: open_conditions::Predicate,
     opened_wait: bool,
+    /// Set while the worker still checks the condition.
+    open: Option<Arc<open_conditions::OpenCondition>>,
     /// This task found the condition true and ends its wait.
     resolved: bool,
     /// Another member of its selection has won.
@@ -20884,6 +20911,9 @@ impl ConditionWaitCall {
         mut self: Pin<&mut Self>,
         _cx: &mut TaskContext<'_>,
     ) -> Poll<Result<ConditionWaitResult>> {
+        if let Some(ended) = self.ended_by_a_check()? {
+            return Poll::Ready(Ok(ended));
+        }
         if self.opened_wait {
             if self.started_sequence.is_some() {
                 return self
@@ -20989,16 +21019,8 @@ impl ConditionWaitCall {
             return Poll::Pending;
         }
         drop(state);
-        let prev_evaluating = ctx
-            .state
-            .lock()
-            .map(|mut state| std::mem::replace(&mut state.evaluating_recorded_wait, true))
-            .map_err(|_| Error::WorkflowStatePoisoned)?;
-        let evaluated = applied_messages::evaluate(&ctx, self.predicate.as_ref(), true);
-        if let Ok(mut state) = ctx.state.lock() {
-            state.evaluating_recorded_wait = prev_evaluating;
-        }
-        if !evaluated? {
+        if !open_conditions::is_true(&ctx, &self.predicate, true)? {
+            self.check_again(sequence, true)?;
             return Poll::Pending;
         }
         ctx.state
@@ -21224,6 +21246,7 @@ impl ConditionWaitCall {
     /// Forget this wait, so that the next poll is a new one on its own.
     fn renew(&mut self) {
         self.opened_wait = false;
+        self.open = None;
         self.resolved = false;
         self.lost = false;
         self.started_sequence = None;
@@ -21248,9 +21271,8 @@ impl ConditionWaitCall {
         }
         drop(state);
         // A query sees the run as its last task left it.
-        let held = !self.lost
-            && replay_clock::observation_mode(&ctx) != Some(true)
-            && applied_messages::evaluate(&ctx, self.predicate.as_ref(), true)?;
+        let checks = !self.lost && replay_clock::observation_mode(&ctx) != Some(true);
+        let held = checks && open_conditions::is_true(&ctx, &self.predicate, false)?;
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         let sequence = state.next_sequence().ok_or(Error::TimerDurationOverflow)?;
         let mut command = serde_json::Map::from_iter([
@@ -21275,6 +21297,10 @@ impl ConditionWaitCall {
         state.commands.push(Value::Object(command));
         self.opened_wait = true;
         if !held {
+            drop(state);
+            if checks {
+                self.check_again(sequence, false)?;
+            }
             return Poll::Pending;
         }
         state.resolve_condition(sequence, &self.parallel_group_path);
@@ -21287,7 +21313,9 @@ impl ConditionWaitCall {
         self: Pin<&mut Self>,
         options: &ValidatedConditionWaitOptions,
     ) -> Poll<Result<ConditionWaitResult>> {
-        if applied_messages::evaluate(&self.ctx, self.predicate.as_ref(), false)? {
+        let predicate = self.predicate.lock();
+        let predicate = predicate.map_err(|_| Error::WorkflowStatePoisoned)?;
+        if applied_messages::evaluate(&self.ctx, predicate.as_ref(), false)? {
             return Poll::Ready(Ok(ConditionWaitResult::Satisfied));
         }
         if options.timeout_seconds == Some(0) {
@@ -21354,6 +21382,11 @@ impl WorkflowState {
 
     /// End the wait of a condition that is true, and go on with the workflow.
     fn resolve_condition(&mut self, sequence: u64, path: &[ParallelGroupMetadata]) {
+        self.send_condition_end(sequence, path);
+        self.consume_condition_result(sequence, true, path);
+    }
+
+    fn send_condition_end(&mut self, sequence: u64, path: &[ParallelGroupMetadata]) {
         let limited = self.history_events.iter().any(|event| {
             event.event_type == "ConditionWaitOpened"
                 && event.payload["sequence"] == sequence
@@ -21365,7 +21398,6 @@ impl WorkflowState {
         self.commands
             .push(json!({"type": "resolve_condition_wait", "sequence": sequence}));
         self.condition_became_true(sequence);
-        self.consume_condition_result(sequence, true, path);
     }
 }
 

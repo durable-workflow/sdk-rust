@@ -184,6 +184,16 @@ fn abandoned(event: &HistoryEvent) -> bool {
 }
 
 impl StartedStep {
+    /// Whether a condition in the step became true in this task.
+    pub(super) fn sent_an_end(&self) -> bool {
+        let step = self.place.sequence..self.place.sequence + self.place.span;
+        let state = self.state.upgrade();
+        state.is_some_and(|state| {
+            let state = state.lock();
+            state.is_ok_and(|state| state.sent_condition_ends().any(|end| step.contains(&end)))
+        })
+    }
+
     /// The workflow awaits the step, and it's open or ended after a cancellation
     /// was requested: the cancellation arrives here.
     pub(super) fn awaited(&self) -> bool {

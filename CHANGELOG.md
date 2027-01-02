@@ -32,6 +32,10 @@
 - **A session ID can be used again with other options,** for example with another lease. The Server gave the activity to the
   worker, which refused it because it still knew the session with the earlier options. The run stood still, with Server
   3.85.0 too.
+- **A started condition ends when the workflow makes it true.** A workflow started a wait for a condition with `start()`, made
+  the condition true in its own code, for example after an activity, and then awaited it. The run stood still, or the
+  condition's limit passed although it was true. That also happened in a started group or race. Now the worker checks every
+  open condition again each time the workflow can't go on by itself, and before each local activity.
 - **The cleanup of a cancelled run outlasts an outage, whatever the worker's clock says.** The worker sends the result of a
   cleanup again until the cleanup time is over. But it read that end from its own clock. If that was ahead of the Server's by
   more than what was left, and the Server was away just then, the worker gave up after the first try. The cleanup's local
