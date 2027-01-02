@@ -22,6 +22,12 @@
 
 ### Fixed
 
+- **The cleanup of a cancelled run outlasts an outage, whatever the worker's clock says.** The worker sends the result of a
+  cleanup again until the cleanup time is over. But it read that end from its own clock. If that was ahead of the Server's by
+  more than what was left, and the Server was away just then, the worker gave up after the first try. The run
+  then ended with `cleanup_timed_out` and without what the cleanup had done. The confirmation that a cancelled activity has
+  stopped wasn't repeated either. Now the worker uses only the Server's times for that.
+  - Trace data of a task also got lost with such a clock.
 - **A heartbeat that gets no answer is repeated.** If the Server was away for a few seconds, the activity went on, but that
   heartbeat was lost. If the next one came after the `heartbeat_timeout`, the Server ended the attempt, and with one attempt
   the activity failed for good. Now the worker repeats the newest heartbeat with its details until the Server answers.

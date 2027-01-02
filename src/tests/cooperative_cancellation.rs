@@ -3121,6 +3121,12 @@ fn remote_activity_responses(
             reply["reason"] = json!("activity_cancelled");
             reply["cancellation_acknowledgement"] = json!({"request_id":"local-request","root_request_id":"root-request",
                 "cleanup_deadline_at":"2099-01-01T00:00:30Z","cancellation_history_event_id":"cancel-history","callback_state":"unknown"});
+            if case == "remote-stop-outage" {
+                // The Server's clock is far behind this one.
+                reply["server_time"] = json!("2001-01-01T00:00:00Z");
+                reply["cancellation_acknowledgement"]["cleanup_deadline_at"] =
+                    json!("2001-01-01T00:00:30Z");
+            }
         }
         return Some(("200 OK", reply.to_string()));
     }

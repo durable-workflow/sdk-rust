@@ -20,7 +20,6 @@
 //! 0.4.45 before it was removed. Public accessors return [`jiff::Timestamp`].
 
 use jiff::{civil, tz::Offset, SignedDuration};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 pub(crate) use jiff::Timestamp;
 
@@ -214,14 +213,10 @@ pub(crate) fn format_micros(timestamp: Timestamp) -> String {
     format(timestamp, 0, 6)
 }
 
-/// The current wall clock, or `None` before the Unix epoch.
+/// The current wall clock. Never compare it with a time of the Server.
+#[cfg(test)]
 pub(crate) fn now() -> Option<Timestamp> {
-    let elapsed = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
-    Timestamp::new(
-        i64::try_from(elapsed.as_secs()).ok()?,
-        i32::try_from(elapsed.subsec_nanos()).ok()?,
-    )
-    .ok()
+    Some(Timestamp::now())
 }
 
 /// The non-negative std duration from `earlier` to `later`, if any.

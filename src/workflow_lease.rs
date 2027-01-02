@@ -40,6 +40,18 @@ impl WorkflowLease {
         }
     }
 
+    /// A time of the Server by this worker's clock. What is long over is now.
+    pub(super) fn here(&self, server: wire_time::Timestamp) -> Option<tokio::time::Instant> {
+        let lease = self.0.lock().ok()?;
+        match wire_time::until(server, lease.expires_at) {
+            Some(later) => lease.until.checked_add(later),
+            None => lease
+                .until
+                .checked_sub(wire_time::until(lease.expires_at, server)?)
+                .or_else(|| Some(tokio::time::Instant::now())),
+        }
+    }
+
     fn until(&self) -> Option<tokio::time::Instant> {
         self.0.lock().ok().map(|lease| lease.until)
     }

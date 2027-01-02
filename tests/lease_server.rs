@@ -699,3 +699,65 @@ async fn a_local_activity_counts_if_the_run_is_cancelled_just_before_its_end() {
         assert_eq!((runs.load(Ordering::SeqCst), ends), (1, 1), "{what}");
     }
 }
+
+/// The Server is away when the cleanup's local activity has ended. Its result
+/// arrives afterwards, whatever this machine's clock says.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn the_cleanup_of_a_cancelled_run_outlasts_an_outage() {
+    let queue = unique("cleanup");
+    let relay = Arc::new(Relay::start("", Duration::ZERO, Away::Unavailable));
+    let mut worker =
+        Worker::new(client(&relay.url), &queue).poll_timeout(Duration::from_millis(500));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (count, away) = (runs.clone(), relay.clone());
+    worker.register_activity("clean", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let away = away.clone();
+        async move {
+            sleep(Duration::from_secs(1)).await;
+            away.go_away(Duration::from_secs(3));
+            Ok(json!(null))
+        }
+    });
+    worker.register_workflow("cleanup", |ctx, _| async move {
+        let _ = ctx.sleep(Duration::from_secs(3600)).await;
+        ctx.local_activity("clean", json!([])).await
+    });
+    let run = client(&server())
+        .start_workflow("cleanup", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let mut result = None;
+    worker
+        .run_until(async {
+            sleep(Duration::from_secs(2)).await;
+            let options = CancelOptions::new().cleanup_timeout(Duration::from_secs(60));
+            run.cancel(options).await.unwrap();
+            let options = WorkflowResultOptions::default().timeout(Duration::from_secs(90));
+            result = Some(run.result(options).await);
+        })
+        .await
+        .unwrap();
+    let history = client(&server())
+        .get_workflow_history(
+            &run.workflow_id,
+            run.run_id.as_deref().unwrap(),
+            WorkflowHistoryOptions::new().page_size(1000),
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    let (runs, refused) = (
+        runs.load(Ordering::SeqCst),
+        relay.refused.load(Ordering::SeqCst),
+    );
+    let what = format!("{result:?}, {runs} runs, {refused} refused: {kinds:?}");
+    println!("{what}");
+    assert!(refused > 0 && runs == 1, "{what}");
+    assert!(kinds.contains(&"ActivityCompleted"), "{what}");
+}

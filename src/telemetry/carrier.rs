@@ -64,7 +64,6 @@ pub(crate) fn retain_poll_observations(
     } else {
         "workflow_task_attempt"
     };
-    let now = crate::wire_time::now();
     let valid = [task_id, "workflow_id", "run_id", "lease_owner"]
         .into_iter()
         .all(|field| task[field].as_str().is_some_and(identity))
@@ -84,13 +83,7 @@ pub(crate) fn retain_poll_observations(
             || task["activity_attempt_id"]
                 .as_str()
                 .or(task["attempt_id"].as_str())
-                .is_some_and(identity))
-        && task.get("lease_expires_at").is_none_or(|deadline| {
-            deadline
-                .as_str()
-                .and_then(crate::wire_time::parse_instant)
-                .is_some_and(|deadline| now.is_some_and(|now| deadline > now))
-        });
+                .is_some_and(identity));
     if !valid {
         let task = task.as_object_mut().expect("checked object");
         for field in [
@@ -390,15 +383,6 @@ mod tests {
             assert!(invalid["task"].get("observability_context").is_none());
             assert_eq!(invalid["task"]["arguments"], original["task"]["arguments"]);
         }
-        let mut expired = original.clone();
-        expired["task"]["lease_expires_at"] = json!("2000-01-01T00:00:00Z");
-        retain_poll_observations(
-            &mut expired,
-            &request,
-            "/worker/workflow-tasks/poll",
-            "tenant",
-        );
-        assert!(expired["task"].get("observability_context").is_none());
     }
 
     #[test]

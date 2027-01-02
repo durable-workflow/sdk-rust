@@ -93,7 +93,11 @@ impl Authority {
             return Ok(());
         }
         let left = wire_time::parse_instant(cleanup_ends)
-            .zip(wire_time::now())
+            .zip(
+                status["server_time"]
+                    .as_str()
+                    .and_then(wire_time::parse_instant),
+            )
             .and_then(|(end, now)| wire_time::until(end, now));
         *until = Instant::now() + left.unwrap_or_default();
         self.acknowledge_stop(request).await

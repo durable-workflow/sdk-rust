@@ -129,8 +129,13 @@ fn fast_worker(base_url: &str, namespace: &str) -> Worker {
         .with_storage_admission(Arc::new(AtomicBool::new(false)))
 }
 
+/// The Server's clock is further behind than a lease or a cleanup is long.
+fn server_now() -> jiff::Timestamp {
+    crate::wire_time::now().unwrap() - jiff::SignedDuration::from_hours(1)
+}
+
 fn future_lease() -> (String, String) {
-    let now = crate::wire_time::now().unwrap();
+    let now = server_now();
     let end = now + jiff::SignedDuration::from_secs(60);
     (
         crate::wire_time::format_micros(now),
@@ -387,9 +392,8 @@ async fn unanswered_deliver_cancellation_is_retried_and_runs_cleanup() {
     let delivered_flag = Arc::new(AtomicBool::new(false));
     let delivered_flag_handler = Arc::clone(&delivered_flag);
     let (now, lease_end) = future_lease();
-    let cleanup_deadline = crate::wire_time::format_micros(
-        crate::wire_time::now().unwrap() + jiff::SignedDuration::from_secs(300),
-    );
+    let cleanup_deadline =
+        crate::wire_time::format_micros(server_now() + jiff::SignedDuration::from_secs(300));
     let handler: Handler = Arc::new(move |path: &str, _body: &str, _number: usize| {
         let context = json!({
             "schema": "durable-workflow.cancellation-context/v1",

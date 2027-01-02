@@ -2125,10 +2125,8 @@ impl Worker {
             ) {
                 let deadline = wire_time::parse_instant(&request.cleanup_deadline_at)
                     .ok_or_else(|| invalid("invalid original cleanup deadline"))?;
-                let monotonic_now = tokio::time::Instant::now();
-                let now = wire_time::now().ok_or(Error::Timeout)?;
-                let remaining = wire_time::until(deadline, now).unwrap_or(Duration::ZERO);
-                admission.workflow_completion_retry_deadline = Some(monotonic_now + remaining);
+                admission.workflow_completion_retry_deadline =
+                    claim.lease.as_ref().and_then(|lease| lease.here(deadline));
             }
             // An uncertain observation, delivery or canonical refresh cannot become
             // an application failure or be published as a workflow-task decision.
