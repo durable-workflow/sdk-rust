@@ -33,12 +33,12 @@
     cancellation, and the run stood still.
   - A scope without a shield in the cancelled one, and then the shielded scope of the cleanup: **the first scope's
     activities ran**, although it was cancelled.
-- **A run no longer stands still if its workflow comes to another call of a scope whose cancellation is under way.** The
-  Server delivers a scope's cancellation at one step. If that step has the policy `WaitCancellationCompleted`, the delivery
-  waits until it has stopped. Meanwhile the workflow could go on outside the scope, for example after a timer, and come to
-  a call that belongs to the scope, through a context or a handle that it had kept. The worker then tried to deliver the
-  cancellation at that call, and every task failed with `cancellation_scope_call_mismatch`. Now the delivery stays at its
-  step, and the later call waits for it and gives the cancellation. A new step in a shield waits too, and then runs.
+- **A run no longer stands still if its workflow opens a scope inside one whose cancellation is under way.** The Server
+  delivers a scope's cancellation at one step. If that step has the policy `WaitCancellationCompleted`, the delivery waits
+  until it has stopped. Meanwhile the workflow could go on outside the scope, for example after a timer, and open another
+  scope in it through a context that it had kept. The Server refuses that until the delivery, and the run stood still for
+  good, also if the new scope was shielded. Now the new scope waits for the delivery. Then it gives the cancellation, or
+  runs if it's shielded.
 - **A race's member that never started gives its scope's cancellation at every await.** If a race is decided when it begins,
   for example by a condition that is already true, its other members don't start until the workflow awaits them. In a
   cancelled scope, only the first such await gave the cancellation, the next one `DurableOperationCancelled`, and in a
