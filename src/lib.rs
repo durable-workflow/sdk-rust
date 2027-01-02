@@ -19989,7 +19989,7 @@ impl Future for DurableOperationAwaitCall {
 impl DurableOperationAwaitCall {
     fn poll_member(self: Pin<&mut Self>, cx: &mut TaskContext<'_>) -> Poll<Result<ParallelResult>> {
         if let Some(member) = &self.handle.unstarted {
-            return member.poll(&self.handle, cx);
+            return member.awaited(&self.handle, cx);
         }
         // The answer is the same in every task: a cancellation that arrives
         // later isn't delivered here.
@@ -24288,6 +24288,7 @@ mod tests {
     mod passed_before_a_cancellation;
     mod path_segments;
     mod payload_decode_recovery;
+    mod prepared_earlier;
     #[cfg(feature = "payload-protection")]
     mod protected_client;
     #[cfg(feature = "payload-protection")]

@@ -793,6 +793,9 @@ impl ScopeOpeningCall {
                 "closed history cannot admit an unrecorded scope",
             )));
         }
+        if state.opening_waits_for_delivery(&parent) {
+            return Poll::Pending;
+        }
         state.cancellation_scope_opening = Some(CancellationScopeOpening {
             sequence,
             parent_scope_id: parent,

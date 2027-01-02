@@ -710,7 +710,6 @@ impl WorkflowState {
             }
             return Ok(prepared);
         }
-        let replay = self.scope_delivery.as_ref().expect("read above");
         if !self.in_time(sequence..sequence + span, &request) {
             return Ok(false);
         }
@@ -729,17 +728,11 @@ impl WorkflowState {
             operation_sequence: None,
             operation_sequence_span: 1,
         };
-        if replay
-            .canonical
-            .preparations
-            .get(request.context.scope_id())
-            .is_some_and(|prepared| prepared.boundary != boundary)
-        {
-            return Err(invalid(
-                sequence,
-                "prepared scope changed its original authored group",
-            ));
-        }
+        let boundary = self.delivery_begins(
+            boundary,
+            request.context.scope_id(),
+            "prepared scope changed its original authored group",
+        )?;
         self.deliver_at(request.context, boundary);
         self.command_cursor = scoped_group_end(
             &self.recorded_commands,
@@ -1022,7 +1015,6 @@ impl WorkflowState {
         if !starts && self.shield_holds(&request.context) {
             return Ok(false);
         }
-        let replay = self.scope_delivery.as_ref().expect("read above");
         if starts || !self.scope_request_authored(request.context.request_id()) {
             // A call that only starts here, and that the delivery was prepared
             // at, stays open until it is awaited: a delivery that waited for a
@@ -1050,17 +1042,11 @@ impl WorkflowState {
             operation_sequence: None,
             operation_sequence_span: 1,
         };
-        if replay
-            .canonical
-            .preparations
-            .get(request.context.scope_id())
-            .is_some_and(|prepared| prepared.boundary != boundary)
-        {
-            return Err(invalid(
-                sequence,
-                "prepared scope changed its original authored boundary",
-            ));
-        }
+        let boundary = self.delivery_begins(
+            boundary,
+            request.context.scope_id(),
+            "prepared scope changed its original authored boundary",
+        )?;
         self.deliver_at(request.context.clone(), boundary);
         if index < self.recorded_commands.len() {
             self.command_cursor = index + 1;
@@ -1167,18 +1153,11 @@ impl WorkflowState {
             operation_sequence: Some(handle.base_sequence),
             operation_sequence_span: handle.size as u64,
         };
-        let replay = self.scope_delivery.as_ref().unwrap();
-        if replay
-            .canonical
-            .preparations
-            .get(request.context.scope_id())
-            .is_some_and(|prepared| prepared.boundary != boundary)
-        {
-            return Err(invalid(
-                sequence,
-                "prepared scope changed its original selection handle",
-            ));
-        }
+        let boundary = self.delivery_begins(
+            boundary,
+            request.context.scope_id(),
+            "prepared scope changed its original selection handle",
+        )?;
         self.deliver_at(request.context, boundary);
         Ok(true)
     }
@@ -1228,6 +1207,54 @@ impl WorkflowState {
             self.scope_cancellation(scope, &handle.ctx.state)
                 .and_then(Err),
         )
+    }
+
+    /// Where the cancellation of `scope` is delivered: `here`, where the workflow
+    /// waits now, or at the step before it that the delivery was prepared at.
+    fn delivery_begins(
+        &self,
+        here: CancellationDelivery,
+        scope: &str,
+        changed: &str,
+    ) -> Result<CancellationDelivery> {
+        let replay = self.scope_delivery.as_ref();
+        let Some(prepared) = replay.and_then(|replay| replay.canonical.preparations.get(scope))
+        else {
+            return Ok(here);
+        };
+        if prepared.boundary != here && !self.passed(prepared.boundary.sequence) {
+            return Err(invalid(here.sequence, changed));
+        }
+        Ok(prepared.boundary.clone())
+    }
+
+    fn passed(&self, sequence: u64) -> bool {
+        self.recorded_commands[..self.command_cursor]
+            .iter()
+            .any(|command| command.sequence() == sequence)
+    }
+
+    /// Whether a new scope in `parent` has to wait, because the cancellation of
+    /// `parent` is prepared at an earlier step: until it's delivered there, the
+    /// Server opens no scope in it, also not in a shield.
+    pub(super) fn opening_waits_for_delivery(&mut self, parent: &str) -> bool {
+        let Some(replay) = &self.scope_delivery else {
+            return false;
+        };
+        let canonical = &replay.canonical;
+        let prepared = canonical.preparations.values().find(|prepared| {
+            let sequence = prepared.boundary.sequence;
+            !canonical.deliveries.contains_key(&sequence)
+                && self.passed(sequence)
+                && replay.boundary_states[prepared.context.scope_id()].contains_key(parent)
+        });
+        let Some(prepared) = prepared.cloned() else {
+            return false;
+        };
+        if replay.intent.is_none() {
+            self.deliver_at(prepared.context, prepared.boundary);
+        }
+        true
     }
 
     /// The workflow waits at this step for the cancellation. If a delivery has
@@ -1336,34 +1363,18 @@ impl WorkflowState {
                     if !scalar(kind) && kind != CancellationCallKind::Parallel {
                         return Err(Error::CancellationScopeExecutionUnavailable);
                     }
-                    let mut boundary = CancellationDelivery {
-                        request_id: request.context.request_id().into(),
-                        sequence,
-                        call_kind: kind,
-                        sequence_span: span,
-                        operation_sequence: None,
-                        operation_sequence_span: 1,
-                    };
-                    let replay = self.scope_delivery.as_ref().unwrap();
-                    let prepared = replay
-                        .canonical
-                        .preparations
-                        .get(request.context.scope_id())
-                        .filter(|prepared| prepared.boundary != boundary);
-                    let earlier = prepared.filter(|prepared| {
-                        self.recorded_commands[..self.command_cursor]
-                            .iter()
-                            .any(|command| command.sequence() == prepared.boundary.sequence)
-                    });
-                    if let Some(earlier) = earlier {
-                        // It began at another step that the workflow had started.
-                        boundary = earlier.boundary.clone();
-                    } else if prepared.is_some() {
-                        return Err(invalid(
+                    let boundary = self.delivery_begins(
+                        CancellationDelivery {
+                            request_id: request.context.request_id().into(),
                             sequence,
-                            "prepared scope changed its original awaited call",
-                        ));
-                    }
+                            call_kind: kind,
+                            sequence_span: span,
+                            operation_sequence: None,
+                            operation_sequence_span: 1,
+                        },
+                        request.context.scope_id(),
+                        "prepared scope changed its original awaited call",
+                    )?;
                     self.deliver_at(request.context, boundary);
                     return Ok(true);
                 }

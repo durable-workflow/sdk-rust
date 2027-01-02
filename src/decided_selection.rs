@@ -23,6 +23,8 @@ enum Member {
     Succeeded(ParallelResult),
     Failed(Error),
     Cancelled,
+    /// Its scope's cancellation arrived where the workflow awaited it.
+    InCancelledScope,
 }
 
 #[derive(Clone)]
@@ -41,6 +43,26 @@ impl UnstartedMember {
             *member = Member::Cancelled;
         }
         Ok(())
+    }
+
+    /// The workflow awaits the member after the selection. If its scope is
+    /// cancelled by then, it never starts, and that is the answer of every
+    /// await, as for the scope's other steps.
+    pub(super) fn awaited(
+        &self,
+        handle: &DurableOperationHandle,
+        cx: &mut TaskContext<'_>,
+    ) -> Poll<Result<ParallelResult>> {
+        let member = self.0.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+        if matches!(*member, Member::Unstarted(_) | Member::InCancelledScope) {
+            let ctx = &handle.ctx;
+            let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
+            if !state.precedes_delivery(&ctx.cancellation_scope_id) {
+                ctx.cancellation_again(&mut state)?;
+            }
+        }
+        drop(member);
+        self.poll(handle, cx)
     }
 
     /// Start the member when it is first awaited, once.
@@ -84,11 +106,14 @@ impl UnstartedMember {
             Member::Failed(error) => {
                 return Poll::Ready(Err(again(error).unwrap_or_else(|| cancelled(handle))))
             }
-            Member::Cancelled | Member::Unstarted(_) => return Poll::Ready(Err(cancelled(handle))),
+            Member::Cancelled | Member::InCancelledScope | Member::Unstarted(_) => {
+                return Poll::Ready(Err(cancelled(handle)))
+            }
         };
         if let Poll::Ready(outcome) = &outcome {
             *member = match outcome {
                 Ok(value) => Member::Succeeded(value.clone()),
+                Err(Error::CancellationScopeRequested(_)) => Member::InCancelledScope,
                 Err(error) => again(error).map_or(Member::Cancelled, Member::Failed),
             };
         }

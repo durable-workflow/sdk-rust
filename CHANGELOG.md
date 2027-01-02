@@ -33,6 +33,16 @@
     cancellation, and the run stood still.
   - A scope without a shield in the cancelled one, and then the shielded scope of the cleanup: **the first scope's
     activities ran**, although it was cancelled.
+- **A run no longer stands still if its workflow opens a scope inside one whose cancellation is under way.** The Server
+  delivers a scope's cancellation at one step. If that step has the policy `WaitCancellationCompleted`, the delivery waits
+  until it has stopped. Meanwhile the workflow could go on outside the scope, for example after a timer, and open another
+  scope in it through a context that it had kept. The Server refuses that until the delivery, and the run stood still for
+  good, also if the new scope was shielded. Now the new scope waits for the delivery. Then it gives the cancellation, or
+  runs if it's shielded.
+- **A race's member that never started gives its scope's cancellation at every await.** If a race is decided when it begins,
+  for example by a condition that is already true, its other members don't start until the workflow awaits them. In a
+  cancelled scope, only the first such await gave the cancellation, the next one `DurableOperationCancelled`, and in a
+  shield the member even started. Now each of them gives the cancellation, and the member never starts.
 - **A worker can use a session ID again after its session has ended.** From Server 3.86.0 on, such an ID gets a new session.
   But the worker refused the new session's activities if it still knew the old one. The run then stood still if it went on
   for longer than its session's TTL, which is 30 minutes by default. And when ten workflows had each used a session of their
