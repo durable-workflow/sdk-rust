@@ -624,9 +624,8 @@ async fn server_session_that_moved_on_stays_with_its_new_worker() {
     let result = handle.result(WorkflowResultOptions::default()).await;
     assert_eq!(result.unwrap(), json!([0, 1, 1, 1]));
     assert_eq!(runs.load(Ordering::SeqCst), 4);
-    // It wants to close the session, which is no longer its own.
-    let stopped = frozen.run_until(async {}).await;
-    refusal(stopped.unwrap_err(), "session_owner_mismatch");
+    // The session is no longer its own, so it has none to close.
+    stop(&frozen).await;
     stop(&next).await;
 }
 

@@ -51,8 +51,12 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
     if path.contains("/worker/registrations/") {
         return Some(("200 OK", json!({"worker_id":"session-worker","outcome":"deregistered","recovered_workflow_task_count":0}).to_string()));
     }
-    if path.ends_with("/worker/sessions") || path.contains("/worker/sessions/render-1") {
+    if path.ends_with("/worker/sessions") || path.contains("/worker/sessions/render-") {
         let mut session = affinity();
+        let named = path.split('/').find(|part| part.starts_with("render-"));
+        if let Some(id) = named.or(request["session_id"].as_str()) {
+            session["session_id"] = json!(id);
+        }
         let mut outcome = if path.ends_with("/worker/sessions") {
             "created"
         } else {
@@ -82,6 +86,19 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
                 "409 Conflict",
                 json!({"reason":"session_owner_mismatch"}).to_string(),
             ));
+        }
+        if path.starts_with("/not-its-own/") && request.get("reason").is_some() {
+            let refusal = match named {
+                Some("render-1") => Some(("409 Conflict", "session_owner_mismatch")),
+                Some("render-2") => Some(("404 Not Found", "session_not_found")),
+                _ => None,
+            };
+            if let Some((status, reason)) = refusal {
+                return Some((
+                    status,
+                    json!({"admitted":false,"reason":reason}).to_string(),
+                ));
+            }
         }
         if path.starts_with("/wrong-holder/") {
             session["lease_owner"] = json!("other-worker");
@@ -344,6 +361,36 @@ async fn worker_session_whose_lease_ran_out_lets_the_worker_stop() {
     assert!(!session.active());
     let left = "/lease-over/api/worker/registrations/session-worker/deregister";
     assert_eq!(server.request_count(left), 1);
+}
+
+/// Another worker has the first session, the second doesn't exist any more, and
+/// only the third is still this worker's. It asks to close all of them.
+#[tokio::test]
+async fn a_worker_stops_without_an_error_when_sessions_are_no_longer_its_own() {
+    let (server, worker) = setup("not-its-own");
+    worker.register().await.unwrap();
+    let ids = ["render-1", "render-2", "render-3"];
+    for id in ids {
+        let options = WorkerSessionOptions::new(id).queue("gpu-workers");
+        let session = worker.worker_session(options).unwrap();
+        session.create().await.unwrap();
+    }
+    worker.run_until(async {}).await.unwrap();
+    for id in ids {
+        let closed = format!("/not-its-own/api/worker/sessions/{id}");
+        assert_eq!(server.request_count(&closed), 1, "{id}");
+    }
+    let left = "/not-its-own/api/worker/registrations/session-worker/deregister";
+    assert_eq!(server.request_count(left), 1);
+
+    // The workflow's own code still learns that the session wasn't its own.
+    let (_server, worker) = setup("not-its-own");
+    worker.register().await.unwrap();
+    let session = worker.worker_session(options()).unwrap();
+    session.create().await.unwrap();
+    let refused = session.close("done").await.unwrap_err().to_string();
+    assert!(refused.contains("session_owner_mismatch"), "{refused}");
+    worker.run_until(async {}).await.unwrap();
 }
 
 #[tokio::test]
