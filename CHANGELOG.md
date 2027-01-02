@@ -29,6 +29,9 @@
   for longer than its session's TTL, which is 30 minutes by default. And when ten workflows had each used a session of their
   own, the next one waited until the lease of one of them was over, two minutes by default, although the Server had already
   freed a slot. Now the worker takes each session that the Server gives it.
+- **A worker stops without an error when a session is no longer its own.** When a worker stops, it closes its sessions. If
+  another worker had one of them by then, or if it didn't exist any more, the Server refused that, and the worker ended with
+  the refusal as its error. Nothing was lost by it. A `close()` in your own code still returns this error.
 - **A session ID can be used again with other options,** for example with another lease. The Server gave the activity to the
   worker, which refused it because it still knew the session with the earlier options. The run stood still, with Server
   3.85.0 too.

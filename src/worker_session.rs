@@ -665,10 +665,12 @@ impl crate::Worker {
         for session in sessions {
             // Never issue a close for a handle that was not admitted to this holder.
             if session.snapshot()?.is_some() {
-                if let Err(error) = session.close("worker_shutdown").await {
-                    if first_error.is_none() {
-                        first_error = Some(error);
+                match session.close("worker_shutdown").await {
+                    // There's nothing to close then.
+                    Err(error) if !no_longer_held(&error) => {
+                        first_error.get_or_insert(error);
                     }
+                    _ => {}
                 }
             }
         }
@@ -681,6 +683,19 @@ impl crate::ActivityContext {
     pub fn worker_session(&self) -> Option<&WorkerSession> {
         self.worker_session.as_ref()
     }
+}
+
+/// Whether the Server refused to close a session because another worker has it,
+/// or because it doesn't exist any more.
+fn no_longer_held(error: &Error) -> bool {
+    let Error::Http { body, .. } = error else {
+        return false;
+    };
+    serde_json::from_str::<Value>(body).is_ok_and(|body| {
+        ["session_owner_mismatch", "session_not_found"]
+            .iter()
+            .any(|reason| body["reason"] == *reason)
+    })
 }
 
 pub(super) fn settle_activity_heartbeat(
