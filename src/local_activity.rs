@@ -101,7 +101,10 @@ pub(super) fn validate(options: &ValidatedActivityOptions) -> Result<()> {
         return Err(Error::InvalidActivityOptions(ActivityOptionsError::new(
             ActivityOptionsErrorKind::InvalidMaxAttempts,
             Some("max_attempts"),
-            "local activities support at most 100 attempts",
+            wrong_calls::got(
+                "local activities support at most 100 attempts",
+                max_attempts,
+            ),
         )));
     }
     for seconds in [
@@ -622,6 +625,13 @@ impl Worker {
                     // runs behind a value that can't be recorded yet.
                     return claim.record(context, request.command_index);
                 }
+                wrong_calls::check_texts(
+                    &context
+                        .state
+                        .lock()
+                        .map_err(|_| Error::WorkflowStatePoisoned)?
+                        .commands[..=request.command_index],
+                )?;
                 self.store_large_arguments(task, context, request.command_index, ran.is_some())
                     .await?;
                 let ended = self

@@ -1,5 +1,5 @@
-//! A workflow that catches what the SDK refuses at a step, and goes on. The next
-//! step is then at that place in the history.
+//! A workflow that catches the errors of mistakes in its calls, and goes on. Its
+//! task fails, so the run waits for corrected code.
 
 use super::*;
 
@@ -25,5 +25,10 @@ pub(super) fn worker(client: Client, queue: &str) -> Worker {
 }
 
 pub(super) fn execute(fixture: &Value) -> Result<Value, String> {
-    recording::replay_recording(fixture, worker)
+    let error = recording::replay_recording(fixture, worker)
+        .err()
+        .ok_or("the workflow went on behind a mistake")?;
+    let actual = json!({"completed": false, "commands": [], "error": error});
+    fixture_matches(&fixture["expected"], &actual, "mistakes in calls")?;
+    Ok(actual)
 }

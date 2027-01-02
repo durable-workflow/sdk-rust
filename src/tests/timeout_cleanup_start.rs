@@ -343,7 +343,8 @@ fn a_child_allowance_outside_its_own_timeouts_is_refused_before_sending() {
         let ctx = child_context();
         let mut call =
             Box::pin(ctx.start_child_workflow("cleanup.child", options.clone(), json!([])));
-        let Poll::Ready(Err(error)) = call.as_mut().poll(&mut task_context) else {
+        let outcome = call.as_mut().poll(&mut task_context);
+        let Poll::Ready(Err(error)) = ctx.outcome_or_fault(outcome) else {
             panic!("refused before sending");
         };
         assert!(

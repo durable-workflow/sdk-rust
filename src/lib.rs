@@ -114,6 +114,7 @@ mod workflow_code;
 mod workflow_hydration;
 mod workflow_lease;
 mod workflow_logging;
+mod wrong_calls;
 pub use namespaces::{
     CreateNamespaceOptions, NamespaceDeletion, NamespaceDescription, NamespaceExternalStorage,
     NamespaceExternalStorageOptions, NamespacePayloadCleanup, NamespaceRetentionMode,
@@ -271,6 +272,16 @@ fn validate_user_signal_name(signal_name: &str) -> Result<()> {
         )));
     }
     Ok(())
+}
+
+/// The same for a wait in the workflow's code.
+fn validate_awaited_signal_name(signal_name: &str) -> Result<()> {
+    validate_user_signal_name(signal_name).map_err(|_| {
+        Error::InvalidWorkflowCall(wrong_calls::got(
+            "the signal name is reserved by the workflow runtime",
+            signal_name,
+        ))
+    })
 }
 
 /// `text` as the Server records it: without spaces, line ends and invisible
@@ -695,6 +706,10 @@ pub enum Error {
     /// workflow task fails, and the run goes on with corrected code.
     #[error("a value of the workflow can't be encoded: {0}")]
     UnencodableValue(String),
+    /// A call in the workflow's code has an argument or an option that it doesn't
+    /// take. The workflow task fails, and the run goes on with corrected code.
+    #[error("a call in the workflow's code is wrong: {0}")]
+    InvalidWorkflowCall(String),
     #[error("{primary}; worker deregistration also failed: {deregistration}")]
     WorkerShutdown {
         primary: Box<Error>,
@@ -1693,7 +1708,7 @@ fn timeout_cleanup_admission(
 ) -> std::result::Result<(), String> {
     if !(1..=MAX_TIMEOUT_CLEANUP_SECONDS).contains(&allowance) {
         return Err(format!(
-            "timeout_cleanup_seconds must be from 1 to {MAX_TIMEOUT_CLEANUP_SECONDS}, got {allowance}"
+            "timeout_cleanup_seconds must be from 1 to {MAX_TIMEOUT_CLEANUP_SECONDS}: got {allowance}"
         ));
     }
     if execution_timeout.is_none() && run_timeout.is_none() {
@@ -1857,7 +1872,7 @@ impl ContinueAsNewOptions {
             if value.is_some_and(|value| value.trim().is_empty()) {
                 return Err(ContinueAsNewOptionsError {
                     field,
-                    message: format!("{field} must not be empty"),
+                    message: wrong_calls::got(format_args!("{field} must not be empty"), value),
                 });
             }
         }
@@ -2777,7 +2792,7 @@ impl ActivityOptions {
             return Err(ActivityOptionsError::new(
                 ActivityOptionsErrorKind::EmptyTaskQueue,
                 Some("task_queue"),
-                "task_queue must not be empty",
+                wrong_calls::got("task_queue must not be empty", &self.task_queue),
             ));
         }
 
@@ -2791,7 +2806,7 @@ impl ActivityOptions {
                 return Err(ActivityOptionsError::new(
                     ActivityOptionsErrorKind::TimeoutNotPositive,
                     Some(field),
-                    format!("{field} must be positive"),
+                    wrong_calls::got(format_args!("{field} must be positive"), value),
                 ));
             }
         }
@@ -2943,7 +2958,10 @@ fn validate_timeout_order(
         return Err(ActivityOptionsError::new(
             ActivityOptionsErrorKind::TimeoutOrder,
             Some(smaller_name),
-            format!("{smaller_name} must be <= {larger_name}"),
+            wrong_calls::got(
+                format_args!("{smaller_name} must be <= {larger_name}"),
+                (smaller, larger),
+            ),
         ));
     }
     Ok(())
@@ -2959,7 +2977,10 @@ fn timeout_seconds(
                 ActivityOptionsError::new(
                     ActivityOptionsErrorKind::TimeoutOverflow,
                     Some(field),
-                    format!("{field} is too large for the worker protocol"),
+                    wrong_calls::got(
+                        format_args!("{field} is too large for the worker protocol"),
+                        value,
+                    ),
                 )
             })
         })
@@ -2983,7 +3004,7 @@ fn validate_activity_retry_policy(
         return Err(ActivityOptionsError::new(
             ActivityOptionsErrorKind::InvalidMaxAttempts,
             Some("retry_policy.max_attempts"),
-            "max_attempts must be >= 1",
+            wrong_calls::got("max_attempts must be >= 1", 0),
         ));
     }
     if policy
@@ -2994,7 +3015,10 @@ fn validate_activity_retry_policy(
         return Err(ActivityOptionsError::new(
             ActivityOptionsErrorKind::EmptyNonRetryableErrorType,
             Some("retry_policy.non_retryable_error_types"),
-            "non_retryable_error_types must not contain empty values",
+            wrong_calls::got(
+                "non_retryable_error_types must not contain empty values",
+                &policy.non_retryable_error_types,
+            ),
         ));
     }
 
@@ -3012,7 +3036,7 @@ fn validate_activity_retry_policy(
                         return Err(ActivityOptionsError::new(
                             ActivityOptionsErrorKind::InvalidBackoffCoefficient,
                             Some("retry_policy.backoff.coefficient"),
-                            "backoff coefficient must be >= 1",
+                            wrong_calls::got("backoff coefficient must be >= 1", coefficient),
                         ));
                     }
                     let retry_count = match policy.max_attempts {
@@ -3032,7 +3056,10 @@ fn validate_activity_retry_policy(
                         return Err(ActivityOptionsError::new(
                             ActivityOptionsErrorKind::BackoffGenerationTooLarge,
                             Some("retry_policy.max_attempts"),
-                            "generated backoff supports at most 10000 retry intervals",
+                            wrong_calls::got(
+                                "generated backoff supports at most 10000 retry intervals",
+                                retry_count,
+                            ),
                         ));
                     }
                     let mut current = *initial_interval;
@@ -3064,7 +3091,10 @@ fn validate_activity_retry_policy(
                             ActivityOptionsError::new(
                                 ActivityOptionsErrorKind::BackoffOverflow,
                                 Some("retry_policy.backoff"),
-                                "backoff interval is too large for the worker protocol",
+                                wrong_calls::got(
+                                    "backoff interval is too large for the worker protocol",
+                                    interval,
+                                ),
                             )
                         })
                     })
@@ -3270,6 +3300,7 @@ fn reportable_error_message(error: &Error, protection: bool) -> String {
             failure.compensation_registration_order,
             reportable_error_message(&failure.compensation_failure, true)
         ),
+        error if wrong_calls::is_wrong_call(error) => wrong_calls::without_value(error),
         other => other.to_string(),
     }
 }
@@ -13844,6 +13875,7 @@ impl Worker {
         ctx: &WorkflowContext,
         mut commands: Vec<Value>,
     ) -> Result<WorkflowTaskDecision> {
+        wrong_calls::check_texts(&commands)?;
         let (message_stream_cursors, message_stream_waits) = ctx.message_stream_metadata()?;
         let mut state = ctx.state.lock().map_err(|_| Error::WorkflowStatePoisoned)?;
         if let Some(sent) = state.sent_before_a_start() {
@@ -14417,9 +14449,14 @@ impl MessageStream {
     /// Wait for one message, then return a bounded currently-available batch.
     pub async fn receive(&self, max_items: usize) -> Result<Vec<MessageStreamMessage>> {
         if !(1..=MESSAGE_STREAM_MAX_BATCH).contains(&max_items) {
-            return Err(Error::Codec(format!(
-                "message stream max_items must be between 1 and {MESSAGE_STREAM_MAX_BATCH}"
-            )));
+            return self
+                .ctx
+                .or_fault(Err(Error::InvalidWorkflowCall(wrong_calls::got(
+                    format_args!(
+                        "message stream max_items must be between 1 and {MESSAGE_STREAM_MAX_BATCH}"
+                    ),
+                    max_items,
+                ))));
         }
         loop {
             self.ctx.buffer_applied_stream_messages(&self.name)?;
@@ -14502,9 +14539,10 @@ fn canonical_memo_entries(value: AvroValue, require_entries: bool) -> Result<Avr
 
     for (key, value) in &entries {
         if !valid_memo_key(key) {
-            return Err(Error::InvalidMemoUpdate(
-                "keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$".to_string(),
-            ));
+            return Err(Error::InvalidMemoUpdate(wrong_calls::got(
+                "keys must match ^(?!-?[0-9]+$)[A-Za-z0-9_.:-]{1,64}$",
+                key,
+            )));
         }
         if avro_encoded_size(value)? > MAX_MEMO_VALUE_SIZE_BYTES {
             return Err(Error::InvalidMemoUpdate(format!(
@@ -14549,10 +14587,10 @@ impl WorkflowContext {
                 byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b':' | b'-')
             })
         {
-            return Err(Error::Codec(
-                "message stream names must contain 1-128 letters, numbers, periods, underscores, colons, or hyphens"
-                    .to_string(),
-            ));
+            return self.or_fault(Err(Error::InvalidWorkflowCall(wrong_calls::got(
+                "message stream names must contain 1-128 letters, numbers, periods, underscores, colons, or hyphens",
+                name,
+            ))));
         }
         Ok(MessageStream {
             ctx: self.clone(),
@@ -15679,18 +15717,18 @@ impl WorkflowContext {
             return Err(error);
         }
         if items.is_empty() {
-            return Err(Error::Codec(
+            return Err(Error::InvalidWorkflowCall(
                 "workflow_stream_items_empty: append requires at least one item".to_string(),
             ));
         }
         if max_pending_items == Some(0) {
-            return Err(Error::Codec(
+            return Err(Error::InvalidWorkflowCall(
                 "workflow_stream_pending_limit_invalid: max_pending_items must be positive"
                     .to_string(),
             ));
         }
         if stream_name.is_empty() {
-            return Err(Error::Codec(
+            return Err(Error::InvalidWorkflowCall(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
             ));
         }
@@ -15760,11 +15798,12 @@ impl WorkflowContext {
         error_reason: impl Into<String>,
         retention_seconds: Option<u64>,
     ) -> Result<()> {
-        let error_reason = error_reason.into();
+        // Readers get any text, also one that the Server can't store as it is.
+        let error_reason = error_reason.into().replace('\0', "\u{fffd}");
         if error_reason.is_empty() {
-            return Err(Error::Codec(
+            return self.or_fault(Err(Error::InvalidWorkflowCall(
                 "workflow_stream_error_invalid: error reason must not be empty".to_string(),
-            ));
+            )));
         }
         self.or_fault(self.finish_workflow_stream(
             stream_name.into(),
@@ -15780,12 +15819,12 @@ impl WorkflowContext {
         retention_seconds: Option<u64>,
     ) -> Result<()> {
         if stream_name.is_empty() {
-            return Err(Error::Codec(
+            return Err(Error::InvalidWorkflowCall(
                 "workflow_stream_name_invalid: stream name must not be empty".to_string(),
             ));
         }
         if retention_seconds == Some(0) {
-            return Err(Error::Codec(
+            return Err(Error::InvalidWorkflowCall(
                 "workflow_stream_retention_invalid: retention_seconds must be positive".to_string(),
             ));
         }
@@ -17922,9 +17961,13 @@ fn validate_parallel_operations(
         member_path.push(index);
         match operation {
             ParallelOperation::Activity {
-                options, arguments, ..
+                activity_type,
+                options,
+                arguments,
             } => {
-                options.validate().map_err(Error::InvalidActivityOptions)?;
+                options
+                    .validate()
+                    .map_err(|error| wrong_calls::of_activity(activity_type, error))?;
                 if let Err(error) = arguments {
                     return Err(Error::InvalidParallelGroup(ParallelGroupError {
                         reason: "arguments_invalid",
@@ -17934,9 +17977,12 @@ fn validate_parallel_operations(
                 }
             }
             ParallelOperation::ChildWorkflow {
-                options, arguments, ..
+                workflow_type,
+                options,
+                arguments,
             } => {
-                validate_parallel_child_options(options)?;
+                validate_parallel_child_options(options)
+                    .map_err(|error| wrong_calls::of_child(workflow_type, error))?;
                 if let Err(error) = arguments {
                     return Err(Error::InvalidParallelGroup(ParallelGroupError {
                         reason: "arguments_invalid",
@@ -17952,12 +17998,15 @@ fn validate_parallel_operations(
             }
             ParallelOperation::Timer(_) => {}
             ParallelOperation::Signal(signal_name) => {
-                validate_user_signal_name(signal_name)?;
+                validate_awaited_signal_name(signal_name)?;
                 if signal_name.trim().is_empty() {
                     return Err(Error::InvalidParallelGroup(ParallelGroupError {
                         reason: "signal_name_empty",
                         member_path: member_path.clone(),
-                        message: "signal wait name must not be empty".to_string(),
+                        message: wrong_calls::got(
+                            "signal wait name must not be empty",
+                            signal_name,
+                        ),
                     }));
                 }
             }
@@ -17989,8 +18038,9 @@ fn validate_child_workflow_id(workflow_id: Option<&str>) -> Result<()> {
     if valid {
         Ok(())
     } else {
-        Err(Error::InvalidChildWorkflowOptions(format!(
-            "workflow_id {workflow_id:?} must be 1 to 128 ASCII letters, digits or ._:- and not . or .."
+        Err(Error::InvalidChildWorkflowOptions(wrong_calls::got(
+            "workflow_id must be 1 to 128 ASCII letters, digits or ._:- and not . or ..",
+            workflow_id,
         )))
     }
 }
@@ -18011,9 +18061,10 @@ fn validate_child_timeout_cleanup(options: &ChildWorkflowOptions) -> Result<()> 
 fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()> {
     validate_child_workflow_id(options.workflow_id.as_deref())?;
     if options.task_queue.trim().is_empty() {
-        return Err(Error::InvalidChildWorkflowOptions(
-            "task_queue must not be empty".to_string(),
-        ));
+        return Err(Error::InvalidChildWorkflowOptions(wrong_calls::got(
+            "task_queue must not be empty",
+            &options.task_queue,
+        )));
     }
     for (name, value) in [
         (
@@ -18023,8 +18074,9 @@ fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()>
         ("run_timeout_seconds", options.run_timeout_seconds),
     ] {
         if value == Some(0) {
-            return Err(Error::InvalidChildWorkflowOptions(format!(
-                "{name} must be at least 1"
+            return Err(Error::InvalidChildWorkflowOptions(wrong_calls::got(
+                format_args!("{name} must be at least 1"),
+                0,
             )));
         }
     }
@@ -18033,9 +18085,10 @@ fn validate_parallel_child_options(options: &ChildWorkflowOptions) -> Result<()>
         .as_ref()
         .is_some_and(|policy| policy.max_attempts == Some(0))
     {
-        return Err(Error::InvalidChildWorkflowOptions(
-            "retry_policy.max_attempts must be at least 1".to_string(),
-        ));
+        return Err(Error::InvalidChildWorkflowOptions(wrong_calls::got(
+            "retry_policy.max_attempts must be at least 1",
+            0,
+        )));
     }
     validate_child_timeout_cleanup(options)
 }
@@ -18851,7 +18904,7 @@ fn selection_descriptors(
             return Err(Error::InvalidParallelGroup(ParallelGroupError {
                 reason: "selection_key_duplicate",
                 member_path: vec![member_index],
-                message: format!("selection member key {key:?} is duplicated"),
+                message: wrong_calls::got("a selection member key is there twice", key),
             }));
         }
         seen_keys.push(key.clone());
@@ -20261,12 +20314,18 @@ impl Saga {
     ) -> Result<&mut Self> {
         let activity_type = activity_type.into();
         if activity_type.trim().is_empty() || activity_type.trim() != activity_type {
-            return Err(Error::Codec(
-                "saga compensation activity type must be non-empty without surrounding whitespace"
-                    .to_string(),
-            ));
+            return self
+                .ctx
+                .or_fault(Err(Error::InvalidWorkflowCall(wrong_calls::got(
+                "saga compensation activity type must be non-empty without surrounding whitespace",
+                activity_type,
+            ))));
         }
-        options.validate().map_err(Error::InvalidActivityOptions)?;
+        self.ctx.or_fault(
+            options
+                .validate()
+                .map_err(|error| wrong_calls::of_activity(&activity_type, error)),
+        )?;
         let arguments =
             self.ctx
                 .encodable(encode_caller_arguments(&args, "activity", &activity_type))?;
@@ -20452,12 +20511,12 @@ impl ActivityCall {
         let options = match self.options.validate() {
             Ok(options) => options,
             Err(error) => {
-                return Poll::Ready(Err(Error::InvalidActivityOptions(error)));
+                return Poll::Ready(Err(wrong_calls::of_activity(&self.activity_type, error)));
             }
         };
         if self.local {
             if self.worker_session.is_some() {
-                return Poll::Ready(Err(Error::WorkerLoop(
+                return Poll::Ready(Err(Error::InvalidWorkflowCall(
                     "local activities cannot use worker-session routing".into(),
                 )));
             }
@@ -20472,6 +20531,9 @@ impl ActivityCall {
             .transpose()
         {
             Ok(value) => value,
+            Err(Error::WorkerLoop(message)) => {
+                return Poll::Ready(Err(Error::InvalidWorkflowCall(message)))
+            }
             Err(error) => return Poll::Ready(Err(error)),
         };
         let session_queue = session
@@ -20483,9 +20545,10 @@ impl ActivityCall {
             .or_else(|| session_queue.map(str::to_owned))
             .unwrap_or_else(|| state.task_queue.clone());
         if session_queue.is_some_and(|queue| queue != task_queue) {
-            return Poll::Ready(Err(Error::WorkerLoop(
-                "worker-session queue must match the activity task queue".into(),
-            )));
+            return Poll::Ready(Err(Error::InvalidWorkflowCall(wrong_calls::got(
+                "worker-session queue must match the activity task queue",
+                session_queue,
+            ))));
         }
         let current_mode = RecordedSnapshotValue::Known(self.local.then(|| "local".to_string()));
 
@@ -21129,7 +21192,7 @@ impl NextSignalCall {
         let position = match self.position {
             Some(position) => position,
             None => {
-                if let Err(error) = validate_user_signal_name(&self.signal_name) {
+                if let Err(error) = validate_awaited_signal_name(&self.signal_name) {
                     return Poll::Ready(Err(error));
                 }
                 let mut state = match self.ctx.state.lock() {
@@ -21490,10 +21553,10 @@ impl ChildWorkflowCall {
             Ok(recorded) => recorded,
             Err(error) => return Poll::Ready(Err(error)),
         };
-        // A workflow can catch this error and go on, so the history has its next
-        // step here. A recorded child keeps its options.
+        // A recorded child keeps its options.
         if !self.scheduled && !matches!(recorded, Some(RecordedCommand::ChildWorkflow { .. })) {
-            validate_child_options(&self.options)?;
+            validate_child_options(&self.options)
+                .map_err(|error| wrong_calls::of_child(&self.workflow_type, error))?;
         }
         if let Some(recorded) = recorded {
             let sequence = recorded.sequence();
@@ -21777,7 +21840,7 @@ impl SignalCall {
             self.ctx.leave_cancelled_scope();
         }
         if !self.runtime_reserved_allowed {
-            if let Err(error) = validate_user_signal_name(&self.signal_name) {
+            if let Err(error) = validate_awaited_signal_name(&self.signal_name) {
                 return Poll::Ready(Err(error));
             }
         }
@@ -24192,7 +24255,7 @@ fn workflow_task_integrity_error(error: &Error) -> bool {
                 value_kind: HandlerValueKind::Result,
                 ..
             }
-    )
+    ) || wrong_calls::is_wrong_call(error)
 }
 
 /// Whether `error` is how the workflow itself ended its run, and not a fault of
@@ -24273,6 +24336,7 @@ mod tests {
     mod late_tasks;
     mod local_activity;
     mod message_delivery;
+    mod mistakes_in_calls;
     mod namespaces;
     mod nexus;
     mod observation_side_effect;
@@ -25234,7 +25298,7 @@ mod tests {
         )]));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
         assert!(matches!(
-            invalid.as_mut().poll(&mut task_context),
+            ctx.outcome_or_fault(invalid.as_mut().poll(&mut task_context)),
             Poll::Ready(Err(Error::InvalidParallelGroup(ParallelGroupError {
                 reason: "selection_key_invalid",
                 ..
@@ -28738,10 +28802,11 @@ mod tests {
         );
         let mut cx = TaskContext::from_waker(noop_waker_ref());
         assert!(matches!(
-            local.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::WorkerLoop(_)))
+            ctx.outcome_or_fault(local.as_mut().poll(&mut cx)),
+            Poll::Ready(Err(Error::InvalidWorkflowCall(_)))
         ));
         assert!(ctx.take_commands().unwrap().is_empty());
+        let ctx = workflow_context(Vec::new());
         let mut remote = Box::pin(
             ctx.activity_with_options(
                 "render",
@@ -28751,8 +28816,8 @@ mod tests {
             .in_worker_session(session),
         );
         assert!(matches!(
-            remote.as_mut().poll(&mut cx),
-            Poll::Ready(Err(Error::WorkerLoop(_)))
+            ctx.outcome_or_fault(remote.as_mut().poll(&mut cx)),
+            Poll::Ready(Err(Error::InvalidWorkflowCall(_)))
         ));
         assert!(ctx.take_commands().unwrap().is_empty());
     }
@@ -28889,8 +28954,9 @@ mod tests {
             let ctx = workflow_context(Vec::new());
             let mut call = Box::pin(ctx.activity_with_options("work", options, json!([])));
             let mut task_context = TaskContext::from_waker(noop_waker_ref());
+            let outcome = call.as_mut().poll(&mut task_context);
             let Poll::Ready(Err(Error::InvalidActivityOptions(error))) =
-                call.as_mut().poll(&mut task_context)
+                ctx.outcome_or_fault(outcome)
             else {
                 panic!("expected typed activity validation error");
             };
@@ -30115,8 +30181,8 @@ mod tests {
         let mut call = Box::pin(ctx.next_signal(MESSAGE_STREAM_SIGNAL));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
         assert!(matches!(
-            call.as_mut().poll(&mut task_context),
-            Poll::Ready(Err(Error::Codec(_)))
+            ctx.outcome_or_fault(call.as_mut().poll(&mut task_context)),
+            Poll::Ready(Err(Error::InvalidWorkflowCall(_)))
         ));
         assert!(ctx.take_commands().unwrap().is_empty());
     }
@@ -30143,7 +30209,8 @@ mod tests {
         let mut signal = Box::pin(ctx.wait_signal(MESSAGE_STREAM_SIGNAL));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
 
-        let Poll::Ready(Err(Error::Codec(message))) = signal.as_mut().poll(&mut task_context)
+        let outcome = signal.as_mut().poll(&mut task_context);
+        let Poll::Ready(Err(Error::InvalidWorkflowCall(message))) = ctx.outcome_or_fault(outcome)
         else {
             panic!("runtime-reserved signal should be rejected");
         };
@@ -30709,7 +30776,7 @@ mod tests {
         let mut sleep = Box::pin(ctx.start_timer(Duration::new(u64::MAX, 1)));
         let mut task_context = TaskContext::from_waker(noop_waker_ref());
         assert!(matches!(
-            sleep.as_mut().poll(&mut task_context),
+            ctx.outcome_or_fault(sleep.as_mut().poll(&mut task_context)),
             Poll::Ready(Err(Error::TimerDurationOverflow))
         ));
         assert!(ctx.take_commands().expect("commands").is_empty());
@@ -31589,8 +31656,9 @@ mod tests {
                 ChildWorkflowOptions::new("orders").workflow_id(invalid),
                 json!([]),
             ));
+            let outcome = call.as_mut().poll(&mut task_context);
             let Poll::Ready(Err(Error::InvalidChildWorkflowOptions(message))) =
-                call.as_mut().poll(&mut task_context)
+                ctx.outcome_or_fault(outcome)
             else {
                 panic!("{invalid:?} must be refused before submission");
             };

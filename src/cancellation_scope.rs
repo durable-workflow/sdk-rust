@@ -648,7 +648,10 @@ pub(super) fn request_arguments(
     // The Server would refuse the whole workflow task, each time.
     if reason.is_some_and(|reason| reason.contains('\0')) {
         return Err(Error::InvalidCooperativeCancellation(
-            "invalid_scope_cancellation_request: a scope cancellation reason must not contain a NUL character".into(),
+            wrong_calls::got(
+                "invalid_scope_cancellation_request: a scope cancellation reason must not contain a NUL character",
+                reason.unwrap_or_default(),
+            ),
         ));
     }
     cleanup_timeout
@@ -661,7 +664,10 @@ pub(super) fn request_arguments(
                 .then_some(seconds)
                 .ok_or_else(|| {
                     Error::InvalidCooperativeCancellation(
-                        "invalid_scope_cancellation_request: a scope cleanup timeout is 1 to 3600 seconds".into(),
+                        wrong_calls::got(
+                            "invalid_scope_cancellation_request: a scope cleanup timeout is 1 to 3600 seconds",
+                            timeout,
+                        ),
                     )
                 })
         })

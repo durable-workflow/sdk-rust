@@ -126,6 +126,7 @@ impl fmt::Debug for Error {
             ContinueAsNew(a);
             UndeclaredSignal { workflow_type, signal_name };
             UnencodableValue(a);
+            InvalidWorkflowCall(a);
             UnfitSignal(a);
         }
     }

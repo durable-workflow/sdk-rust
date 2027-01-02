@@ -9,8 +9,8 @@ use serde_json::{json, Value};
 
 use super::{
     cancelled_scope::UncoveredStep, command_mismatch, encode_typed_envelope,
-    invalid_recorded_history, payload_string, AvroValue, CancellationCallKind, Error, HistoryEvent,
-    RecordedCommand, RecordedValue, Result, WorkflowContext, WorkflowIdentity,
+    invalid_recorded_history, payload_string, wrong_calls, AvroValue, CancellationCallKind, Error,
+    HistoryEvent, RecordedCommand, RecordedValue, Result, WorkflowContext, WorkflowIdentity,
 };
 
 /// The workflow-task command an authored Nexus call sends.
@@ -466,10 +466,11 @@ impl NexusServiceCall {
             &self.options.idempotency_key,
         ];
         let mut values = names.into_iter().chain(options.into_iter().flatten());
-        if values.any(|value| value.trim().is_empty()) {
-            return Err(Error::WorkerLoop(
-                "Nexus service identity must be non-empty".into(),
-            ));
+        if let Some(value) = values.find(|value| value.trim().is_empty()) {
+            return Err(Error::InvalidWorkflowCall(wrong_calls::got(
+                "Nexus service identity must be non-empty",
+                value,
+            )));
         }
         Ok(())
     }

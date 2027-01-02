@@ -854,8 +854,9 @@ fn invalid(message: &str) -> Error {
 
 fn identifier(field: &str, value: &str) -> Result<()> {
     if value.trim().is_empty() || value.trim() != value || value.chars().count() > 255 {
-        return Err(invalid(&format!(
-            "{field} must be a canonical non-empty string of at most 255 characters"
+        return Err(invalid(&crate::wrong_calls::got(
+            format_args!("{field} must be a canonical non-empty string of at most 255 characters"),
+            value,
         )));
     }
     Ok(())

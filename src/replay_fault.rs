@@ -3,8 +3,8 @@
 //! so the task fails with it, whatever the workflow's code does with the error.
 
 use super::{
-    is_payload_replay_fault, workflow_task_integrity_error, Error, Poll, Result, WorkflowContext,
-    WorkflowState,
+    is_payload_replay_fault, workflow_task_integrity_error, wrong_calls, Error, Poll, Result,
+    WorkflowContext, WorkflowState,
 };
 
 impl WorkflowState {
@@ -19,7 +19,8 @@ impl WorkflowContext {
     /// that can't be encoded, that is the state the failed task left behind.
     pub(super) fn replay_fault(&self) -> Option<Error> {
         let fault = self.take_payload_binding_fault().unwrap_or_else(Some)?;
-        let of_the_code = matches!(fault, Error::UnencodableValue(_));
+        let of_the_code =
+            matches!(fault, Error::UnencodableValue(_)) || wrong_calls::is_wrong_call(&fault);
         let of_the_replay =
             is_payload_replay_fault(&fault) || workflow_task_integrity_error(&fault);
         (of_the_replay && !of_the_code).then_some(fault)
@@ -59,15 +60,8 @@ impl WorkflowContext {
     /// error too, and what it does with it is dropped.
     pub(super) fn or_fault<T>(&self, outcome: Result<T>) -> Result<T> {
         if let Err(error) = &outcome {
-            let fault = match error {
-                Error::NonDeterministicReplay(failure) => {
-                    Error::NonDeterministicReplay(failure.clone())
-                }
-                Error::MissingWorkflowCommandIdentity => Error::MissingWorkflowCommandIdentity,
-                Error::CancellationScopeExecutionUnavailable => {
-                    Error::CancellationScopeExecutionUnavailable
-                }
-                _ => return outcome,
+            let Some(fault) = wrong_calls::of_the_task(error) else {
+                return outcome;
             };
             if let Ok(mut state) = self.state.lock() {
                 state.refuse_step(fault);
