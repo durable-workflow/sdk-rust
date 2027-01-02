@@ -224,10 +224,16 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         reclaimed.attempt_number
     );
 
-    let closed = client
-        .activity_task_status(&original.task_id, &original.attempt_id, &original.owner)
-        .await
-        .unwrap();
+    // Each answer names the Server's time, which goes on between the two.
+    let timeless_status = || async {
+        let mut status = client
+            .activity_task_status(&original.task_id, &original.attempt_id, &original.owner)
+            .await
+            .unwrap();
+        status.as_object_mut().unwrap().remove("server_time");
+        status
+    };
+    let closed = timeless_status().await;
     assert_eq!(closed["attempt_status"], "expired");
     assert_eq!(closed["can_continue"], false);
     let before = history(&handle).await;
@@ -269,10 +275,7 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
     );
     assert_eq!(
         closed,
-        client
-            .activity_task_status(&original.task_id, &original.attempt_id, &original.owner)
-            .await
-            .unwrap(),
+        timeless_status().await,
         "dead heartbeat changed attempt authority or lifetime"
     );
     assert_eq!(
@@ -881,10 +884,18 @@ fn run_scope_worker(client: &Client, queue: &str, owner: &str) -> Worker {
             .await?;
         match root.sleep(Duration::from_secs(300)).await {
             Err(Error::CooperativeCancellationRequested(cancelled)) => {
-                assert_eq!(
-                    scoped["root_context"],
-                    root.cancellation_context()?.unwrap().to_value()
-                );
+                // The Server that prepared the scope's delivery can have a slower
+                // clock than the one that took the request. The scope's cleanup
+                // time ends earlier then.
+                let mut scoped = scoped["root_context"].clone();
+                let mut request = root.cancellation_context()?.unwrap().to_value();
+                let ends = [&mut scoped, &mut request].map(|context| {
+                    let end = context["cleanup_deadline_at"].take();
+                    end.as_str().unwrap().parse::<Timestamp>().unwrap()
+                });
+                assert_eq!(scoped, request);
+                let earlier = ends[1].duration_since(ends[0]).as_secs_f64();
+                assert!((0.0..3.0).contains(&earlier), "{ends:?}");
                 {
                     let _shield = root.cancellation_shield()?;
                     root.sleep(Duration::from_secs(1)).await?;
@@ -952,6 +963,7 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
         )
         .await
         .unwrap();
+    let requested = std::time::Instant::now();
     let cleaning = observe(2).await;
     assert_eq!(count(&cleaning, "CancellationScopeDelivered"), 1);
     assert_eq!(count(&cleaning, "CooperativeCancellationDelivered"), 0);
@@ -1016,15 +1028,11 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
     );
     let replacement = run_scope_worker(&client, &queue, &format!("{queue}-replacement"));
     replacement.register().await.unwrap();
-    let deadline = accepted
-        .cancellation_request
-        .as_ref()
-        .unwrap()
-        .cleanup_deadline_at
-        .parse::<Timestamp>()
-        .unwrap();
-    let remaining =
-        std::time::Duration::try_from(deadline.duration_since(Timestamp::now())).unwrap();
+    let request = accepted.cancellation_request.as_ref().unwrap();
+    let time = |text: &str| text.parse::<Timestamp>().unwrap();
+    let cleanup = time(&request.cleanup_deadline_at).duration_since(time(&request.requested_at));
+    let cleanup = std::time::Duration::try_from(cleanup).unwrap();
+    let remaining = cleanup.saturating_sub(requested.elapsed());
     let final_history = tokio::time::timeout(
         remaining,
         tick_until(&replacement, &handle, "WorkflowCancelled"),
@@ -1065,7 +1073,7 @@ async fn server_sigkill_scoped_cleanup_replays_before_root_with_original_30_seco
             .unwrap()
             .parse::<Timestamp>()
             .unwrap()
-            < deadline
+            < time(&request.cleanup_deadline_at)
     );
     println!("Root/scope SIGKILL and original budget: {final_history}");
 }

@@ -1,12 +1,11 @@
 //! Only acknowledged same-holder session grants extend session authority.
 
 use super::{lost, timestamp, until, Clock, Timestamp};
-use crate::{Result, WorkerSession, WorkerSessionOptions};
+use crate::{Result, WorkerSession};
 use serde_json::Value;
 
 #[derive(Debug)]
 pub(super) struct Session {
-    options: Value,
     owner: String,
     namespace: String,
     ttl: Timestamp,
@@ -27,11 +26,9 @@ impl Session {
         let Some(value) = task.get("worker_session").filter(|value| !value.is_null()) else {
             return Ok(None);
         };
-        let options: WorkerSessionOptions = serde_json::from_value(value.clone())?;
         let ttl = timestamp(&value["ttl_expires_at"])?;
         let expiry = timestamp(&value["lease_expires_at"])?;
         let mut session = Self {
-            options: options.to_wire()?,
             owner: worker.to_owned(),
             namespace: namespace.to_owned(),
             ttl,
@@ -68,9 +65,10 @@ impl Session {
         if self.closed_here() {
             return Ok(());
         }
-        let options: WorkerSessionOptions = serde_json::from_value(value.clone())?;
         let expiry = timestamp(&value["lease_expires_at"])?;
-        if options.to_wire()? != self.options
+        if ["session_id", "queue"]
+            .iter()
+            .any(|field| value[field] != self.snapshot[field])
             || value["status"] != "active"
             || value["lease_owner"].as_str() != Some(self.owner.as_str())
             || value

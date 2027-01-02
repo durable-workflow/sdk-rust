@@ -491,10 +491,13 @@ where
             return Poll::Ready(output);
         }
         let output = Pin::new(&mut self.call).poll(cx);
-        if output.is_pending() {
-            if let Some(step) = &self.step {
-                step.awaited();
-            }
+        // The end of a condition counts here as it will once history has it.
+        let step = self.step.as_ref();
+        if let Some(step) = step.filter(|step| output.is_pending() || step.sent_an_end()) {
+            self.cancelled = step.awaited() && output.is_ready();
+        }
+        if self.cancelled {
+            return Poll::Pending;
         }
         output
     }

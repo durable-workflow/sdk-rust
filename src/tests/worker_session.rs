@@ -86,9 +86,6 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
         if path.starts_with("/wrong-holder/") {
             session["lease_owner"] = json!("other-worker");
         }
-        if path.starts_with("/changed-ttl/") && path.ends_with("/heartbeat") {
-            session["ttl_expires_at"] = json!("2099-01-03T00:00:00Z");
-        }
         if path.starts_with("/ambiguous-renew/") && path.ends_with("/heartbeat") {
             return Some((
                 "200 OK",
@@ -237,7 +234,7 @@ async fn worker_session_lifecycle_preserves_ttl_and_duplicate_close_receipt() {
 
 #[tokio::test]
 async fn worker_session_uncertain_receipts_never_restore_local_authority() {
-    for case in ["wrong-holder", "ambiguous-renew", "changed-ttl"] {
+    for case in ["wrong-holder", "ambiguous-renew"] {
         let (_server, worker) = setup(case);
         worker.register().await.unwrap();
         let session = worker.worker_session(options()).unwrap();
@@ -527,10 +524,42 @@ async fn a_session_is_lost_only_when_the_server_refuses_its_renewal() {
 }
 
 fn start_activity(worker: &Worker, task: &str) {
+    start_activity_in(worker, task, affinity());
+}
+
+fn start_activity_in(worker: &Worker, task: &str, session: Value) -> WorkerSession {
     let task = serde_json::from_value(json!({"task_id":task,"workflow_id":task,
         "activity_attempt_id":"attempt","activity_type":"render","payload_codec":"avro",
-        "attempt_number":1,"lease_owner":"session-worker","worker_session":affinity()}));
-    worker.track_session_task(&task.unwrap()).unwrap();
+        "attempt_number":1,"lease_owner":"session-worker","worker_session":session}));
+    worker.track_session_task(&task.unwrap()).unwrap().unwrap()
+}
+
+/// The Server ended the session of this ID and gave the next activity a new one.
+#[tokio::test]
+async fn an_activity_gets_the_session_that_the_server_gave_it() {
+    let (_server, worker) = setup("given");
+    let worker = worker.max_concurrent_worker_sessions(1);
+    worker.register().await.unwrap();
+    let first = start_activity_in(&worker, "first", affinity());
+    let mut later = affinity();
+    later["ttl_expires_at"] = json!("2099-01-03T00:00:00.000000Z");
+    let later = start_activity_in(&worker, "later", later);
+    assert!(Arc::ptr_eq(&first.state, &later.state));
+
+    let mut shorter = affinity();
+    shorter["lease_seconds"] = json!(60);
+    let shorter = start_activity_in(&worker, "shorter", shorter.clone());
+    assert_eq!(shorter.options().lease_duration(), Duration::from_secs(60));
+    // The first activity still runs, and its answers name the new options.
+    first
+        .track_from(&shorter.snapshot().unwrap().unwrap(), Instant::now())
+        .unwrap();
+    assert!(first.active());
+
+    // The Server counts the slots. It has freed that of the session before.
+    let mut other = affinity();
+    other["session_id"] = json!("render-2");
+    assert!(start_activity_in(&worker, "other", other).active());
 }
 
 /// An activity with the policy "abandon" goes on when its workflow has ended.

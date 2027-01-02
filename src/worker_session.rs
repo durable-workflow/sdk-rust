@@ -22,7 +22,6 @@ pub(super) struct SessionState {
     /// This worker closed the session. Its running activities still hold their
     /// own claims, so they go on and report.
     closed_here: bool,
-    original_ttl: Option<crate::wire_time::Timestamp>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -281,6 +280,20 @@ impl WorkerSession {
         self.active() || self.closed_here()
     }
 
+    /// Whether anything still uses the handle, or the session may still be held.
+    fn is_needed(&self) -> bool {
+        self.state
+            .lock()
+            .map(|state| {
+                state.close_receipt.is_none()
+                    && (Arc::strong_count(&self.state) > 1
+                        || state
+                            .expires
+                            .is_some_and(|expires| Instant::now() < expires))
+            })
+            .unwrap_or(true)
+    }
+
     fn invalidate(&self) -> Result<()> {
         self.state
             .lock()
@@ -378,12 +391,10 @@ impl WorkerSession {
     }
 
     pub(super) fn track(&self, affinity: &Value, expires: Instant) -> Result<()> {
-        let received: WorkerSessionOptions = serde_json::from_value(affinity.clone())?;
         if affinity["session_id"].as_str() != Some(self.options.session_id())
             || affinity["status"] != "active"
             || affinity["lease_owner"].as_str() != Some(self.worker_id.as_str())
             || affinity["queue"].as_str() != self.options.queue.as_deref()
-            || received.to_wire()? != self.options.to_wire()?
             || affinity
                 .get("namespace")
                 .is_some_and(|namespace| namespace.as_str() != Some(self.client.namespace.as_str()))
@@ -392,16 +403,10 @@ impl WorkerSession {
                 "activity session affinity does not match the current holder and queue",
             ));
         }
-        let ttl = crate::wire_time::parse_instant(affinity["ttl_expires_at"].as_str().unwrap())
-            .ok_or_else(|| invalid("invalid session TTL deadline"))?;
         let mut state = self
             .state
             .lock()
             .map_err(|_| Error::WorkflowStatePoisoned)?;
-        if state.original_ttl.is_some_and(|original| original != ttl) {
-            return Err(invalid("session renewal changed its original TTL deadline"));
-        }
-        state.original_ttl = Some(ttl);
         state.expires = Some(expires);
         state.renew_at = Instant::now().checked_add(self.options.lease_duration() / 2);
         state.receipt = Some(affinity.clone());
@@ -538,29 +543,42 @@ impl crate::Worker {
             }
             return Ok(session.clone());
         }
-        sessions.retain(|_, session| {
-            session
-                .state
-                .lock()
-                .map(|state| {
-                    state.close_receipt.is_none()
-                        && (Arc::strong_count(&session.state) > 1
-                            || state
-                                .expires
-                                .is_some_and(|expires| Instant::now() < expires))
-                })
-                .unwrap_or(true)
-        });
+        sessions.retain(|_, session| session.is_needed());
         if sessions.len() >= self.client.max_concurrent_worker_sessions {
             return Err(invalid("local worker session capacity exhausted"));
         }
+        Ok(self.add_session(&mut sessions, options))
+    }
+
+    /// The handle of the session that the Server gave to this worker with an activity.
+    /// That decides it: an ID whose session has ended can name a new one, which may
+    /// have other options and has a slot, whatever this worker still holds.
+    fn delivered_session(&self, options: WorkerSessionOptions) -> Result<WorkerSession> {
+        let mut sessions = self
+            .sessions
+            .lock()
+            .map_err(|_| Error::WorkflowStatePoisoned)?;
+        if let Some(session) = sessions.get(options.session_id()) {
+            if session.options.to_wire()? == options.to_wire()? {
+                return Ok(session.clone());
+            }
+        }
+        sessions.retain(|_, session| session.is_needed());
+        Ok(self.add_session(&mut sessions, options))
+    }
+
+    fn add_session(
+        &self,
+        sessions: &mut HashMap<String, WorkerSession>,
+        options: WorkerSessionOptions,
+    ) -> WorkerSession {
         let session = WorkerSession::new(
             self.client.with_activity_lease_authority(None),
             self.worker_id.clone(),
             options,
         );
         sessions.insert(session.options.session_id.clone(), session.clone());
-        Ok(session)
+        session
     }
 
     pub(super) fn require_session_registration(&self) -> Result<()> {
@@ -584,7 +602,7 @@ impl crate::Worker {
             return Ok(None);
         };
         let options: WorkerSessionOptions = serde_json::from_value(affinity.clone())?;
-        let session = self.worker_session(options)?;
+        let session = self.delivered_session(options)?;
         let task = &task.task;
         if let (Some(workflow), Some(attempt)) = (&task.workflow_id, &task.activity_attempt_id) {
             let claim = Claim {
@@ -697,8 +715,9 @@ pub(super) fn settle_activity_heartbeat(
 /// Routing and lifetime options for one worker-held session.
 ///
 /// When a worker stops, the next worker takes over its sessions, and has to rebuild
-/// what the session holds locally. A session ends for good when its TTL is over or
-/// when your code closes it, whatever `allow_reacquire_after_failure` says. Options
+/// what the session holds locally. A session ends when its TTL is over, when all
+/// workflows that used it have ended, or when your code closes it. An activity that
+/// uses the ID later starts a new session, unless your code closed it. Options
 /// don't create a session until the worker sends them to the Server.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct WorkerSessionOptions {

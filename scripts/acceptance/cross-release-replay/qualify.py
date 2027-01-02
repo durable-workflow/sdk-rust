@@ -23,7 +23,7 @@ REGISTRY_SOURCE = "registry+https://github.com/rust-lang/crates.io-index"
 SERVER_IMAGE = "ghcr.io/durable-workflow/server@"
 # The Server that this SDK release needs, and the one that the release before
 # ran with. After a release, set the previous one to the current one.
-SERVER = ("3.84.0", "sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573")
+SERVER = ("3.85.0", "sha256:1df02e93f5171a67b9c6a707f1ab5f455d5b7b5e55c32e024d614cd8dbb1dd6e")
 PREVIOUS_SERVER = ("3.84.0", "sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573")
 # Raise it when the workflow of a shared case changes.
 FIXTURE_VERSION = 2

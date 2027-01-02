@@ -845,7 +845,16 @@ async fn a_cleanup_reaches_other_workflows_and_services() {
             .unwrap();
         let first = worker(client.clone(), &queue);
         let stop = async {
-            sleep(Duration::from_secs(2)).await;
+            // The cancellation belongs to the workflow once it waits.
+            let run_id = handle.describe().await.unwrap().run_id.unwrap();
+            loop {
+                let history = client.export_workflow_history(&id, &run_id).await.unwrap();
+                let mut events = history["history_events"].as_array().unwrap().iter();
+                if events.any(|event| event["type"] == "TimerScheduled") {
+                    break;
+                }
+                sleep(Duration::from_millis(100)).await;
+            }
             handle.cancel(CancelOptions::new()).await.unwrap();
             sleep(Duration::from_secs(5)).await;
         };

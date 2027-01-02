@@ -112,13 +112,18 @@ async fn a_group_with_a_policy_takes_a_child_beside_other_steps() {
                 let started = &started.unwrap()["payload"];
                 let child_id = started["child_workflow_instance_id"].as_str().unwrap();
                 let child = client.workflow_handle(child_id.to_owned(), None);
-                let status = child.describe().await.unwrap().status;
-                let cancelled = status.as_deref() == Some("cancelled");
-                assert_eq!(
-                    cancelled,
-                    *policy == "cancel",
-                    "{id}: the child is {status:?}"
-                );
+                // A cancelled child ends in a task of its own, after the group.
+                if *policy == "cancel" {
+                    let limit = WorkflowResultOptions::new().timeout(Duration::from_secs(10));
+                    let ended = child.result(limit).await;
+                    assert!(
+                        matches!(ended, Err(Error::WorkflowCancelled(_))),
+                        "{id}: the child ended with {ended:?}"
+                    );
+                } else {
+                    let status = child.describe().await.unwrap().status;
+                    assert_ne!(status.as_deref(), Some("cancelled"), "{id}");
+                }
             }
             let history = WorkflowHistory::from_export(export).unwrap();
             let offline = worker(Client::new("http://127.0.0.1:9").unwrap(), &queue);
