@@ -130,6 +130,10 @@ Activities run on Tokio. Run blocking code and long calculations with
 `tokio::task::spawn_blocking`. Otherwise they also stop the worker's other tasks, and
 the worker can't stop an activity that timed out.
 
+A workflow mustn't block its thread either, for example with `std::thread::sleep`. The
+results of activities that have ended on the same worker can then arrive late, so the
+Server may run such an activity again.
+
 While an activity runs, the worker renews its lease. You don't need heartbeats for
 that. If the Server can't be reached, the activity goes on until its last confirmed
 lease is about to end. Then the worker stops the activity, and its retry policy decides
