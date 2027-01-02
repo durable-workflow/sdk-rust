@@ -224,10 +224,16 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
         reclaimed.attempt_number
     );
 
-    let closed = client
-        .activity_task_status(&original.task_id, &original.attempt_id, &original.owner)
-        .await
-        .unwrap();
+    // Each answer names the Server's time, which goes on between the two.
+    let timeless_status = || async {
+        let mut status = client
+            .activity_task_status(&original.task_id, &original.attempt_id, &original.owner)
+            .await
+            .unwrap();
+        status.as_object_mut().unwrap().remove("server_time");
+        status
+    };
+    let closed = timeless_status().await;
     assert_eq!(closed["attempt_status"], "expired");
     assert_eq!(closed["can_continue"], false);
     let before = history(&handle).await;
@@ -269,10 +275,7 @@ async fn server_sigkill_activity_worker_reclaims_attempt_and_fences_old_publicat
     );
     assert_eq!(
         closed,
-        client
-            .activity_task_status(&original.task_id, &original.attempt_id, &original.owner)
-            .await
-            .unwrap(),
+        timeless_status().await,
         "dead heartbeat changed attempt authority or lifetime"
     );
     assert_eq!(

@@ -157,9 +157,14 @@ async fn server_session_lifecycle_requirements_capacity_and_holder_fences() {
             .unwrap_err(),
         "session_owner_mismatch",
     );
-    let closed = session.close("scenario_completed").await.unwrap();
+    let mut closed = session.close("scenario_completed").await.unwrap();
     assert_eq!(closed["outcome"], "closed");
-    assert_eq!(session.close("duplicate").await.unwrap(), closed);
+    let mut again = session.close("duplicate").await.unwrap();
+    // Each answer names the Server's time, which goes on between the two.
+    for answer in [&mut closed, &mut again] {
+        answer.as_object_mut().unwrap().remove("server_time");
+    }
+    assert_eq!(again, closed);
     refusal(
         client
             .create_worker_session(&format!("{queue}-other"), &options(&queue))
