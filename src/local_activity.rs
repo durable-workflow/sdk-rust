@@ -399,10 +399,11 @@ impl LocalClaim<'_> {
         }
     }
 
-    /// Like `is_active`, before and after a local activity, but it asks at most
-    /// once a second: many short activities don't cost two requests each. After
-    /// a long one it always asks, so that no other starts on a lost claim or in
-    /// a cancelled run.
+    /// Like `is_active`, before an attempt, but it asks at most once a second:
+    /// many short activities don't cost a request each. After a long one it
+    /// always asks, so that no other starts on a lost claim or in a cancelled
+    /// run. Nothing asks after the last one: its outcome goes out at once, and
+    /// the Server refuses it if the claim is lost.
     async fn is_active_now_and_then(&self) -> bool {
         let last = self.asked.lock().ok().and_then(|asked| *asked);
         let recent = last.is_some_and(|at| at.elapsed() < LEASE_RENEWAL_INTERVAL);
@@ -890,7 +891,7 @@ impl Worker {
                 .options
                 .start_to_close_timeout
                 .map(|seconds| attempt_started + Duration::from_secs(seconds));
-            let outcome = loop {
+            let next_timeout = || {
                 let heartbeat_deadline = request
                     .options
                     .heartbeat_timeout
@@ -901,14 +902,23 @@ impl Worker {
                     })
                     .transpose()
                     .map_err(|_| Error::WorkflowStatePoisoned)?;
-                let next_timeout = [
-                    (total_deadline, "schedule_to_close"),
-                    (attempt_deadline, "start_to_close"),
-                    (heartbeat_deadline, "heartbeat"),
-                ]
-                .into_iter()
-                .filter_map(|(deadline, kind)| deadline.map(|d| (d, kind)))
-                .min_by_key(|(deadline, _)| *deadline);
+                Ok::<_, Error>(
+                    [
+                        (total_deadline, "schedule_to_close"),
+                        (attempt_deadline, "start_to_close"),
+                        (heartbeat_deadline, "heartbeat"),
+                    ]
+                    .into_iter()
+                    .filter_map(|(deadline, kind)| deadline.map(|d| (d, kind)))
+                    .min_by_key(|(deadline, _)| *deadline),
+                )
+            };
+            let over = || {
+                let next = next_timeout()?;
+                Ok::<_, Error>(next.filter(|(deadline, _)| *deadline <= Instant::now()))
+            };
+            let outcome = loop {
+                let next_timeout = next_timeout()?;
                 let timeout_kind = next_timeout
                     .map(|(_, kind)| kind)
                     .unwrap_or("start_to_close");
@@ -929,6 +939,10 @@ impl Worker {
                     result = &mut future => {
                         if matches!(result, Err(Error::ActivityExecutionAbandoned(_))) && claim.cancels(request) {
                             return Ok(LocalOutcome::Cancelled);
+                        }
+                        // Code that blocks its thread holds up the timer, too.
+                        if let Some((_, kind)) = over()? {
+                            break Err(LocalAttemptFailure::timeout(kind));
                         }
                         break result.map_err(|error| local_error(error, failure_details_limit));
                     }
@@ -1052,9 +1066,6 @@ impl Worker {
                     wire["failure_details"] = details;
                 }
                 crate::failure_reporting::fit_local(&mut wire, &messages)?;
-                if !claim.is_active_now_and_then().await {
-                    return Ok(LocalOutcome::ClaimLost);
-                }
                 // Match the terminal fields Server persists. Database-generated
                 // execution/failure IDs are only available on committed replay.
                 let mut payload = wire.clone();
@@ -1091,9 +1102,6 @@ impl Worker {
             wire["outcome"] = json!("completed");
             wire["attempts"] = json!(attempts);
             crate::failure_reporting::fit_local(&mut wire, &messages)?;
-            if !claim.is_active_now_and_then().await {
-                return Ok(LocalOutcome::ClaimLost);
-            }
             let result = RecordedValue::Here(result.unwrap());
             return Ok(LocalOutcome::Ended(Box::new((wire, Ok(result)))));
         }

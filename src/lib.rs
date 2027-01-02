@@ -11840,11 +11840,17 @@ impl Worker {
     pub async fn run_once(&self) -> Result<usize> {
         self.check_protected_worker_configuration()?;
         self.validate_registration()?;
-        if !self.registered.load(Ordering::SeqCst) && !Box::pin(self.register()).await?.registered {
-            return Err(Error::WorkerLoop(format!(
-                "worker registration for {:?} was not accepted",
-                self.worker_id
-            )));
+        if !self.registered.load(Ordering::SeqCst) {
+            // A report must not have to ask for it.
+            self.client
+                .runtime_upload_policy(RequestProtocol::DefaultWorker)
+                .await?;
+            if !Box::pin(self.register()).await?.registered {
+                return Err(Error::WorkerLoop(format!(
+                    "worker registration for {:?} was not accepted",
+                    self.worker_id
+                )));
+            }
         }
         let worker = self.with_storage_admission(Arc::new(AtomicBool::new(false)));
         let mut handled = 0;

@@ -35,7 +35,8 @@ fn problem(info: &Value, base_url: &str) -> Option<String> {
 
 impl Client {
     /// Read the Server's version with the worker's credential, and refuse one
-    /// that is too old.
+    /// that is too old. The payload policy is known from then on, so the first
+    /// report doesn't have to ask for it.
     pub(super) async fn check_server_version(&self) -> Result<()> {
         let info: Value = self
             .request_json_unresolved_with_timeout::<Value, Value>(
@@ -48,7 +49,11 @@ impl Client {
             .await?;
         match problem(&info, &self.base_url) {
             Some(problem) => Err(Error::UnsupportedServer(problem)),
-            None => Ok(()),
+            None => {
+                // If the policy can't be read, the first report that needs it says why.
+                let _ = self.keep_payload_policy(&info, RequestProtocol::DefaultWorker);
+                Ok(())
+            }
         }
     }
 }

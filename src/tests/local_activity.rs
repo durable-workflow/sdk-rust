@@ -911,8 +911,8 @@ async fn a_running_local_activity_renews_its_claim_once_a_second() {
         .unwrap()
         .unwrap();
     assert_eq!(decision.commands[0]["type"], "record_local_activity");
-    // One before it starts, one a second, and one before its outcome counts.
-    assert_eq!(heartbeats(&server), 5);
+    // One before it starts, and one a second. Nothing asks after its end.
+    assert_eq!(heartbeats(&server), 4);
 }
 
 /// Runs up to `most` local activities that take `each`. Returns what became of the turn, how many

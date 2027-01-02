@@ -301,6 +301,13 @@ struct Inner {
 #[derive(Default)]
 pub(crate) struct State(Mutex<Inner>);
 
+impl Inner {
+    fn stale(&self) -> bool {
+        self.read_at
+            .is_none_or(|read_at| read_at.elapsed() >= DISCOVERY_TTL)
+    }
+}
+
 impl State {
     fn inner(&self) -> std::sync::MutexGuard<'_, Inner> {
         self.0
@@ -310,9 +317,19 @@ impl State {
 
     /// Whether discovery needs another read.
     pub(crate) fn stale(&self) -> bool {
-        self.inner()
-            .read_at
-            .is_none_or(|read_at| read_at.elapsed() >= DISCOVERY_TTL)
+        self.inner().stale()
+    }
+
+    /// Whether discovery is known, but old. The next read then counts as
+    /// begun: no other request starts one, and if this one fails, the next
+    /// comes a minute later.
+    fn read_again(&self) -> bool {
+        let mut inner = self.inner();
+        let old = inner.read_at.is_some() && inner.stale();
+        if old {
+            inner.read_at = Some(Instant::now());
+        }
+        old
     }
 
     /// Store a `GET /api/cluster/info` answer, or an empty one after a failed
@@ -482,14 +499,21 @@ impl State {
 }
 
 impl Client {
-    /// Read discovery for Avro JSON when the cached copy is missing or older
-    /// than [`DISCOVERY_TTL`]. A successful read is stored where every
-    /// `GET /cluster/info` answer is observed. A failed read is remembered as
-    /// advertising nothing until the next read, so requests stay binary.
+    /// Read discovery for Avro JSON when the cached copy is missing. One older
+    /// than [`DISCOVERY_TTL`] is read again beside the request, which doesn't
+    /// wait for it. A successful read is stored where every `GET /cluster/info`
+    /// answer is observed. If the first read fails, it is remembered as
+    /// advertising nothing until the next one, so requests stay binary.
     pub(crate) async fn refresh_avro_json_discovery(&self, protocol: RequestProtocol) {
-        let Some(state) = self.avro_json.as_ref().filter(|state| state.stale()) else {
+        let Some(state) = self.avro_json.as_ref() else {
             return;
         };
+        if state.read_again() {
+            return self.read_payload_policy_beside(protocol);
+        }
+        if !state.stale() {
+            return;
+        }
         let protocol = match protocol {
             RequestProtocol::ControlPlane => RequestProtocol::ControlPlane,
             RequestProtocol::DefaultWorker | RequestProtocol::Worker(_) => {

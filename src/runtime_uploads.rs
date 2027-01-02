@@ -55,10 +55,9 @@ pub(super) fn answer_too_large(what: &str, envelope: &Value) -> Option<String> {
     })
 }
 
-/// How long a discovered payload policy is used before it is refreshed.
+/// How old a payload policy gets before the Server is asked again.
 const POLICY_TTL: Duration = Duration::from_secs(60);
-/// After a failed refresh, how long the last-known policy is kept before
-/// discovery is tried again.
+/// How long to wait with the next question if the Server didn't answer.
 const POLICY_OUTAGE_RETRY: Duration = Duration::from_secs(10);
 
 fn policy_role(protocol: RequestProtocol) -> usize {
@@ -327,8 +326,10 @@ impl Client {
         if payloads.iter().all(admits) {
             return Ok(policy);
         }
-        self.expire_runtime_upload_policy(protocol);
-        let policy = self.runtime_upload_policy(protocol).await?;
+        let policy = match self.read_payload_policy(protocol).await {
+            Err(error) if crate::cluster_info_failure_is_transient(&error) => policy,
+            read => read?,
+        };
         let mut kept = Vec::new();
         for payload in payloads.drain(..) {
             match policy.refusal(body, &payload) {
@@ -440,61 +441,81 @@ impl Client {
         Ok(serde_json::to_value(reference)?)
     }
 
-    async fn runtime_upload_policy(&self, protocol: RequestProtocol) -> Result<Policy> {
-        let role = policy_role(protocol);
-        let cached = self
-            .runtime_upload_policy
-            .lock()
-            .map_err(|_| unsupported("discovery cache poisoned"))?[role]
-            .clone();
-        if let Some((checked, policy)) = &cached {
-            if checked.elapsed() < POLICY_TTL {
-                return Ok(policy.clone());
-            }
-        }
-        // Discovery uses the control-plane header with this operation's credential
-        // role, so a worker never needs the application's client token.
-        let read = || async {
-            let request = self
-                .runtime_payload_request(reqwest::Method::GET, "/cluster/info", protocol, true)?
-                .build()
-                .map_err(TransportError::error)?;
-            self.runtime_payload_json(request, protocol, 2 * 1024 * 1024, None)
-                .await
-        };
-        let info = match cached {
-            // An expired policy is refreshed with one attempt. Through a
-            // cluster-info outage the last-known policy keeps reports moving,
-            // and discovery is tried again after a short pause, not before
-            // every request.
-            Some((_, stale)) => match read().await {
-                Ok(info) => info,
-                Err(error) if crate::cluster_info_failure_is_transient(&error) => {
-                    tracing::warn!(
-                        target: "durable_workflow::worker",
-                        error = %error,
-                        "cluster info unavailable; keeping the last-known payload policy"
-                    );
-                    let retry_at = Instant::now()
+    /// The payload policy as it is known. A request never waits for a newer one:
+    /// when the known one is old, the Server is asked beside the request. Only
+    /// if nothing is known yet, the answer has to come first.
+    pub(super) async fn runtime_upload_policy(&self, protocol: RequestProtocol) -> Result<Policy> {
+        let known = {
+            let mut cache = self
+                .runtime_upload_policy
+                .lock()
+                .map_err(|_| unsupported("discovery cache poisoned"))?;
+            cache[policy_role(protocol)].as_mut().map(|(read, policy)| {
+                let old = read.elapsed() >= POLICY_TTL;
+                if old {
+                    // No other request asks meanwhile, and if this question
+                    // fails, the next one comes after a pause.
+                    *read = Instant::now()
                         .checked_sub(POLICY_TTL.saturating_sub(POLICY_OUTAGE_RETRY))
                         .unwrap_or_else(Instant::now);
-                    self.runtime_upload_policy
-                        .lock()
-                        .map_err(|_| unsupported("discovery cache poisoned"))?[role] =
-                        Some((retry_at, stale.clone()));
-                    return Ok(stale);
                 }
-                Err(error) => return Err(error),
-            },
-            // Without any policy, a report cannot be encoded: wait out the
-            // outage under the running worker's rules.
-            None => self.retry_cluster_info(read).await?,
+                (old, policy.clone())
+            })
         };
+        let Some((old, policy)) = known else {
+            return self
+                .retry_cluster_info(|| self.read_payload_policy(protocol))
+                .await;
+        };
+        if old {
+            self.read_payload_policy_beside(protocol);
+        }
+        Ok(policy)
+    }
+
+    /// Asks for the payload policy without holding up the caller. If that
+    /// fails, the known one still counts.
+    pub(super) fn read_payload_policy_beside(&self, protocol: RequestProtocol) {
+        let client = self.clone();
+        tokio::spawn(async move {
+            let reading = client.read_payload_policy(protocol);
+            let read = tokio::time::timeout(POLICY_OUTAGE_RETRY, reading).await;
+            if let Err(error) = read.unwrap_or(Err(Error::Timeout)) {
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    error = %error,
+                    "cluster info unavailable; keeping the last-known payload policy"
+                );
+            }
+        });
+    }
+
+    /// Asks the Server for the payload policy, once.
+    async fn read_payload_policy(&self, protocol: RequestProtocol) -> Result<Policy> {
+        // Discovery uses the control-plane header with this operation's credential
+        // role, so a worker never needs the application's client token.
+        let request = self
+            .runtime_payload_request(reqwest::Method::GET, "/cluster/info", protocol, true)?
+            .build()
+            .map_err(TransportError::error)?;
+        let info = self
+            .runtime_payload_json(request, protocol, 2 * 1024 * 1024, None)
+            .await?;
         self.observe_avro_json_discovery(&info);
-        let policy = Policy::from_info(&info)?;
+        self.keep_payload_policy(&info, protocol)
+    }
+
+    /// Keeps the payload policy from an answer of `GET /cluster/info` that was
+    /// read with this operation's credential role.
+    pub(super) fn keep_payload_policy(
+        &self,
+        info: &Value,
+        protocol: RequestProtocol,
+    ) -> Result<Policy> {
+        let policy = Policy::from_info(info)?;
         self.runtime_upload_policy
             .lock()
-            .map_err(|_| unsupported("discovery cache poisoned"))?[role] =
+            .map_err(|_| unsupported("discovery cache poisoned"))?[policy_role(protocol)] =
             Some((Instant::now(), policy.clone()));
         Ok(policy)
     }
@@ -509,16 +530,6 @@ impl Client {
         if let Ok(mut cache) = self.runtime_upload_policy.lock() {
             for known in cache.iter_mut() {
                 known.get_or_insert_with(|| (read, policy.clone()));
-            }
-        }
-    }
-
-    /// Read the payload policy again before the next use. If that fails, the
-    /// last one still counts.
-    fn expire_runtime_upload_policy(&self, protocol: RequestProtocol) {
-        if let Ok(mut cache) = self.runtime_upload_policy.lock() {
-            if let Some((read, _)) = &mut cache[policy_role(protocol)] {
-                *read = read.checked_sub(POLICY_TTL).unwrap_or(*read);
             }
         }
     }
