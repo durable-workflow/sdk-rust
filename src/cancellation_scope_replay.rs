@@ -58,6 +58,8 @@ pub(super) struct ScopeReplay {
     /// The steps that a delivered cancellation of their scope has reached. A
     /// later one of a scope around it has nothing left to do there.
     reached: BTreeMap<u64, Reached>,
+    /// By cancelled scope: the last step that history has before the delivery.
+    pub last_before_delivery: BTreeMap<String, u64>,
 }
 
 /// How a delivered cancellation of its scope found a step.
@@ -81,6 +83,30 @@ fn invalid(sequence: u64, detail: &str) -> Error {
 
 /// By the scope whose cancellation is delivered: each scope that it reaches.
 type BoundaryStates = BTreeMap<String, BTreeMap<String, (ScopedCancellationContext, Timestamp)>>;
+
+/// By each scope that a delivered cancellation reaches: the last step that
+/// history has before the delivery. Side effects, version markers and requests
+/// don't count: the cancellation never ends such a call.
+fn last_before_delivery(
+    history: &[HistoryEvent],
+    boundary_states: &BoundaryStates,
+) -> BTreeMap<String, u64> {
+    let (mut last, mut by_scope) = (0, BTreeMap::new());
+    for event in history {
+        let kind = event.event_type.as_str();
+        if kind == "CancellationScopeDelivered" {
+            let scopes = event.payload["scope_id"]
+                .as_str()
+                .and_then(|scope| boundary_states.get(scope));
+            for scope in scopes.into_iter().flat_map(BTreeMap::keys) {
+                by_scope.entry(scope.clone()).or_insert(last);
+            }
+        } else if kind.ends_with("Scheduled") || kind.ends_with("Opened") {
+            last = last.max(durable_event_sequence(event).unwrap_or(0));
+        }
+    }
+    by_scope
+}
 
 /// The steps that had begun when the cancellation of their scope was delivered.
 fn steps_reached(
@@ -407,9 +433,11 @@ impl ScopeReplay {
             })
             .collect();
         let reached = steps_reached(history, &canonical, &boundary_states, tree);
+        let last_before_delivery = last_before_delivery(history, &boundary_states);
         Ok(Self {
             left_members,
             reached,
+            last_before_delivery,
             canonical,
             tree: tree.clone(),
             active_scope: "root".into(),

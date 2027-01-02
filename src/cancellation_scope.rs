@@ -736,9 +736,13 @@ impl ScopeOpeningCall {
             Ok(state) => state,
             Err(_) => return Poll::Ready(Err(Error::WorkflowStatePoisoned)),
         };
-        // A recorded scope stays shielded, or not, as it began.
+        // A recorded scope stays shielded, or not, as it began. In a cancelled
+        // scope only a shielded one opens, so there the next one isn't this one.
+        let opens = self.shield_parent || !self.ctx.scope_is_over(&state);
         let shield_parent = match state.recorded_commands.get(state.command_cursor) {
-            Some(RecordedCommand::CancellationScope { shield_parent, .. }) => *shield_parent,
+            Some(RecordedCommand::CancellationScope { shield_parent, .. }) if opens => {
+                *shield_parent
+            }
             _ => self.shield_parent || self.ctx.opens_shielded(&state),
         };
         let parent = self.ctx.opening_parent(&state, shield_parent);

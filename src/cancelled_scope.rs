@@ -117,6 +117,18 @@ impl WorkflowState {
                 .is_some_and(|replay| replay.contexts.contains_key(scope))
     }
 
+    /// Whether history has the next step before the cancellation of `scope`.
+    /// The cancellation can arrive at a step that began earlier.
+    fn precedes_delivery(&self, scope: &str) -> bool {
+        let last = self
+            .scope_delivery
+            .as_ref()
+            .and_then(|replay| replay.last_before_delivery.get(scope));
+        let next = self.recorded_commands.get(self.command_cursor);
+        next.zip(last)
+            .is_some_and(|(next, last)| next.sequence() <= *last)
+    }
+
     /// The cancellation of `scope`, which the workflow already received. It
     /// sees it here.
     pub(super) fn scope_cancellation(
@@ -206,43 +218,17 @@ impl WorkflowContext {
     /// cancellation, because the workflow already received it.
     pub(super) fn scope_is_over(&self, state: &WorkflowState) -> bool {
         let scope = &self.cancellation_scope_id;
-        state.scope_delivered(scope) && !state.shielded_from_delivered(scope)
-    }
-
-    /// Whether the next recorded step was started in this context's scope. A
-    /// timer of the scope's cleanup names the scope, too, but it isn't that step.
-    pub(super) fn next_step_is_in_scope(&self, state: &WorkflowState) -> bool {
-        let scope = &self.cancellation_scope_id;
-        let cleans_up = |recorded: &&RecordedCommand| {
-            let replay = state.scope_delivery.as_ref();
-            replay.is_some_and(|replay| replay.cleanup_timers.contains_key(&recorded.sequence()))
-        };
-        state
-            .recorded_commands
-            .get(state.command_cursor)
-            .filter(|recorded| !cleans_up(recorded))
-            .is_some_and(|recorded| match recorded {
-                RecordedCommand::CancellationScope {
-                    parent_scope_id, ..
-                } => parent_scope_id == scope,
-                recorded => {
-                    state
-                        .cancellation_scope_memberships
-                        .get(&recorded.sequence())
-                        == Some(scope)
-                }
-            })
+        state.scope_delivered(scope)
+            && !state.shielded_from_delivered(scope)
+            && !state.precedes_delivery(scope)
     }
 
     /// End a step that joins a scope after the workflow received the scope's
     /// cancellation. The Server admits no step there, so the step returns the
-    /// same cancellation and nothing is sent. A step that history records in
-    /// the scope replays as recorded.
+    /// same cancellation and nothing is sent. So a replay decides this before it
+    /// looks at the next recorded step: that one belongs to a later call.
     pub(super) fn end_step_after_delivery(&self, state: &mut WorkflowState) -> Result<()> {
         if !self.scope_is_over(state) {
-            return Ok(());
-        }
-        if self.next_step_is_in_scope(state) {
             return Ok(());
         }
         self.cancellation_again(state)
@@ -280,7 +266,7 @@ impl WorkflowContext {
         let scope = match self.state.lock() {
             Ok(state)
                 if state.shielded_from_delivered(&self.cancellation_scope_id)
-                    && !self.next_step_is_in_scope(&state) =>
+                    && !state.precedes_delivery(&self.cancellation_scope_id) =>
             {
                 state.uncancelled_scope(&self.cancellation_scope_id)
             }
@@ -314,7 +300,7 @@ impl WorkflowContext {
     /// cancelled parent.
     pub(super) fn opening_parent(&self, state: &WorkflowState, shield_parent: bool) -> String {
         if (shield_parent || state.shielded_since(&self.cancellation_scope_id))
-            && !self.next_step_is_in_scope(state)
+            && !state.precedes_delivery(&self.cancellation_scope_id)
         {
             state.uncancelled_scope(&self.cancellation_scope_id)
         } else {
