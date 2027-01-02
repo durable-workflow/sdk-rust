@@ -98,6 +98,8 @@ mod replayed_steps;
 mod run_in_a_scope;
 #[path = "replay_regression_corpus/selection_pairs.rs"]
 mod selection_pairs;
+#[path = "replay_regression_corpus/started_conditions.rs"]
+mod started_conditions;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 struct TypedReplayContract {
@@ -735,6 +737,9 @@ async fn execute_fixture_delivery(fixture: &Value, delivery_id: &str) -> Result<
         && fixture.get("history_export").is_some()
     {
         return condition_waits::execute(fixture);
+    }
+    if workflow_type == started_conditions::WORKFLOW_TYPE {
+        return started_conditions::execute(fixture).await;
     }
     if workflow_type == selection_pairs::WORKFLOW_TYPE {
         return selection_pairs::execute(fixture);
