@@ -13,7 +13,7 @@ use std::sync::{
     Arc, Mutex, OnceLock,
 };
 use std::time::Duration;
-use tokio::sync::{oneshot, Notify};
+use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::Instant as Clock;
 
 mod session;
@@ -292,6 +292,8 @@ pub(crate) struct Authority {
     cancelled: AtomicBool,
     drain_deadline: OnceLock<Arc<OnceLock<Clock>>>,
     changed: Notify,
+    /// The details of the newest heartbeat, if the Server hasn't answered it.
+    missed_heartbeat: watch::Sender<Option<Arc<Value>>>,
     /// Latest transient renewal failure, named in a release report.
     last_failure: Mutex<Option<String>>,
     /// Set when the Worker gave the claim up because renewal did not recover.
@@ -360,6 +362,7 @@ impl Authority {
             cancelled: AtomicBool::new(false),
             drain_deadline: OnceLock::new(),
             changed: Notify::new(),
+            missed_heartbeat: watch::Sender::new(None),
             last_failure: Mutex::new(None),
             release: Mutex::new(None),
             released: AtomicBool::new(false),
@@ -544,6 +547,50 @@ impl Authority {
 
     pub(crate) fn cancelled(&self) -> bool {
         self.cancelled.load(Ordering::SeqCst)
+    }
+
+    /// Keeps a heartbeat without an answer, unless a newer one is kept already.
+    pub(crate) fn miss_heartbeat(&self, details: Value) {
+        self.missed_heartbeat.send_if_modified(|missed| {
+            let first = missed.is_none();
+            missed.get_or_insert_with(|| Arc::new(details));
+            first
+        });
+    }
+
+    /// Puts a newer heartbeat in the place of one without an answer, if there is one.
+    pub(crate) fn replace_missed_heartbeat(&self, details: &Value) -> bool {
+        self.missed_heartbeat.send_if_modified(|missed| {
+            let waits = missed.is_some();
+            if waits {
+                *missed = Some(Arc::new(details.clone()));
+            }
+            waits
+        })
+    }
+
+    /// Waits for a heartbeat without an answer.
+    pub(crate) async fn missed_heartbeat(&self) -> Arc<Value> {
+        let mut missed = self.missed_heartbeat.subscribe();
+        let missed = missed.wait_for(Option::is_some).await;
+        // The sender lives as long as this claim.
+        missed
+            .ok()
+            .and_then(|details| details.clone())
+            .unwrap_or_default()
+    }
+
+    /// The Server has answered this heartbeat.
+    pub(crate) fn settle_missed_heartbeat(&self, answered: &Arc<Value>) {
+        self.missed_heartbeat.send_if_modified(|missed| {
+            let same = missed
+                .as_ref()
+                .is_some_and(|details| Arc::ptr_eq(details, answered));
+            if same {
+                *missed = None;
+            }
+            same
+        });
     }
 
     /// The Server ended the claim for another reason than a cancellation.

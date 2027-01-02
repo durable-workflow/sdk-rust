@@ -12,12 +12,14 @@ use tokio::time::Instant;
 
 use crate::activity_lease::authority::Authority;
 use crate::{
-    wire_time, worker_outage_delay, worker_session, ActivityContext, ActivityHeartbeatResponse,
-    Error, Result, Worker,
+    unencodable, wire_time, worker_outage_delay, worker_session, ActivityContext,
+    ActivityHeartbeatResponse, Error, Result, Worker,
 };
 
-/// How long a heartbeat or a look at the claim waits for the Server's answer.
-const ANSWER_BUDGET: Duration = Duration::from_secs(5);
+/// How long a heartbeat waits for the Server's answer.
+const ANSWER_BUDGET: Duration = Duration::from_secs(1);
+/// How soon a heartbeat without an answer is sent again.
+const REPEAT_INTERVAL: Duration = Duration::from_secs(1);
 /// How often a worker that drops cancelled activities looks for cancellations.
 const WATCH_INTERVAL: Duration = Duration::from_secs(1);
 /// How long the confirmation is repeated while the end of the cleanup time isn't known.
@@ -118,6 +120,55 @@ impl ActivityContext {
         if session.is_some_and(|session| !session.active()) {
             return abandoned("worker-session lease or TTL is no longer active");
         }
+        // Nothing is sent that the next attempt couldn't read.
+        let details = unencodable::heartbeat_details(&details)?.into_json()?;
+        if claim.cancelled() {
+            return Err(claim.cancel());
+        }
+        if claim.holds() && claim.replace_missed_heartbeat(&details) {
+            return Ok(goes_on());
+        }
+        let reply = self.send_heartbeat(claim, details.clone()).await?;
+        Ok(reply.unwrap_or_else(|| {
+            claim.miss_heartbeat(details);
+            goes_on()
+        }))
+    }
+
+    /// Repeats the newest heartbeat that got no answer until the Server answers,
+    /// for as long as the activity's code runs.
+    pub(crate) async fn repeat_missed_heartbeats(&self) -> std::convert::Infallible {
+        loop {
+            let Some(claim) = &self.client.activity_lease_authority else {
+                std::future::pending::<()>().await;
+                continue;
+            };
+            let details = claim.missed_heartbeat().await;
+            tokio::time::sleep(REPEAT_INTERVAL).await;
+            let reply = self.send_heartbeat(claim, (*details).clone()).await;
+            if matches!(reply, Ok(None)) {
+                continue;
+            }
+            claim.settle_missed_heartbeat(&details);
+            if let (Err(error), true) = (reply, claim.holds()) {
+                tracing::warn!(
+                    target: "durable_workflow::worker",
+                    task_id = %self.task_id,
+                    %error,
+                    "a heartbeat isn't recorded: the Server refused it when the worker repeated it"
+                );
+            }
+        }
+    }
+
+    /// Sends one heartbeat. `None` says that the Server gave no answer, or can't
+    /// serve it now: that says nothing about the claim, which holds until its
+    /// lease ends.
+    async fn send_heartbeat(
+        &self,
+        claim: &Authority,
+        details: serde_json::Value,
+    ) -> Result<Option<ActivityHeartbeatResponse>> {
         let asked = std::time::Instant::now();
         let reply = tokio::time::timeout(
             ANSWER_BUDGET,
@@ -139,13 +190,7 @@ impl ActivityContext {
             return Err(claim.cancel());
         }
         match reply {
-            // An outage says nothing about the claim, which holds until its lease ends.
-            Err(error) if self.client.outlasts(&error) && claim.holds() => {
-                Ok(ActivityHeartbeatResponse {
-                    can_continue: Some(true),
-                    ..ActivityHeartbeatResponse::default()
-                })
-            }
+            Err(error) if self.unanswered(&error) && claim.holds() => Ok(None),
             Err(Error::ActivityTaskRejected(refusal))
                 if matches!(refusal.status, 404 | 409) || refusal.can_continue == Some(false) =>
             {
@@ -161,9 +206,27 @@ impl ActivityContext {
                     &self.task_id,
                     &self.activity_attempt_id,
                     &self.lease_owner,
-                ),
-                None => serde_json::from_value(reply?).map_err(Error::from),
+                )
+                .map(Some),
+                None => Ok(Some(serde_json::from_value(reply?)?)),
             },
         }
+    }
+
+    fn unanswered(&self, error: &Error) -> bool {
+        let status = match error {
+            Error::ActivityTaskRejected(refusal) => refusal.status,
+            Error::Http { status, .. } => status.as_u16(),
+            _ => 0,
+        };
+        status >= 500 || status == 429 || self.client.outlasts(error)
+    }
+}
+
+/// What a heartbeat without an answer gives the activity.
+fn goes_on() -> ActivityHeartbeatResponse {
+    ActivityHeartbeatResponse {
+        can_continue: Some(true),
+        ..ActivityHeartbeatResponse::default()
     }
 }
