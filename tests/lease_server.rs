@@ -5,9 +5,9 @@
 //! `DURABLE_WORKFLOW_SERVER_URL` and `DURABLE_WORKFLOW_AUTH_TOKEN` name it.
 
 use durable_workflow::{
-    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancelOptions, Client, Error,
-    LocalActivityOptions, ParallelOperation, Worker, WorkerSessionOptions, WorkflowHandle,
-    WorkflowHistoryOptions, WorkflowResultOptions,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancelOptions, CancellationPolicy,
+    Client, Error, LocalActivityOptions, ParallelOperation, Worker, WorkerSessionOptions,
+    WorkflowHandle, WorkflowHistoryOptions, WorkflowResultOptions,
 };
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -34,7 +34,8 @@ fn unique(name: &str) -> String {
 /// How the Server is away.
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum Away {
-    /// It answers each request for a workflow task with 503.
+    /// It answers each request for a workflow task with 503, and each
+    /// confirmation that a cancelled activity has stopped.
     Unavailable,
     /// Nobody listens on its port.
     Refuses,
@@ -112,10 +113,9 @@ impl Relay {
                         }
                         return;
                     }
-                    if away()
-                        && form == Away::Unavailable
-                        && path.contains("/worker/workflow-tasks/")
-                    {
+                    let asks = path.contains("/worker/workflow-tasks/")
+                        || path.ends_with("/acknowledge-cancellation");
+                    if away() && form == Away::Unavailable && asks {
                         refused.fetch_add(1, Ordering::SeqCst);
                         let body = r#"{"reason":"away_for_a_test"}"#;
                         let head = "HTTP/1.1 503 Service Unavailable\r\nconnection: close";
@@ -698,4 +698,120 @@ async fn a_local_activity_counts_if_the_run_is_cancelled_just_before_its_end() {
         assert!(matches!(result, Err(Error::WorkflowCancelled(_))), "{what}");
         assert_eq!((runs.load(Ordering::SeqCst), ends), (1, 1), "{what}");
     }
+}
+
+/// The Server is away when the cleanup's local activity has ended. Its result
+/// arrives afterwards, whatever this machine's clock says.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn the_cleanup_of_a_cancelled_run_outlasts_an_outage() {
+    let queue = unique("cleanup");
+    let relay = Arc::new(Relay::start("", Duration::ZERO, Away::Unavailable));
+    let mut worker =
+        Worker::new(client(&relay.url), &queue).poll_timeout(Duration::from_millis(500));
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (count, away) = (runs.clone(), relay.clone());
+    worker.register_activity("clean", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let away = away.clone();
+        async move {
+            sleep(Duration::from_secs(1)).await;
+            away.go_away(Duration::from_secs(3));
+            Ok(json!(null))
+        }
+    });
+    worker.register_workflow("cleanup", |ctx, _| async move {
+        let _ = ctx.sleep(Duration::from_secs(3600)).await;
+        ctx.local_activity("clean", json!([])).await
+    });
+    let run = client(&server())
+        .start_workflow("cleanup", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let mut result = None;
+    worker
+        .run_until(async {
+            sleep(Duration::from_secs(2)).await;
+            let options = CancelOptions::new().cleanup_timeout(Duration::from_secs(60));
+            run.cancel(options).await.unwrap();
+            let options = WorkflowResultOptions::default().timeout(Duration::from_secs(90));
+            result = Some(run.result(options).await);
+        })
+        .await
+        .unwrap();
+    let history = client(&server())
+        .get_workflow_history(
+            &run.workflow_id,
+            run.run_id.as_deref().unwrap(),
+            WorkflowHistoryOptions::new().page_size(1000),
+        )
+        .await
+        .unwrap();
+    let kinds: Vec<_> = history
+        .events
+        .iter()
+        .map(|event| event.event_type.as_str())
+        .collect();
+    let (runs, refused) = (
+        runs.load(Ordering::SeqCst),
+        relay.refused.load(Ordering::SeqCst),
+    );
+    let what = format!("{result:?}, {runs} runs, {refused} refused: {kinds:?}");
+    println!("{what}");
+    assert!(refused > 0 && runs == 1, "{what}");
+    assert!(kinds.contains(&"ActivityCompleted"), "{what}");
+}
+
+/// The run waits until a cancelled activity has stopped. The Server is away when
+/// the worker confirms that, so the worker confirms it again. Without that, the
+/// run would wait for a third of its cleanup time, 20 seconds.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn the_confirmation_of_a_stop_outlasts_an_outage() {
+    let queue = unique("stop");
+    let away = Duration::from_secs(6);
+    let relay = Relay::start("/acknowledge-cancellation", away, Away::Unavailable);
+    let mut worker =
+        Worker::new(client(&relay.url), &queue).poll_timeout(Duration::from_millis(500));
+    worker.register_activity("work", |ctx, _| async move {
+        loop {
+            sleep(Duration::from_millis(500)).await;
+            ctx.heartbeat(json!(null)).await?;
+        }
+    });
+    let cleanups = Arc::new(AtomicUsize::new(0));
+    let count = cleanups.clone();
+    worker.register_activity("clean", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!(null)) }
+    });
+    worker.register_workflow("stop", |ctx, _| async move {
+        let options = ActivityOptions::new()
+            .cancellation_policy(CancellationPolicy::WaitCancellationCompleted);
+        let _ = ctx.activity_with_options("work", options, json!([])).await;
+        ctx.activity("clean", json!([])).await
+    });
+    let run = client(&server())
+        .start_workflow("stop", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let mut outcome = None;
+    worker
+        .run_until(async {
+            sleep(Duration::from_secs(2)).await;
+            let asked = Instant::now();
+            let options = CancelOptions::new().cleanup_timeout(Duration::from_secs(60));
+            run.cancel(options).await.unwrap();
+            let options = WorkflowResultOptions::default().timeout(Duration::from_secs(90));
+            outcome = Some((run.result(options).await, asked.elapsed()));
+        })
+        .await
+        .unwrap();
+    let refused = relay.refused.load(Ordering::SeqCst);
+    let cleanups = cleanups.load(Ordering::SeqCst);
+    let (result, took) = outcome.unwrap();
+    let what = format!("{result:?} after {took:?}, {cleanups} cleanups, {refused} refused");
+    println!("{what}");
+    assert!(refused > 0 && cleanups == 1, "{what}");
+    assert!(took < Duration::from_secs(18), "{what}");
 }

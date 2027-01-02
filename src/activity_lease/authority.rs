@@ -64,6 +64,8 @@ fn interval(seconds: i64) -> Result<SignedDuration> {
 #[derive(Debug)]
 struct State {
     captured: Clock,
+    /// `captured` by the Server's clock.
+    server_time: Timestamp,
     lease_until: Clock,
     business_until: Option<Clock>,
     heartbeat_until: Option<Clock>,
@@ -167,6 +169,7 @@ impl State {
         let (heartbeat_deadline, heartbeat_interval) = Self::heartbeat_terms(task, deadlines)?;
         let state = Self {
             captured,
+            server_time,
             lease_until: until(leased, lease_expiry, server_time)?,
             business_until: business_deadline
                 .map(|bound| until(captured, bound, server_time))
@@ -620,6 +623,12 @@ impl Authority {
         self.client
             .activity_task_status(&self.task_id, &self.attempt_id, &self.owner)
             .await
+    }
+
+    /// A time of the Server after this delivery, by this worker's clock.
+    pub(crate) fn here(&self, server: Timestamp) -> Option<Clock> {
+        let state = self.state.lock().ok()?;
+        until(state.captured, server, state.server_time).ok()
     }
 
     pub(crate) async fn acknowledge_stop(&self, request_id: &str) -> Result<()> {
