@@ -12258,10 +12258,12 @@ impl Worker {
         // The activity's code has ended here, or its future is dropped.
         match result {
             Err(Error::ActivityExecutionAbandoned(_)) => {
-                self.lane_activity.settled_unless_unanswered();
                 if claim.cancelled() {
+                    // The Server takes no outcome of it, so none is missing.
+                    self.lane_activity.settled();
                     claim.confirm_stop().await;
                 } else {
+                    self.lane_activity.settled_unless_unanswered();
                     lease.settle_release().await;
                 }
                 task_metrics.outcome("expired");

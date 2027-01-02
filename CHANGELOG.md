@@ -2,6 +2,12 @@
 
 ## [Unreleased]
 
+### Fixed
+
+- **A worker stops without an error after a cancelled activity.** If the Server had cancelled an activity, and the worker
+  learned of that while it reported the activity's outcome, a stop in that moment ended with an error. It also said that the
+  activity might run again, which wasn't true. Nothing was lost by it.
+
 ## [6.28.0] - 2027-01-02
 
 ### Changed
