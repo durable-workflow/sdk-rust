@@ -42,7 +42,8 @@ enum Away {
     Silent,
     /// It does what is asked, and the answer gets lost.
     LosesAnswers,
-    /// It gets each renewal of a workflow task's lease late.
+    /// It gets each renewal of a workflow task's lease late, and each question
+    /// about what it supports.
     SlowRequests,
     /// It answers each of them late.
     SlowAnswers,
@@ -129,7 +130,8 @@ impl Relay {
                         completed.lock().unwrap().push(Instant::now());
                     }
                     let late = |slow| {
-                        if workflow && path.ends_with("/heartbeat") && form == slow {
+                        let renewal = workflow && path.ends_with("/heartbeat");
+                        if (renewal || path.ends_with("/cluster/info")) && form == slow {
                             std::thread::sleep(Duration::from_millis(1500));
                         }
                     };

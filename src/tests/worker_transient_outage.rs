@@ -679,8 +679,10 @@ fn completion_discovery_down_twice(
     match (path, number) {
         (ACTIVITY_POLL, 1) => Some(("200 OK", activity_delivery(Duration::from_secs(30)))),
         (ACTIVITY_POLL, _) => Some(("200 OK", json!({"task": null}).to_string())),
-        (CLUSTER_INFO, 1) => Some(("500 Internal Server Error", "upstream exploded".into())),
+        (CLUSTER_INFO, 3) => Some(("500 Internal Server Error", "upstream exploded".into())),
         (CLUSTER_INFO, _) => Some(("200 OK", json!({}).to_string())),
+        // The Server takes less than the worker knows, so it has to ask.
+        (COMPLETE, 1) => Some(too_large_refusal()),
         (COMPLETE, _) => Some(("200 OK", json!({"recorded":true}).to_string())),
         _ => None,
     }
@@ -698,7 +700,7 @@ async fn run_time_cluster_info_failures_are_waited_out() {
         .max_concurrent_activity_tasks(1)
         .poll_timeout(Duration::from_millis(10));
     let completed = async {
-        while server.request_count(COMPLETE) == 0 {
+        while server.request_count(COMPLETE) < 2 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     };
@@ -707,7 +709,7 @@ async fn run_time_cluster_info_failures_are_waited_out() {
         .expect("the completion must get past the outage")
         .expect("a cluster-info outage must not stop the worker");
     assert_eq!(server.request_count(CLUSTER_INFO), 4);
-    assert_eq!(server.request_count(COMPLETE), 1);
+    assert_eq!(server.request_count(COMPLETE), 2);
 }
 
 #[test]
@@ -854,7 +856,83 @@ async fn an_expired_policy_keeps_reports_moving_through_a_cluster_info_outage() 
         "reports did not wait for the outage"
     );
     assert_eq!(server.request_count(COMPLETE), 3, "every report was sent");
-    // One refresh attempt, then the last-known policy for the next 10 s.
+    // One question beside the reports, then none for the next 10 s.
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while server.request_count(CLUSTER_INFO) < 2 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the policy is read again");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(server.request_count(CLUSTER_INFO), 2);
+}
+
+fn slow_second_policy(path: &str, _body: &str, number: usize) -> Option<(&'static str, String)> {
+    match (path, number) {
+        (ACTIVITY_POLL, _) => Some(("200 OK", activity_delivery(Duration::from_secs(30)))),
+        (CLUSTER_INFO, _) => {
+            if number > 1 {
+                std::thread::sleep(Duration::from_secs(2));
+            }
+            Some(("200 OK", payload_policy(2 * 1024 * 1024)))
+        }
+        (COMPLETE, _) => Some(("200 OK", json!({"recorded":true}).to_string())),
+        _ => None,
+    }
+}
+
+fn slow_policy_server() -> MockWorkerServer {
+    MockWorkerServer::start_with_behavior(MockWorkerBehavior {
+        request_override: Some(slow_second_policy),
+        concurrent_requests: true,
+        ..MockWorkerBehavior::default()
+    })
+}
+
+#[tokio::test]
+async fn the_first_report_needs_no_question_of_its_own() {
+    let server = slow_policy_server();
+    let worker = activity_worker(&server)
+        .max_concurrent_activity_tasks(1)
+        .poll_timeout(Duration::from_millis(10));
+    let reported = async {
+        while server.request_count(COMPLETE) == 0 {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(1), worker.run_until(reported))
+        .await
+        .expect("the first report waited for a second question")
+        .unwrap();
+    assert_eq!(server.request_count(CLUSTER_INFO), 1);
+}
+
+#[tokio::test]
+async fn two_reports_beside_an_old_policy_start_one_question_and_wait_for_none() {
+    let server = slow_policy_server();
+    let worker = activity_worker(&server);
+    worker.poll_activity_once().await.unwrap();
+    for entry in worker
+        .client
+        .runtime_upload_policy
+        .lock()
+        .unwrap()
+        .iter_mut()
+        .flatten()
+    {
+        entry.0 = std::time::Instant::now() - Duration::from_secs(61);
+    }
+    let started = Instant::now();
+    let (first, second) = tokio::join!(worker.poll_activity_once(), worker.poll_activity_once());
+    first.unwrap();
+    second.unwrap();
+    assert_eq!(server.request_count(COMPLETE), 3);
+    assert!(
+        started.elapsed() < Duration::from_secs(1),
+        "a report waited for the new policy"
+    );
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(server.request_count(CLUSTER_INFO), 2);
 }
 

@@ -445,6 +445,10 @@ async fn runtime_upload_refreshes_expired_policy_without_sharing_namespaces() {
     )
     .await
     .unwrap();
+    // It's read again beside the request.
+    while server.request_count(DISCOVERY) < 2 {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
     let other = Client::builder(server.base_url())
         .namespace("b")
         .build()

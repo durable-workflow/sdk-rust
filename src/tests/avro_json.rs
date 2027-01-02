@@ -240,10 +240,14 @@ async fn discovery_is_read_again_after_a_minute() {
         .as_ref()
         .unwrap()
         .backdate(Duration::from_secs(60));
-    client
-        .signal_workflow("order-1", "paid", json!(["card"]))
-        .await
-        .unwrap();
+    for _ in 0..2 {
+        client
+            .signal_workflow("order-1", "paid", json!(["card"]))
+            .await
+            .unwrap();
+    }
+    // It's read beside the requests, once for both.
+    tokio::time::sleep(Duration::from_millis(200)).await;
     assert_eq!(server.request_count(DISCOVERY), 2);
 }
 

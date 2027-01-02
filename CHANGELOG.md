@@ -38,6 +38,9 @@
 - **A local activity is reported as soon as it has ended.** When its function had returned, the worker first asked the Server
   whether it still had the workflow task. If the worker died while a slow Server answered, the function ran again. Now the
   outcome goes out at once, and the Server decides whether it still counts. Before each attempt, the worker asks as before.
+- **A report no longer waits until the worker has read the Server's limits.** The first report of a worker, and then one each
+  minute, waited for an answer from `GET /api/cluster/info`. Now the worker knows the limits and the payload storage from its
+  start, and reads them again beside its other requests. Only a value that is too large for the known limits still waits.
   - **A local activity that blocks its thread can no longer exceed its time limit.** With `std::thread::sleep`, for example,
     its late result still counted. Now it's a timeout, but the worker can't stop such code before it returns.
 - **An activity is no longer given up when another Server renews its lease.** With several Servers behind one address, the
