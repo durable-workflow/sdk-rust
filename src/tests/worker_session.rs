@@ -70,6 +70,19 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             }
             outcome = "closed";
         }
+        if path.starts_with("/other-clock/") {
+            session["lease_expires_at"] = json!("2001-01-01T00:02:00Z");
+            session["ttl_expires_at"] = json!("2001-01-01T00:30:00Z");
+        }
+        if path.starts_with("/away/") && path.ends_with("/heartbeat") {
+            return Some(("503 Service Unavailable", "{}".into()));
+        }
+        if path.starts_with("/taken/") && path.ends_with("/heartbeat") {
+            return Some((
+                "409 Conflict",
+                json!({"reason":"session_owner_mismatch"}).to_string(),
+            ));
+        }
         if path.starts_with("/wrong-holder/") {
             session["lease_owner"] = json!("other-worker");
         }
@@ -108,6 +121,35 @@ fn responses(path: &str, body: &str, number: usize) -> Option<(&'static str, Str
             } else {
                 json!({"task":null})
             }
+            .to_string(),
+        ));
+    }
+    if path.ends_with("/status") {
+        let task = path.rsplit('/').nth(1).unwrap();
+        let (closed_at, closed_reason) = match task {
+            "ended" => (json!("2027-01-01T00:00:00.000000Z"), json!("completed")),
+            "continued" => (json!("2027-01-01T00:00:00.000000Z"), json!("continued")),
+            "unknown" => {
+                return Some((
+                    "404 Not Found",
+                    json!({"reason":"task_not_found"}).to_string(),
+                ))
+            }
+            "refused" => {
+                return Some((
+                    "409 Conflict",
+                    json!({"reason":"task_not_leased"}).to_string(),
+                ))
+            }
+            _ => (Value::Null, Value::Null),
+        };
+        // The attempt has ended, and the activity may wait for its retry.
+        return Some((
+            "200 OK",
+            json!({"task_id":task,"activity_attempt_id":"attempt",
+            "lease_owner":"session-worker","heartbeat_recorded":false,"can_continue":false,
+            "cancel_requested":false,"reason":"attempt_closed","run_closed_at":closed_at,
+            "run_closed_reason":closed_reason})
             .to_string(),
         ));
     }
@@ -441,4 +483,102 @@ async fn worker_session_expiry_drops_callback_without_application_heartbeats() {
         server.request_count("/expire/api/worker/activity-tasks/session-task/heartbeat"),
         0
     );
+}
+
+/// Looks at the session as a running worker does when half of the lease is over,
+/// and returns how often the Server was asked to renew it until then.
+async fn keep_when_due(server: &MockWorkerServer, case: &str, session: &WorkerSession) -> usize {
+    session.state.lock().unwrap().renew_at = Some(Instant::now());
+    session.keep().await;
+    server.request_count(&format!("/{case}/api/worker/sessions/render-1/heartbeat"))
+}
+
+async fn held(case: &str) -> (MockWorkerServer, Worker, WorkerSession) {
+    let (server, worker) = setup(case);
+    worker.register().await.unwrap();
+    let session = worker.worker_session(options()).unwrap();
+    session.create().await.unwrap();
+    (server, worker, session)
+}
+
+#[tokio::test]
+async fn an_idle_session_is_renewed_when_half_of_its_lease_is_over() {
+    let (server, _worker, session) = held("idle").await;
+    let path = "/idle/api/worker/sessions/render-1/heartbeat";
+    session.keep().await;
+    assert_eq!(server.request_count(path), 0);
+    assert_eq!(keep_when_due(&server, "idle", &session).await, 1);
+    session.keep().await;
+    assert_eq!(server.request_count(path), 1);
+    session.close("done").await.unwrap();
+    assert_eq!(keep_when_due(&server, "idle", &session).await, 1);
+}
+
+#[tokio::test]
+async fn a_session_is_lost_only_when_the_server_refuses_its_renewal() {
+    let (server, _worker, session) = held("away").await;
+    assert_eq!(keep_when_due(&server, "away", &session).await, 1);
+    assert!(session.active());
+    let (renew_at, _) = session.renewal().unwrap();
+    assert!(renew_at <= Instant::now() + crate::worker_session::KEEP_INTERVAL);
+    let (server, _worker, session) = held("taken").await;
+    assert_eq!(keep_when_due(&server, "taken", &session).await, 1);
+    assert!(!session.active());
+}
+
+fn start_activity(worker: &Worker, task: &str) {
+    let task = serde_json::from_value(json!({"task_id":task,"workflow_id":task,
+        "activity_attempt_id":"attempt","activity_type":"render","payload_codec":"avro",
+        "attempt_number":1,"lease_owner":"session-worker","worker_session":affinity()}));
+    worker.track_session_task(&task.unwrap()).unwrap();
+}
+
+/// An activity with the policy "abandon" goes on when its workflow has ended.
+#[tokio::test]
+async fn an_activity_that_outlives_its_workflow_does_not_keep_the_session() {
+    let (server, worker, session) = held("outlived").await;
+    start_activity(&worker, "ended");
+    assert_eq!(keep_when_due(&server, "outlived", &session).await, 0);
+    // The activity renews its own lease, and the Server the session's with it.
+    session.track_from(&affinity(), Instant::now()).unwrap();
+    assert!(session.renewal().is_some());
+    assert_eq!(keep_when_due(&server, "outlived", &session).await, 0);
+    assert!(session.renewal().is_none());
+    start_activity(&worker, "open");
+    assert_eq!(keep_when_due(&server, "outlived", &session).await, 1);
+}
+
+#[tokio::test]
+async fn a_session_is_renewed_until_every_workflow_that_used_it_has_ended() {
+    for (tasks, renewed) in [
+        (&["ended"][..], false),
+        (&["unknown"], false),
+        (&["ended", "unknown"], false),
+        (&["waits-for-its-retry"], true),
+        (&["continued"], true),
+        (&["refused"], true),
+        (&["ended", "open"], true),
+    ] {
+        let (server, worker, session) = held("used").await;
+        for task in tasks {
+            start_activity(&worker, task);
+        }
+        for round in 1..=2 {
+            let asked = keep_when_due(&server, "used", &session).await;
+            if round == 1 || renewed {
+                assert_eq!(asked, if renewed { round } else { 0 }, "{tasks:?}");
+            }
+        }
+        assert!(session.active());
+    }
+}
+
+/// The Server's clock is many years behind the worker's.
+#[tokio::test]
+async fn a_session_lasts_as_long_on_a_worker_with_another_clock() {
+    let asked = Instant::now();
+    let (_server, _worker, session) = held("other-clock").await;
+    let (_, expires) = session.renewal().unwrap();
+    let lease = Duration::from_secs(120);
+    assert!((asked + lease..=Instant::now() + lease).contains(&expires));
 }

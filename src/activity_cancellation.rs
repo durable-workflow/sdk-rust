@@ -118,6 +118,7 @@ impl ActivityContext {
         if session.is_some_and(|session| !session.active()) {
             return abandoned("worker-session lease or TTL is no longer active");
         }
+        let asked = std::time::Instant::now();
         let reply = tokio::time::timeout(
             ANSWER_BUDGET,
             self.client.heartbeat_activity_task_value(
@@ -156,6 +157,7 @@ impl ActivityContext {
                 Some(session) => worker_session::settle_activity_heartbeat(
                     session,
                     reply,
+                    asked,
                     &self.task_id,
                     &self.activity_attempt_id,
                     &self.lease_owner,

@@ -11544,9 +11544,12 @@ impl Worker {
             refused.accept_registration();
         }
         let registered_worker_id = registration.worker_id.clone();
-        let primary = self
-            .run_registered_until(stop, registration, on_registered)
-            .await;
+        // Large futures are in boxes here and below. Otherwise each caller's own future holds
+        // them too, and a build without optimizations runs out of stack.
+        let primary = tokio::select! {
+            primary = Box::pin(self.run_registered_until(stop, registration, on_registered)) => primary,
+            never = Box::pin(self.keep_worker_sessions()) => match never {},
+        };
         if self.registrations.id_taken() {
             // The registration and its sessions belong to the other process.
             if let Ok(mut registration) = self.activity_delivery_registration.lock() {
@@ -12190,7 +12193,7 @@ impl Worker {
         );
         self.lane_activity
             .claimed(console::ActivityLabel::of(&task.task));
-        let operation = worker.execute_polled_activity(task, &mut task_metrics);
+        let operation = Box::pin(worker.execute_polled_activity(task, &mut task_metrics));
         let Some(lease) = lease else {
             return operation.await.map(|_| ManagedPollOutcome::Handled);
         };
@@ -12235,7 +12238,7 @@ impl Worker {
         task: worker_session::SessionActivityTask,
         task_metrics: &mut metrics::WorkerObservation,
     ) -> Result<ActivitySettlement> {
-        let session = self.track_session_task(task.worker_session.as_ref())?;
+        let session = self.track_session_task(&task)?;
         let lease_deadline = task.lease_deadline;
         let invocation = task.invocation(session);
         let label = console::ActivityLabel::of(&task.task).with_retries(&invocation.retry_info);

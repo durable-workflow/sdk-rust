@@ -86,13 +86,16 @@ impl Session {
         self.lease_until = until(started, expiry, server)?;
         self.snapshot = value.clone();
         if let Some(handle) = &self.handle {
-            handle.track(value)?;
+            handle.track(value, self.ttl_until.min(self.lease_until).into_std())?;
         }
         Ok(())
     }
 
     pub(super) fn attach(&mut self, handle: &WorkerSession) -> Result<()> {
-        handle.track(&self.snapshot)?;
+        handle.track(
+            &self.snapshot,
+            self.ttl_until.min(self.lease_until).into_std(),
+        )?;
         self.handle = Some(handle.clone());
         Ok(())
     }
