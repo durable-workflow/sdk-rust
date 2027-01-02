@@ -11,7 +11,7 @@ use std::{
         atomic::{AtomicUsize, Ordering},
         Arc, Mutex,
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 fn client() -> Client {
@@ -157,14 +157,9 @@ async fn server_session_lifecycle_requirements_capacity_and_holder_fences() {
             .unwrap_err(),
         "session_owner_mismatch",
     );
-    let mut closed = session.close("scenario_completed").await.unwrap();
+    let closed = session.close("scenario_completed").await.unwrap();
     assert_eq!(closed["outcome"], "closed");
-    let mut again = session.close("duplicate").await.unwrap();
-    // Each answer names the Server's time, which goes on between the two.
-    for answer in [&mut closed, &mut again] {
-        answer.as_object_mut().unwrap().remove("server_time");
-    }
-    assert_eq!(again, closed);
+    assert_eq!(session.close("duplicate").await.unwrap(), closed);
     refusal(
         client
             .create_worker_session(&format!("{queue}-other"), &options(&queue))
@@ -209,11 +204,17 @@ async fn server_session_lease_reacquisition_preserves_original_ttl() {
         "session_owner_mismatch",
     );
     tokio::time::sleep(Duration::from_millis(5000)).await;
-    refusal(
-        successor.create().await.unwrap_err(),
-        "session_reacquire_disallowed",
-    );
-    assert!(!successor.active());
+    // The TTL is over. From Server 3.86.0 on, the ID gets a new session.
+    match successor.create().await {
+        Ok(next) => {
+            assert_eq!(next["outcome"], "created");
+            assert_ne!(
+                next["session"]["ttl_expires_at"],
+                original["session"]["ttl_expires_at"]
+            );
+        }
+        Err(error) => refusal(error, "session_reacquire_disallowed"),
+    }
     client
         .deregister_worker_registration(&format!("{queue}-first"))
         .await
@@ -570,6 +571,63 @@ async fn server_session_activity_capacity_bounds_parallel_callbacks() {
     println!("two poll lanes obey one session activity slot and converge without backlog: {queue}");
 }
 
+/// The worker was frozen for longer than the lease, and another one took the
+/// session over. When it goes on, it still knows the session, but gets none of its
+/// activities.
+#[tokio::test]
+#[ignore = "requires isolated Server"]
+async fn server_session_that_moved_on_stays_with_its_new_worker() {
+    let client = client();
+    let queue = identity();
+    let runs = Arc::new(AtomicUsize::new(0));
+    let [frozen, next] = [0, 1].map(|holder| {
+        let options = options(&queue);
+        let mut worker = worker(&client, &queue, &holder.to_string());
+        worker.register_workflow("tests.rust-session-moves", move |ctx, _| {
+            let options = options.clone();
+            async move {
+                let mut holders = Vec::new();
+                for _ in 0..4 {
+                    let step = ctx.activity("holder", json!([]));
+                    let holder: usize = step.in_worker_session(options.clone()).typed().await?;
+                    holders.push(holder);
+                }
+                Ok(json!(holders))
+            }
+        });
+        let runs = runs.clone();
+        worker.register_activity("holder", move |_, _| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(json!(holder)) }
+        });
+        worker
+    });
+    frozen.register().await.unwrap();
+    next.register().await.unwrap();
+    let handle = client
+        .start_workflow("tests.rust-session-moves", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let until = async |worker: &Worker, count| {
+        let end = Instant::now() + Duration::from_secs(20);
+        while runs.load(Ordering::SeqCst) < count {
+            assert!(Instant::now() < end, "activity {count} didn't run");
+            worker.run_once().await.unwrap();
+        }
+    };
+    until(&frozen, 1).await;
+    tokio::time::sleep(Duration::from_millis(3250)).await;
+    until(&next, 2).await;
+    tokio::join!(finish(&frozen, &handle), finish(&next, &handle));
+    let result = handle.result(WorkflowResultOptions::default()).await;
+    assert_eq!(result.unwrap(), json!([0, 1, 1, 1]));
+    assert_eq!(runs.load(Ordering::SeqCst), 4);
+    // It wants to close the session, which is no longer its own.
+    let stopped = frozen.run_until(async {}).await;
+    refusal(stopped.unwrap_err(), "session_owner_mismatch");
+    stop(&next).await;
+}
+
 /// The pause between two activities of a session is longer than its lease.
 async fn session_with_a_pause(workers: usize, reacquire: bool) {
     let client = client();
@@ -697,6 +755,48 @@ async fn server_session_of_an_ended_workflow_frees_its_slot() {
         })
         .await
         .unwrap();
+}
+
+/// The Server takes the options of each activity that it gives to the session's holder.
+#[tokio::test]
+#[ignore = "requires isolated Server"]
+async fn server_session_can_be_used_again_with_other_options() {
+    let client = client();
+    let queue = identity();
+    let mut worker = Worker::new(client.clone(), &queue);
+    worker.register_workflow("tests.rust-session-options", |ctx, input| async move {
+        let (name, lease): (String, u64) = serde_json::from_value(input.clone())?;
+        let options = WorkerSessionOptions::new(name).lease_seconds(lease);
+        ctx.activity("step", json!([]))
+            .in_worker_session(options)
+            .await
+    });
+    let runs = Arc::new(AtomicUsize::new(0));
+    let counted = runs.clone();
+    worker.register_activity("step", move |_, _| {
+        counted.fetch_add(1, Ordering::SeqCst);
+        async { Ok(json!("done")) }
+    });
+    worker
+        .run_until(async {
+            for lease in [3, 5] {
+                let id = format!("{queue}-{lease}");
+                let handle = client
+                    .start_workflow(
+                        "tests.rust-session-options",
+                        &queue,
+                        &id,
+                        json!([queue, lease]),
+                    )
+                    .await
+                    .unwrap();
+                let limit = WorkflowResultOptions::new().timeout(Duration::from_secs(40));
+                assert_eq!(handle.result(limit).await.unwrap(), json!("done"));
+            }
+        })
+        .await
+        .unwrap();
+    assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
 
 #[tokio::test]

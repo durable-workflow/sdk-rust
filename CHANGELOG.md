@@ -24,6 +24,14 @@
 
 ### Fixed
 
+- **A worker can use a session ID again after its session has ended.** From Server 3.86.0 on, such an ID gets a new session.
+  But the worker refused the new session's activities if it still knew the old one. The run then stood still if it went on
+  for longer than its session's TTL, which is 30 minutes by default. And when ten workflows had each used a session of their
+  own, the next one waited until the lease of one of them was over, two minutes by default, although the Server had already
+  freed a slot. Now the worker takes each session that the Server gives it.
+- **A session ID can be used again with other options,** for example with another lease. The Server gave the activity to the
+  worker, which refused it because it still knew the session with the earlier options. The run stood still, with Server
+  3.85.0 too.
 - **The cleanup of a cancelled run outlasts an outage, whatever the worker's clock says.** The worker sends the result of a
   cleanup again until the cleanup time is over. But it read that end from its own clock. If that was ahead of the Server's by
   more than what was left, and the Server was away just then, the worker gave up after the first try. The cleanup's local
