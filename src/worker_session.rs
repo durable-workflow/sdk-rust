@@ -14,8 +14,9 @@ pub(super) struct SessionState {
     expires: Option<Instant>,
     /// When a running worker renews the lease.
     pub(super) renew_at: Option<Instant>,
-    /// The latest activity of each workflow that uses the session.
-    used_by: HashMap<String, Claim>,
+    /// The latest activity of each open workflow that uses the session. `None` if no
+    /// workflow has used it yet.
+    used_by: Option<HashMap<String, Claim>>,
     receipt: Option<Value>,
     close_receipt: Option<Value>,
     /// This worker closed the session. Its running activities still hold their
@@ -167,26 +168,38 @@ impl WorkerSession {
     /// Whether workflows used the session and all of them have ended. An activity
     /// that starts in it meanwhile keeps it.
     async fn is_over(&self) -> bool {
-        let used_by = match self.state.lock() {
-            Ok(state) if !state.used_by.is_empty() => state.used_by.clone(),
-            _ => return false,
+        let Some(used_by) = self.used_by() else {
+            return false;
         };
         for (workflow, claim) in used_by {
             if !self.has_ended(&claim).await {
                 return false;
             }
-            let Ok(mut state) = self.state.lock() else {
-                return false;
-            };
-            if state.used_by.get(&workflow) == Some(&claim) {
-                state.used_by.remove(&workflow);
-            }
-            if state.used_by.is_empty() {
-                state.renew_at = None;
-                return true;
+            self.forget(&workflow, &claim);
+        }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let over = state.used_by.as_ref().is_some_and(HashMap::is_empty);
+        if over {
+            state.renew_at = None;
+        }
+        over
+    }
+
+    fn used_by(&self) -> Option<HashMap<String, Claim>> {
+        self.state.lock().ok()?.used_by.clone()
+    }
+
+    /// Forget a workflow that has ended, unless it has started another activity here.
+    fn forget(&self, workflow: &str, claim: &Claim) {
+        if let Ok(mut state) = self.state.lock() {
+            if let Some(used_by) = &mut state.used_by {
+                if used_by.get(workflow) == Some(claim) {
+                    used_by.remove(workflow);
+                }
             }
         }
-        false
     }
 
     /// A run that continued as new has not ended its workflow. Nor does any other
@@ -583,6 +596,7 @@ impl crate::Worker {
                 .lock()
                 .map_err(|_| Error::WorkflowStatePoisoned)?
                 .used_by
+                .get_or_insert_default()
                 .insert(workflow.clone(), claim);
         }
         session.track_from(affinity, Instant::now())?;

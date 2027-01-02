@@ -526,6 +526,28 @@ async fn a_session_is_lost_only_when_the_server_refuses_its_renewal() {
     assert!(!session.active());
 }
 
+fn start_activity(worker: &Worker, task: &str) {
+    let task = serde_json::from_value(json!({"task_id":task,"workflow_id":task,
+        "activity_attempt_id":"attempt","activity_type":"render","payload_codec":"avro",
+        "attempt_number":1,"lease_owner":"session-worker","worker_session":affinity()}));
+    worker.track_session_task(&task.unwrap()).unwrap();
+}
+
+/// An activity with the policy "abandon" goes on when its workflow has ended.
+#[tokio::test]
+async fn an_activity_that_outlives_its_workflow_does_not_keep_the_session() {
+    let (server, worker, session) = held("outlived").await;
+    start_activity(&worker, "ended");
+    assert_eq!(keep_when_due(&server, "outlived", &session).await, 0);
+    // The activity renews its own lease, and the Server the session's with it.
+    session.track_from(&affinity(), Instant::now()).unwrap();
+    assert!(session.renewal().is_some());
+    assert_eq!(keep_when_due(&server, "outlived", &session).await, 0);
+    assert!(session.renewal().is_none());
+    start_activity(&worker, "open");
+    assert_eq!(keep_when_due(&server, "outlived", &session).await, 1);
+}
+
 #[tokio::test]
 async fn a_session_is_renewed_until_every_workflow_that_used_it_has_ended() {
     for (tasks, renewed) in [
@@ -539,10 +561,7 @@ async fn a_session_is_renewed_until_every_workflow_that_used_it_has_ended() {
     ] {
         let (server, worker, session) = held("used").await;
         for task in tasks {
-            let task = serde_json::from_value(json!({"task_id":task,"workflow_id":task,
-                "activity_attempt_id":"attempt","activity_type":"render","payload_codec":"avro",
-                "attempt_number":1,"lease_owner":"session-worker","worker_session":affinity()}));
-            worker.track_session_task(&task.unwrap()).unwrap();
+            start_activity(&worker, task);
         }
         for round in 1..=2 {
             let asked = keep_when_due(&server, "used", &session).await;
