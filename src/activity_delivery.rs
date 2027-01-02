@@ -7,6 +7,15 @@ use std::time::Duration;
 
 pub(super) const CAPABILITY: &str = "activity_delivery_release_v1";
 
+/// An activity's admission: its time by the Server's clock, and when the worker
+/// first asked for it and had the answer.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Admission {
+    pub(crate) at: crate::wire_time::Timestamp,
+    pub(crate) asked: tokio::time::Instant,
+    pub(crate) answered: tokio::time::Instant,
+}
+
 /// The incarnation that advertised and acknowledged activity admission.
 #[derive(Clone)]
 pub(super) struct Registration(String);
@@ -193,12 +202,13 @@ impl Worker {
             .map(Some)
     }
 
+    /// Admits or releases the delivery, and adds the admission to its times.
     pub(super) async fn settle_activity_delivery(
         &self,
         wire: &mut Value,
         times: crate::PollTimes,
         registration: &Registration,
-    ) -> Result<()> {
+    ) -> Result<crate::PollTimes> {
         let delivery = Delivery::from_wire(&wire["task"], &self.worker_id)?;
         let deadline = crate::poll_lease_deadline(wire, times.arrived)
             .ok_or_else(|| Error::WorkerLoop("invalid provisional activity deadline".into()))?;
@@ -206,6 +216,7 @@ impl Worker {
             .run_stop
             .as_ref()
             .is_some_and(|stop| stop.load(Ordering::SeqCst));
+        let asked = tokio::time::Instant::now();
         let receipt = delivery
             .settle(
                 &self.client,
@@ -215,7 +226,7 @@ impl Worker {
                 self.run_stop.as_deref(),
             )
             .await?;
-        let arrived = tokio::time::Instant::now();
+        let answered = tokio::time::Instant::now();
         if release {
             return Err(abandoned());
         }
@@ -228,81 +239,48 @@ impl Worker {
         {
             return Err(Error::WorkerLoop("invalid activity admission grant".into()));
         }
-        let admitted_by = admitted_by(wire, &receipt, times.sent, arrived)?;
-        wire[ADMITTED_BY] = json!(crate::wire_time::format_micros(admitted_by));
         wire["task"]["lease_expires_at"] = receipt["lease_expires_at"].clone();
         wire["task"]["deadlines"] = receipt["deadlines"].clone();
-        Ok(())
+        let admission = admitted_at(&wire["task"]).map(|at| Admission {
+            at,
+            asked,
+            answered,
+        });
+        Ok(crate::PollTimes { admission, ..times })
     }
 }
 
-/// The SDK-local claim field holding a Server time no earlier than admission.
-/// Admission starts a fresh heartbeat interval, so that interval is measured
-/// from this bound rather than from the earlier poll's `server_time`.
-pub(crate) const ADMITTED_BY: &str = "sdk_activity_admitted_by";
-
-/// A receipt's own `server_time` was stamped at or after admission. Otherwise
-/// the poll's `server_time`, which was stamped after the poll request was
-/// sent, advanced by the local time until the receipt arrived, is no earlier
-/// than the Server's clock on arrival. Rounded up to the claim's six digits.
-fn admitted_by(
-    wire: &Value,
-    receipt: &Value,
-    requested: tokio::time::Instant,
-    arrived: tokio::time::Instant,
-) -> Result<crate::wire_time::Timestamp> {
-    let parse = |value: &Value| value.as_str().and_then(crate::wire_time::parse_instant);
-    let invalid = || Error::WorkerLoop("invalid provisional activity server time".into());
-    let bound = match parse(&receipt["server_time"]) {
-        Some(server_time) => server_time,
-        None => {
-            let polled = parse(&wire["server_time"]).ok_or_else(invalid)?;
-            let elapsed =
-                jiff::SignedDuration::try_from(arrived.saturating_duration_since(requested))
-                    .map_err(|_| invalid())?;
-            polled.checked_add(elapsed).map_err(|_| invalid())?
-        }
-    };
-    bound
-        .checked_add(jiff::SignedDuration::from_nanos(999))
-        .map_err(|_| invalid())
+/// When the Server admitted the activity, by that Server's clock. The receipt
+/// doesn't say it, but a limit's deadline is exactly the limit after it. Another
+/// limit can only bring a deadline forward, so the later time is the right one.
+fn admitted_at(task: &Value) -> Option<crate::wire_time::Timestamp> {
+    [
+        ("heartbeat", "heartbeat_timeout"),
+        ("start_to_close", "start_to_close_timeout"),
+    ]
+    .into_iter()
+    .filter_map(|(deadline, limit)| {
+        let deadline = crate::wire_time::parse_instant(task["deadlines"][deadline].as_str()?)?;
+        let limit = task["retry_policy"][limit].as_i64()?;
+        deadline
+            .checked_sub(jiff::SignedDuration::from_secs(limit))
+            .ok()
+    })
+    .max()
 }
 
 #[cfg(test)]
-mod admitted_by_tests {
+mod tests {
     use super::*;
-    use std::time::Duration;
-
-    fn at(text: &str) -> crate::wire_time::Timestamp {
-        crate::wire_time::parse_instant(text).unwrap()
-    }
-
-    fn micros(value: crate::wire_time::Timestamp) -> String {
-        crate::wire_time::format_micros(value)
-    }
 
     #[test]
-    fn advances_the_poll_time_to_receipt_arrival_without_a_receipt_time() {
-        let requested = tokio::time::Instant::now();
-        let arrived = requested + Duration::from_millis(250);
-        let wire = json!({"server_time":"2026-12-09T02:15:42.000000Z"});
-        let bound = admitted_by(&wire, &json!({}), requested, arrived).unwrap();
-        assert_eq!(micros(bound), micros(at("2026-12-09T02:15:42.250000Z")));
-    }
-
-    #[test]
-    fn a_receipt_time_bounds_admission_directly() {
-        let requested = tokio::time::Instant::now();
-        let arrived = requested + Duration::from_millis(250);
-        let wire = json!({"server_time":"2026-12-09T02:15:42.000000Z"});
-        let receipt = json!({"server_time":"2026-12-09T02:15:42.100000Z"});
-        let bound = admitted_by(&wire, &receipt, requested, arrived).unwrap();
-        assert_eq!(micros(bound), micros(at("2026-12-09T02:15:42.100000Z")));
-    }
-
-    #[test]
-    fn a_claim_without_a_server_time_is_refused() {
-        let now = tokio::time::Instant::now();
-        assert!(admitted_by(&json!({}), &json!({}), now, now).is_err());
+    fn a_deadline_that_another_limit_brought_forward_does_not_move_the_admission() {
+        let policy = json!({"heartbeat_timeout": 10, "start_to_close_timeout": 60});
+        let deadlines = json!({"heartbeat": "2030-01-01T00:00:10.000000Z",
+            "start_to_close": "2030-01-01T00:00:30.000000Z"});
+        let task = json!({"retry_policy": policy, "deadlines": deadlines});
+        let time = crate::wire_time::parse_instant("2030-01-01T00:00:00.000000Z");
+        assert_eq!(admitted_at(&task), time);
+        assert_eq!(admitted_at(&json!({"deadlines": {}})), None);
     }
 }

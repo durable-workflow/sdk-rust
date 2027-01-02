@@ -44,8 +44,12 @@ fn duration(later: Timestamp, earlier: Timestamp) -> Result<Duration> {
 }
 
 fn until(start: Clock, later: Timestamp, earlier: Timestamp) -> Result<Clock> {
+    later_by(start, duration(later, earlier)?)
+}
+
+fn later_by(start: Clock, time: Duration) -> Result<Clock> {
     start
-        .checked_add(duration(later, earlier)?)
+        .checked_add(time)
         .ok_or_else(|| lost("timing exceeds the local clock"))
 }
 
@@ -62,16 +66,15 @@ struct State {
     captured: Clock,
     lease_until: Clock,
     business_until: Option<Clock>,
-    business_deadline: Option<Timestamp>,
     heartbeat_until: Option<Clock>,
     heartbeat_interval: Option<i64>,
     heartbeat_time: Option<Timestamp>,
-    heartbeat_deadline: Option<Timestamp>,
-    server_time: Timestamp,
-    lease_expiry: Timestamp,
+    /// When the worker asked for the newest answer that it has read. Servers
+    /// behind one address have clocks of their own, so their times don't say
+    /// which answer is newer.
+    asked: Clock,
     /// Length of the latest acknowledged lease grant; sizes the release reserve.
     grant: Duration,
-    last_renewal: Option<(Timestamp, Timestamp, Clock)>,
     session: Option<session::Session>,
 }
 
@@ -102,13 +105,9 @@ impl State {
             .saturating_sub(self.reserve())
     }
 
-    /// `server` is when the heartbeat interval may have started: the claim's
-    /// `server_time`, or for an admitted provisional delivery a Server time no
-    /// earlier than admission.
     fn heartbeat_terms(
         task: &Value,
         deadlines: &Value,
-        server: Timestamp,
     ) -> Result<(Option<Timestamp>, Option<i64>)> {
         let bound = deadlines
             .get("heartbeat")
@@ -118,30 +117,34 @@ impl State {
         let interval = task["retry_policy"]["heartbeat_timeout"]
             .as_i64()
             .filter(|value| *value > 0);
-        if let Some(bound) = bound {
-            let interval = interval.ok_or_else(|| lost("missing recorded heartbeat interval"))?;
-            if bound.duration_since(server) > self::interval(interval)? {
-                return Err(lost("heartbeat bound exceeds its recorded interval"));
-            }
+        if bound.is_some() && interval.is_none() {
+            return Err(lost("missing recorded heartbeat interval"));
         }
         Ok((bound, interval))
     }
 
-    /// `arrived` is when the poll's reply arrived. The reply's `server_time` is
-    /// from just before that, however long the poll waited for a task. The
-    /// reply's own time on the network isn't charged here. The first renewal
+    /// `times.arrived` is when the poll's reply arrived. The reply's
+    /// `server_time` is from just before that, however long the poll waited for
+    /// a task. The reply's own time on the network isn't charged here. The first renewal
     /// measures from its own start, and [`State::unconfirmed`] covers a renewal
     /// that fails.
+    ///
+    /// An admission may come from another Server, with a clock of its own. The
+    /// activity's limits count from its answer, so that the worker ends no
+    /// function before the Server does. The lease counts from the request, so
+    /// that the worker never holds the activity longer than the Server says.
     fn delivery(
         task: &Value,
         server_time: &Value,
-        admitted_by: &Value,
         worker: &str,
         namespace: &str,
-        arrived: Clock,
+        times: &crate::PollTimes,
     ) -> Result<Self> {
-        let captured = arrived;
-        let server_time = timestamp(server_time)?;
+        let polled = timestamp(server_time)?;
+        let (server_time, captured, leased) = match &times.admission {
+            Some(admission) => (admission.at, admission.answered, admission.asked),
+            None => (polled, times.arrived, times.arrived),
+        };
         let lease_expiry = timestamp(&task["lease_expires_at"])?;
         let grant = duration(lease_expiry, server_time)?;
         if grant > Duration::from_secs(86_400) {
@@ -161,19 +164,13 @@ impl State {
                 );
             }
         }
-        let interval_start = match admitted_by {
-            Value::Null => server_time,
-            value => timestamp(value)?.max(server_time),
-        };
-        let (heartbeat_deadline, heartbeat_interval) =
-            Self::heartbeat_terms(task, deadlines, interval_start)?;
+        let (heartbeat_deadline, heartbeat_interval) = Self::heartbeat_terms(task, deadlines)?;
         let state = Self {
             captured,
-            lease_until: until(captured, lease_expiry, server_time)?,
+            lease_until: until(leased, lease_expiry, server_time)?,
             business_until: business_deadline
                 .map(|bound| until(captured, bound, server_time))
                 .transpose()?,
-            business_deadline,
             heartbeat_until: heartbeat_deadline
                 .map(|bound| until(captured, bound, server_time))
                 .transpose()?,
@@ -187,12 +184,9 @@ impl State {
                 })
                 .transpose()?,
             heartbeat_interval,
-            heartbeat_deadline,
-            server_time,
-            lease_expiry,
+            asked: captured,
             grant,
-            last_renewal: None,
-            session: session::Session::delivery(task, server_time, captured, worker, namespace)?,
+            session: session::Session::delivery(task, polled, times.arrived, worker, namespace)?,
         };
         state.remaining()?;
         Ok(state)
@@ -210,131 +204,78 @@ impl State {
         }
     }
 
-    fn observe_progress(&mut self, reply: &Value, server: Timestamp, started: Clock) -> Result<()> {
-        let Some(interval) = self.heartbeat_interval else {
-            return Ok(());
-        };
-        let Ok(progress) = timestamp(&reply["last_heartbeat_at"]) else {
-            return Ok(());
-        };
-        let Ok(deadline) = timestamp(&reply["heartbeat_deadline_at"]) else {
-            return Ok(());
-        };
-        if progress > server
-            || deadline <= server
-            || deadline.duration_since(progress) != self::interval(interval)?
-            || self
-                .heartbeat_time
-                .is_some_and(|previous| progress <= previous)
-            || self
-                .heartbeat_deadline
-                .is_some_and(|previous| deadline <= previous)
-        {
-            return Ok(());
+    /// Whether an answer is the newest so far. An older one that arrives late
+    /// changes no lease.
+    fn newest(&mut self, asked: Clock) -> Result<bool> {
+        self.remaining()?;
+        if asked < self.captured || asked > Clock::now() {
+            return Err(lost("an answer to a request outside this claim"));
         }
-        let bound = until(started, deadline, server)?;
-        if bound > Clock::now() {
-            self.heartbeat_until = Some(self.heartbeat_until.map_or(bound, |old| old.max(bound)));
-            self.heartbeat_time = Some(progress);
-            self.heartbeat_deadline = Some(deadline);
+        let newest = asked >= self.asked;
+        self.asked = self.asked.max(asked);
+        Ok(newest)
+    }
+
+    /// The lease as the newest answer has it, also if that is less than before.
+    fn lease(&mut self, reply: &Value, server: Timestamp, asked: Clock) -> Result<()> {
+        let expiry = timestamp(&reply["lease_expires_at"])?;
+        let grant = duration(expiry, server)?;
+        if grant > Duration::from_secs(86_400) {
+            return Err(lost("invalid lease duration"));
         }
+        if let Some(session) = &mut self.session {
+            session.acknowledge(&reply["worker_session"], server, asked)?;
+        }
+        self.lease_until = until(asked, expiry, server)?;
+        self.grant = grant;
         Ok(())
     }
 
-    fn renewal(&mut self, reply: &Value, started: Clock) -> Result<()> {
-        self.remaining()?;
-        let server = timestamp(&reply["server_time"])?;
-        let expiry = timestamp(&reply["lease_expires_at"])?;
-        let grant = duration(expiry, server)?;
-        let bound = until(started, expiry, server)?;
-        if started < self.captured
-            || started > Clock::now()
-            || grant > Duration::from_secs(86_400)
-            || bound <= Clock::now()
-        {
-            return Err(lost("invalid or consumed renewal grant"));
-        }
-        if self
-            .heartbeat_time
-            .is_some_and(|progress| server < progress)
-            && expiry <= self.lease_expiry
+    /// A heartbeat whose own answer didn't arrive. It was recorded before this
+    /// answer, so it counts for one interval from the request at most.
+    fn observe_progress(&mut self, reply: &Value, server: Timestamp, asked: Clock) -> Result<()> {
+        let (Some(seconds), Ok(progress), Ok(deadline)) = (
+            self.heartbeat_interval,
+            timestamp(&reply["last_heartbeat_at"]),
+            timestamp(&reply["heartbeat_deadline_at"]),
+        ) else {
+            return Ok(());
+        };
+        let interval = interval(seconds)?;
+        if self.heartbeat_time == Some(progress)
+            || deadline <= server
+            || deadline.duration_since(progress) != interval
         {
             return Ok(());
         }
-        if server < self.server_time || expiry < self.lease_expiry {
-            return Err(lost("renewal predates the acknowledged grant"));
+        let left = duration(deadline, server)?.min(interval.unsigned_abs());
+        self.heartbeat_time = Some(progress);
+        self.heartbeat_until = self.heartbeat_until.max(Some(later_by(asked, left)?));
+        Ok(())
+    }
+
+    fn renewal(&mut self, reply: &Value, asked: Clock) -> Result<()> {
+        if !self.newest(asked)? {
+            return Ok(());
         }
-        if let Some(previous) = self.last_renewal {
-            if server <= previous.0 {
-                return if previous == (server, expiry, started) {
-                    Ok(())
-                } else {
-                    Err(lost("replayed renewal"))
-                };
-            }
-        }
-        if let Some(deadline) = self.business_deadline {
-            let observed = until(started, deadline, server)?;
-            self.business_until = Some(
-                self.business_until
-                    .map_or(observed, |original| original.min(observed)),
-            );
-        }
-        self.observe_progress(reply, server, started)?;
-        if let Some(session) = &mut self.session {
-            session.acknowledge(&reply["worker_session"], server, started)?;
-        }
-        self.lease_until = self.lease_until.max(bound);
-        self.server_time = server;
-        self.lease_expiry = expiry;
-        self.grant = grant;
-        self.last_renewal = Some((server, expiry, started));
+        let server = timestamp(&reply["server_time"])?;
+        self.lease(reply, server, asked)?;
+        self.observe_progress(reply, server, asked)?;
         self.remaining().map(|_| ())
     }
 
-    fn progress(&mut self, reply: &Value, started: Clock) -> Result<()> {
-        self.remaining()?;
-        if started < self.captured || started > Clock::now() {
-            return Err(lost("invalid heartbeat clock"));
-        }
+    fn progress(&mut self, reply: &Value, asked: Clock) -> Result<()> {
+        let newest = self.newest(asked)?;
         let progress = timestamp(&reply["last_heartbeat_at"])?;
-        let expiry = timestamp(&reply["lease_expires_at"])?;
-        let grant = duration(expiry, progress)?;
-        if grant > Duration::from_secs(86_400) {
-            return Err(lost("invalid heartbeat lease grant"));
+        if newest {
+            self.lease(reply, progress, asked)?;
+            self.heartbeat_time = Some(progress);
         }
-        if self.heartbeat_time.is_some_and(|old| progress <= old) {
-            return Ok(());
+        if let Some(seconds) = self.heartbeat_interval {
+            let bound = later_by(asked, interval(seconds)?.unsigned_abs())?;
+            self.heartbeat_until = self.heartbeat_until.max(Some(bound));
         }
-        let bound = until(started, expiry, progress)?;
-        if bound <= Clock::now() {
-            return Err(lost("heartbeat grant consumed in transport"));
-        }
-        if let Some(session) = &mut self.session {
-            session.acknowledge(&reply["worker_session"], progress, started)?;
-        }
-        if let Some(interval) = self.heartbeat_interval {
-            let deadline = progress
-                .checked_add(self::interval(interval)?)
-                .ok()
-                .ok_or_else(|| lost("heartbeat deadline overflow"))?;
-            let heartbeat_until = until(started, deadline, progress)?;
-            if heartbeat_until <= Clock::now() {
-                return Err(lost("heartbeat progress consumed in transport"));
-            }
-            self.heartbeat_until = Some(
-                self.heartbeat_until
-                    .map_or(heartbeat_until, |old| old.max(heartbeat_until)),
-            );
-            self.heartbeat_deadline = Some(deadline);
-        }
-        self.heartbeat_time = Some(progress);
-        if expiry > self.lease_expiry {
-            self.grant = grant;
-        }
-        self.lease_expiry = self.lease_expiry.max(expiry);
-        self.lease_until = self.lease_until.max(bound);
-        Ok(())
+        self.remaining().map(|_| ())
     }
 }
 
@@ -364,7 +305,7 @@ impl Authority {
         wire: &Value,
         worker: &str,
         queue: &str,
-        arrived: Clock,
+        times: &crate::PollTimes,
     ) -> Result<Self> {
         let task = &wire["task"];
         for name in [
@@ -411,10 +352,9 @@ impl Authority {
             state: Mutex::new(State::delivery(
                 task,
                 &wire["server_time"],
-                &wire[crate::activity_delivery::ADMITTED_BY],
                 worker,
                 &client.namespace,
-                arrived,
+                times,
             )?),
             active: AtomicBool::new(true),
             cancelled: AtomicBool::new(false),
@@ -892,13 +832,7 @@ impl Lease {
         if wire["task"].is_null() {
             return Ok(None);
         }
-        let authority = Arc::new(Authority::delivery(
-            client,
-            wire,
-            worker,
-            queue,
-            times.arrived,
-        )?);
+        let authority = Arc::new(Authority::delivery(client, wire, worker, queue, &times)?);
         // A refusal or a changed identity still ends the claim before the
         // callback starts. A timeout, transport error, 429 or 5xx does not:
         // the poll's own grant stays valid, so the callback starts under it and
@@ -1070,6 +1004,182 @@ impl Drop for Lease {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The Server's time `seconds` after the delivery, by the clock that the
+    /// delivery came with.
+    fn at(seconds: f64) -> Value {
+        let base = timestamp(&json!("2030-01-01T00:00:00.000000Z")).unwrap();
+        let time = base + SignedDuration::from_millis((seconds * 1000.0) as i64);
+        json!(wire_time::format_micros(time))
+    }
+
+    fn polled(arrived: Clock) -> crate::PollTimes {
+        crate::PollTimes {
+            sent: arrived,
+            arrived,
+            admission: None,
+        }
+    }
+
+    /// A lease of 60 s and a session of as long, with a heartbeat every 10 s.
+    fn state(arrived: Clock) -> State {
+        let mut session = crate::WorkerSessionOptions::new("session")
+            .queue("queue")
+            .to_wire()
+            .unwrap();
+        session["status"] = json!("active");
+        session["lease_owner"] = json!("worker");
+        session["lease_expires_at"] = at(60.0);
+        session["ttl_expires_at"] = at(3600.0);
+        let task = json!({"lease_expires_at": at(60.0), "worker_session": session,
+            "retry_policy": {"heartbeat_timeout": 10}, "deadlines": {"heartbeat": at(10.0)}});
+        State::delivery(&task, &at(0.0), "worker", "default", &polled(arrived)).unwrap()
+    }
+
+    /// An answer of a Server whose clock says `server`; the leases end at `expiry`.
+    fn answer(state: &State, server: f64, expiry: f64) -> Value {
+        let mut session = state.session.as_ref().unwrap().snapshot().clone();
+        session["lease_expires_at"] = at(expiry);
+        json!({"server_time": at(server), "lease_expires_at": at(expiry), "worker_session": session})
+    }
+
+    fn heartbeat(state: &State, server: f64, expiry: f64) -> Value {
+        let mut reply = answer(state, server, expiry);
+        reply["last_heartbeat_at"] = at(server);
+        reply
+    }
+
+    fn ends(state: &State) -> [Clock; 3] {
+        let session = state.session.as_ref().unwrap().bound().unwrap();
+        [state.lease_until, session, state.heartbeat_until.unwrap()]
+    }
+
+    fn after(start: Clock, seconds: u64) -> Clock {
+        start + Duration::from_secs(seconds)
+    }
+
+    #[test]
+    fn a_server_whose_clock_is_behind_renews_the_activity_its_session_and_its_heartbeat() {
+        let polled = Clock::now() - Duration::from_secs(6);
+        let mut state = state(polled);
+        // One second later by the worker's clock, and two seconds behind.
+        let asked = after(polled, 1);
+        state.renewal(&answer(&state, -1.0, 59.0), asked).unwrap();
+        assert_eq!(
+            ends(&state),
+            [after(asked, 60), after(asked, 60), after(polled, 10)]
+        );
+        // The Servers take turns with the heartbeats and the renewals.
+        for (second, server) in [(2, 2.0), (3, 1.0), (4, 4.0), (5, 3.0)] {
+            let asked = after(polled, second);
+            let reply = heartbeat(&state, server, server + 60.0);
+            state.progress(&reply, asked).unwrap();
+            assert_eq!(
+                ends(&state),
+                [after(asked, 60), after(asked, 60), after(asked, 10)]
+            );
+            let reply = answer(&state, server - 2.0, server + 58.0);
+            state.renewal(&reply, asked).unwrap();
+            assert_eq!(
+                ends(&state),
+                [after(asked, 60), after(asked, 60), after(asked, 10)]
+            );
+        }
+    }
+
+    #[test]
+    fn an_admission_counts_the_lease_from_its_request_and_the_limits_from_its_answer() {
+        let arrived = Clock::now() - Duration::from_secs(6);
+        let (asked, answered) = (after(arrived, 1), after(arrived, 5));
+        // Admitted by a clock that is behind and by one that is ahead.
+        for clock in [-100.0, 100.0] {
+            let mut times = polled(arrived);
+            times.admission = Some(crate::activity_delivery::Admission {
+                at: timestamp(&at(clock)).unwrap(),
+                asked,
+                answered,
+            });
+            let task = json!({"lease_expires_at": at(clock + 60.0),
+                "retry_policy": {"heartbeat_timeout": 10},
+                "deadlines": {"heartbeat": at(clock + 10.0), "start_to_close": at(clock + 30.0)}});
+            let state = State::delivery(&task, &at(0.0), "worker", "default", &times).unwrap();
+            assert_eq!(state.lease_until, after(asked, 60));
+            assert_eq!(state.heartbeat_until, Some(after(answered, 10)));
+            assert_eq!(state.business_until, Some(after(answered, 30)));
+        }
+    }
+
+    #[test]
+    fn a_renewal_by_a_server_whose_clock_is_ahead_takes_nothing_from_a_limit() {
+        let arrived = Clock::now() - Duration::from_secs(6);
+        let task =
+            json!({"lease_expires_at": at(300.0), "deadlines": {"start_to_close": at(60.0)}});
+        let mut state =
+            State::delivery(&task, &at(0.0), "worker", "default", &polled(arrived)).unwrap();
+        let asked = after(arrived, 1);
+        let reply = json!({"server_time": at(6.0), "lease_expires_at": at(306.0)});
+        state.renewal(&reply, asked).unwrap();
+        assert_eq!(state.business_until, Some(after(arrived, 60)));
+        assert_eq!(state.lease_until, after(asked, 300));
+    }
+
+    #[test]
+    fn an_answer_that_arrives_after_a_newer_one_changes_no_lease() {
+        let polled = Clock::now() - Duration::from_secs(6);
+        let mut state = state(polled);
+        let newer = after(polled, 3);
+        state.renewal(&answer(&state, 3.0, 33.0), newer).unwrap();
+        // The older answer promises more, by a clock that is ahead.
+        let older = after(polled, 1);
+        state.renewal(&answer(&state, 9.0, 69.0), older).unwrap();
+        assert_eq!(
+            ends(&state),
+            [after(newer, 30), after(newer, 30), after(polled, 10)]
+        );
+        // An older heartbeat still shows progress, from when it was sent.
+        let reply = heartbeat(&state, 9.0, 69.0);
+        state.progress(&reply, older).unwrap();
+        assert_eq!(
+            ends(&state),
+            [after(newer, 30), after(newer, 30), after(older, 10)]
+        );
+    }
+
+    #[test]
+    fn a_lease_that_the_server_shortens_counts() {
+        let polled = Clock::now() - Duration::from_secs(6);
+        let asked = after(polled, 2);
+        let mut renewed = state(polled);
+        renewed
+            .renewal(&answer(&renewed, 2.0, 12.0), asked)
+            .unwrap();
+        assert_eq!(ends(&renewed)[..2], [after(asked, 10); 2]);
+        let mut beaten = state(polled);
+        let reply = heartbeat(&beaten, 2.0, 12.0);
+        beaten.progress(&reply, asked).unwrap();
+        assert_eq!(ends(&beaten)[..2], [after(asked, 10); 2]);
+        // Taken back: it's over by the Server's clock, or by the worker's.
+        for expiry in [2.0, 3.0] {
+            let mut ended = state(polled);
+            let reply = answer(&ended, 2.0, expiry);
+            assert!(ended.renewal(&reply, asked).is_err());
+        }
+    }
+
+    #[test]
+    fn a_renewal_shows_a_heartbeat_whose_answer_was_lost_only_once() {
+        let polled = Clock::now() - Duration::from_secs(6);
+        let mut state = state(polled);
+        for (second, until) in [(2, 12), (4, 12)] {
+            let asked = after(polled, second);
+            // Recorded by a clock that is two seconds ahead of the answering one.
+            let mut reply = answer(&state, second as f64 - 2.0, 62.0);
+            reply["last_heartbeat_at"] = at(1.0);
+            reply["heartbeat_deadline_at"] = at(11.0);
+            state.renewal(&reply, asked).unwrap();
+            assert_eq!(ends(&state)[2], after(polled, until));
+        }
+    }
 
     #[test]
     fn renewal_backoff_uses_full_jitter_up_to_a_four_second_cap() {
