@@ -422,8 +422,8 @@ jobs:
       cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     timeout-minutes: 75
     env:
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573
-      SERVER_VERSION: 3.84.0
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:1df02e93f5171a67b9c6a707f1ab5f455d5b7b5e55c32e024d614cd8dbb1dd6e
+      SERVER_VERSION: 3.85.0
       CARGO_PROFILE_TEST_DEBUG: line-tables-only
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803  # v6
@@ -457,7 +457,7 @@ jobs:
         working-directory: integrations/laravel
     env:
       # The published native Server image that live-tests also uses.
-      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:6f57029626360f48dca98889061546c93b708ffc876591e73514463ef6046573
+      SERVER_IMAGE: ghcr.io/durable-workflow/server@sha256:1df02e93f5171a67b9c6a707f1ab5f455d5b7b5e55c32e024d614cd8dbb1dd6e
       DURABLE_WORKFLOW_TOKEN: laravel-integration-token
       DURABLE_WORKFLOW_RUNTIME_URL: http://127.0.0.1:8080
       CARGO_PROFILE_DEV_DEBUG: line-tables-only
