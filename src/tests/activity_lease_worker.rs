@@ -1513,3 +1513,54 @@ async fn an_admission_refused_for_the_credentials_or_the_protocol_stops_the_work
         assert_eq!(completions, 0);
     }
 }
+
+/// The Server cancels the activity after its start. The worker learns that from
+/// its next renewal, also while the Server still works on a report.
+fn cancelled_meanwhile(path: &str, body: &str, number: usize) -> Option<(&'static str, String)> {
+    let refusal = json!({"reason":"attempt_closed","task_id":"lease-task",
+        "activity_attempt_id":"lease-attempt","can_continue":false,"cancel_requested":true});
+    match path {
+        POLL if number > 1 => None,
+        POLL => {
+            let mut wire = delivery();
+            wire["task"]["lease_expires_at"] = json!(timestamp(Duration::from_millis(1_500)));
+            Some(("200 OK", wire.to_string()))
+        }
+        RENEW if number == 1 => {
+            let mut renewed = renewal();
+            renewed["lease_expires_at"] = json!(timestamp(Duration::from_millis(1_500)));
+            Some(("200 OK", renewed.to_string()))
+        }
+        COMPLETE | FAIL => {
+            std::thread::sleep(Duration::from_millis(1_500));
+            Some(("409 Conflict", refusal.to_string()))
+        }
+        RENEW => Some(("409 Conflict", refusal.to_string())),
+        _ => replies(path, body, number),
+    }
+}
+
+#[tokio::test]
+async fn a_cancelled_activity_that_ends_in_a_stop_is_no_error() {
+    // The worker learns of the cancellation before the function returns, or after.
+    for (work, stop) in [(1000, 800), (300, 100)] {
+        for fails in [false, true] {
+            let server = server(cancelled_meanwhile);
+            let mut worker = worker(&server);
+            worker.register_activity("LeaseActivity", move |_, _| async move {
+                tokio::time::sleep(Duration::from_millis(work)).await;
+                if fails {
+                    return Err(Error::activity_handler("stopped"));
+                }
+                Ok(json!("done"))
+            });
+            let stop = tokio::time::sleep(Duration::from_millis(stop));
+            let drain = Duration::from_secs(3);
+            let ended = worker.run_until_with_drain(stop, drain, |_| {}).await;
+            let asked = server.captured_paths();
+            let reported = asked.iter().any(|path| path == COMPLETE || path == FAIL);
+            assert_eq!(reported, work == 300, "{asked:?}");
+            assert!(ended.is_ok(), "{work} {fails}: {ended:?}");
+        }
+    }
+}
