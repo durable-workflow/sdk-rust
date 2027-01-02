@@ -119,7 +119,7 @@ impl WorkflowState {
 
     /// Whether history has the next step before the cancellation of `scope`.
     /// The cancellation can arrive at a step that began earlier.
-    fn precedes_delivery(&self, scope: &str) -> bool {
+    pub(super) fn precedes_delivery(&self, scope: &str) -> bool {
         let last = self
             .scope_delivery
             .as_ref()
