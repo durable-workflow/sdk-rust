@@ -520,6 +520,12 @@ impl Drop for Lived {
     }
 }
 
+/// What a function should not do, and some do: the executor can't go on with
+/// anything else on this thread.
+fn hold_the_thread(time: Duration) {
+    std::thread::sleep(time);
+}
+
 async fn limited(activity: Limited) -> Result<(), String> {
     let queue = unique("limited");
     let relay = Relay::start("", Duration::ZERO, activity.slow);
@@ -534,7 +540,7 @@ async fn limited(activity: Limited) -> Result<(), String> {
             let _lives = lives;
             let takes = Duration::from_millis(activity.takes);
             if activity.blocks {
-                std::thread::sleep(takes);
+                hold_the_thread(takes);
             } else {
                 sleep(takes).await;
             }

@@ -5,7 +5,7 @@
 use durable_workflow::{
     json, ActivityError, ActivityRetryPolicy, AvroValue, Client, CreateNamespaceOptions, Error,
     LocalActivityOptions, NamespaceExternalStorageOptions, StickyCacheOptions, Value, Worker,
-    WorkflowCommandOptions, WorkflowHandle, WorkflowResultOptions,
+    WorkflowCommandOptions, WorkflowContext, WorkflowHandle, WorkflowResultOptions,
 };
 use std::{
     collections::BTreeMap,
@@ -229,6 +229,57 @@ async fn published_server_renews_workflow_lease_through_long_local_callback() {
         "local callback completed after original lease: {}",
         handle.workflow_id
     );
+}
+
+/// Together they take longer than the lease of their workflow task, also in the
+/// cleanup of a cancelled scope.
+#[tokio::test]
+#[ignore = "requires isolated published Server with real 10-second lease"]
+async fn published_server_runs_short_local_activities_for_longer_than_a_lease() {
+    const CALLS: usize = 24;
+    let client = client();
+    for cleanup in [true, false] {
+        let queue = queue();
+        let mut worker = Worker::new(client.clone(), &queue)
+            .worker_id(&queue)
+            .poll_timeout(Duration::from_millis(10));
+        worker.register_workflow("tests.rust-local-short", move |ctx, _| async move {
+            let calls = |ctx: WorkflowContext| async move {
+                for _ in 0..CALLS {
+                    ctx.local_activity("short", json!([])).await?;
+                }
+                Ok(json!("done"))
+            };
+            if !cleanup {
+                return calls(ctx).await;
+            }
+            let scope = ctx.open_cancellation_scope(false).await?;
+            scope.cancel_with_cleanup_timeout(None, Duration::from_secs(60))?;
+            let Err(Error::CancellationScopeRequested(_)) =
+                scope.context().sleep(Duration::from_secs(3600)).await
+            else {
+                panic!("the scope is cancelled");
+            };
+            let _shield = scope.context().cancellation_shield()?;
+            calls(scope.context().clone()).await
+        });
+        let runs = Arc::new(AtomicUsize::new(0));
+        let counted = runs.clone();
+        worker.register_activity("short", move |_, _| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            async {
+                tokio::time::sleep(Duration::from_millis(600)).await;
+                Ok(json!(null))
+            }
+        });
+        worker.register().await.unwrap();
+        let handle = client
+            .start_workflow("tests.rust-local-short", &queue, &queue, json!([]))
+            .await
+            .unwrap();
+        finish_on(&worker, &handle).await;
+        assert_eq!(runs.load(Ordering::SeqCst), CALLS, "cleanup: {cleanup}");
+    }
 }
 
 struct Dropped(Arc<AtomicBool>);
