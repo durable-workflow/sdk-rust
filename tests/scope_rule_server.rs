@@ -15,7 +15,7 @@ use std::{
 };
 use tokio::{sync::mpsc, time::sleep};
 
-const KINDS: [&str; 12] = [
+const KINDS: [&str; 18] = [
     "activity",
     "child",
     "timer",
@@ -28,6 +28,12 @@ const KINDS: [&str; 12] = [
     "race with a condition",
     "scope",
     "two started",
+    "a side effect after a start",
+    "a version after a start",
+    "a scope's cancellation after a start",
+    "a side effect beside it",
+    "a version beside it",
+    "a scope's cancellation beside it",
 ];
 
 /// "open" is a call that is still open when the cancellation comes, "later" one
@@ -92,11 +98,33 @@ async fn call(
             })
             .await
             .map(drop),
-        _ => {
+        "two started" => {
             let first = ctx.start(ctx.activity("work", args()));
             let second = ctx.start(ctx.activity("work", args()));
             let (first, second) = (first.await, second.await);
             first.and(second).map(drop)
+        }
+        // The last step that history has before the cancellation is one that
+        // doesn't ask whether its scope is cancelled.
+        _ => {
+            let inner = ctx
+                .cancellation_scope(false, |ctx| async move {
+                    Ok(ctx.current_cancellation_scope().unwrap())
+                })
+                .await?;
+            let last = || match kind {
+                _ if kind.starts_with("a side effect") => ctx.side_effect(|| 1).map(drop),
+                _ if kind.starts_with("a version") => ctx.patched(name).map(drop),
+                _ => inner.cancel(None),
+            };
+            if kind.ends_with("after a start") {
+                let step = ctx.start(ctx.activity("work", args()));
+                last()?;
+                return step.await.map(drop);
+            }
+            let beside = async { last() };
+            let (step, beside) = tokio::join!(ctx.activity("work", args()), beside);
+            beside.and(step.map(drop))
         }
     }
 }

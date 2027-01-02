@@ -29,8 +29,8 @@
   the next recorded step as its own, as in 6.27.0. Now the worker decides it from the cancellation alone:
   - A group in the cancelled scope, and then one with another failure policy outside it: the run stood still
     (`parallel_group_policy_changed`).
-  - A race with a signal or a condition, and then one with the same signal or condition outside it: the first race won
-    instead of giving the cancellation, and the run stood still.
+  - A race with a condition, and then one with the same condition outside it: the first race won instead of giving the
+    cancellation, and the run stood still.
   - A scope without a shield in the cancelled one, and then the shielded scope of the cleanup: **the first scope's
     activities ran**, although it was cancelled.
 - **A worker can use a session ID again after its session has ended.** From Server 3.86.0 on, such an ID gets a new session.

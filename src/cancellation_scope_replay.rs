@@ -85,7 +85,8 @@ fn invalid(sequence: u64, detail: &str) -> Error {
 type BoundaryStates = BTreeMap<String, BTreeMap<String, (ScopedCancellationContext, Timestamp)>>;
 
 /// By each scope that a delivered cancellation reaches: the last step that
-/// history has before the delivery.
+/// history has before the delivery. Side effects, version markers and requests
+/// don't count: the cancellation never ends such a call.
 fn last_before_delivery(
     history: &[HistoryEvent],
     boundary_states: &BoundaryStates,
