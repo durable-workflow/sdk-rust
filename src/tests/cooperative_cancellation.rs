@@ -3173,11 +3173,18 @@ fn remote_activity_responses(
         return Some(("200 OK", reply.to_string()));
     }
     if path.ends_with("/activity/heartbeat") {
-        if case == "remote-outage" {
-            return Some((
-                "503 Service Unavailable",
-                json!({"reason":"backend_unavailable"}).to_string(),
-            ));
+        if let Some(answer) = case.strip_prefix("remote-outage-") {
+            // Only the first heartbeat gets no answer.
+            let body: Value = serde_json::from_str(body).unwrap();
+            let refused = json!({"reason":"for_a_test"}).to_string();
+            match (answer, body["details"]["step"] == 1) {
+                ("503", true) => return Some(("503 Service Unavailable", refused)),
+                ("500", true) => return Some(("500 Internal Server Error", refused)),
+                ("429", true) => return Some(("429 Too Many Requests", refused)),
+                ("then-refused", true) => return Some(("502 Bad Gateway", refused)),
+                ("then-refused", false) => return Some(("409 Conflict", refused)),
+                _ => {}
+            }
         }
         let mut reply = json!({"task_id":"activity","activity_attempt_id":"attempt-original",
             "lease_owner":"actual-owner","can_continue":true,"cancel_requested":false,"heartbeat_recorded":true,
@@ -3574,18 +3581,63 @@ async fn cooperative_activity_callback_is_dropped_before_stop_receipt_and_cloned
             || request.path.ends_with("/fail")));
 }
 
+/// The steps whose heartbeats the Server got, in order.
+fn heartbeat_steps(server: &MockWorkerServer) -> Vec<Value> {
+    let requests = server.requests.lock().unwrap();
+    requests
+        .iter()
+        .filter(|request| request.path.ends_with("/heartbeat"))
+        .map(|request| {
+            serde_json::from_str::<Value>(&request.body).unwrap()["details"]["step"].clone()
+        })
+        .collect()
+}
+
+/// The worker repeats only the newest heartbeat without an answer, and the
+/// activity doesn't wait for it.
 #[tokio::test]
 async fn a_heartbeat_during_an_outage_lets_the_activity_go_on() {
+    for case in [
+        "remote-outage-503",
+        "remote-outage-500",
+        "remote-outage-429",
+    ] {
+        let server = remote_activity_server();
+        let mut worker = coordinator_worker(&server, case);
+        worker.register_activity("work", |ctx, _| async move {
+            for step in 1..=3 {
+                let heartbeat = ctx.heartbeat(json!({ "step": step })).await?;
+                assert!(!heartbeat.should_stop() && !heartbeat.heartbeat_recorded);
+            }
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let recorded = ctx.heartbeat(json!({"step":4})).await?;
+            assert!(recorded.heartbeat_recorded);
+            Ok(json!("done"))
+        });
+        worker.poll_activity_once().await.unwrap();
+        assert_eq!(heartbeat_steps(&server), [1, 3, 4], "{case}");
+        let requests = server.requests.lock().unwrap();
+        assert!(requests.last().unwrap().path.ends_with("/complete"));
+    }
+}
+
+#[tokio::test]
+async fn an_activity_ends_when_its_repeated_heartbeat_is_refused() {
     let server = remote_activity_server();
-    let mut worker = coordinator_worker(&server, "remote-outage");
+    let mut worker = coordinator_worker(&server, "remote-outage-then-refused");
     worker.register_activity("work", |ctx, _| async move {
-        let heartbeat = ctx.heartbeat(json!({"step":1})).await?;
-        assert!(!heartbeat.should_stop() && !heartbeat.heartbeat_recorded);
-        Ok(json!("done"))
+        for step in 1..=2 {
+            ctx.heartbeat(json!({ "step": step })).await?;
+        }
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        panic!("the attempt is over");
     });
     worker.poll_activity_once().await.unwrap();
+    assert_eq!(heartbeat_steps(&server), [1, 2]);
     let requests = server.requests.lock().unwrap();
-    assert!(requests.last().unwrap().path.ends_with("/complete"));
+    assert!(!requests
+        .iter()
+        .any(|request| { request.path.ends_with("/complete") || request.path.ends_with("/fail") }));
 }
 
 /// By default a cancelled activity runs on, and learns of it from its heartbeat.

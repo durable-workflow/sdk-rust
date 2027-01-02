@@ -22,6 +22,13 @@
 
 ### Fixed
 
+- **A heartbeat that gets no answer is repeated.** If the Server was away for a few seconds, the activity went on, but that
+  heartbeat was lost. If the next one came after the `heartbeat_timeout`, the Server ended the attempt, and with one attempt
+  the activity failed for good. Now the worker repeats the newest heartbeat with its details until the Server answers.
+  - `ActivityContext::heartbeat` waits for the answer for 1 second at most. Before, it was 5, for each heartbeat. Until the
+    Server answers, the next heartbeats replace the waiting one and return at once.
+  - It answers with `heartbeat_recorded: false` then, as before. If the attempt is over or cancelled, it's an error.
+  - Every 5xx and a 429 count as no answer. Some of them were an error for the activity.
 - **An activity is no longer given up when another Server renews its lease.** With several Servers behind one address, the
   worker could renew an activity at a Server whose clock is a little behind the one that had given it out. It took that
   answer for an old one and dropped the running function. When the lease ran out, usually five minutes later, the Server

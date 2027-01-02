@@ -14041,7 +14041,16 @@ impl Worker {
         };
 
         let operation = async {
-            let callback = self.activity_callback(handler, ctx, args, false);
+            let heartbeats = ctx.clone();
+            // In boxes, because both futures are large.
+            let callback = Box::pin(self.activity_callback(handler, ctx, args, false));
+            let callback = async {
+                tokio::select! {
+                    biased;
+                    result = callback => result,
+                    never = Box::pin(heartbeats.repeat_missed_heartbeats()) => match never {},
+                }
+            };
             if let Some(session) = session {
                 tokio::select! {
                     biased;
@@ -22023,6 +22032,11 @@ impl ActivityContext {
     /// After a cancellation the activity can go on for as long as its cleanup
     /// takes. In the other cases the worker drops the activity's future at its
     /// next `.await`, because another attempt may have begun.
+    ///
+    /// This waits for the Server's answer, for a second at most. If there is none,
+    /// the activity goes on while its lease lasts: `heartbeat_recorded` is
+    /// `false`, and the worker repeats the newest heartbeat until the Server
+    /// answers. The next heartbeats replace it and return at once.
     pub async fn heartbeat<T: Serialize>(&self, details: T) -> Result<ActivityHeartbeatResponse> {
         if let Some(heartbeats) = &self.local_heartbeats {
             return heartbeats
