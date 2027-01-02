@@ -11718,8 +11718,9 @@ impl Worker {
                     let stopped_by_server = stop.load(Ordering::SeqCst);
                     stop.store(true, Ordering::SeqCst);
                     let poller_result = optional_poller_result("workflow", result);
+                    let pollers = (workflow_poller.take(), activity_poller.take(), query_poller.take());
                     let join_result =
-                        join_pollers(workflow_poller.take(), activity_poller.take(), query_poller.take()).await;
+                        self.finish_tasks(heartbeat.as_mut(), heartbeat_interval, pollers).await;
                     poller_result?;
                     join_result?;
                     if stopped_by_server {
@@ -11734,8 +11735,9 @@ impl Worker {
                     let stopped_by_server = stop.load(Ordering::SeqCst);
                     stop.store(true, Ordering::SeqCst);
                     let poller_result = optional_poller_result("activity", result);
+                    let pollers = (workflow_poller.take(), activity_poller.take(), query_poller.take());
                     let join_result =
-                        join_pollers(workflow_poller.take(), activity_poller.take(), query_poller.take()).await;
+                        self.finish_tasks(heartbeat.as_mut(), heartbeat_interval, pollers).await;
                     poller_result?;
                     join_result?;
                     if stopped_by_server {
@@ -11750,8 +11752,9 @@ impl Worker {
                     let stopped_by_server = stop.load(Ordering::SeqCst);
                     stop.store(true, Ordering::SeqCst);
                     let poller_result = optional_poller_result("query", result);
+                    let pollers = (workflow_poller.take(), activity_poller.take(), query_poller.take());
                     let join_result =
-                        join_pollers(workflow_poller.take(), activity_poller.take(), query_poller.take()).await;
+                        self.finish_tasks(heartbeat.as_mut(), heartbeat_interval, pollers).await;
                     poller_result?;
                     join_result?;
                     if stopped_by_server {
@@ -11764,12 +11767,43 @@ impl Worker {
             }
         }
 
-        join_pollers(
-            workflow_poller.take(),
-            activity_poller.take(),
-            query_poller.take(),
-        )
-        .await
+        let pollers = (workflow_poller, activity_poller, query_poller);
+        self.finish_tasks(heartbeat.as_mut(), heartbeat_interval, pollers)
+            .await
+    }
+
+    /// Waits until the tasks of a stopping worker have ended, and sends the worker's heartbeats
+    /// meanwhile. The Server takes a worker that it doesn't hear from for lost, and gives its
+    /// workflow tasks to another one, also if it still renews them.
+    async fn finish_tasks(
+        &self,
+        heartbeat: Pin<&mut tokio::time::Sleep>,
+        heartbeat_interval: Duration,
+        (workflow_poller, activity_poller, query_poller): Pollers,
+    ) -> Result<()> {
+        tokio::select! {
+            ended = join_pollers(workflow_poller, activity_poller, query_poller) => ended,
+            never = Box::pin(self.report_no_free_slots(heartbeat, heartbeat_interval)) => match never {},
+        }
+    }
+
+    /// Sends heartbeats until it's dropped. The next one makes up for one that fails.
+    async fn report_no_free_slots(
+        &self,
+        mut heartbeat: Pin<&mut tokio::time::Sleep>,
+        heartbeat_interval: Duration,
+    ) -> std::convert::Infallible {
+        let sessions = (!self.client.protection_enabled()).then_some(0);
+        loop {
+            heartbeat.as_mut().await;
+            let report =
+                self.client
+                    .heartbeat_worker_with_sessions(&self.worker_id, 0, 0, sessions);
+            let _ = tokio::time::timeout(heartbeat_interval, report).await;
+            heartbeat
+                .as_mut()
+                .reset(tokio::time::Instant::now() + heartbeat_interval);
+        }
     }
 
     /// Poll and settle at most one task from each enabled task family.
@@ -14135,10 +14169,13 @@ fn optional_poller_result(
     }
 }
 
+type Poller = Option<tokio::task::JoinHandle<Result<()>>>;
+type Pollers = (Poller, Poller, Poller);
+
 async fn join_pollers(
-    workflow_poller: Option<tokio::task::JoinHandle<Result<()>>>,
-    activity_poller: Option<tokio::task::JoinHandle<Result<()>>>,
-    query_poller: Option<tokio::task::JoinHandle<Result<()>>>,
+    workflow_poller: Poller,
+    activity_poller: Poller,
+    query_poller: Poller,
 ) -> Result<()> {
     let mut first_error = None;
 

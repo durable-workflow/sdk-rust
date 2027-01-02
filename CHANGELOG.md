@@ -29,6 +29,12 @@
     Server answers, the next heartbeats replace the waiting one and return at once.
   - It answers with `heartbeat_recorded: false` then, as before. If the attempt is over or cancelled, it's an error.
   - Every 5xx and a 429 count as no answer. Some of them were an error for the activity.
+- **A worker that is stopping keeps the tasks that it still runs.** Once it was asked to stop, it sent no heartbeats any
+  more, although it still finished its tasks for up to 25 seconds. After 30 seconds without one
+  (`DW_WORKER_STALE_AFTER_SECONDS`), the Server took the worker for lost and gave its workflow task to another one. **A local
+  activity that was running or waiting for its next attempt could then run on both workers, with the default settings too:**
+  the last heartbeat can already be 10 seconds old when the worker is asked to stop. An activity in a worker session could
+  fail. Now the heartbeats go on until the last task has ended, and report no free slots.
 - **An activity is no longer given up when another Server renews its lease.** With several Servers behind one address, the
   worker could renew an activity at a Server whose clock is a little behind the one that had given it out. It took that
   answer for an old one and dropped the running function. When the lease ran out, usually five minutes later, the Server

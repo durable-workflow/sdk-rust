@@ -137,6 +137,15 @@ impl Ended {
 }
 
 async fn run(replies: RequestOverride, work: Duration, shutdown_after: Option<Duration>) -> Ended {
+    run_with_drain(replies, work, shutdown_after, Duration::from_millis(300)).await
+}
+
+async fn run_with_drain(
+    replies: RequestOverride,
+    work: Duration,
+    shutdown_after: Option<Duration>,
+    drain: Duration,
+) -> Ended {
     let server = MockWorkerServer::start_with_behavior(MockWorkerBehavior {
         request_override: Some(replies),
         concurrent_requests: true,
@@ -158,7 +167,7 @@ async fn run(replies: RequestOverride, work: Duration, shutdown_after: Option<Du
     };
     let result = tokio::time::timeout(
         Duration::from_secs(10),
-        worker.run_until_with_drain(shutdown, Duration::from_millis(300), |_| {}),
+        worker.run_until_with_drain(shutdown, drain, |_| {}),
     )
     .await
     .expect("the worker ends");
@@ -284,6 +293,32 @@ fn attempt_closed(path: &str, _: &str, number: usize) -> Reply {
         )),
         _ => activity(path, number),
     }
+}
+
+// The Server gives the tasks of a worker that it doesn't hear from to another one.
+#[tokio::test]
+async fn a_stopping_worker_sends_heartbeats_until_its_last_task_has_ended() {
+    fn replies(path: &str, _: &str, number: usize) -> Reply {
+        activity(path, number)
+    }
+    let (work, drain) = (Duration::from_millis(3_500), Duration::from_secs(8));
+    let ended = run_with_drain(replies, work, Some(Duration::from_millis(1_500)), drain).await;
+    assert!(ended.result.is_ok(), "{:?}", ended.result);
+    let heartbeats = ended.requests("/api/worker/heartbeat");
+    let reported = ended.requests(COMPLETE);
+    assert!(heartbeats.len() >= 4, "{heartbeats:?}");
+    assert!(heartbeats[3] < reported[0], "{heartbeats:?} {reported:?}");
+    ended.reported_before_deregistering();
+    let requests = ended.server.requests.lock().unwrap();
+    let slots: Vec<Value> = heartbeats
+        .iter()
+        .map(|index| {
+            serde_json::from_str::<Value>(&requests[*index].body).unwrap()["task_slots"].take()
+        })
+        .collect();
+    assert_ne!(slots[0]["activity_available"], 0);
+    let none = json!({"workflow_available":0,"activity_available":0,"session_available":0});
+    assert!(slots[2..].iter().all(|free| *free == none), "{slots:?}");
 }
 
 #[tokio::test]
