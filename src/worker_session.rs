@@ -5,12 +5,17 @@ use crate::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Default)]
-struct SessionState {
+pub(super) struct SessionState {
     expires: Option<Instant>,
+    /// When a running worker renews the lease.
+    pub(super) renew_at: Option<Instant>,
+    /// The latest activity of each workflow that uses the session.
+    used_by: HashMap<String, Claim>,
     receipt: Option<Value>,
     close_receipt: Option<Value>,
     /// This worker closed the session. Its running activities still hold their
@@ -19,7 +24,17 @@ struct SessionState {
     original_ttl: Option<crate::wire_time::Timestamp>,
 }
 
+#[derive(Clone, Debug, PartialEq)]
+struct Claim {
+    task_id: String,
+    attempt_id: String,
+}
+
 /// One worker's acknowledged session lease.
+///
+/// A running worker renews the lease also while no activity runs in the session. It
+/// stops when the session is closed, its TTL is over, or every workflow that used
+/// it here has ended. The session then ends with its lease.
 ///
 /// Clones share lifecycle state. `active()` is a local lease hint, not authority
 /// for an external side effect. Server fences activity completion. Replacement
@@ -29,7 +44,7 @@ pub struct WorkerSession {
     client: Client,
     worker_id: String,
     options: WorkerSessionOptions,
-    state: Arc<Mutex<SessionState>>,
+    pub(super) state: Arc<Mutex<SessionState>>,
     operation: Arc<tokio::sync::Mutex<()>>,
 }
 
@@ -77,11 +92,12 @@ impl WorkerSession {
         {
             return Err(invalid("a closed session identity cannot be recreated"));
         }
+        let asked = Instant::now();
         let response = self
             .client
             .create_worker_session(&self.worker_id, &self.options)
             .await;
-        let response = self.settle(response, &["created", "reused", "reacquired"])?;
+        let response = self.settle(response, &["created", "reused", "reacquired"], asked)?;
         Ok(response)
     }
 
@@ -93,16 +109,111 @@ impl WorkerSession {
                 "cannot renew an uncreated, expired or closed local handle",
             ));
         }
-        let response = self
-            .client
+        let asked = Instant::now();
+        let response = self.request_renewal().await;
+        self.settle(response, &["heartbeat_recorded"], asked)
+    }
+
+    async fn request_renewal(&self) -> Result<Value> {
+        self.client
             .renew_worker_session(
                 &self.worker_id,
                 self.options.session_id(),
                 self.options.lease_seconds,
             )
-            .await;
-        let response = self.settle(response, &["heartbeat_recorded"])?;
-        Ok(response)
+            .await
+    }
+
+    /// Renew the lease for a running worker if half of it is over. A Server that
+    /// doesn't answer is asked again while the lease lasts.
+    pub(super) async fn keep(&self) {
+        let _operation = self.operation.lock().await;
+        let asked = Instant::now();
+        let Some(left) = self
+            .renewal()
+            .filter(|(renew_at, _)| *renew_at <= asked)
+            .map(|(_, expires)| expires.saturating_duration_since(asked))
+        else {
+            return;
+        };
+        let limit = left.min(Duration::from_secs(10));
+        let answer = tokio::time::timeout(limit, async {
+            if self.is_over().await {
+                return None;
+            }
+            Some(self.request_renewal().await)
+        })
+        .await
+        .unwrap_or(Some(Err(Error::Timeout)));
+        let Some(answer) = answer else { return };
+        if let Err(error) = &answer {
+            if crate::worker_operation_is_retryable(error) || self.client.outlasts(error) {
+                if let Ok(mut state) = self.state.lock() {
+                    state.renew_at = Some(Instant::now() + (left / 8).min(KEEP_INTERVAL));
+                }
+                return;
+            }
+        }
+        if let Err(error) = self.settle(answer, &["heartbeat_recorded"], asked) {
+            tracing::warn!(
+                target: "durable_workflow::worker",
+                session_id = self.options.session_id(),
+                error = %error,
+                "this worker lost a worker session; the Server didn't renew it"
+            );
+        }
+    }
+
+    /// Whether workflows used the session and all of them have ended. An activity
+    /// that starts in it meanwhile keeps it.
+    async fn is_over(&self) -> bool {
+        let used_by = match self.state.lock() {
+            Ok(state) if !state.used_by.is_empty() => state.used_by.clone(),
+            _ => return false,
+        };
+        for (workflow, claim) in used_by {
+            if !self.has_ended(&claim).await {
+                return false;
+            }
+            let Ok(mut state) = self.state.lock() else {
+                return false;
+            };
+            if state.used_by.get(&workflow) == Some(&claim) {
+                state.used_by.remove(&workflow);
+            }
+            if state.used_by.is_empty() {
+                state.renew_at = None;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// A run that continued as new has not ended its workflow. Nor does any other
+    /// answer than these mean that it has.
+    async fn has_ended(&self, claim: &Claim) -> bool {
+        let Claim {
+            task_id,
+            attempt_id,
+        } = claim;
+        match self
+            .client
+            .activity_task_status(task_id, attempt_id, &self.worker_id)
+            .await
+        {
+            Ok(status) => {
+                status["run_closed_at"].is_string() && status["run_closed_reason"] != "continued"
+            }
+            Err(Error::ActivityTaskRejected(refusal)) => refusal.status == 404,
+            Err(_) => false,
+        }
+    }
+
+    /// When the lease of an active session is due, and when it ends.
+    pub(super) fn renewal(&self) -> Option<(Instant, Instant)> {
+        let state = self.state.lock().ok()?;
+        let expires = state.expires.filter(|expires| Instant::now() < *expires)?;
+        Some((state.renew_at?, expires))
     }
 
     /// Close the session after its activities drain. Duplicate close reuses its receipt.
@@ -190,15 +301,15 @@ impl WorkerSession {
         Ok(())
     }
 
-    fn accept(&self, receipt: &Value, outcomes: &[&str]) -> Result<()> {
+    fn accept(&self, receipt: &Value, outcomes: &[&str], asked: Instant) -> Result<()> {
         self.validate_receipt(receipt, outcomes, &["active"])?;
-        self.track(&receipt["session"])?;
+        self.track_from(&receipt["session"], asked)?;
         Ok(())
     }
 
-    fn settle(&self, result: Result<Value>, outcomes: &[&str]) -> Result<Value> {
+    fn settle(&self, result: Result<Value>, outcomes: &[&str], asked: Instant) -> Result<Value> {
         match result.and_then(|receipt| {
-            self.accept(&receipt, outcomes)?;
+            self.accept(&receipt, outcomes, asked)?;
             Ok(receipt)
         }) {
             Ok(receipt) => Ok(receipt),
@@ -224,7 +335,36 @@ impl WorkerSession {
         }
     }
 
-    pub(super) fn track(&self, affinity: &Value) -> Result<()> {
+    /// Take a snapshot whose lease the Server renewed when the worker asked.
+    pub(super) fn track_from(&self, affinity: &Value, asked: Instant) -> Result<()> {
+        self.track(affinity, self.end(affinity, asked)?)
+    }
+
+    /// When a lease renewed at `asked` ends, or the session's TTL before that.
+    /// The Server's times count only against each other, because its clock
+    /// isn't this worker's.
+    fn end(&self, affinity: &Value, asked: Instant) -> Result<Instant> {
+        let time = |field: &str| {
+            affinity[field]
+                .as_str()
+                .and_then(crate::wire_time::parse_instant)
+                .ok_or_else(|| invalid("session receipt requires valid lease and TTL deadlines"))
+        };
+        let (lease, ttl) = (time("lease_expires_at")?, time("ttl_expires_at")?);
+        let over = crate::wire_time::until(lease, ttl).unwrap_or_default();
+        self.options
+            .lease_duration()
+            .checked_sub(over)
+            .filter(|left| !left.is_zero())
+            .ok_or_else(|| invalid("session lease or TTL already expired"))
+            .and_then(|left| {
+                asked
+                    .checked_add(left)
+                    .ok_or_else(|| invalid("session deadline exceeds local clock range"))
+            })
+    }
+
+    pub(super) fn track(&self, affinity: &Value, expires: Instant) -> Result<()> {
         let received: WorkerSessionOptions = serde_json::from_value(affinity.clone())?;
         if affinity["session_id"].as_str() != Some(self.options.session_id())
             || affinity["status"] != "active"
@@ -239,7 +379,6 @@ impl WorkerSession {
                 "activity session affinity does not match the current holder and queue",
             ));
         }
-        let expires = lease_deadline(affinity)?;
         let ttl = crate::wire_time::parse_instant(affinity["ttl_expires_at"].as_str().unwrap())
             .ok_or_else(|| invalid("invalid session TTL deadline"))?;
         let mut state = self
@@ -251,6 +390,7 @@ impl WorkerSession {
         }
         state.original_ttl = Some(ttl);
         state.expires = Some(expires);
+        state.renew_at = Instant::now().checked_add(self.options.lease_duration() / 2);
         state.receipt = Some(affinity.clone());
         if let Some(receipt) = &mut state.receipt {
             receipt["namespace"] = json!(self.client.namespace);
@@ -261,29 +401,8 @@ impl WorkerSession {
     }
 }
 
-fn lease_deadline(affinity: &Value) -> Result<Instant> {
-    let now = std::time::SystemTime::now();
-    let mut budget = Duration::MAX;
-    for field in ["lease_expires_at", "ttl_expires_at"] {
-        let deadline = affinity[field]
-            .as_str()
-            .and_then(crate::wire_time::parse_instant)
-            .ok_or_else(|| invalid("session receipt requires valid lease and TTL deadlines"))?;
-        let deadline = std::time::UNIX_EPOCH
-            + Duration::try_from(deadline.as_duration())
-                .map_err(|_| invalid("session lease or TTL already expired"))?;
-        let remaining = deadline
-            .duration_since(now)
-            .map_err(|_| invalid("session lease or TTL already expired"))?;
-        if remaining.is_zero() {
-            return Err(invalid("session lease or TTL already expired"));
-        }
-        budget = budget.min(remaining);
-    }
-    Instant::now()
-        .checked_add(budget)
-        .ok_or_else(|| invalid("session deadline exceeds local clock range"))
-}
+/// How long a running worker waits at most before it looks at its sessions again.
+pub(super) const KEEP_INTERVAL: Duration = Duration::from_secs(1);
 
 #[derive(Clone, Debug, Deserialize)]
 pub(super) struct SessionActivityTask {
@@ -442,14 +561,31 @@ impl crate::Worker {
 
     pub(super) fn track_session_task(
         &self,
-        affinity: Option<&Value>,
+        task: &SessionActivityTask,
     ) -> Result<Option<WorkerSession>> {
-        let Some(affinity) = affinity.filter(|value| !value.is_null()) else {
+        let Some(affinity) = task
+            .worker_session
+            .as_ref()
+            .filter(|value| !value.is_null())
+        else {
             return Ok(None);
         };
         let options: WorkerSessionOptions = serde_json::from_value(affinity.clone())?;
         let session = self.worker_session(options)?;
-        session.track(affinity)?;
+        let task = &task.task;
+        if let (Some(workflow), Some(attempt)) = (&task.workflow_id, &task.activity_attempt_id) {
+            let claim = Claim {
+                task_id: task.task_id.clone(),
+                attempt_id: attempt.clone(),
+            };
+            session
+                .state
+                .lock()
+                .map_err(|_| Error::WorkflowStatePoisoned)?
+                .used_by
+                .insert(workflow.clone(), claim);
+        }
+        session.track_from(affinity, Instant::now())?;
         if let Some(authority) = &self.client.activity_lease_authority {
             authority.attach_session(Some(&session))?;
         }
@@ -465,6 +601,24 @@ impl crate::Worker {
                     .saturating_sub(sessions.values().filter(|session| session.active()).count())
             })
             .unwrap_or(0)
+    }
+
+    /// Renews the leases of this worker's sessions until it's dropped.
+    pub(super) async fn keep_worker_sessions(&self) -> std::convert::Infallible {
+        loop {
+            let held: Vec<_> = self
+                .sessions
+                .lock()
+                .map(|sessions| sessions.values().cloned().collect())
+                .unwrap_or_default();
+            futures_util::future::join_all(held.iter().map(WorkerSession::keep)).await;
+            let due = held.iter().filter_map(WorkerSession::renewal);
+            let pause = due
+                .map(|(renew_at, _)| renew_at.saturating_duration_since(Instant::now()))
+                .fold(KEEP_INTERVAL, Duration::min);
+            drop(held);
+            tokio::time::sleep(pause.max(Duration::from_millis(10))).await;
+        }
     }
 
     pub(super) async fn close_worker_sessions(&self) -> Result<()> {
@@ -500,6 +654,7 @@ impl crate::ActivityContext {
 pub(super) fn settle_activity_heartbeat(
     session: &WorkerSession,
     result: Result<Value>,
+    asked: Instant,
     task_id: &str,
     attempt_id: &str,
     owner: &str,
@@ -516,7 +671,7 @@ pub(super) fn settle_activity_heartbeat(
                 "activity heartbeat did not acknowledge this claim and session",
             ));
         }
-        session.track(&value["worker_session"])?;
+        session.track_from(&value["worker_session"], asked)?;
         serde_json::from_value(value).map_err(Error::from)
     });
     result.map_err(|error| {

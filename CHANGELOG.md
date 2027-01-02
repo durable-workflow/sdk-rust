@@ -28,6 +28,14 @@
   started the next attempt, or the activity failed if it had only one. Heartbeats, worker sessions and the start of an
   activity with a heartbeat timeout had the same fault. Now the worker measures each answer by that answer's own time, and
   its own clock says which answer is newer. A lease that the Server shortens counts, too.
+- **A worker session no longer ends while its workflow waits between two activities.** The worker renewed the session's lease
+  only while an activity ran in it. After a pause longer than the lease, two minutes by default, the session was gone: the
+  next activity went to another worker, without the files of the first, or never started if the session must not be taken
+  over, and the run failed. Now a running worker renews its sessions until every workflow that used them has ended. Close a
+  session in its last activity to free its slot at once; otherwise it's taken until its lease has run out. If your code
+  created the session itself and no workflow used it, the worker keeps it until you close it or its TTL is over.
+- **A worker whose clock is ahead of the Server's no longer takes its session for expired.** It compared the Server's times
+  with its own clock. With a difference of more than the lease, it gave up each activity of the session.
 - **A scope's cancellation is no longer lost at a started step that ends first.** If the workflow cancelled a scope and then
   awaited a step that it had started there, and the step ended before the cancellation was delivered, the workflow left the
   scope with the step's result. Its cleanup never ran. Now it gets the cancellation at that step.

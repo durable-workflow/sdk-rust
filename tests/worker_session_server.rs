@@ -564,3 +564,219 @@ async fn server_session_activity_capacity_bounds_parallel_callbacks() {
     assert_eq!(count(&history(&handle).await, "ActivityCompleted"), 2);
     println!("two poll lanes obey one session activity slot and converge without backlog: {queue}");
 }
+
+/// The pause between two activities of a session is longer than its lease.
+async fn session_with_a_pause(workers: usize, reacquire: bool) {
+    let client = client();
+    let queue = identity();
+    let options = WorkerSessionOptions::new(&queue)
+        .lease_seconds(5)
+        .allow_reacquire_after_failure(reacquire);
+    let held: Vec<_> = (0..workers)
+        .map(|holder| {
+            let options = options.clone();
+            let mut worker =
+                Worker::new(client.clone(), &queue).worker_id(format!("{queue}-{holder}"));
+            worker.register_workflow("tests.rust-session-pause", move |ctx, _| {
+                let options = options.clone();
+                async move {
+                    let mut holders = Vec::new();
+                    for pause in [14, 0] {
+                        let limits = ActivityOptions::new()
+                            .schedule_to_close_timeout(Duration::from_secs(20));
+                        let holder: usize = ctx
+                            .activity_with_options("holder", limits, json!([]))
+                            .in_worker_session(options.clone())
+                            .typed()
+                            .await?;
+                        holders.push(holder);
+                        ctx.sleep(Duration::from_secs(pause)).await?;
+                    }
+                    Ok(json!(holders))
+                }
+            });
+            worker.register_activity("holder", move |_, _| async move { Ok(json!(holder)) });
+            worker
+        })
+        .collect();
+    let handle = client
+        .start_workflow("tests.rust-session-pause", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let over = tokio::sync::watch::channel(false).0;
+    let running = futures_util::future::join_all(held.iter().map(|worker| {
+        let mut over = over.subscribe();
+        worker.run_until(async move {
+            over.wait_for(|over| *over).await.unwrap();
+        })
+    }));
+    let result = async {
+        let limit = WorkflowResultOptions::new().timeout(Duration::from_secs(60));
+        let result = handle.result(limit).await;
+        over.send_replace(true);
+        result
+    };
+    let (result, ended) = tokio::join!(result, running);
+    println!("session with a pause, {workers} workers, reacquire {reacquire}: {result:?}");
+    for end in ended {
+        end.unwrap();
+    }
+    let holders: Vec<usize> = serde_json::from_value(result.unwrap()).unwrap();
+    assert_eq!(holders[0], holders[1]);
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Server"]
+async fn server_session_outlasts_a_pause_that_is_longer_than_its_lease() {
+    let both = [(1, false), (1, true), (2, true), (2, true), (2, true)];
+    let runs =
+        both.map(|(workers, reacquire)| tokio::spawn(session_with_a_pause(workers, reacquire)));
+    let mut lost = 0;
+    for run in runs {
+        lost += usize::from(run.await.is_err());
+    }
+    assert_eq!(lost, 0);
+}
+
+/// A worker with a workflow that runs an activity in a session of its own, which no
+/// other worker may take over, and leaves it open. If it `continues`, its next run
+/// uses the session again after a pause that's longer than the lease.
+fn with_open_sessions(continues: bool) -> (Client, String, Worker) {
+    let client = client();
+    let queue = identity();
+    let mut worker = Worker::new(client.clone(), &queue);
+    worker.register_workflow("tests.rust-session-slot", move |ctx, input| async move {
+        let (name, again): (String, bool) = serde_json::from_value(input.clone())?;
+        if again {
+            ctx.sleep(Duration::from_secs(9)).await?;
+        }
+        let options = WorkerSessionOptions::new(name.clone())
+            .lease_seconds(3)
+            .ttl_seconds(60)
+            .allow_reacquire_after_failure(false);
+        let limits = ActivityOptions::new().schedule_to_close_timeout(Duration::from_secs(30));
+        ctx.activity_with_options("step", limits, json!([]))
+            .in_worker_session(options)
+            .await?;
+        if continues && !again {
+            return ctx.continue_as_new(json!([name, true]));
+        }
+        Ok(json!("done"))
+    });
+    worker.register_activity("step", |_, _| async { Ok(json!(null)) });
+    (client, queue, worker)
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Server"]
+async fn server_session_of_an_ended_workflow_frees_its_slot() {
+    let (client, queue, worker) = with_open_sessions(false);
+    worker
+        .run_until(async {
+            let began = std::time::Instant::now();
+            // A worker holds ten sessions.
+            for number in 0..11 {
+                let id = format!("{queue}-{number}");
+                let handle = client
+                    .start_workflow("tests.rust-session-slot", &queue, &id, json!([id, false]))
+                    .await
+                    .unwrap();
+                let limit = WorkflowResultOptions::new().timeout(Duration::from_secs(40));
+                assert_eq!(handle.result(limit).await.unwrap(), json!("done"));
+            }
+            println!(
+                "eleven workflows with a session each: {:?}",
+                began.elapsed()
+            );
+            assert!(began.elapsed() < Duration::from_secs(20));
+        })
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+#[ignore = "requires isolated Server"]
+async fn server_session_goes_on_when_its_workflow_continues_as_new() {
+    let (client, queue, worker) = with_open_sessions(true);
+    worker
+        .run_until(async {
+            let handle = client
+                .start_workflow(
+                    "tests.rust-session-slot",
+                    &queue,
+                    &queue,
+                    json!([queue, false]),
+                )
+                .await
+                .unwrap();
+            let limit = WorkflowResultOptions::new().timeout(Duration::from_secs(50));
+            assert_eq!(handle.result(limit).await.unwrap(), json!("done"));
+        })
+        .await
+        .unwrap();
+}
+
+/// An attempt fails and the next one starts after more than the session's lease. Only
+/// the worker that holds the session may run it.
+#[tokio::test]
+#[ignore = "requires isolated Server"]
+async fn server_session_outlasts_the_wait_for_a_retry() {
+    let client = client();
+    let queue = identity();
+    let ran_on = Arc::new(Mutex::new(Vec::new()));
+    let workers: Vec<_> = (0..2)
+        .map(|holder| {
+            let mut worker =
+                Worker::new(client.clone(), &queue).worker_id(format!("{queue}-{holder}"));
+            worker.register_workflow("tests.rust-session-retry", |ctx, name| async move {
+                let options = WorkerSessionOptions::new(name[0].as_str().unwrap())
+                    .lease_seconds(3)
+                    .allow_reacquire_after_failure(false);
+                let retry = ActivityRetryPolicy::new(2).backoff_intervals([Duration::from_secs(9)]);
+                let limits = ActivityOptions::new()
+                    .retry_policy(retry)
+                    .schedule_to_close_timeout(Duration::from_secs(30));
+                ctx.activity_with_options("second-time", limits, json!([]))
+                    .in_worker_session(options)
+                    .await
+            });
+            let ran_on = ran_on.clone();
+            worker.register_activity("second-time", move |_, _| {
+                let first = {
+                    let mut ran_on = ran_on.lock().unwrap();
+                    ran_on.push(holder);
+                    ran_on.len() == 1
+                };
+                async move {
+                    if first {
+                        return Err(Error::activity_handler(std::io::Error::other("first time")));
+                    }
+                    Ok(json!(null))
+                }
+            });
+            worker
+        })
+        .collect();
+    let over = tokio::sync::Notify::new();
+    let result = async {
+        let handle = client
+            .start_workflow("tests.rust-session-retry", &queue, &queue, json!([queue]))
+            .await
+            .unwrap();
+        let limit = WorkflowResultOptions::new().timeout(Duration::from_secs(50));
+        let result = handle.result(limit).await;
+        over.notify_waiters();
+        result
+    };
+    let (result, first, second) = tokio::join!(
+        result,
+        workers[0].run_until(over.notified()),
+        workers[1].run_until(over.notified())
+    );
+    first.unwrap();
+    second.unwrap();
+    result.unwrap();
+    let ran_on = ran_on.lock().unwrap();
+    assert_eq!(ran_on.len(), 2);
+    assert_eq!(ran_on[0], ran_on[1]);
+}

@@ -11544,9 +11544,10 @@ impl Worker {
             refused.accept_registration();
         }
         let registered_worker_id = registration.worker_id.clone();
-        let primary = self
-            .run_registered_until(stop, registration, on_registered)
-            .await;
+        let primary = tokio::select! {
+            primary = self.run_registered_until(stop, registration, on_registered) => primary,
+            never = self.keep_worker_sessions() => match never {},
+        };
         if self.registrations.id_taken() {
             // The registration and its sessions belong to the other process.
             if let Ok(mut registration) = self.activity_delivery_registration.lock() {
@@ -12235,7 +12236,7 @@ impl Worker {
         task: worker_session::SessionActivityTask,
         task_metrics: &mut metrics::WorkerObservation,
     ) -> Result<ActivitySettlement> {
-        let session = self.track_session_task(task.worker_session.as_ref())?;
+        let session = self.track_session_task(&task)?;
         let lease_deadline = task.lease_deadline;
         let invocation = task.invocation(session);
         let label = console::ActivityLabel::of(&task.task).with_retries(&invocation.retry_info);
