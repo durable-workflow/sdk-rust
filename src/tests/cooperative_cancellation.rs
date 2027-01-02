@@ -3073,10 +3073,19 @@ fn remote_activity_responses(
             "remote-conflicting-attempt" => task["attempt_id"] = json!("other-attempt"),
             _ => {}
         }
-        return Some((
-            "200 OK",
-            json!({"task":task,"poll_status":"leased"}).to_string(),
-        ));
+        let mut reply = json!({"task":task,"poll_status":"leased"});
+        if case == "remote-stop-outage" {
+            // The Server's clock is far behind this one.
+            reply["server_time"] = json!("2001-01-01T00:00:00.000000Z");
+            let task = &mut reply["task"];
+            task["lease_expires_at"] = json!("2001-01-01T00:05:00.000000Z");
+            task["activity_execution_id"] = json!("execution");
+            task["workflow_id"] = json!("workflow");
+            task["run_id"] = json!("run");
+            let request: Value = serde_json::from_str(body).unwrap();
+            task["task_queue"] = request["task_queue"].clone();
+        }
+        return Some(("200 OK", reply.to_string()));
     }
     if path.ends_with("/status") {
         let request: Value = serde_json::from_str(body).unwrap();
@@ -3122,8 +3131,6 @@ fn remote_activity_responses(
             reply["cancellation_acknowledgement"] = json!({"request_id":"local-request","root_request_id":"root-request",
                 "cleanup_deadline_at":"2099-01-01T00:00:30Z","cancellation_history_event_id":"cancel-history","callback_state":"unknown"});
             if case == "remote-stop-outage" {
-                // The Server's clock is far behind this one.
-                reply["server_time"] = json!("2001-01-01T00:00:00Z");
                 reply["cancellation_acknowledgement"]["cleanup_deadline_at"] =
                     json!("2001-01-01T00:00:30Z");
             }

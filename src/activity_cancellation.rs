@@ -92,14 +92,10 @@ impl Authority {
         if receipt["callback_state"] == "stopped" || status["run_closed_at"].is_string() {
             return Ok(());
         }
-        let left = wire_time::parse_instant(cleanup_ends)
-            .zip(
-                status["server_time"]
-                    .as_str()
-                    .and_then(wire_time::parse_instant),
-            )
-            .and_then(|(end, now)| wire_time::until(end, now));
-        *until = Instant::now() + left.unwrap_or_default();
+        if let Some(ends) = wire_time::parse_instant(cleanup_ends).and_then(|ends| self.here(ends))
+        {
+            *until = ends;
+        }
         self.acknowledge_stop(request).await
     }
 }
