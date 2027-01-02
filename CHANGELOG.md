@@ -35,6 +35,11 @@
   activity that was running or waiting for its next attempt could then run on both workers, with the default settings too:**
   the last heartbeat can already be 10 seconds old when the worker is asked to stop. An activity in a worker session could
   fail. Now the heartbeats go on until the last task has ended, and report no free slots.
+- **A local activity is reported as soon as it has ended.** When its function had returned, the worker first asked the Server
+  whether it still had the workflow task. If the worker died while a slow Server answered, the function ran again. Now the
+  outcome goes out at once, and the Server decides whether it still counts. Before each attempt, the worker asks as before.
+  - **A local activity that blocks its thread can no longer exceed its time limit.** With `std::thread::sleep`, for example,
+    its late result still counted. Now it's a timeout, but the worker can't stop such code before it returns.
 - **An activity is no longer given up when another Server renews its lease.** With several Servers behind one address, the
   worker could renew an activity at a Server whose clock is a little behind the one that had given it out. It took that
   answer for an old one and dropped the running function. When the lease ran out, usually five minutes later, the Server

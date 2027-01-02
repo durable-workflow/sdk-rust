@@ -5,8 +5,9 @@
 //! `DURABLE_WORKFLOW_SERVER_URL` and `DURABLE_WORKFLOW_AUTH_TOKEN` name it.
 
 use durable_workflow::{
-    json, ActivityOptions, ActivityRetryPolicy, Client, LocalActivityOptions, Worker,
-    WorkerSessionOptions, WorkflowHandle, WorkflowResultOptions,
+    json, ActivityError, ActivityOptions, ActivityRetryPolicy, CancelOptions, Client, Error,
+    LocalActivityOptions, ParallelOperation, Worker, WorkerSessionOptions, WorkflowHandle,
+    WorkflowHistoryOptions, WorkflowResultOptions,
 };
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -41,6 +42,10 @@ enum Away {
     Silent,
     /// It does what is asked, and the answer gets lost.
     LosesAnswers,
+    /// It gets each renewal of a workflow task's lease late.
+    SlowRequests,
+    /// It answers each of them late.
+    SlowAnswers,
 }
 
 /// Stands before the Server.
@@ -48,6 +53,8 @@ struct Relay {
     url: String,
     until: Arc<Mutex<Option<Instant>>>,
     refused: Arc<AtomicUsize>,
+    /// When the worker completed workflow tasks.
+    completed: Arc<Mutex<Vec<Instant>>>,
 }
 
 impl Relay {
@@ -60,8 +67,10 @@ impl Relay {
             url: format!("http://{}", listener.local_addr().unwrap()),
             until: Arc::default(),
             refused: Arc::default(),
+            completed: Arc::default(),
         };
         let (until, refused) = (relay.until.clone(), relay.refused.clone());
+        let completed = relay.completed.clone();
         let waits = Arc::new(AtomicBool::new(!at.is_empty()));
         let address = listener.local_addr().unwrap();
         listener.set_nonblocking(true).unwrap();
@@ -87,7 +96,7 @@ impl Relay {
                     continue;
                 };
                 let (target, until, refused) = (target.clone(), until.clone(), refused.clone());
-                let (waits, away) = (waits.clone(), away.clone());
+                let (waits, away, completed) = (waits.clone(), away.clone(), completed.clone());
                 std::thread::spawn(move || {
                     incoming.set_nonblocking(false).unwrap();
                     let Some((path, request)) = read_request(&mut incoming) else {
@@ -115,8 +124,19 @@ impl Relay {
                         return;
                     }
                     let lost = away() && form == Away::LosesAnswers;
+                    let workflow = path.contains("/worker/workflow-tasks/");
+                    if workflow && path.ends_with("/complete") {
+                        completed.lock().unwrap().push(Instant::now());
+                    }
+                    let late = |slow| {
+                        if workflow && path.ends_with("/heartbeat") && form == slow {
+                            std::thread::sleep(Duration::from_millis(1500));
+                        }
+                    };
+                    late(Away::SlowRequests);
                     let mut outgoing = TcpStream::connect(&target).unwrap();
                     outgoing.write_all(&request).unwrap();
+                    late(Away::SlowAnswers);
                     if lost {
                         let _ = std::io::copy(&mut outgoing, &mut std::io::sink());
                     } else {
@@ -475,4 +495,199 @@ async fn kept(
     ctx: durable_workflow::WorkflowContext,
 ) -> durable_workflow::Result<durable_workflow::CancellationScope> {
     Ok(ctx.current_cancellation_scope().unwrap())
+}
+
+/// A local activity of `takes` milliseconds with a limit of `limit` seconds.
+#[derive(Clone, Copy, Debug)]
+struct Limited {
+    slow: Away,
+    takes: u64,
+    limit: u64,
+    /// It holds its thread all the time.
+    blocks: bool,
+}
+
+/// Tells when it began and ended.
+struct Lived(Instant, Life);
+
+type Life = Arc<Mutex<Option<(Instant, Instant)>>>;
+
+impl Drop for Lived {
+    fn drop(&mut self) {
+        *self.1.lock().unwrap() = Some((self.0, Instant::now()));
+    }
+}
+
+async fn limited(activity: Limited) -> Result<(), String> {
+    let queue = unique("limited");
+    let relay = Relay::start("", Duration::ZERO, activity.slow);
+    let mut worker =
+        Worker::new(client(&relay.url), &queue).poll_timeout(Duration::from_millis(500));
+    let (runs, lived) = (Arc::new(AtomicUsize::new(0)), Life::default());
+    let (count, lives) = (runs.clone(), lived.clone());
+    worker.register_activity("step", move |_, _| {
+        count.fetch_add(1, Ordering::SeqCst);
+        let lives = Lived(Instant::now(), lives.clone());
+        async move {
+            let _lives = lives;
+            let takes = Duration::from_millis(activity.takes);
+            if activity.blocks {
+                std::thread::sleep(takes);
+            } else {
+                sleep(takes).await;
+            }
+            Ok(json!("done"))
+        }
+    });
+    worker.register_workflow("limited", move |ctx, _| async move {
+        let options = LocalActivityOptions::new()
+            .start_to_close_timeout(Duration::from_secs(activity.limit))
+            .retry_policy(ActivityRetryPolicy::new(1));
+        let step = ctx.local_activity_with_options("step", options, json!([]));
+        match step.await {
+            Ok(done) => Ok(done),
+            Err(Error::ActivityFailed(failure)) => Ok(json!(format!("{:?}", failure.kind))),
+            Err(error) => Err(error),
+        }
+    });
+    let run = client(&server())
+        .start_workflow("limited", &queue, &queue, json!([]))
+        .await
+        .unwrap();
+    let mut result = None;
+    worker
+        .run_until(async {
+            let options = WorkflowResultOptions::default().timeout(Duration::from_secs(60));
+            result = Some(run.result(options).await);
+        })
+        .await
+        .unwrap();
+    let (began, ended) = lived.lock().unwrap().unwrap();
+    let (lived, completed) = (ended - began, relay.completed.lock().unwrap());
+    let reported = completed.iter().find(|at| **at >= ended).unwrap();
+    let reported = *reported - ended;
+    let in_time = activity.takes < activity.limit * 1000;
+    let expected = if in_time {
+        json!("done")
+    } else {
+        json!("TimedOut")
+    };
+    // It is dropped at its limit, unless it holds its thread.
+    let most = if in_time || activity.blocks {
+        Duration::from_millis(activity.takes)
+    } else {
+        Duration::from_secs(activity.limit)
+    };
+    let runs = runs.load(Ordering::SeqCst);
+    let result = result.unwrap();
+    let what = format!(
+        "{activity:?}: {result:?}, {runs} runs, it lived {lived:?} and was reported after {reported:?}"
+    );
+    println!("{what}");
+    let soon = Duration::from_millis(400);
+    let right = result.is_ok_and(|result| result == expected);
+    if right && runs == 1 && lived < most + soon && reported < soon {
+        Ok(())
+    } else {
+        Err(what)
+    }
+}
+
+/// The time at which a local activity ends decides, and not when the Server
+/// answers. It's reported at once.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn slow_renewals_decide_nothing_about_a_local_activity() {
+    let mut wrong = Vec::new();
+    // What holds its thread comes last. It could hold up the others.
+    for (takes, limit, blocks) in [(2400, 3, false), (6000, 2, false), (3000, 2, true)] {
+        let run = |slow| {
+            tokio::spawn(limited(Limited {
+                slow,
+                takes,
+                limit,
+                blocks,
+            }))
+        };
+        for ended in [run(Away::SlowRequests), run(Away::SlowAnswers)] {
+            wrong.extend(ended.await.unwrap().err());
+        }
+    }
+    assert_eq!(wrong, Vec::<String>::new());
+}
+
+/// The run is cancelled just before its local activity ends, too late for the
+/// worker to hear of it. The Server refuses the group that the workflow starts
+/// next, but the local activity counts and doesn't run again.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "requires an isolated Server"]
+async fn a_local_activity_counts_if_the_run_is_cancelled_just_before_its_end() {
+    for fails in [false, true] {
+        let queue = unique("last");
+        let client = client(&server());
+        let mut worker =
+            Worker::new(client.clone(), &queue).poll_timeout(Duration::from_millis(500));
+        let runs = Arc::new(AtomicUsize::new(0));
+        let (count, canceller, id) = (runs.clone(), client.clone(), queue.clone());
+        worker.register_activity("step", move |_, _| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (client, id) = (canceller.clone(), id.clone());
+            async move {
+                // The worker renews after each second.
+                sleep(Duration::from_millis(2200)).await;
+                let run = client.workflow_handle(id, None);
+                run.cancel(CancelOptions::new()).await?;
+                sleep(Duration::from_millis(200)).await;
+                if fails {
+                    return Err(ActivityError::new("Declined", "declined").into());
+                }
+                Ok(json!("done"))
+            }
+        });
+        worker.register_workflow("last", |ctx, _| async move {
+            let _ = ctx.local_activity("step", json!([])).await;
+            let nap = || ParallelOperation::timer(Duration::from_secs(60));
+            ctx.parallel(vec![nap(), nap()]).await?;
+            Ok(json!("over"))
+        });
+        let run = client
+            .start_workflow("last", &queue, &queue, json!([]))
+            .await
+            .unwrap();
+        let mut result = None;
+        worker
+            .run_until(async {
+                let options = WorkflowResultOptions::default().timeout(Duration::from_secs(50));
+                result = Some(run.result(options).await);
+            })
+            .await
+            .unwrap();
+        let history = client
+            .get_workflow_history(
+                &run.workflow_id,
+                run.run_id.as_deref().unwrap(),
+                WorkflowHistoryOptions::new().page_size(1000),
+            )
+            .await
+            .unwrap();
+        let kinds: Vec<_> = history
+            .events
+            .iter()
+            .map(|event| event.event_type.as_str())
+            .collect();
+        let end = if fails {
+            "ActivityFailed"
+        } else {
+            "ActivityCompleted"
+        };
+        let ends = kinds.iter().filter(|kind| **kind == end).count();
+        let result = result.unwrap();
+        let what = format!(
+            "{result:?}, {} runs: {kinds:?}",
+            runs.load(Ordering::SeqCst)
+        );
+        println!("{what}");
+        assert!(matches!(result, Err(Error::WorkflowCancelled(_))), "{what}");
+        assert_eq!((runs.load(Ordering::SeqCst), ends), (1, 1), "{what}");
+    }
 }
